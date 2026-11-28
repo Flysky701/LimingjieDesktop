@@ -5,7 +5,9 @@ import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
-import org.json.JSONObject
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.nio.file.Files
 import java.util.concurrent.Executors
 
@@ -111,7 +113,9 @@ class RunHistoryStoreTest {
         val pool=Executors.newFixedThreadPool(4)
         try {pool.invokeAll((0..23).map{i->java.util.concurrent.Callable {store.put(DesktopRunRecord("$i",clock,"样例","只读识别","当前画面"))}}).forEach{it.get()}}finally{pool.shutdown()}
         store.finish("0","已停止","用户停止")
-        val lines=Files.readAllLines(root.resolve("runs.jsonl"));assertEquals(25,lines.size);lines.forEach{assertNotNull(JSONObject(it).getString("id"))}
+        val lines = Files.readAllLines(root.resolve("runs.jsonl"))
+        assertEquals(25, lines.size)
+        lines.forEach { assertTrue(Json.parseToJsonElement(it).jsonObject.getValue("id").jsonPrimitive.isString) }
         val loaded=RunHistoryStore(root,{}, {clock});assertEquals(24,loaded.records.value.size);assertEquals("已停止",loaded.records.value.first{it.id=="0"}.result)
     }
     @Test fun damagedAndCrashTruncatedLinesDoNotHideLaterEvents() {

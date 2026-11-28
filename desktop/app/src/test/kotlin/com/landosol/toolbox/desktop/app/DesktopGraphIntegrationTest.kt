@@ -20,7 +20,9 @@ import com.landosol.toolbox.protocol.bilibili.GameServer
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
-import org.json.JSONObject
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -111,7 +113,7 @@ class DesktopGraphIntegrationTest {
                     }
                 }
             }
-            assertEquals(traceId, JSONObject(entries.getValue("manifest.json").decodeToString()).getString("traceId"))
+            assertEquals(traceId, Json.parseToJsonElement(entries.getValue("manifest.json").decodeToString()).jsonObject.getValue("traceId").jsonPrimitive.content)
             val diagnosticLine = "integration diagnostics token=<redacted>"
             assertTrue(entries.getValue("user-console.log").decodeToString().contains(diagnosticLine))
             assertTrue(entries.getValue("process.log").decodeToString().contains("[trace=$traceId] UserLog: $diagnosticLine"))

@@ -1,13 +1,18 @@
 package com.landosol.toolbox.account
 
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
-import androidx.lifecycle.viewModelScope
 import com.landosol.toolbox.protocol.bilibili.CaptchaChallenge
 import com.landosol.toolbox.protocol.bilibili.GameServer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -54,10 +59,15 @@ private data class AccountChromeState(
 
 class AccountViewModel(
     private val repository: AccountRepository,
-) : ViewModel() {
+    parentScope: CoroutineScope? = null,
+) : AutoCloseable {
+    private val scope = CoroutineScope(
+        (parentScope?.coroutineContext ?: Dispatchers.Main.immediate) +
+            SupervisorJob(parentScope?.coroutineContext?.get(Job)),
+    )
     private val chrome = MutableStateFlow(AccountChromeState())
 
-    val uiState = combine(repository.observeAccounts(), chrome) { accounts, chromeState ->
+    val uiState: StateFlow<AccountUiState> = combine(repository.observeAccounts(), chrome) { accounts, chromeState ->
         AccountUiState(
             accounts = accounts,
             editor = chromeState.editor,
@@ -66,7 +76,7 @@ class AccountViewModel(
             message = chromeState.message,
         )
     }.stateIn(
-        scope = viewModelScope,
+        scope = scope,
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = AccountUiState(),
     )
@@ -155,26 +165,23 @@ class AccountViewModel(
         closeEditorOnSuccess: Boolean = false,
         operation: suspend () -> Unit,
     ) {
-        if (chrome.value.isWorking) return
-        viewModelScope.launch {
-            chrome.update { it.copy(isWorking = true, message = null) }
-            runCatching { operation() }
-                .onSuccess {
-                    chrome.update { current ->
-                        current.copy(
-                            editor = if (closeEditorOnSuccess) null else current.editor,
-                            isWorking = false,
-                        )
-                    }
+        scope.launch {
+            val previous = chrome.getAndUpdate { if (it.isWorking) it else it.copy(isWorking = true, message = null) }
+            if (previous.isWorking) return@launch
+            try {
+                operation()
+                chrome.update { current ->
+                    current.copy(
+                        editor = if (closeEditorOnSuccess) null else current.editor,
+                        isWorking = false,
+                    )
                 }
-                .onFailure {
-                    chrome.update { current ->
-                        current.copy(
-                            isWorking = false,
-                            message = safeMessage(it),
-                        )
-                    }
-                }
+            } catch (cancelled: CancellationException) {
+                chrome.update { it.copy(isWorking = false) }
+                throw cancelled
+            } catch (failure: Exception) {
+                chrome.update { it.copy(isWorking = false, message = safeMessage(failure)) }
+            }
         }
     }
 
@@ -184,13 +191,5 @@ class AccountViewModel(
         else -> "操作失败，请稍后重试"
     }
 
-    class Factory(
-        private val repository: AccountRepository,
-    ) : ViewModelProvider.Factory {
-        @Suppress("UNCHECKED_CAST")
-        override fun <T : ViewModel> create(modelClass: kotlin.reflect.KClass<T>, extras: androidx.lifecycle.viewmodel.CreationExtras): T {
-            require(modelClass.java.isAssignableFrom(AccountViewModel::class.java))
-            return AccountViewModel(repository) as T
-        }
-    }
+    override fun close() = scope.cancel()
 }

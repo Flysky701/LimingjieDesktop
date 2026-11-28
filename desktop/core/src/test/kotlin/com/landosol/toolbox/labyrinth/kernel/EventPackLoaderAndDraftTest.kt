@@ -218,7 +218,7 @@ class EventPackLoaderAndDraftTest {
         Unit
     }
 
-    @Test fun draftMergesRepeatedSessionObservationsByTitleAndSlot() = runBlocking {
+    @Test fun repeatedUnknownEventObservationsAreLoggedAndCatalogAliasesResolve() = runBlocking {
         val session = LabyrinthEntryRecognitionSession(AutomationSessionManager(), captureActive = { true },
             processorFactory = { { error("offline replay") } }, eventChoicePlanner = eventPlanner())
         try {
@@ -233,17 +233,24 @@ class EventPackLoaderAndDraftTest {
             val log = session.kernelRuntime.log
             assertEquals(3, log.filter(kind = KernelEventKinds.EVENT_UNKNOWN_OBSERVED).size)
             val dir = temporary.newFolder()
-            dir.resolve("draft.json").writeText(UnknownEventDraftExporter.exportCatalogDraftJson(log))
+            val id = "new-gift"
+            write(dir, "catalog", EventPackDocument(
+                manifest = EventPackManifest(id, kind = EventPackKind.CATALOG),
+                overlay = GameEventOverlayDocument(
+                    events = listOf(GameEventDefinition(id, "新礼物", choices = listOf(
+                        GameEventChoiceSpec("$id/1", 1, "一", "金币×200", listOf(GameEventEffectPrimitive.AlphaCoin(200))),
+                        GameEventChoiceSpec("$id/2", 2, "二", "金币×300", listOf(GameEventEffectPrimitive.AlphaCoin(300))),
+                    ))),
+                    aliases = mapOf("新 礼物！" to id, "新礼物!" to id),
+                ),
+            ))
             val pack = EventPackRepository(dir).loadCompiled()
             assertTrue(pack.quarantinedErrors.isEmpty())
             assertEquals(EventPackKind.CATALOG, pack.loadedManifests.single().kind)
             val registry = GameEventCatalogRegistry(realEvents()).apply { addOverlay(pack.extensionPack.overlay) }
             val discovered = requireNotNull(registry.resolveRecognitionAlias("新 礼物！"))
             assertEquals(discovered, registry.resolveRecognitionAlias("新礼物!"))
-            assertTrue(discovered.name.isNotBlank())
             assertEquals(23, registry.toEventResources().size)
-            assertEquals(listOf(1, 2), discovered.choices.map { it.slot })
-            assertEquals(listOf("金币×200", "金币×300"), discovered.choices.map { it.description })
             for (choice in discovered.choices) {
                 assertEquals(GameEventEffectParser.parse(choice.description).primitives, registry.effects(discovered.id, choice.id))
                 assertTrue(registry.effects(discovered.id, choice.id).any { it is GameEventEffectPrimitive.AlphaCoin })

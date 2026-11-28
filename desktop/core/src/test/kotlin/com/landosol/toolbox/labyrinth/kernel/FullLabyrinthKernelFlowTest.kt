@@ -178,23 +178,22 @@ class FullLabyrinthKernelFlowTest {
                 LabyrinthShopObservation(emptyList(), LabyrinthShopDialogState.PURCHASE_COMPLETE)), 2)
             receipt(KernelDomain.SHOP, "SHOP_CLOSE_PURCHASE_COMPLETE")
 
-            val unknown = EventResource("ocr/replay", "待复核的旅人", choices = listOf(
+            val unknown = EventResource(id = "ocr/replay", name = "待复核的旅人", choices = listOf(
                 EventChoiceResource("ocr/replay/1", "领取", 1, "免费领取金币×300"),
             ))
             val unknownBefore = inputs
             feed(frame(Page.EVENT_CHOICE).copy(eventChoiceSelection = observed(unknown, known = false)
                 .copy(rawText = "待复核的旅人\n免费领取金币×300")))
             assertEquals(unknownBefore, inputs)
-            val draftFile = packs.resolve("draft-review.json")
-            draftFile.writeText(UnknownEventDraftExporter.exportCatalogDraftJson(runtime.log))
-            val draft = EventPackCodec.decode(draftFile.readText())
-            val draftEntry = draft.overlay.events.single()
-            assertEquals(EventPackKind.CATALOG, draft.manifest.kind)
-            assertEquals(draftEntry.id, draft.overlay.aliases["待复核的旅人"])
-            assertEquals("免费领取金币×300", draftEntry.choices.single().description)
-            assertTrue(draftEntry.choices.single().effects.isNotEmpty())
+            val reviewed = GameEventDefinition("reviewed-traveler", unknown.name, choices = listOf(
+                GameEventChoiceSpec("reviewed-traveler/1", 1, "领取", "免费领取金币×300"),
+            ))
+            packs.resolve("reviewed.json").writeText(EventPackCodec.encode(EventPackDocument(
+                manifest = EventPackManifest("reviewed", kind = EventPackKind.CATALOG),
+                overlay = GameEventOverlayDocument(events = listOf(reviewed), aliases = mapOf(unknown.name to reviewed.id)),
+            )))
             assertTrue(EventPackRepository(packs) { base }.loadCompiled().quarantinedErrors.isEmpty())
-            assertNull(session.eventCatalogFor(base).byId(draftEntry.id))
+            assertNull(session.eventCatalogFor(base).byId(reviewed.id))
 
             feed(frame(Page.RUN_CLEAR_RESULT), 2)
             receipt(KernelDomain.SETTLEMENT, "CLOSE_FINAL_SCORE")

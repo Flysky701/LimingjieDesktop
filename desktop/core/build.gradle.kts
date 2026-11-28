@@ -1,8 +1,6 @@
 plugins {
     alias(libs.plugins.kotlin.jvm)
     alias(libs.plugins.kotlin.serialization)
-    alias(libs.plugins.kotlin.compose)
-    alias(libs.plugins.compose)
     alias(libs.plugins.ksp)
     `java-library`
 }
@@ -67,11 +65,11 @@ tasks.processResources {
     }
 }
 dependencies {
-    api(compose.desktop.currentOs); api(compose.material3)
     api(libs.coroutines.core); api(libs.coroutines.swing); api(libs.serialization.json)
     api(libs.room.runtime); api(libs.sqlite.bundled); ksp(libs.room.compiler)
-    api(libs.lifecycle.viewmodel); api(libs.lifecycle.runtime)
-    api(libs.okhttp); api(libs.json)
+    api(libs.okhttp)
+    implementation(libs.skiko.awt)
+    runtimeOnly(libs.skiko.windows.x64)
     testImplementation(libs.junit); testImplementation(libs.coroutines.test); testImplementation(libs.mockwebserver)
 }
 val roomSchemas = layout.buildDirectory.dir("schemas")

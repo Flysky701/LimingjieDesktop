@@ -30,31 +30,43 @@ import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.double
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import org.json.JSONArray
-import org.json.JSONObject
+import kotlinx.serialization.json.put
 
 /** Runs only local fixture checks and an optional TLS handshake, never an account/game request. */
 object DesktopSelfTest {
     private class Skipped(message: String) : Exception(message)
     fun run(args: Array<String>): Int = runBlocking {
-        val results = JSONArray()
+        val results = mutableListOf<JsonObject>()
         var failures = 0
         suspend fun checkItem(name: String, action: suspend () -> String) {
             val start = System.nanoTime()
-            val result = JSONObject().put("name", name)
-            try { result.put("status", "passed").put("detail", action()) }
-            catch (skip: Skipped) { result.put("status", "skipped").put("detail", skip.message) }
-            catch (failure: LinkageError) { failures++; result.put("status", "failed").put("detail", "Native runtime could not load: ${failure.message}") }
-            catch (failure: Exception) { failures++; result.put("status", "failed").put("detail", failure.message ?: failure.javaClass.name) }
-            result.put("millis", (System.nanoTime() - start) / 1_000_000)
-            results.put(result)
+            val (status, detail) = try {
+                "passed" to action()
+            } catch (skip: Skipped) {
+                "skipped" to skip.message
+            } catch (failure: LinkageError) {
+                failures++
+                "failed" to "Native runtime could not load: ${failure.message}"
+            } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
+                failures++
+                "failed" to (failure.message ?: failure.javaClass.name)
+            }
+            results += buildJsonObject {
+                put("name", name)
+                put("status", status)
+                detail?.let { put("detail", it) }
+                put("millis", (System.nanoTime() - start) / 1_000_000)
+            }
         }
         val directory = DataDirectories.resolve(args)
         DataDirectories.ensureWritable(directory)
@@ -168,18 +180,18 @@ object DesktopSelfTest {
                 val context = AppContext(temporary.resolve("room").toFile())
                 val databaseFile = context.dataDir.toPath().resolve("databases/${AppDatabase.FILE_NAME}")
                 Files.createDirectories(databaseFile.parent)
-                val schema = JSONObject(resource("desktop/schema-v1.json").toString(Charsets.UTF_8)).getJSONObject("database")
+                val schema = Json.parseToJsonElement(resource("desktop/schema-v1.json").decodeToString())
+                    .jsonObject.getValue("database").jsonObject
                 BundledSQLiteDriver().open(databaseFile.toString()).use { connection ->
-                    val entities = schema.getJSONArray("entities")
-                    for (i in 0 until entities.length()) {
-                        val entity = entities.getJSONObject(i)
-                        val table = entity.getString("tableName")
-                        connection.execSQL(entity.getString("createSql").replace("\${TABLE_NAME}", table))
-                        val indices = entity.getJSONArray("indices")
-                        for (j in 0 until indices.length()) connection.execSQL(indices.getJSONObject(j).getString("createSql").replace("\${TABLE_NAME}", table))
+                    for (element in schema.getValue("entities").jsonArray) {
+                        val entity = element.jsonObject
+                        val table = entity.getValue("tableName").jsonPrimitive.content
+                        connection.execSQL(entity.getValue("createSql").jsonPrimitive.content.replace("\${TABLE_NAME}", table))
+                        for (index in entity.getValue("indices").jsonArray) {
+                            connection.execSQL(index.jsonObject.getValue("createSql").jsonPrimitive.content.replace("\${TABLE_NAME}", table))
+                        }
                     }
-                    val queries = schema.getJSONArray("setupQueries")
-                    for (i in 0 until queries.length()) connection.execSQL(queries.getString(i))
+                    for (query in schema.getValue("setupQueries").jsonArray) connection.execSQL(query.jsonPrimitive.content)
                     connection.execSQL("PRAGMA user_version = 1")
                     connection.execSQL("INSERT INTO accounts(alias,server_id,game_uid,credential_key,is_selected,created_at,updated_at) VALUES('migration-fixture','bilibili',NULL,'fixture',0,1,1)")
                 }
@@ -232,7 +244,13 @@ object DesktopSelfTest {
         val index = args.indexOf("--report")
         val report = if (index >= 0) Path.of(args.getOrNull(index + 1) ?: error("--report requires a path")).toAbsolutePath() else directory.resolve("self-test-report.json")
         Files.createDirectories(report.parent)
-        Files.writeString(report, JSONObject().put("version", AppVersion.name).put("timestamp", java.time.Instant.now().toString()).put("passed", failures == 0).put("checks", results).toString(2))
+        val output = buildJsonObject {
+            put("version", AppVersion.name)
+            put("timestamp", java.time.Instant.now().toString())
+            put("passed", failures == 0)
+            put("checks", JsonArray(results))
+        }
+        Files.writeString(report, Json { prettyPrint = true }.encodeToString(JsonObject.serializer(), output))
         if (failures == 0) 0 else 1
     }
     private fun resource(name: String): ByteArray = checkNotNull(javaClass.classLoader.getResourceAsStream(name)) { "Missing resource $name" }.use { it.readBytes() }

@@ -8,7 +8,10 @@ import com.landosol.toolbox.data.local.AppDatabase
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import org.json.JSONObject
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
@@ -60,24 +63,25 @@ class RoomCompatibilityTest {
 
     @Test fun oldSchemasMigrateWithIdentityAndPreserveAccounts() = runBlocking {
         val schemas = File("schemas/com.landosol.toolbox.data.local.AppDatabase")
-        val expectedIdentity = JSONObject(File(schemas, "5.json").readText()).getJSONObject("database").getString("identityHash")
+        val expectedIdentity = Json.parseToJsonElement(File(schemas, "5.json").readText())
+            .jsonObject.getValue("database").jsonObject.getValue("identityHash").jsonPrimitive.content
         assertEquals("043adf7c9b50c40e8e038c2650f440dd", expectedIdentity)
         for (version in 1..5) {
             val context = AppContext(Files.createTempDirectory("migration-$version").toFile())
             val path = File(context.dataDir, "databases/${AppDatabase.FILE_NAME}").apply { parentFile.mkdirs() }
-            val schema = JSONObject(File(schemas, "$version.json").readText()).getJSONObject("database")
-            if (version == 4) assertEquals("bfde7e38b202249fe444412498f13b28", schema.getString("identityHash"))
+            val schema = Json.parseToJsonElement(File(schemas, "$version.json").readText())
+                .jsonObject.getValue("database").jsonObject
+            if (version == 4) assertEquals("bfde7e38b202249fe444412498f13b28", schema.getValue("identityHash").jsonPrimitive.content)
             BundledSQLiteDriver().open(path.path).use { connection ->
-                val entities = schema.getJSONArray("entities")
-                for (i in 0 until entities.length()) {
-                    val entity = entities.getJSONObject(i)
-                    val table = entity.getString("tableName")
-                    connection.execSQL(entity.getString("createSql").replace("\${TABLE_NAME}", table))
-                    val indices = entity.getJSONArray("indices")
-                    for (j in 0 until indices.length()) connection.execSQL(indices.getJSONObject(j).getString("createSql").replace("\${TABLE_NAME}", table))
+                for (element in schema.getValue("entities").jsonArray) {
+                    val entity = element.jsonObject
+                    val table = entity.getValue("tableName").jsonPrimitive.content
+                    connection.execSQL(entity.getValue("createSql").jsonPrimitive.content.replace("\${TABLE_NAME}", table))
+                    for (index in entity.getValue("indices").jsonArray) {
+                        connection.execSQL(index.jsonObject.getValue("createSql").jsonPrimitive.content.replace("\${TABLE_NAME}", table))
+                    }
                 }
-                val queries = schema.getJSONArray("setupQueries")
-                for (i in 0 until queries.length()) connection.execSQL(queries.getString(i))
+                for (query in schema.getValue("setupQueries").jsonArray) connection.execSQL(query.jsonPrimitive.content)
                 connection.execSQL("PRAGMA user_version = $version")
                 connection.execSQL("INSERT INTO accounts(alias,server_id,game_uid,credential_key,is_selected,created_at,updated_at) VALUES('migration','bilibili',NULL,'fixture',0,1,1)")
                 if (version == 4) {

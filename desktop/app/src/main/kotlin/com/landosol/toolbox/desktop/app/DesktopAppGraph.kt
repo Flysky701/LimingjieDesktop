@@ -44,6 +44,7 @@ import com.landosol.toolbox.labyrinth.labyrinthRerollStatusText
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import com.landosol.toolbox.account.AccountRepository
+import com.landosol.toolbox.account.AccountViewModel
 import com.landosol.toolbox.account.SelectedAccountServer
 import com.landosol.toolbox.automation.AutomationAction
 import com.landosol.toolbox.automation.AutomationSessionManager
@@ -112,6 +113,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 class DesktopAppGraph(
     val dataDirectory: Path,
@@ -317,17 +320,23 @@ class DesktopAppGraph(
         previewRequested = requested
         if (!requested) previewState.value = null
     }
-    private val viewModels = androidx.lifecycle.ViewModelStore()
-    val accounts by lazy { com.landosol.toolbox.account.AccountViewModel(accountRepository).also { viewModels.put("accounts", it) } }
+    private val accountViewModel = lazy { AccountViewModel(accountRepository) }
+    val accounts by accountViewModel
     private val diagnostics by lazy { com.landosol.toolbox.labyrinth.debug.LabyrinthRuntimeDiagnostics(context).also { diagnostics ->
         diagnostics.environmentDetails = {
             val ready = (device.state.value as? DeviceConnectionState.Ready)?.device
-            org.json.JSONObject().put("connectionState", device.state.value.javaClass.simpleName)
-                .put("model", ready?.identity?.model ?: "unknown").put("width", ready?.width ?: 0).put("height", ready?.height ?: 0)
-                .put("captureMode", ready?.selectedMode?.name ?: "none").put("captureRunning", CaptureStateRegistry.isActive())
-                .put("touchReady", ready?.touchReady ?: false).put("awake", ready?.awake ?: false)
-                .put("lastFrameMillis", lastCapturedFrameMillis)
-                .put("screenshotP95Millis", ready?.timing?.firstOrNull { it.mode == ready.selectedMode }?.p95Millis ?: 0)
+            buildJsonObject {
+                put("connectionState", device.state.value.javaClass.simpleName)
+                put("model", ready?.identity?.model ?: "unknown")
+                put("width", ready?.width ?: 0)
+                put("height", ready?.height ?: 0)
+                put("captureMode", ready?.selectedMode?.name ?: "none")
+                put("captureRunning", CaptureStateRegistry.isActive())
+                put("touchReady", ready?.touchReady ?: false)
+                put("awake", ready?.awake ?: false)
+                put("lastFrameMillis", lastCapturedFrameMillis)
+                put("screenshotP95Millis", ready?.timing?.firstOrNull { it.mode == ready.selectedMode }?.p95Millis ?: 0)
+            }
         }
     } }
     val incidentCount: Int get() = diagnosticsRecorder.incidentCount()
@@ -1440,7 +1449,7 @@ class DesktopAppGraph(
                 scoreSidecar?.closeAndJoin()
                 withTimeoutOrNull(5_000) { flushSharedRecords() }
                 sharedHistoryScope.cancel()
-                withContext(Dispatchers.Main) { viewModels.clear() }
+                if (accountViewModel.isInitialized()) accounts.close()
                 databaseUpdateScope.cancel(); accountServerScope.cancel(); autoRunScope.cancel(); mainScope.cancel(); recognitionScope.cancel(); resetScope.cancel()
                 listOf<() -> Unit>({ captureService.close() }, { device.close() }, { ocr.close() }, { battleModel.close() }, { captchaHost.close() },
                     diagnosticsRecorder::close, { diagnostics.close() }, { database.close() }, { power.close() }, { network.close() })

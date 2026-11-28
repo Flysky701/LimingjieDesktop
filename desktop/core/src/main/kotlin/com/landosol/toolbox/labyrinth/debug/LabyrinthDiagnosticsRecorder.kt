@@ -25,9 +25,16 @@ import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
-import org.json.JSONArray
-import org.json.JSONObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 
 /** Records bounded maze diagnostics in memory and exports a redacted ZIP on demand. */
 class LabyrinthDiagnosticsRecorder(
@@ -73,9 +80,10 @@ class LabyrinthDiagnosticsRecorder(
         observation: LabyrinthFastFrameObservation,
         state: LabyrinthEntryRecognitionSessionState,
     ) {
-        val json = JSONObject(labyrinthFastDiagnosticPayload(
+        val payload = labyrinthFastDiagnosticPayload(
             observation, state, System.currentTimeMillis(), AppVersion.name, AppVersion.code,
-        )).put("traceId", currentTraceId() ?: JSONObject.NULL).toString()
+        ).toDiagnosticJson()
+        val json = JsonObject(payload + ("traceId" to JsonPrimitive(currentTraceId()))).toString()
         synchronized(lock) {
             if (closed) return
             recentFastStates.addLast(json)
@@ -113,7 +121,10 @@ class LabyrinthDiagnosticsRecorder(
             actionCount = state.actionCount,
             message = "会话重置 ${state.stage.name}：${state.message.orEmpty()}",
         )
-        val reset = JSONObject().put("stage", state.stage.name).put("lastBlock", state.lastBlock.name)
+        val reset = buildJsonObject {
+            put("stage", state.stage.name)
+            put("lastBlock", state.lastBlock.name)
+        }
         publishFrame(bitmap, session, result, presentation, nowMillis, reset)
     }
 
@@ -123,10 +134,9 @@ class LabyrinthDiagnosticsRecorder(
         result: LabyrinthEntryFrameResult,
         presentation: AutomationOverlayPresentation,
         nowMillis: Long,
-        reset: JSONObject? = null,
+        reset: JsonObject? = null,
     ) {
-        val json = buildJson(state, result, presentation, nowMillis)
-        reset?.let { json.put("reset", it) }
+        val json = buildJson(state, result, presentation, nowMillis, reset)
         detectAutoIncidentReason(state, result)?.let { (reasonKey, reasonLabel) ->
             val shouldCapture = synchronized(lock) {
                 if (closed) return
@@ -142,7 +152,7 @@ class LabyrinthDiagnosticsRecorder(
         }
         synchronized(lock) {
             if (closed) return
-            recentStates.addLast(json.put("incidentCount", recentIncidents.size).toString())
+            recentStates.addLast(JsonObject(json + ("incidentCount" to JsonPrimitive(recentIncidents.size))).toString())
             if (recentStates.size > STATE_HISTORY_LIMIT) recentStates.removeFirst()
         }
     }
@@ -158,18 +168,19 @@ class LabyrinthDiagnosticsRecorder(
         storeIncident(reason, bitmap, buildJson(state, result, presentation, nowMillis), nowMillis)
     }
 
-    private fun storeIncident(reason: String, bitmap: NativeBitmap, snapshot: JSONObject, nowMillis: Long) {
+    private fun storeIncident(reason: String, bitmap: NativeBitmap, snapshot: JsonObject, nowMillis: Long) {
         try {
             val safeReason = LogRedactor.redact(reason)
             val png = ByteArrayOutputStream().use { output ->
                 check(bitmap.compress(NativeBitmap.CompressFormat.PNG, 100, output)) { "PNG encoder unavailable" }
                 output.toByteArray()
             }
-            val meta = JSONObject(snapshot.toString()).apply {
+            val meta = buildJsonObject {
+                snapshot.forEach { (key, value) -> put(key, value) }
                 put("incidentReason", safeReason)
                 put("incidentCapturedAtMillis", nowMillis)
             }
-            val json = redactedJson(meta.toString()).encodeToByteArray()
+            val json = LogRedactor.redactJson(meta).toString().encodeToByteArray()
             if (png.size.toLong() + json.size > MAX_INCIDENT_BYTES) return
             val slug = safeReason.lowercase(Locale.US)
                 .replace(Regex("[^a-z0-9_-]+"), "_")
@@ -219,11 +230,18 @@ class LabyrinthDiagnosticsRecorder(
             ExportSnapshot(recentStates.toList(), recentFastStates.toList(), recentIncidents.toList(), kernelSource)
         }
         val traceId = currentTraceId()
-        val manifest = JSONObject().put("traceId", traceId ?: JSONObject.NULL)
-        val latest = snapshot.states.lastOrNull()?.let(::JSONObject)
-            ?: JSONObject().put("status", "waiting").put("traceId", traceId ?: JSONObject.NULL)
-        latest.put("fastObservation", snapshot.fastStates.lastOrNull()?.let(::JSONObject)
-            ?: JSONObject().put("available", false))
+        val manifest = buildJsonObject { put("traceId", traceId) }
+        val latest = buildJsonObject {
+            val detailed = snapshot.states.lastOrNull()
+            if (detailed != null) {
+                Json.parseToJsonElement(detailed).jsonObject.forEach { (key, value) -> put(key, value) }
+            } else {
+                put("status", "waiting")
+                put("traceId", traceId)
+            }
+            put("fastObservation", snapshot.fastStates.lastOrNull()?.let(Json::parseToJsonElement)
+                ?: buildJsonObject { put("available", false) })
+        }
 
         val bytes = ByteArrayOutputStream()
         ZipOutputStream(bytes).use { zip ->
@@ -244,7 +262,7 @@ class LabyrinthDiagnosticsRecorder(
 
             textEntry("manifest.json", manifest.toString())
             textEntry("summary.txt", "traceId=${traceId.orEmpty()}\n")
-            textEntry("latest-snapshot.json", redactedJson(latest.toString()))
+            textEntry("latest-snapshot.json", LogRedactor.redactJson(latest).toString())
             historyEntry("state-history.jsonl", snapshot.states.asSequence())
             historyEntry("fast/history.ndjson", snapshot.fastStates.asSequence())
             runtimeDiagnostics?.let { diagnostics ->
@@ -291,17 +309,19 @@ class LabyrinthDiagnosticsRecorder(
         result: LabyrinthEntryFrameResult,
         presentation: AutomationOverlayPresentation,
         nowMillis: Long,
-    ): JSONObject = JSONObject().apply {
+        reset: JsonObject? = null,
+    ): JsonObject = buildJsonObject {
+        reset?.let { put("reset", it) }
         put("appVersion", AppVersion.name)
         put("appVersionCode", AppVersion.code)
         put("timestamp", nowMillis)
         put("elapsedRealtimeMillis", MonotonicClock.elapsedRealtime())
-        put("traceId", currentTraceId() ?: JSONObject.NULL)
+        put("traceId", currentTraceId())
         put("historyLimit", STATE_HISTORY_LIMIT)
-        put("sessionId", state.sessionId?.value ?: JSONObject.NULL)
+        put("sessionId", state.sessionId?.value)
         put("sessionStatus", state.status.name)
         val capture = CaptureTelemetry.snapshot()
-        put("captureCounters", JSONObject().apply {
+        put("captureCounters", buildJsonObject {
             put("scope", "process_lifetime")
             put("callbacks", capture.callbacks)
             put("acquiredImages", capture.acquiredImages)
@@ -312,26 +332,26 @@ class LabyrinthDiagnosticsRecorder(
             put("conversionErrors", capture.conversionErrors)
         })
         val roiOcr = com.landosol.toolbox.labyrinth.vision.RelicRoiOcrTelemetry.snapshot()
-        put("relicRoiOcr", JSONObject().apply {
+        put("relicRoiOcr", buildJsonObject {
             put("scope", "process_lifetime")
             put("durationScope", "roi_prepare_to_engine_callback_not_business_ack")
             put("requests", roiOcr.requests)
             put("completions", roiOcr.completions)
             put("inFlight", roiOcr.inFlight)
-            put("last", roiOcr.last?.let { last -> JSONObject().apply {
+            put("last", roiOcr.last?.let { last -> buildJsonObject {
                 put("id", last.id)
                 put("slot", last.slot)
                 put("capturedAtMillis", last.capturedAtMillis)
                 put("durationMillis", last.durationMillis)
-                put("textLength", last.textLength ?: JSONObject.NULL)
-            } } ?: JSONObject.NULL)
+                put("textLength", last.textLength)
+            } } ?: JsonNull)
         })
-        put("balancedDiagnostics", state.balancedDiagnostics?.let { JSONObject(labyrinthBalancedDiagnosticPayload(it)) } ?: JSONObject.NULL)
-        put("frameTiming", state.frameTiming?.let { timing -> JSONObject().apply {
+        put("balancedDiagnostics", state.balancedDiagnostics?.let { labyrinthBalancedDiagnosticPayload(it).toDiagnosticJson() } ?: JsonNull)
+        put("frameTiming", state.frameTiming?.let { timing -> buildJsonObject {
             put("frameSequence", timing.frameSequence)
-            put("captureConvertMillis", timing.captureConvertMillis ?: JSONObject.NULL)
-            put("captureToWorkerMillis", timing.captureToWorkerMillis ?: JSONObject.NULL)
-            put("queueWaitMillis", timing.queueWaitMillis ?: JSONObject.NULL)
+            put("captureConvertMillis", timing.captureConvertMillis)
+            put("captureToWorkerMillis", timing.captureToWorkerMillis)
+            put("queueWaitMillis", timing.queueWaitMillis)
             put("visionMillis", timing.visionMillis)
             put("sessionHandlingMillis", timing.sessionHandlingMillis)
             put("responseIntervalMillis", timing.responseIntervalMillis)
@@ -340,27 +360,27 @@ class LabyrinthDiagnosticsRecorder(
             put("queueIntervalDropped", timing.queue.intervalDropped)
             put("queueInvalidDropped", timing.queue.invalidDropped)
             put("queueReplaced", timing.queue.replaced)
-            put("nodeScanHoldReason", timing.nodeScanHoldReason ?: JSONObject.NULL)
-            put("nodeScanQueryTimestampMillis", timing.nodeScanQueryTimestampMillis ?: JSONObject.NULL)
-            put("nodeScanTimeBasis", if (timing.nodeScanQueryTimestampMillis != null) "captured_frame_timestamp" else JSONObject.NULL)
+            put("nodeScanHoldReason", timing.nodeScanHoldReason)
+            put("nodeScanQueryTimestampMillis", timing.nodeScanQueryTimestampMillis)
+            put("nodeScanTimeBasis", if (timing.nodeScanQueryTimestampMillis != null) "captured_frame_timestamp" else null)
             put("discardedRoleDecisionResults", timing.discardedRoleDecisionResults)
-            put("roleRound", timing.roleRound?.let { r -> JSONObject().apply {
+            put("roleRound", timing.roleRound?.let { r -> buildJsonObject {
                 put("generation", r.generation); put("phase", r.phase)
-                put("selectedId", r.selectedId ?: JSONObject.NULL); put("token", r.token ?: JSONObject.NULL)
-                put("dispatchedAtMillis", r.dispatchedAtMillis ?: JSONObject.NULL)
-                put("feedbackAfterMillis", r.feedbackAfterMillis ?: JSONObject.NULL)
+                put("selectedId", r.selectedId); put("token", r.token)
+                put("dispatchedAtMillis", r.dispatchedAtMillis)
+                put("feedbackAfterMillis", r.feedbackAfterMillis)
                 put("newRoundEvidenceFrames", r.newRoundEvidenceFrames)
-            } } ?: JSONObject.NULL)
-            put("bossTabAction", timing.bossTabAction?.let { r -> JSONObject().apply {
+            } } ?: JsonNull)
+            put("bossTabAction", timing.bossTabAction?.let { r -> buildJsonObject {
                 put("sourceIndex", r.sourceIndex); put("expectedIndex", r.expectedIndex)
                 put("phase", r.phase); put("active", r.active)
                 put("dispatchedAtMillis", r.dispatchedAtMillis)
-                put("feedbackAfterMillis", r.feedbackAfterMillis ?: JSONObject.NULL)
-                put("ackFrames", r.ackFrames); put("lastEvidenceAtMillis", r.lastEvidenceAtMillis ?: JSONObject.NULL)
-            } } ?: JSONObject.NULL)
-        } } ?: JSONObject.NULL)
+                put("feedbackAfterMillis", r.feedbackAfterMillis)
+                put("ackFrames", r.ackFrames); put("lastEvidenceAtMillis", r.lastEvidenceAtMillis)
+            } } ?: JsonNull)
+        } } ?: JsonNull)
         // 路线预览的缓存键：包含当前节点，推进到下一格才会让页面重新取一次。
-        put("routePreviewKey", LabyrinthRoutePreviewCache.key() ?: JSONObject.NULL)
+        put("routePreviewKey", LabyrinthRoutePreviewCache.key())
         put("title", presentation.title)
         put("status", presentation.status)
         put("detail", presentation.detail.orEmpty())
@@ -368,55 +388,55 @@ class LabyrinthDiagnosticsRecorder(
         put("paused", presentation.paused)
         put("page", result.observation.state.name)
         put("pageConfidence", result.observation.confidence)
-        put("pageReason", result.observation.reason ?: JSONObject.NULL)
-        fun rectJson(rect: EntryPixelRect?): Any = rect?.let {
-            JSONObject().apply {
+        put("pageReason", result.observation.reason)
+        fun rectJson(rect: EntryPixelRect?): JsonElement = rect?.let {
+            buildJsonObject {
                 put("left", it.left)
                 put("top", it.top)
                 put("width", it.width)
                 put("height", it.height)
             }
-        } ?: JSONObject.NULL
+        } ?: JsonNull
         put("eventOcr", result.eventOcrDiagnostics?.let { diagnostic ->
-            JSONObject().apply {
+            buildJsonObject {
                 put("status", diagnostic.status)
                 put("crop", rectJson(diagnostic.cropRect))
-                put("fingerprint", diagnostic.fingerprint ?: JSONObject.NULL)
-                put("completeLayoutCount", diagnostic.completeLayoutCount ?: JSONObject.NULL)
-                put("buttonConfidencesByOptionCount", JSONObject().apply {
+                put("fingerprint", diagnostic.fingerprint)
+                put("completeLayoutCount", diagnostic.completeLayoutCount)
+                put("buttonConfidencesByOptionCount", buildJsonObject {
                     diagnostic.buttonConfidencesByOptionCount.forEach { (count, scores) ->
-                        put(count.toString(), JSONArray(scores))
+                        put(count.toString(), JsonArray(scores.map(::JsonPrimitive)))
                     }
                 })
                 put("requestScheduled", diagnostic.requestScheduled)
-                put("rawText", diagnostic.rawText ?: JSONObject.NULL)
-                put("candidateEventId", diagnostic.candidateEventId ?: JSONObject.NULL)
-                put("candidateScore", diagnostic.candidateScore ?: JSONObject.NULL)
-                put("rivalMargin", diagnostic.rivalMargin ?: JSONObject.NULL)
+                put("rawText", diagnostic.rawText)
+                put("candidateEventId", diagnostic.candidateEventId)
+                put("candidateScore", diagnostic.candidateScore)
+                put("rivalMargin", diagnostic.rivalMargin)
                 put("stableFrames", diagnostic.stableFrames)
                 put("trusted", diagnostic.trusted)
-                put("cache", diagnostic.cache?.let { cache -> JSONObject().apply {
+                put("cache", diagnostic.cache?.let { cache -> buildJsonObject {
                     put("status", cache.status)
-                    put("ageMillis", cache.ageMillis ?: JSONObject.NULL)
+                    put("ageMillis", cache.ageMillis)
                     put("lifetimeMillis", cache.cacheLifetimeMillis)
-                    put("fingerprintDistance", cache.fingerprintDistance ?: JSONObject.NULL)
+                    put("fingerprintDistance", cache.fingerprintDistance)
                     put("cachedCrop", rectJson(cache.cachedCropRect))
-                    put("cachedRequestId", cache.cachedRequestId ?: JSONObject.NULL)
-                    put("pendingRequestId", cache.pendingRequestId ?: JSONObject.NULL)
-                    put("pendingAgeMillis", cache.pendingAgeMillis ?: JSONObject.NULL)
-                    put("lastCompletedRequestId", cache.lastCompletedRequestId ?: JSONObject.NULL)
-                    put("lastRequestDurationMillis", cache.lastRequestDurationMillis ?: JSONObject.NULL)
-                    put("lastResultTextLength", cache.lastResultTextLength ?: JSONObject.NULL)
-                    put("lastResultStatus", cache.lastResultStatus ?: JSONObject.NULL)
-                } } ?: JSONObject.NULL)
+                    put("cachedRequestId", cache.cachedRequestId)
+                    put("pendingRequestId", cache.pendingRequestId)
+                    put("pendingAgeMillis", cache.pendingAgeMillis)
+                    put("lastCompletedRequestId", cache.lastCompletedRequestId)
+                    put("lastRequestDurationMillis", cache.lastRequestDurationMillis)
+                    put("lastResultTextLength", cache.lastResultTextLength)
+                    put("lastResultStatus", cache.lastResultStatus)
+                } } ?: JsonNull)
             }
-        } ?: JSONObject.NULL)
-        put("eventChoice", result.eventChoiceSelection?.let { event -> JSONObject().apply {
+        } ?: JsonNull)
+        put("eventChoice", result.eventChoiceSelection?.let { event -> buildJsonObject {
             put("eventId", event.event.id)
             put("optionCount", event.choices.size)
             put("trusted", event.trusted)
-            put("choices", JSONArray().apply {
-                event.choices.forEach { visual -> put(JSONObject().apply {
+            put("choices", buildJsonArray {
+                event.choices.forEach { visual -> add(buildJsonObject {
                     put("choiceId", visual.choice.id)
                     put("slot", visual.choice.slot)
                     put("label", visual.choice.name)
@@ -427,49 +447,49 @@ class LabyrinthDiagnosticsRecorder(
                     put("enabledConfidence", visual.enabledConfidence)
                 }) }
             })
-        } } ?: JSONObject.NULL)
+        } } ?: JsonNull)
         put("eventChoiceDecision", when (val decision = state.eventChoiceDecision) {
-            is LabyrinthEventChoiceDecision.Select -> JSONObject().apply {
+            is LabyrinthEventChoiceDecision.Select -> buildJsonObject {
                 put("type", "SELECT")
                 put("eventId", decision.eventId)
                 put("choiceId", decision.choiceId)
                 put("utilityEstimated", decision.utilityEstimated)
-                put("utility", if (decision.utilityEstimated) decision.utility else JSONObject.NULL)
+                put("utility", if (decision.utilityEstimated) decision.utility else null)
                 put("explanation", decision.explanation)
                 put("button", rectJson(decision.buttonRect))
                 put("actionSafe", decision.actionSafe)
-                put("safetyNote", decision.safetyNote ?: JSONObject.NULL)
+                put("safetyNote", decision.safetyNote)
             }
-            is LabyrinthEventChoiceDecision.Wait -> JSONObject().apply {
+            is LabyrinthEventChoiceDecision.Wait -> buildJsonObject {
                 put("type", "WAIT")
                 put("reason", decision.reason)
             }
-            null -> JSONObject.NULL
+            null -> JsonNull
         })
         put("elapsedMillis", result.elapsedMillis)
-        put("stageMillis", JSONObject(result.stageMillis))
+        put("stageMillis", result.stageMillis.toDiagnosticJson())
         put("nodeSearchMode", result.nodeSearchMode)
         put("nodeSearchWindowCount", result.nodeSearchWindowCount)
         put("nodeEvidenceSource", result.nodeEvidenceSource.name)
         put("nodeRevalidationCount", result.nodeRevalidationCount)
         put(
             "trace",
-            JSONObject().apply {
+            buildJsonObject {
                 val trace = state.frameTrace
-                put("expectedPages", JSONArray(trace.expectedPages))
-                put("actionLabel", trace.actionLabel ?: JSONObject.NULL)
-                put("actionRejectReason", trace.actionRejectReason ?: JSONObject.NULL)
-                put("nodeTargetBlockId", trace.nodeTargetBlockId ?: JSONObject.NULL)
-                put("nodeTargetColumn", trace.nodeTargetColumn ?: JSONObject.NULL)
+                put("expectedPages", JsonArray(trace.expectedPages.map(::JsonPrimitive)))
+                put("actionLabel", trace.actionLabel)
+                put("actionRejectReason", trace.actionRejectReason)
+                put("nodeTargetBlockId", trace.nodeTargetBlockId)
+                put("nodeTargetColumn", trace.nodeTargetColumn)
                 put("nodeSearchWindowCount", trace.nodeSearchWindowCount)
-                put("nodeTrackerReliable", trace.nodeTrackerReliable ?: JSONObject.NULL)
-                put("nodeTrackerWorldLeft", trace.nodeTrackerWorldLeft ?: JSONObject.NULL)
-                put("nodeTargetExpectedX", trace.nodeTargetExpectedX ?: JSONObject.NULL)
+                put("nodeTrackerReliable", trace.nodeTrackerReliable)
+                put("nodeTrackerWorldLeft", trace.nodeTrackerWorldLeft)
+                put("nodeTargetExpectedX", trace.nodeTargetExpectedX)
             },
         )
         fun platformJson(matches: List<com.landosol.toolbox.labyrinth.node.FinalBossPlatformMatch>) =
-            JSONArray().apply {
-                matches.forEach { match -> put(JSONObject().apply {
+            buildJsonArray {
+                matches.forEach { match -> add(buildJsonObject {
                     put("left", match.labelRect.left)
                     put("top", match.labelRect.top)
                     put("width", match.labelRect.width)
@@ -495,11 +515,11 @@ class LabyrinthDiagnosticsRecorder(
         put("receivedFrameCount", state.receivedFrameCount)
         put("recognizedFrameCount", state.frameCount)
         put("actionCount", state.actionCount)
-        put("message", state.message ?: JSONObject.NULL)
-        put("matchedFeatures", JSONArray(result.matchedFeatures))
+        put("message", state.message)
+        put("matchedFeatures", JsonArray(result.matchedFeatures.map(::JsonPrimitive)))
         put(
             "pageScores",
-            JSONObject().apply {
+            buildJsonObject {
                 result.observation.stateScores.entries
                     .sortedByDescending { it.value }
                     .forEach { (key, value) -> put(key.name, value) }
@@ -507,7 +527,7 @@ class LabyrinthDiagnosticsRecorder(
         )
         put(
             "anchorScores",
-            JSONObject().apply {
+            buildJsonObject {
                 result.observation.anchorScores.values.entries
                     .sortedByDescending { it.value }
                     .forEach { (key, value) -> put(key, value) }
@@ -515,10 +535,10 @@ class LabyrinthDiagnosticsRecorder(
         )
         put(
             "boxes",
-            JSONArray().apply {
+            buildJsonArray {
                 presentation.boxes.forEach { box ->
-                    put(
-                        JSONObject().apply {
+                    add(
+                        buildJsonObject {
                             put("left", box.left.toDouble())
                             put("top", box.top.toDouble())
                             put("width", box.width.toDouble())
@@ -532,31 +552,31 @@ class LabyrinthDiagnosticsRecorder(
             },
         )
         put("initial1088RefinementContext", result.initial1088RefinementContext?.let {
-            JSONObject(labyrinthInitial1088ContextPayload(it))
-        } ?: JSONObject.NULL)
+            labyrinthInitial1088ContextPayload(it).toDiagnosticJson()
+        } ?: JsonNull)
         put("initial1088Recovery", state.initial1088Recovery?.let {
-            JSONObject(labyrinthInitial1088RecoveryPayload(it))
-        } ?: JSONObject.NULL)
-        put("initial1088Refinement", JSONArray().apply {
+            labyrinthInitial1088RecoveryPayload(it).toDiagnosticJson()
+        } ?: JsonNull)
+        put("initial1088Refinement", buildJsonArray {
             result.openingCharacterMatches.forEach { character ->
                 character.initial1088RefinementEvidence?.let { evidence ->
-                    put(JSONObject(labyrinthInitial1088RefinementPayload(character.slotId, evidence,
-                        result.initial1088RefinementContext)))
+                    add(labyrinthInitial1088RefinementPayload(character.slotId, evidence,
+                        result.initial1088RefinementContext).toDiagnosticJson())
                 }
             }
         })
         put(
             "openingCharacters",
-            JSONArray().apply {
+            buildJsonArray {
                 result.openingCharacterMatches.forEach { character ->
-                    put(
-                        JSONObject().apply {
+                    add(
+                        buildJsonObject {
                             put("slot", character.slotId)
-                            put("name", character.displayName ?: JSONObject.NULL)
-                            put("id", character.characterId ?: JSONObject.NULL)
-                            put("suspectedName", character.suspectedDisplayName ?: JSONObject.NULL)
-                            put("suspectedId", character.suspectedCharacterId ?: JSONObject.NULL)
-                            put("attribute", character.detectedAttribute?.label ?: JSONObject.NULL)
+                            put("name", character.displayName)
+                            put("id", character.characterId)
+                            put("suspectedName", character.suspectedDisplayName)
+                            put("suspectedId", character.suspectedCharacterId)
+                            put("attribute", character.detectedAttribute?.label)
                             put("confidence", character.confidence)
                             put("margin", character.rivalMargin)
                             put("trusted", character.trusted)
@@ -569,7 +589,7 @@ class LabyrinthDiagnosticsRecorder(
         put(
             "openingViewport",
             result.openingCharacterSelection?.let { viewport ->
-                JSONObject().apply {
+                buildJsonObject {
                     put("state", viewport.recognitionState.name)
                     put("revision", viewport.viewportRevision)
                     put("filter", viewport.currentFilter.label)
@@ -578,18 +598,18 @@ class LabyrinthDiagnosticsRecorder(
                     put("scrollPosition", viewport.scrollbar.position)
                     put("visibleCharacterCount", viewport.visibleCharacters.size)
                 }
-            } ?: JSONObject.NULL,
+            } ?: JsonNull,
         )
         put(
             "nodeRelicStacks",
-            JSONArray().apply {
+            buildJsonArray {
                 result.nodeRelicStackObservation?.entries.orEmpty().forEach { entry ->
-                    put(
-                        JSONObject().apply {
-                            put("attribute", entry.attribute ?: JSONObject.NULL)
-                            put("stacks", entry.stacks ?: JSONObject.NULL)
+                    add(
+                        buildJsonObject {
+                            put("attribute", entry.attribute)
+                            put("stacks", entry.stacks)
                             put("confidence", entry.iconConfidence)
-                            put("evidence", entry.evidenceText ?: JSONObject.NULL)
+                            put("evidence", entry.evidenceText)
                         },
                     )
                 }
@@ -597,15 +617,15 @@ class LabyrinthDiagnosticsRecorder(
         )
         put(
             "relicChoices",
-            JSONArray().apply {
+            buildJsonArray {
                 result.relicChoiceSelection?.choices.orEmpty().forEach { relic ->
-                    put(
-                        JSONObject().apply {
-                            put("name", relic.displayName ?: relic.suspectedDisplayName ?: JSONObject.NULL)
-                            put("attribute", relic.attribute ?: relic.suspectedAttribute ?: JSONObject.NULL)
-                            put("bonus", relic.attributeBonus ?: JSONObject.NULL)
-                            put("currentStacks", relic.currentMarkStacks ?: JSONObject.NULL)
-                            put("currentStacksEvidence", relic.currentMarkStacksEvidenceText ?: JSONObject.NULL)
+                    add(
+                        buildJsonObject {
+                            put("name", relic.displayName ?: relic.suspectedDisplayName)
+                            put("attribute", relic.attribute ?: relic.suspectedAttribute)
+                            put("bonus", relic.attributeBonus)
+                            put("currentStacks", relic.currentMarkStacks)
+                            put("currentStacksEvidence", relic.currentMarkStacksEvidenceText)
                             put("confidence", relic.confidence)
                             put("margin", relic.rivalMargin)
                             put("recognized", relic.recognized)
@@ -617,44 +637,44 @@ class LabyrinthDiagnosticsRecorder(
         put(
             "shop",
             result.shopObservation?.let { shop ->
-                JSONObject().apply {
+                buildJsonObject {
                     put("dialogState", shop.dialogState.name)
-                    put("coinBalance", shop.coinBalance ?: JSONObject.NULL)
+                    put("coinBalance", shop.coinBalance)
                     put("coinBalanceConfirmed", shop.coinBalanceConfirmed)
                     put("availableItemCount", shop.availableItemCount)
                     put("recognizedButtonCount", shop.recognizedButtonCount)
                     put("refreshButtonEnabled", shop.refreshButtonEnabled)
                     put("refreshButtonEnabledEvidence", shop.refreshButtonEnabledEvidence)
                     put("refreshDialog", result.shopRefreshDialog?.let { dlg ->
-                        JSONObject().apply {
+                        buildJsonObject {
                             put("kind", dlg.kind.name)
-                            put("fee", dlg.fee ?: JSONObject.NULL)
+                            put("fee", dlg.fee)
                             put("confirmed", dlg.confirmed)
-                            put("text", dlg.text ?: JSONObject.NULL)
-                            put("evidenceId", dlg.evidenceId ?: JSONObject.NULL)
+                            put("text", dlg.text)
+                            put("evidenceId", dlg.evidenceId)
                         }
-                    } ?: JSONObject.NULL)
+                    } ?: JsonNull)
                     put(
                         "items",
-                        JSONArray().apply {
+                        buildJsonArray {
                             shop.items.forEach { item ->
                                 val relic = item.relicMatch
-                                put(
-                                    JSONObject().apply {
+                                add(
+                                    buildJsonObject {
                                         put("slot", item.slotId)
                                         put("purchasable", item.purchasable)
                                         put("status", item.status.name)
                                         put("kind", item.kind.name)
-                                        put("titleText", item.titleText ?: JSONObject.NULL)
-                                        put("roleImprintLabel", item.roleImprintLabel ?: JSONObject.NULL)
-                                        put("titleEvidenceId", item.titleEvidenceId ?: JSONObject.NULL)
+                                        put("titleText", item.titleText)
+                                        put("roleImprintLabel", item.roleImprintLabel)
+                                        put("titleEvidenceId", item.titleEvidenceId)
                                         put("categoryState", item.categoryState.name)
                                         put("categoryAttempt", item.categoryAttempt)
                                         put("buyButtonScore", item.buyButtonScore)
                                         put("buyButtonEnabledEvidence", item.buyButtonEnabledEvidence)
-                                        put("name", relic?.displayName ?: relic?.suspectedDisplayName ?: JSONObject.NULL)
-                                        put("relicId", relic?.relicId ?: relic?.suspectedRelicId ?: JSONObject.NULL)
-                                        put("attribute", relic?.attribute ?: relic?.suspectedAttribute ?: JSONObject.NULL)
+                                        put("name", relic?.displayName ?: relic?.suspectedDisplayName)
+                                        put("relicId", relic?.relicId ?: relic?.suspectedRelicId)
+                                        put("attribute", relic?.attribute ?: relic?.suspectedAttribute)
                                         put("relicConfidence", relic?.confidence ?: 0.0)
                                         put("relicMargin", relic?.rivalMargin ?: 0.0)
                                         put("relicRecognized", relic?.recognized ?: false)
@@ -666,21 +686,21 @@ class LabyrinthDiagnosticsRecorder(
                     put(
                         "purchaseCandidate",
                         shop.purchaseCandidate?.let { candidate ->
-                            JSONObject().apply {
-                                put("relicId", candidate.relicId ?: JSONObject.NULL)
-                                put("name", candidate.displayName ?: JSONObject.NULL)
+                            buildJsonObject {
+                                put("relicId", candidate.relicId)
+                                put("name", candidate.displayName)
                                 put("confidence", candidate.confidence)
                                 put("margin", candidate.rivalMargin)
                             }
-                        } ?: JSONObject.NULL,
+                        } ?: JsonNull,
                     )
                 }
-            } ?: JSONObject.NULL,
+            } ?: JsonNull,
         )
         fun iconCandidatesJson(candidates: List<com.landosol.toolbox.labyrinth.vision.LabyrinthCharacterIconCandidate>) =
-            JSONArray().apply {
+            buildJsonArray {
                 candidates.take(3).forEach { c ->
-                    put(JSONObject().apply {
+                    add(buildJsonObject {
                         put("id", c.characterId)
                         put("name", c.displayName)
                         put("variant", c.iconVariant)
@@ -690,18 +710,18 @@ class LabyrinthDiagnosticsRecorder(
             }
         put(
             "characters",
-            JSONArray().apply {
+            buildJsonArray {
                 result.characterMatches.forEach { character ->
-                    put(
-                        JSONObject().apply {
+                    add(
+                        buildJsonObject {
                             put("slotId", character.slotId)
                             put("rect", rectJson(character.screenRect))
-                            put("name", character.displayName ?: character.suspectedDisplayName ?: JSONObject.NULL)
-                            put("id", character.characterId ?: character.suspectedCharacterId ?: JSONObject.NULL)
+                            put("name", character.displayName ?: character.suspectedDisplayName)
+                            put("id", character.characterId ?: character.suspectedCharacterId)
                             put("confidence", character.confidence)
                             put("margin", character.rivalMargin)
                             put("trusted", character.trusted)
-                            put("nameEvidence", character.nameEvidenceText ?: JSONObject.NULL)
+                            put("nameEvidence", character.nameEvidenceText)
                             put("nameEvidenceScore", character.nameEvidenceScore)
                             put("nameEvidenceMargin", character.nameEvidenceMargin)
                             put("nameAssisted", character.nameAssisted)
@@ -715,120 +735,120 @@ class LabyrinthDiagnosticsRecorder(
             "battleTeam",
             result.battleTeamSelection?.let { team ->
                 fun battleMemberJson(m: com.landosol.toolbox.labyrinth.vision.LabyrinthBattleCharacterMatch) =
-                    JSONObject().apply {
+                    buildJsonObject {
                         put("slotId", m.slotId)
                         put("rect", rectJson(m.screenRect))
-                        put("id", m.characterId ?: m.suspectedCharacterId ?: JSONObject.NULL)
-                        put("name", m.displayName ?: m.suspectedDisplayName ?: JSONObject.NULL)
+                        put("id", m.characterId ?: m.suspectedCharacterId)
+                        put("name", m.displayName ?: m.suspectedDisplayName)
                         put("confidence", m.confidence)
                         put("margin", m.rivalMargin)
                         put("trusted", m.trusted)
                         put("selected", m.selected)
                         put("iconCandidates", iconCandidatesJson(m.iconCandidates))
                     }
-                JSONObject().apply {
+                buildJsonObject {
                     put("recognitionState", team.recognitionState.name)
                     put("viewportRevision", team.viewportRevision)
                     put("currentFilter", team.currentFilter.label)
-                    put("bossTeamIndex", team.bossTeamIndex ?: JSONObject.NULL)
+                    put("bossTeamIndex", team.bossTeamIndex)
                     put("scrollbarPosition", team.scrollbar.position)
                     put("scrollbarVisible", team.scrollbar.visible)
-                    put("visibleCharacters", JSONArray().apply {
-                        team.visibleCharacters.forEach { put(battleMemberJson(it)) }
+                    put("visibleCharacters", buildJsonArray {
+                        team.visibleCharacters.forEach { add(battleMemberJson(it)) }
                     })
-                    put("selectedCharacters", JSONArray().apply {
-                        team.selectedCharacters.forEach { put(battleMemberJson(it)) }
+                    put("selectedCharacters", buildJsonArray {
+                        team.selectedCharacters.forEach { add(battleMemberJson(it)) }
                     })
                 }
-            } ?: JSONObject.NULL,
+            } ?: JsonNull,
         )
         put(
             "exEncounter",
             result.exEncounter?.let { ex ->
-                JSONObject().apply {
-                    put("challengeTitleText", ex.challengeTitleText ?: JSONObject.NULL)
+                buildJsonObject {
+                    put("challengeTitleText", ex.challengeTitleText)
                     put("challengeDifficultyResolved", ex.challengeDifficultyResolved)
                     put("extremeChallenge", ex.extremeChallenge)
                     put("multiMonsterLikely", ex.multiMonsterLikely)
                     put("specialDualLikely", ex.specialDualLikely)
                     put("monsterDetailOpen", ex.monsterDetailOpen)
-                    put("encounterId", ex.encounterId ?: JSONObject.NULL)
-                    put("encounterName", ex.encounterName ?: JSONObject.NULL)
+                    put("encounterId", ex.encounterId)
+                    put("encounterName", ex.encounterName)
                     put("trusted", ex.trusted)
                 }
-            } ?: JSONObject.NULL,
+            } ?: JsonNull,
         )
         put(
             "modals",
-            JSONObject().apply {
+            buildJsonObject {
                 put("battleFailure", result.battleFailure?.let { f ->
-                    JSONObject().apply {
+                    buildJsonObject {
                         put("confidence", f.confidence)
                         put("layout", f.layout.name)
                     }
-                } ?: JSONObject.NULL)
+                } ?: JsonNull)
                 put("battleEndConfirmation", result.battleEndConfirmation?.let { c ->
-                    JSONObject().apply {
+                    buildJsonObject {
                         put("stage", c.stage.name)
                         put("confidence", c.confidence)
                     }
-                } ?: JSONObject.NULL)
+                } ?: JsonNull)
                 put("nodeMoveConfirmation", result.nodeMoveConfirmation?.let { m ->
-                    JSONObject().apply {
+                    buildJsonObject {
                         put("confidence", m.confidence)
                     }
-                } ?: JSONObject.NULL)
+                } ?: JsonNull)
                 put("specialEquipment", result.specialEquipment?.let { s ->
-                    JSONObject().apply {
-                        put("stage", s.stage?.name ?: JSONObject.NULL)
+                    buildJsonObject {
+                        put("stage", s.stage?.name)
                         put("confidence", s.confidence)
-                        put("equipConfirmEnabled", s.equipConfirmEnabled ?: JSONObject.NULL)
-                        put("entryButtonMissReason", s.entryButtonMissReason ?: JSONObject.NULL)
+                        put("equipConfirmEnabled", s.equipConfirmEnabled)
+                        put("entryButtonMissReason", s.entryButtonMissReason)
                     }
-                } ?: JSONObject.NULL)
+                } ?: JsonNull)
             },
         )
         put(
             "nodeBindings",
             state.nodeBindings?.let { match ->
-                JSONObject().apply {
-                    put("currentNodeId", match.currentNodeId ?: JSONObject.NULL)
-                    put("nextNodeId", match.nextNode?.blockId ?: JSONObject.NULL)
+                buildJsonObject {
+                    put("currentNodeId", match.currentNodeId)
+                    put("nextNodeId", match.nextNode?.blockId)
                     put("logicalColumnOffset", match.logicalColumnOffset)
                     put("topologyAlignmentScore", match.topologyAlignmentScore)
-                    put("visibleNodes", JSONArray().apply {
+                    put("visibleNodes", buildJsonArray {
                         match.visibleNodes.forEach { v ->
-                            put(JSONObject().apply {
+                            add(buildJsonObject {
                                 put("blockId", v.blockId)
                                 put("blockType", v.blockType)
-                                put("detectedBlockType", v.detectedBlockType ?: JSONObject.NULL)
+                                put("detectedBlockType", v.detectedBlockType)
                                 put("clickable", v.isClickable)
                                 put("visualConfidence", v.visualConfidence)
                                 put("typeConfidence", v.typeConfidence)
-                                put("topologyConfidence", v.topologyConfidence ?: JSONObject.NULL)
-                                put("bindingKind", v.topologyBindingKind?.name ?: JSONObject.NULL)
+                                put("topologyConfidence", v.topologyConfidence)
+                                put("bindingKind", v.topologyBindingKind?.name)
                                 put("routeSemanticRepair", v.routeSemanticRepair)
                                 put("rect", rectJson(v.screenRect))
                             })
                         }
                     })
-                    put("conflicts", JSONArray().apply {
+                    put("conflicts", buildJsonArray {
                         match.conflicts.forEach { c ->
-                            put(JSONObject().apply {
+                            add(buildJsonObject {
                                 put("blockId", c.blockId)
                                 put("expectedType", c.expectedBlockType)
                                 put("detectedType", c.detectedBlockType)
                                 put("sourceClickable", c.sourceClickable)
                                 put("confidence", c.confidence)
-                                put("visualConfidence", c.visualConfidence ?: JSONObject.NULL)
-                                put("topologyConfidence", c.topologyConfidence ?: JSONObject.NULL)
+                                put("visualConfidence", c.visualConfidence)
+                                put("topologyConfidence", c.topologyConfidence)
                                 put("rect", rectJson(c.screenRect))
                             })
                         }
                     })
-                    put("topology", JSONArray().apply {
+                    put("topology", buildJsonArray {
                         match.topologyMappings.forEach { t ->
-                            put(JSONObject().apply {
+                            add(buildJsonObject {
                                 put("blockId", t.blockId)
                                 put("logicalColumn", t.logicalColumn)
                                 put("visualColumn", t.visualColumn)
@@ -840,25 +860,25 @@ class LabyrinthDiagnosticsRecorder(
                         }
                     })
                 }
-            } ?: JSONObject.NULL,
+            } ?: JsonNull,
         )
         put("incidentCount", incidentCount())
         put("ocrHealth", ocrHealthSource?.let { source ->
-            runCatching { JSONObject(source()) }.getOrNull()
-        } ?: JSONObject.NULL)
+            runCatching { source().toDiagnosticJson() }.getOrNull()
+        } ?: JsonNull)
         put(
             "nodes",
-            JSONArray().apply {
+            buildJsonArray {
                 result.nodeClassifications.forEach { node ->
-                    put(
-                        JSONObject().apply {
+                    add(
+                        buildJsonObject {
                             put("column", node.column)
                             put("row", node.row)
                             put("type", node.blockType)
                             put("confidence", node.confidence)
                             put("typeConfidence", node.typeConfidence)
                             put("activationScore", maxOf(node.cyanGlowScore, node.purpleGlowScore))
-                            put("templateId", node.templateId)
+                            node.templateId?.let { put("templateId", it) }
                             put("clickable", node.isClickable)
                         },
                     )

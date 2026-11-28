@@ -12,7 +12,11 @@ import java.nio.file.Files
 import java.util.zip.ZipInputStream
 import javax.swing.SwingUtilities
 import kotlinx.coroutines.*
-import org.json.JSONObject
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -134,7 +138,7 @@ class DesktopAdaptersTest {
         val directory = Files.createTempDirectory("diagnostics 中文")
         val diagnostics = LabyrinthRuntimeDiagnostics(AppContext(directory.toFile()))
         val traceId = "adapters-diagnostics-fixture"
-        diagnostics.environmentDetails = { JSONObject().put("message", "password=environment-fixture") }
+        diagnostics.environmentDetails = { buildJsonObject { put("message", "password=environment-fixture") } }
         val recorder = LabyrinthDiagnosticsRecorder(runtimeDiagnostics = diagnostics,
             userLogSource = { "console token=console-fixture".encodeToByteArray() })
         try {
@@ -152,13 +156,13 @@ class DesktopAdaptersTest {
             listOf("fixture-password", "fixture-key", "fixture-login", "fixture-token", "console-fixture", "environment-fixture")
                 .forEach { assertFalse("Leaked $it", allText.contains(it)) }
             assertEquals("traceId=$traceId\n", entries.getValue("summary.txt"))
-            assertEquals(traceId, JSONObject(entries.getValue("manifest.json")).getString("traceId"))
+            assertEquals(traceId, Json.parseToJsonElement(entries.getValue("manifest.json")).jsonObject.getValue("traceId").jsonPrimitive.content)
             assertEquals("console token=<redacted>", entries.getValue("user-console.log"))
             val process = entries.getValue("process.log")
             assertTrue(process.contains("[trace=$traceId] Fixture: password=<redacted>"))
-            val environment = JSONObject(entries.getValue("environment.json"))
-            assertEquals("desktop", environment.getString("platform"))
-            assertEquals("password=<redacted>", environment.getJSONObject("desktop").getString("message"))
+            val environment = Json.parseToJsonElement(entries.getValue("environment.json")).jsonObject
+            assertEquals("desktop", environment.getValue("platform").jsonPrimitive.content)
+            assertEquals("password=<redacted>", environment.getValue("desktop").jsonObject.getValue("message").jsonPrimitive.content)
         } finally {
             AppLogger.clearTrace(traceId)
             recorder.close()

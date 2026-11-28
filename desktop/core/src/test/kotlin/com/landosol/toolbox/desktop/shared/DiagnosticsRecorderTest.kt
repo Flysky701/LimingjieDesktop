@@ -20,7 +20,11 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthFastFrameObservation
 import com.landosol.toolbox.vision.NativeBitmap
 import java.util.zip.ZipInputStream
 import javax.imageio.ImageIO
-import org.json.JSONObject
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -57,17 +61,17 @@ class DiagnosticsRecorderTest {
                 traceId = "export-trace-456"
                 val entries = export(recorder)
                 assertEquals("traceId=$traceId\n", entries.getValue("summary.txt").decodeToString())
-                assertEquals(traceId, entries.json("manifest.json").getString("traceId"))
+                assertEquals(traceId, entries.json("manifest.json").getValue("traceId").jsonPrimitive.content)
                 assertEquals("Authorization: <redacted>\n", entries.getValue("process.log").decodeToString())
                 assertEquals("用户消息 session_key=<redacted>\n", entries.getValue("user-console.log").decodeToString())
                 for (name in listOf("latest-snapshot.json", "state-history.jsonl", "incidents/001_test_incident.json")) {
                     val snapshot = entries.json(name)
-                    assertEquals(captureTrace, snapshot.getString("traceId"))
-                    assertEquals("token=<redacted>", snapshot.getString("message"))
+                    assertEquals(captureTrace, snapshot.getValue("traceId").jsonPrimitive.content)
+                    assertEquals("token=<redacted>", snapshot.getValue("message").jsonPrimitive.content)
                 }
                 val event = entries.json("kernel/events.ndjson")
-                assertEquals(captureTrace, event.getString("traceId"))
-                assertEquals("password=<redacted>", event.getString("summary"))
+                assertEquals(captureTrace, event.getValue("traceId").jsonPrimitive.content)
+                assertEquals("password=<redacted>", event.getValue("summary").jsonPrimitive.content)
                 assertFalse(event.toString().contains("payload-fixture"))
                 assertTrue(event.toString().contains("<redacted>"))
             } finally {
@@ -85,7 +89,7 @@ class DiagnosticsRecorderTest {
             assertFalse(text.contains("snapshot-fixture"))
             assertFalse(entries.containsKey("user-console.log"))
             assertFalse(entries.containsKey("kernel/events.ndjson"))
-            assertEquals("waiting", entries.json("latest-snapshot.json").getString("status"))
+            assertEquals("waiting", entries.json("latest-snapshot.json").getValue("status").jsonPrimitive.content)
         }
     }
 
@@ -131,12 +135,12 @@ class DiagnosticsRecorderTest {
                 val fast = entries.getValue("fast/history.ndjson").decodeToString().trimEnd().lines()
                 assertEquals(600, detailed.size)
                 assertEquals(600, fast.size)
-                assertEquals(3L, JSONObject(detailed.first()).getLong("timestamp"))
-                assertEquals(1002L, JSONObject(fast.first()).getLong("timestamp"))
+                assertEquals(3L, Json.parseToJsonElement(detailed.first()).jsonObject.getValue("timestamp").jsonPrimitive.long)
+                assertEquals(1002L, Json.parseToJsonElement(fast.first()).jsonObject.getValue("timestamp").jsonPrimitive.long)
                 val latest = entries.json("latest-snapshot.json")
-                assertEquals(602L, latest.getLong("timestamp"))
-                assertEquals(GameSessionResetStage.PENDING.name, latest.getJSONObject("reset").getString("stage"))
-                assertEquals(1601L, latest.getJSONObject("fastObservation").getLong("timestamp"))
+                assertEquals(602L, latest.getValue("timestamp").jsonPrimitive.long)
+                assertEquals(GameSessionResetStage.PENDING.name, latest.getValue("reset").jsonObject.getValue("stage").jsonPrimitive.content)
+                assertEquals(1601L, latest.getValue("fastObservation").jsonObject.getValue("timestamp").jsonPrimitive.long)
                 assertEquals(0, recorder.incidentCount())
                 assertFalse(entries.keys.any { it.endsWith(".jpg") })
             } finally {
@@ -145,7 +149,7 @@ class DiagnosticsRecorderTest {
         }
     }
 
-    private fun Map<String, ByteArray>.json(name: String): JSONObject = JSONObject(getValue(name).decodeToString())
+    private fun Map<String, ByteArray>.json(name: String): JsonObject = Json.parseToJsonElement(getValue(name).decodeToString()).jsonObject
 
     private fun export(recorder: LabyrinthDiagnosticsRecorder): Map<String, ByteArray> =
         ZipInputStream(recorder.exportDiagnosticZip().inputStream()).use { zip ->

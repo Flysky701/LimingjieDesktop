@@ -18,11 +18,19 @@ class NativeCorePrimitivesTest {
 
     @Test fun preferencesSurviveRestartAndPreserveCorruptFile() {
         val name = "sample"
+        val file = temp.root.resolve("shared_prefs/$name.json")
+        assertTrue(file.parentFile.mkdirs())
+        file.writeText("""{"count":{"type":"int","value":2},"uid":{"type":"long","value":9007199254740993},"ratio":{"type":"float","value":1.25},"enabled":{"type":"boolean","value":true}}""")
         val prefs = AppContext(temp.root).preferences(name)
+        assertEquals(2, prefs.getInt("count", 0))
+        assertEquals(9_007_199_254_740_993L, prefs.getLong("uid", 0))
+        assertEquals(1.25f, prefs.getFloat("ratio", 0f), 0f)
+        assertTrue(prefs.getBoolean("enabled", false))
         assertTrue(prefs.edit().putString("setting", "中文").commit())
-        assertEquals("中文", AppContext(temp.root).preferences(name).getString("setting", null))
+        assertEquals(prefs.all, AppContext(temp.root).preferences(name).all)
+        assertEquals("中文", prefs.getString("setting", null))
 
-        temp.root.resolve("shared_prefs/$name.json").writeText("{broken")
+        file.writeText("{broken")
         var backup: File? = null
         val recovered = AppContext(temp.root) { backup = it }.preferences(name)
         assertNull(recovered.getString("setting", null))

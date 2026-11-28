@@ -4,7 +4,17 @@ import com.landosol.toolbox.desktop.shared.AtomicFiles
 import com.landosol.toolbox.core.logging.LogRedactor
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import org.json.JSONObject
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
+import kotlinx.serialization.json.put
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.Files
@@ -38,18 +48,62 @@ class RunHistoryStore(directory: Path, private val notice: (String) -> Unit, pri
     private var interruptedIds = mutable.value.filter { it.endedAt == null }.map { it.id }.toSet()
     val records = mutable.asStateFlow()
     private val pendingScores = linkedMapOf<String, Long>()
-    private fun encode(r: DesktopRunRecord) = JSONObject().put("id",r.id).put("startedAt",r.startedAt).put("alias",r.alias)
-        .put("type",r.type).put("goal",r.goal).put("endedAt",r.endedAt ?: JSONObject.NULL).put("result",r.result)
-        .put("reason",LogRedactor.redact(r.reason)).put("cleared",r.cleared).put("singleRun",r.singleRun)
-        .put("deviceId",r.deviceId ?: JSONObject.NULL).put("deviceName",r.deviceName ?: JSONObject.NULL)
-        .put("accountId",r.accountId ?: JSONObject.NULL).put("score",r.score ?: JSONObject.NULL)
-        .put("strategy",r.strategy?.let { JSONObject().put("id",it.id).put("name",it.name).put("revision",it.revision) } ?: JSONObject.NULL).toString()
-    private fun decode(line: String): DesktopRunRecord = JSONObject(line).let { j ->
-        DesktopRunRecord(j.getString("id"),j.getLong("startedAt"),j.getString("alias"),j.getString("type"),j.getString("goal"),
-            if(j.isNull("endedAt")) null else j.getLong("endedAt"),j.getString("result"),j.optString("reason"),j.optInt("cleared"),j.optBoolean("singleRun"),
-            if(j.isNull("deviceId")) null else j.getString("deviceId"), if(j.isNull("deviceName")) null else j.getString("deviceName"),
-            if(j.isNull("accountId")) null else j.getLong("accountId"), if(j.isNull("score")) null else j.getLong("score"),
-            j.optJSONObject("strategy")?.let { StrategyIdentity(it.getString("id"),it.getString("name"),it.getLong("revision")) })
+    private fun encode(r: DesktopRunRecord) = buildJsonObject {
+        put("id", r.id)
+        put("startedAt", r.startedAt)
+        put("alias", r.alias)
+        put("type", r.type)
+        put("goal", r.goal)
+        put("endedAt", r.endedAt)
+        put("result", r.result)
+        put("reason", LogRedactor.redact(r.reason))
+        put("cleared", r.cleared)
+        put("singleRun", r.singleRun)
+        put("deviceId", r.deviceId)
+        put("deviceName", r.deviceName)
+        put("accountId", r.accountId)
+        put("score", r.score)
+        put("strategy", r.strategy?.let { strategy ->
+            buildJsonObject {
+                put("id", strategy.id)
+                put("name", strategy.name)
+                put("revision", strategy.revision)
+            }
+        } ?: JsonNull)
+    }.toString()
+
+    private fun JsonObject.string(key: String): String {
+        val value = getValue(key).jsonPrimitive
+        require(value.isString) { "Expected a string for $key" }
+        return value.content
+    }
+
+    private fun decode(line: String): DesktopRunRecord {
+        val json = Json.parseToJsonElement(line).jsonObject
+        fun optionalString(key: String): String? =
+            if (json[key] == null || json[key] == JsonNull) null else json.string(key)
+        fun optionalLong(key: String): Long? = json[key]?.takeUnless { it == JsonNull }?.jsonPrimitive?.long
+        return DesktopRunRecord(
+            id = json.string("id"),
+            startedAt = json.getValue("startedAt").jsonPrimitive.long,
+            alias = json.string("alias"),
+            type = json.string("type"),
+            goal = json.string("goal"),
+            endedAt = optionalLong("endedAt"),
+            result = json.string("result"),
+            reason = json["reason"]?.takeUnless { it == JsonNull }?.let {
+                if (it is JsonPrimitive) it.content else it.toString()
+            }.orEmpty(),
+            cleared = (json["cleared"] as? JsonPrimitive)?.intOrNull ?: 0,
+            singleRun = (json["singleRun"] as? JsonPrimitive)?.booleanOrNull ?: false,
+            deviceId = optionalString("deviceId"),
+            deviceName = optionalString("deviceName"),
+            accountId = optionalLong("accountId"),
+            score = optionalLong("score"),
+            strategy = (json["strategy"] as? JsonObject)?.let {
+                StrategyIdentity(it.string("id"), it.string("name"), it.getValue("revision").jsonPrimitive.long)
+            },
+        )
     }
     private fun retained(rows: Collection<DesktopRunRecord>): List<DesktopRunRecord> = rows.filter { it.startedAt >= now()-180L*86_400_000 }
         .sortedBy { it.startedAt }.takeLast(limit)

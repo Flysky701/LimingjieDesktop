@@ -22,7 +22,12 @@ import com.landosol.toolbox.labyrinth.node.NodeTopologyBindingKind
 import com.landosol.toolbox.labyrinth.node.NodeTopologyMapper
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
 import java.util.zip.ZipInputStream
-import org.json.JSONObject
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -391,18 +396,18 @@ class VisionRedundancyHardeningTest {
                     }
                 }
             }
-            val stateJson = JSONObject(entries.getValue("latest-snapshot.json").decodeToString())
-            assertEquals(4321, stateJson.getJSONObject("shop").getInt("coinBalance"))
-            assertTrue(stateJson.getJSONObject("shop").getBoolean("coinBalanceConfirmed"))
-            assertEquals("ex_test", stateJson.getJSONObject("exEncounter").getString("encounterId"))
-            assertEquals("Ready", stateJson.getJSONObject("ocrHealth").getString("status"))
-            assertEquals(2, stateJson.getInt("incidentCount"))
-            assertTrue(stateJson.has("modals"))
+            val stateJson = Json.parseToJsonElement(entries.getValue("latest-snapshot.json").decodeToString()).jsonObject
+            assertEquals(4321, stateJson.getValue("shop").jsonObject.getValue("coinBalance").jsonPrimitive.int)
+            assertTrue(stateJson.getValue("shop").jsonObject.getValue("coinBalanceConfirmed").jsonPrimitive.boolean)
+            assertEquals("ex_test", stateJson.getValue("exEncounter").jsonObject.getValue("encounterId").jsonPrimitive.content)
+            assertEquals("Ready", stateJson.getValue("ocrHealth").jsonObject.getValue("status").jsonPrimitive.content)
+            assertEquals(2, stateJson.getValue("incidentCount").jsonPrimitive.int)
+            assertTrue("modals" in stateJson)
             val png = entries.getValue("incidents/001_session_error.png")
             assertEquals(0x89.toByte(), png[0])
             assertEquals('P'.code.toByte(), png[1])
-            val incident = JSONObject(entries.getValue("incidents/001_session_error.json").decodeToString())
-            assertEquals(10_000L, incident.getLong("incidentCapturedAtMillis"))
+            val incident = Json.parseToJsonElement(entries.getValue("incidents/001_session_error.json").decodeToString()).jsonObject
+            assertEquals(10_000L, incident.getValue("incidentCapturedAtMillis").jsonPrimitive.long)
         } finally {
             bitmap.recycle()
             recorder.close()

@@ -1,6 +1,6 @@
 # Resolved Windows runtime dependencies
 
-Generated from Gradle runtimeClasspath resolution on 2026-10-25. Coordinates include actual transitive JVM/native artifacts. License names/URLs below are the published Maven POM declarations. Embedded license/NOTICE texts are reproduced without modification. The bundled JRE carries its own runtime/legal directory. Project/license and game-data notices remain in the distribution root.
+Generated from Gradle runtimeClasspath resolution on 2026-11-29. Coordinates include actual transitive JVM/native artifacts. License names/URLs below are the published Maven POM declarations. Embedded license/NOTICE texts are reproduced without modification. The bundled JRE carries its own runtime/legal directory. Project/license and game-data notices remain in the distribution root.
 
 | Artifact | Declared license | Included notices |
 |---|---|---|
@@ -21,11 +21,7 @@ Generated from Gradle runtimeClasspath resolution on 2026-10-25. Coordinates inc
 | net.java.dev.jna:jna:5.17.0 | [LGPL-2.1-or-later](https://www.gnu.org/licenses/old-licenses/lgpl-2.1); [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0.txt) | [META-INF_LICENSE](embedded/net.java.dev.jna-jna-5.17.0/META-INF_LICENSE) |
 | net.java.dev.jna:jna-platform:5.17.0 | [LGPL-2.1-or-later](https://www.gnu.org/licenses/old-licenses/lgpl-2.1); [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0.txt) | [META-INF_LICENSE](embedded/net.java.dev.jna-jna-platform-5.17.0/META-INF_LICENSE) |
 | org.jetbrains:annotations:23.0.0 | [The Apache Software License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0.txt) | [Apache-2.0](Apache-2.0.txt) |
-| org.jetbrains.androidx.core:core-bundle-desktop:1.0.1 | [The Apache Software License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0.txt) | [Apache-2.0](Apache-2.0.txt) |
 | org.jetbrains.androidx.lifecycle:lifecycle-runtime-compose-desktop:2.8.4 | [The Apache Software License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0.txt) | [Apache-2.0](Apache-2.0.txt) |
-| org.jetbrains.androidx.lifecycle:lifecycle-viewmodel-compose-desktop:2.8.4 | [The Apache Software License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0.txt) | [Apache-2.0](Apache-2.0.txt) |
-| org.jetbrains.androidx.lifecycle:lifecycle-viewmodel-savedstate-desktop:2.8.4 | [The Apache Software License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0.txt) | [Apache-2.0](Apache-2.0.txt) |
-| org.jetbrains.androidx.savedstate:savedstate-desktop:1.2.2 | [The Apache Software License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0.txt) | [Apache-2.0](Apache-2.0.txt) |
 | org.jetbrains.compose.animation:animation-core-desktop:1.8.2 | [The Apache Software License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0.txt) | [Apache-2.0](Apache-2.0.txt) |
 | org.jetbrains.compose.animation:animation-desktop:1.8.2 | [The Apache Software License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0.txt) | [Apache-2.0](Apache-2.0.txt) |
 | org.jetbrains.compose.desktop:desktop-jvm:1.8.2 | [The Apache Software License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0.txt) | [Apache-2.0](Apache-2.0.txt) |
@@ -56,6 +52,5 @@ Generated from Gradle runtimeClasspath resolution on 2026-10-25. Coordinates inc
 | org.jetbrains.kotlinx:kotlinx-serialization-json-jvm:1.8.1 | [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0.txt) | [Apache-2.0](Apache-2.0.txt) |
 | org.jetbrains.skiko:skiko-awt:0.9.4.2 | [The Apache License, Version 2.0](http://www.apache.org/licenses/LICENSE-2.0.txt) | [Apache-2.0](Apache-2.0.txt)  [Skia BSD notice](Skia-BSD.txt) |
 | org.jetbrains.skiko:skiko-awt-runtime-windows-x64:0.9.4.2 | [The Apache License, Version 2.0](http://www.apache.org/licenses/LICENSE-2.0.txt) | [Apache-2.0](Apache-2.0.txt)  [Skia BSD notice](Skia-BSD.txt) |
-| org.json:json:20240303 | [Public Domain](https://github.com/stleary/JSON-java/blob/master/LICENSE) | [Public domain declaration](JSON-java-Public-Domain.txt) |
 
 The shared Apache-2.0 text also accompanies Apache-licensed artifacts that carry a separate embedded NOTICE. JNA uses its Apache-2.0 license option. Provenance and additional native/model notices are listed in [SOURCES.md](SOURCES.md).

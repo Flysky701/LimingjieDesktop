@@ -96,8 +96,8 @@ The resolved Windows runtime dependency inventory is in
 `licenses/DEPENDENCIES.md` in the portable archive (`desktop/licenses/` in source).
 It lists the Maven coordinates, published POM license declarations, and
 embedded notices for Kotlin, Compose Desktop/AndroidX, coroutines,
-serialization, Room/SQLite, OkHttp/Okio, apksig, ONNX Runtime, JNA, Skiko, and
-JSON-java. JNA is used under its Apache-2.0 option with its dual-license notice retained.
+serialization, Room/SQLite, OkHttp/Okio, apksig, ONNX Runtime, JNA, and Skiko.
+JNA is used under its Apache-2.0 option with its dual-license notice retained.
 ONNX Runtime's `ThirdPartyNotices` is retained alongside its MIT license.
 The bundled JRE retains its `runtime/legal` directory.
 

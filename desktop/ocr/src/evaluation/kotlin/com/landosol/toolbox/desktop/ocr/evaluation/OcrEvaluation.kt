@@ -15,8 +15,16 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
-import org.json.JSONArray
-import org.json.JSONObject
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.double
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import java.awt.RenderingHints
 import java.awt.image.BufferedImage
 import java.nio.file.Files
@@ -31,15 +39,16 @@ import kotlin.math.min
 fun main(args: Array<String>) = runBlocking {
     val root = Path.of(args[0])
     val reports = Path.of(args[1]).also(Files::createDirectories)
-    val manifest = JSONObject(Files.readString(root.resolve("desktop/ocr/evaluation/manifest.json")))
-    val cases = manifest.getJSONArray("samples")
+    val manifest = Json.parseToJsonElement(Files.readString(root.resolve("desktop/ocr/evaluation/manifest.json"))).jsonObject
+    val cases = manifest.getValue("samples").jsonArray
     val json = Json { ignoreUnknownKeys = true }
     val events = json.parseToJsonElement(Files.readString(root.resolve("desktop/core/src/main/resources/assets/resource-packs/cn-bilibili/events.placeholder.json")))
         .jsonObject.getValue("events").jsonArray.map { json.decodeFromJsonElement<EventResource>(it) }
     val eventMatcher = LabyrinthEventTextRecognizer(events)
     val engine = OnnxOcrEngine()
-    val results = JSONArray()
-    var selfTest = JSONObject()
+    val items = mutableListOf<JsonObject>()
+    val selfTest: JsonObject
+    val selfTestPassed: Boolean
     try {
         engine.warmUp()
         val loaded = withTimeout(60_000) { engine.status.first { it is OcrEngineStatus.Ready || it is OcrEngineStatus.Failed } }
@@ -47,19 +56,24 @@ fun main(args: Array<String>) = runBlocking {
         val selfImage = ImageIO.read(root.resolve("desktop/ocr/src/main/resources/ocr/self-test.png").toFile())
         val selfExpected = Files.readString(root.resolve("desktop/ocr/src/main/resources/ocr/self-test.txt")).trim()
         val selfActual = recognize(engine, selfImage).first
-        selfTest = JSONObject().put("expected", selfExpected).put("actual", selfActual ?: JSONObject.NULL).put("passed", selfActual?.trim() == selfExpected)
-        for (index in 0 until cases.length()) {
-            val sample = cases.getJSONObject(index)
-            val image = ImageIO.read(root.resolve(sample.getString("image")).toFile()) ?: error("Unreadable image: ${sample.getString("image")}")
-            val roi = sample.getJSONArray("roi")
-            val rect = EntryPixelRect(roi.getInt(0), roi.getInt(1), roi.getInt(2), roi.getInt(3))
-            check(rect.left >= 0 && rect.top >= 0 && rect.left + rect.width <= image.width && rect.top + rect.height <= image.height) { "ROI outside image: ${sample.getString("id")}" }
+        selfTestPassed = selfActual?.trim() == selfExpected
+        selfTest = buildJsonObject {
+            put("expected", selfExpected)
+            put("actual", selfActual)
+            put("passed", selfTestPassed)
+        }
+        for (element in cases) {
+            val sample = element.jsonObject
+            val image = ImageIO.read(root.resolve(sample.getValue("image").jsonPrimitive.content).toFile()) ?: error("Unreadable image: ${sample.getValue("image").jsonPrimitive.content}")
+            val roi = sample.getValue("roi").jsonArray
+            val rect = EntryPixelRect(roi[0].jsonPrimitive.int, roi[1].jsonPrimitive.int, roi[2].jsonPrimitive.int, roi[3].jsonPrimitive.int)
+            check(rect.left >= 0 && rect.top >= 0 && rect.left + rect.width <= image.width && rect.top + rect.height <= image.height) { "ROI outside image: ${sample.getValue("id").jsonPrimitive.content}" }
             var crop = image.getSubimage(rect.left, rect.top, rect.width, rect.height)
-            if (sample.optBoolean("tightenInk")) crop = tighten(crop)
-            val scale = sample.optInt("scale", 1)
+            if (sample["tightenInk"]?.jsonPrimitive?.booleanOrNull == true) crop = tighten(crop)
+            val scale = sample["scale"]?.jsonPrimitive?.intOrNull ?: 1
             if (scale > 1) crop = scaleNearest(crop, scale)
-            val (text, elapsed) = recognize(engine, crop, seriesColumn = sample.getString("matcher") == "series-visible")
-            val parsed = if (text == null) null else when (sample.getString("matcher")) {
+            val (text, elapsed) = recognize(engine, crop, seriesColumn = sample.getValue("matcher").jsonPrimitive.content == "series-visible")
+            val parsed = if (text == null) null else when (sample.getValue("matcher").jsonPrimitive.content) {
                 "shop-imprint" -> LabyrinthShopItemText.roleImprintLabel(text)
                 "series-title" -> internalDetail("isSeriesTitle", text).toString()
                 "series-visible" -> (internalDetail("parseVisibleSeries", text) as Map<*, *>).entries.map { "${it.key}:${it.value}" }.sorted().joinToString(";")
@@ -71,47 +85,75 @@ fun main(args: Array<String>) = runBlocking {
                 "ex" -> LabyrinthExEncounterCatalog.matchObservedName(text)?.id
                 else -> error("Unknown matcher")
             }
-            val expected = sample.getString("expected")
-            val reference = sample.getString("referenceText")
-            results.put(JSONObject().put("id", sample.getString("id")).put("kind", sample.getString("kind"))
-                .put("expected", expected).put("actual", parsed ?: JSONObject.NULL).put("passed", expected == parsed)
-                .put("text", text ?: JSONObject.NULL).put("referenceText", reference).put("characterErrors", distance(reference, text.orEmpty()))
-                .put("referenceCharacters", reference.length).put("durationMillis", elapsed))
+            val expected = sample.getValue("expected").jsonPrimitive.content
+            val reference = sample.getValue("referenceText").jsonPrimitive.content
+            items += buildJsonObject {
+                put("id", sample.getValue("id").jsonPrimitive.content)
+                put("kind", sample.getValue("kind").jsonPrimitive.content)
+                put("expected", expected)
+                put("actual", parsed)
+                put("passed", expected == parsed)
+                put("text", text)
+                put("referenceText", reference)
+                put("characterErrors", distance(reference, text.orEmpty()))
+                put("referenceCharacters", reference.length)
+                put("durationMillis", elapsed)
+            }
         }
     } finally { engine.close() }
-    val items = (0 until results.length()).map(results::getJSONObject)
-    val timings = items.map { it.getDouble("durationMillis") }.sorted()
+    val timings = items.map { it.getValue("durationMillis").jsonPrimitive.double }.sorted()
     fun percentile(value: Double) = timings[(ceil(timings.size * value).toInt() - 1).coerceIn(0, timings.lastIndex)]
-    val accuracy = items.count { it.getBoolean("passed") }.toDouble() / items.size
-    val byKind = JSONObject()
-    val kinds = manifest.getJSONArray("kinds")
-    var coverageComplete = items.size >= manifest.getInt("minimumSamples")
+    val passed = items.count { it.getValue("passed").jsonPrimitive.boolean }
+    val accuracy = passed.toDouble() / items.size
+    val minimumSamples = manifest.getValue("minimumSamples").jsonPrimitive.int
+    val minimumPerKind = manifest.getValue("minimumPerKind").jsonPrimitive.int
+    var coverageComplete = items.size >= minimumSamples
     var accuracyPassed = accuracy >= 0.95
-    for (i in 0 until kinds.length()) {
-        val kind = kinds.getString(i)
-        val selected = items.filter { it.getString("kind") == kind }
-        val count = selected.size
-        val kindAccuracy = selected.count { it.getBoolean("passed") }.toDouble() / count.coerceAtLeast(1)
-        if (count < manifest.getInt("minimumPerKind")) coverageComplete = false
-        if (count > 0 && kindAccuracy < 0.85) accuracyPassed = false
-        byKind.put(kind, JSONObject().put("samples", count).put("accuracy", if (count > 0) kindAccuracy else JSONObject.NULL)
-            .put("missingToMinimum", (manifest.getInt("minimumPerKind") - count).coerceAtLeast(0)))
+    val byKind = buildJsonObject {
+        for (element in manifest.getValue("kinds").jsonArray) {
+            val kind = element.jsonPrimitive.content
+            val selected = items.filter { it.getValue("kind").jsonPrimitive.content == kind }
+            val count = selected.size
+            val kindAccuracy = selected.count { it.getValue("passed").jsonPrimitive.boolean }.toDouble() / count.coerceAtLeast(1)
+            if (count < minimumPerKind) coverageComplete = false
+            if (count > 0 && kindAccuracy < 0.85) accuracyPassed = false
+            put(kind, buildJsonObject {
+                put("samples", count)
+                put("accuracy", kindAccuracy.takeIf { count > 0 })
+                put("missingToMinimum", (minimumPerKind - count).coerceAtLeast(0))
+            })
+        }
     }
-    val report = JSONObject().put("schemaVersion", 1).put("timestamp", java.time.Instant.now().toString())
-        .put("samples", items.size).put("accuracy", accuracy).put("accuracyThresholdPassed", accuracyPassed)
-        .put("coverageComplete", coverageComplete).put("status", if (!accuracyPassed) "FAILED_ACCURACY" else if (!coverageComplete) "INCOMPLETE_COVERAGE" else "PASSED")
-        .put("targetSamples", manifest.getInt("minimumSamples")).put("byKind", byKind)
-        .put("p50Millis", percentile(0.5)).put("p95Millis", percentile(0.95))
-        .put("characterErrorRate", items.sumOf { it.getInt("characterErrors") }.toDouble() / items.sumOf { it.getInt("referenceCharacters") }.coerceAtLeast(1))
-        .put("characterErrorRateDefinition", "Raw transcription edit distance including punctuation/whitespace; diagnostic only")
-        .put("selfTest", selfTest).put("results", results)
-    Files.writeString(reports.resolve("ocr-eval.json"), report.toString(2))
+    val report = buildJsonObject {
+        put("schemaVersion", 1)
+        put("timestamp", java.time.Instant.now().toString())
+        put("samples", items.size)
+        put("accuracy", accuracy)
+        put("accuracyThresholdPassed", accuracyPassed)
+        put("coverageComplete", coverageComplete)
+        put("status", if (!accuracyPassed) "FAILED_ACCURACY" else if (!coverageComplete) "INCOMPLETE_COVERAGE" else "PASSED")
+        put("targetSamples", minimumSamples)
+        put("byKind", byKind)
+        put("p50Millis", percentile(0.5))
+        put("p95Millis", percentile(0.95))
+        val characterErrors = items.sumOf { it.getValue("characterErrors").jsonPrimitive.int }
+        val referenceCharacters = items.sumOf { it.getValue("referenceCharacters").jsonPrimitive.int }
+        put("characterErrorRate", characterErrors.toDouble() / referenceCharacters.coerceAtLeast(1))
+        put("characterErrorRateDefinition", "Raw transcription edit distance including punctuation/whitespace; diagnostic only")
+        put("selfTest", selfTest)
+        put("results", JsonArray(items))
+    }
+    Files.writeString(reports.resolve("ocr-eval.json"), Json { prettyPrint = true }.encodeToString(JsonObject.serializer(), report))
     Files.writeString(reports.resolve("ocr-eval-diff.tsv"), "id\tkind\tpassed\texpected\tactual\ttext\tdurationMillis\n" + items.joinToString("\n") {
-        listOf(it.getString("id"), it.getString("kind"), it.getBoolean("passed"), it.get("expected"), it.get("actual"), it.get("text").toString().replace("\n", "\\n").replace("\t", " "), it.get("durationMillis")).joinToString("\t")
+        listOf("id", "kind", "passed", "expected", "actual", "text", "durationMillis")
+            .joinToString("\t") { key ->
+                val value = it.getValue(key).jsonPrimitive.content
+                if (key == "text") value.replace("\n", "\\n").replace("\t", "\\t") else value
+            }
     })
-    println("OCR: ${items.count { it.getBoolean("passed") }}/${items.size}, p50=${percentile(.5)} ms, p95=${percentile(.95)} ms; coverageComplete=$coverageComplete; selfTest=${selfTest.optBoolean("passed")}")
+    println("OCR: ${passed}/${items.size}, p50=${percentile(.5)} ms, p95=${percentile(.95)} ms; coverageComplete=$coverageComplete; selfTest=$selfTestPassed")
     check(accuracyPassed) { "OCR accuracy below SPEC-20 threshold; see ${reports.resolve("ocr-eval.json")}" }
-    check(selfTest.optBoolean("passed")) { "Packaged real-image OCR self-test did not match its source transcription" }
+    check(selfTestPassed) { "Packaged real-image OCR self-test did not match its source transcription" }
 }
 
 private suspend fun recognize(engine: OnnxOcrEngine, image: BufferedImage, seriesColumn: Boolean = false): Pair<String?, Double> {

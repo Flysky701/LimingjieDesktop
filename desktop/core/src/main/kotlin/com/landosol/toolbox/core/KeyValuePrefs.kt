@@ -2,9 +2,20 @@ package com.landosol.toolbox.core
 
 import com.landosol.toolbox.desktop.shared.AtomicFiles
 import com.landosol.toolbox.core.logging.AppLogger
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.float
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
+import kotlinx.serialization.json.put
 import java.io.File
 import java.nio.file.Files
-import org.json.JSONObject
 
 interface KeyValuePrefs {
     val all: Map<String, *>
@@ -29,43 +40,69 @@ interface KeyValuePrefs {
 }
 
 internal class JsonPreferences(private val file: File, onRecovered: (File) -> Unit) : KeyValuePrefs {
-    private var values = if (!file.exists()) JSONObject() else try { JSONObject(file.readText(Charsets.UTF_8)) }
-    catch (_: org.json.JSONException) {
+    private var values = if (!file.exists()) JsonObject(emptyMap()) else try {
+        Json.parseToJsonElement(file.readText(Charsets.UTF_8)) as? JsonObject
+            ?: throw SerializationException("Expected a preferences object")
+    } catch (_: SerializationException) {
         val backup = File(file.parentFile, "${file.nameWithoutExtension}.corrupt-${System.currentTimeMillis()}.json")
         Files.move(file.toPath(), backup.toPath())
         onRecovered(backup)
-        JSONObject()
+        JsonObject(emptyMap())
     }
     @Synchronized private fun value(key: String, type: String): Any? {
-        val entry = values.optJSONObject(key) ?: return null
-        if (entry.getString("type") != type) throw ClassCastException("Preference type mismatch: $key")
-        return entry.get("value")
+        val entry = values[key] as? JsonObject ?: return null
+        if (entry.getValue("type").jsonPrimitive.content != type) throw ClassCastException("Preference type mismatch: $key")
+        return entry.decodedValue()
     }
     override val all: Map<String, *>
-        get() = synchronized(this) { values.keys().asSequence().associateWith { values.getJSONObject(it).get("value") } }
+        get() = synchronized(this) { values.mapValues { (_, entry) -> entry.jsonObject.decodedValue() } }
+    private fun JsonObject.decodedValue(): Any {
+        val value = getValue("value")
+        return when (getValue("type").jsonPrimitive.content) {
+            "string" -> value.jsonPrimitive.let {
+                if (!it.isString) throw ClassCastException("Expected a string preference")
+                it.content
+            }
+            "int" -> value.jsonPrimitive.int
+            "long" -> value.jsonPrimitive.long
+            "float" -> value.jsonPrimitive.float
+            "boolean" -> value.jsonPrimitive.boolean
+            else -> value
+        }
+    }
     override fun getString(key: String, defValue: String?): String? = value(key, "string") as String? ?: defValue
     override fun getInt(key: String, defValue: Int): Int = (value(key, "int") as Number?)?.toInt() ?: defValue
     override fun getLong(key: String, defValue: Long): Long = (value(key, "long") as Number?)?.toLong() ?: defValue
     override fun getFloat(key: String, defValue: Float): Float = (value(key, "float") as Number?)?.toFloat() ?: defValue
     override fun getBoolean(key: String, defValue: Boolean): Boolean = value(key, "boolean") as Boolean? ?: defValue
-    @Synchronized override fun contains(key: String): Boolean = values.has(key)
+    @Synchronized override fun contains(key: String): Boolean = key in values
     override fun edit(): KeyValuePrefs.Editor = Editor()
     private inner class Editor : KeyValuePrefs.Editor {
-        private val changes = LinkedHashMap<String, JSONObject?>()
+        private val changes = LinkedHashMap<String, JsonObject?>()
         private var clear = false
-        private fun put(key: String, type: String, value: Any?): KeyValuePrefs.Editor = apply {
-            changes[key] = value?.let { JSONObject().put("type", type).put("value", it) }
+        private fun put(key: String, type: String, value: JsonPrimitive?): KeyValuePrefs.Editor = apply {
+            changes[key] = value?.let {
+                buildJsonObject {
+                    put("type", type)
+                    put("value", it)
+                }
+            }
         }
-        override fun putString(key: String, value: String?) = put(key, "string", value)
-        override fun putInt(key: String, value: Int) = put(key, "int", value)
-        override fun putLong(key: String, value: Long) = put(key, "long", value)
-        override fun putFloat(key: String, value: Float) = put(key, "float", value)
-        override fun putBoolean(key: String, value: Boolean) = put(key, "boolean", value)
+        override fun putString(key: String, value: String?) = put(key, "string", value?.let(::JsonPrimitive))
+        override fun putInt(key: String, value: Int) = put(key, "int", JsonPrimitive(value))
+        override fun putLong(key: String, value: Long) = put(key, "long", JsonPrimitive(value))
+        override fun putFloat(key: String, value: Float): KeyValuePrefs.Editor {
+            require(value.isFinite()) { "Non-finite preference: $key" }
+            return put(key, "float", JsonPrimitive(value))
+        }
+        override fun putBoolean(key: String, value: Boolean) = put(key, "boolean", JsonPrimitive(value))
         override fun remove(key: String): KeyValuePrefs.Editor = apply { changes[key] = null }
         override fun clear(): KeyValuePrefs.Editor = apply { clear = true }
         override fun commit(): Boolean = synchronized(this@JsonPreferences) {
-            val next = if (clear) JSONObject() else JSONObject(values.toString())
-            changes.forEach { (key, entry) -> if (entry == null) next.remove(key) else next.put(key, entry) }
+            val next = buildJsonObject {
+                if (!clear) values.forEach { (key, entry) -> if (key !in changes) put(key, entry) }
+                changes.forEach { (key, entry) -> if (entry != null) put(key, entry) }
+            }
             // Legacy callers see the edited values even when persistence fails.
             values = next
             try { AtomicFiles.write(file.toPath(), next.toString().toByteArray(Charsets.UTF_8)); true }

@@ -8,9 +8,10 @@ import com.landosol.toolbox.desktop.shared.AtomicFiles
 import com.landosol.toolbox.labyrinth.*
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.json.JSONObject
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
@@ -104,8 +105,13 @@ class DesktopLabyrinthCnDatabaseRepository(
         override fun fetchVersion(): LabyrinthCnDatabaseVersion {
             client.newCall(Request.Builder().url(MANIFEST_URL).get().build()).execute().use { response ->
                 check(response.isSuccessful) { "manifest HTTP ${response.code}" }
-                val manifest = JSONObject(response.body?.string() ?: error("empty manifest response"))
-                return LabyrinthCnDatabaseVersion(manifest.getString("db_version"), manifest.getString("checksum_sha256"))
+                val manifest = Json.parseToJsonElement(response.body?.string() ?: error("empty manifest response")).jsonObject
+                fun field(name: String): String {
+                    val value = manifest.getValue(name).jsonPrimitive
+                    require(value.isString) { "Invalid manifest field: $name" }
+                    return value.content
+                }
+                return LabyrinthCnDatabaseVersion(field("db_version"), field("checksum_sha256"))
             }
         }
         override fun downloadDatabase(version: LabyrinthCnDatabaseVersion, destination: File) {
