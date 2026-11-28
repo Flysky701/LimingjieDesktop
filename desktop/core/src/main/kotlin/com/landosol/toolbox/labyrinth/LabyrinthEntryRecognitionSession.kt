@@ -11,16 +11,11 @@ import com.landosol.toolbox.labyrinth.kernel.planning.ScoreTargetEvaluation
 import com.landosol.toolbox.labyrinth.kernel.planning.evaluateMidRunScoreTarget
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleModelAssessment
-import com.landosol.toolbox.labyrinth.kernel.strategy.BattleModelDecisionStatus
-import com.landosol.toolbox.labyrinth.kernel.strategy.BattleModelTrace
-import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValueContext
 import com.landosol.toolbox.labyrinth.kernel.strategy.ContextualBattleValueEstimator
 import com.landosol.toolbox.labyrinth.kernel.strategy.LabyrinthBattleValueEstimator
-import com.landosol.toolbox.labyrinth.kernel.strategy.buildBattleValueContext
 import com.landosol.toolbox.labyrinth.kernel.strategy.labyrinthCharacterIdToUnitId
 import com.landosol.toolbox.labyrinth.kernel.event.*
 import com.landosol.toolbox.labyrinth.kernel.battle.BattleDomainSnapshot
-import com.landosol.toolbox.labyrinth.kernel.battle.BattleSpecialEquipmentPhase
 import com.landosol.toolbox.labyrinth.kernel.map.MapActionKind
 import com.landosol.toolbox.labyrinth.kernel.map.MapNodeTarget
 import com.landosol.toolbox.labyrinth.kernel.map.MapRouteStability
@@ -38,7 +33,6 @@ import com.landosol.toolbox.labyrinth.concurrent.LabyrinthFourThreadRuntime
 import com.landosol.toolbox.labyrinth.vision.LabyrinthFastFrameObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEventChoiceObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEventVisualIdentity
-import com.landosol.toolbox.automation.capture.RefCountedFrameLease
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -58,7 +52,6 @@ import com.landosol.toolbox.automation.capture.CaptureFrameConsumerLease
 import com.landosol.toolbox.automation.capture.CaptureFrameRegistrationResult
 import com.landosol.toolbox.automation.capture.CaptureStateRegistry
 import com.landosol.toolbox.automation.capture.CapturedFrame
-import com.landosol.toolbox.automation.overlay.AutomationOverlayBox
 import com.landosol.toolbox.automation.overlay.AutomationOverlayCoordinator
 import com.landosol.toolbox.automation.overlay.AutomationOverlayPresentation
 import com.landosol.toolbox.automation.overlay.AutomationOverlaySessionHandler
@@ -69,14 +62,12 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthRelicRewardObservation
 import com.landosol.toolbox.automation.GAME_NOT_FOREGROUND_REASON
 import com.landosol.toolbox.automation.session.SessionBlockClassifier
 import com.landosol.toolbox.automation.session.SessionBlockKind
-import com.landosol.toolbox.automation.session.toSessionBlockScores
 import com.landosol.toolbox.labyrinth.vision.EntryAnchorId
 import com.landosol.toolbox.labyrinth.vision.EntryPixelRect
 import com.landosol.toolbox.labyrinth.vision.LABYRINTH_BATTLE_CHARACTER_SAFE_CONFIDENCE
 import com.landosol.toolbox.labyrinth.vision.NODE_SEARCH_MODE_DEFERRED
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleElementFilter
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleFailureLayout
-import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleFailureObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryFrameResult
 import com.landosol.toolbox.labyrinth.vision.LabyrinthCharacterMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
@@ -86,24 +77,19 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthRelicMatch
 import com.landosol.toolbox.labyrinth.vision.labyrinthRelicDetailHoldsFrame
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopDialogState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemKind
-import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemStatus
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemVisibility
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthSpecialEquipmentStage
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeSession
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeActionPlanner
 import com.landosol.toolbox.labyrinth.node.LabyrinthMapScanDirection
-import com.landosol.toolbox.labyrinth.node.LabyrinthNodeScanPlan
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeViewportScanner
-import com.landosol.toolbox.labyrinth.node.labyrinthReferenceColumnPitch
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes
 import com.landosol.toolbox.labyrinth.node.NodeSearchHint
 import com.landosol.toolbox.labyrinth.node.finalBossPlatformClickRect
 import com.landosol.toolbox.labyrinth.node.NodeAction
 import com.landosol.toolbox.labyrinth.batch.LabyrinthRunTerminalEvent
 import com.landosol.toolbox.labyrinth.node.NodeClassification
-import com.landosol.toolbox.labyrinth.node.NodePositionMapping
-import com.landosol.toolbox.labyrinth.node.NodeTopologyBindingKind
 import com.landosol.toolbox.labyrinth.node.NodeDebugLogger
 import com.landosol.toolbox.labyrinth.node.NodeSessionState
 import com.landosol.toolbox.labyrinth.node.NodeTemplateSet
@@ -153,181 +139,6 @@ data class LabyrinthCombatContext(
     }
 }
 
-internal data class LabyrinthEffectiveScanFrameEvidence(
-    val confirmedCharacterIds: Set<String>,
-    val unsafeVisibleCharacters: List<com.landosol.toolbox.labyrinth.vision.LabyrinthBattleCharacterMatch>,
-    val toleratedSelectedDimmedCount: Int,
-)
-
-/**
- * Selected roster cards are rendered dimmed by the game. Their portrait match can therefore fall
- * below the normal safety threshold even though the yellow checkmark and the authoritative current
- * member strip prove that this is an already-selected card. Such a dimmed card must not deadlock
- * the official "有效效果" scan. We only assign an identity when its id/suspected id reconciles to
- * a member that is independently present in the bottom strip; otherwise it is tolerated but not
- * added to the effective-role set.
- */
-internal fun labyrinthEffectiveScanFrameEvidence(
-    observation: com.landosol.toolbox.labyrinth.vision.LabyrinthBattleTeamObservation,
-): LabyrinthEffectiveScanFrameEvidence {
-    val selectedMemberIds = observation.selectedCharacters.mapNotNull { match ->
-        match.characterId?.let(::canonicalLabyrinthRoleId)
-    }.toSet()
-    val hasAuthoritativeSelectedMembers = observation.selectedCharacters.isNotEmpty()
-    val confirmed = linkedSetOf<String>()
-    val unsafe = mutableListOf<com.landosol.toolbox.labyrinth.vision.LabyrinthBattleCharacterMatch>()
-    var toleratedSelectedDimmedCount = 0
-
-    observation.visibleCharacters.forEach { match ->
-        val id = match.characterId?.let(::canonicalLabyrinthRoleId)
-        val safelyIdentified = id != null && match.trusted &&
-            match.confidence >= LABYRINTH_BATTLE_CHARACTER_SAFE_CONFIDENCE
-        if (safelyIdentified) {
-            confirmed += requireNotNull(id)
-            return@forEach
-        }
-        if (match.selected && hasAuthoritativeSelectedMembers) {
-            toleratedSelectedDimmedCount++
-            val reconciledId = sequenceOf(match.characterId, match.suspectedCharacterId)
-                .filterNotNull()
-                .map(::canonicalLabyrinthRoleId)
-                .firstOrNull { it in selectedMemberIds }
-            if (reconciledId != null) confirmed += reconciledId
-            return@forEach
-        }
-
-        unsafe += match
-    }
-
-    return LabyrinthEffectiveScanFrameEvidence(
-        confirmedCharacterIds = confirmed,
-        unsafeVisibleCharacters = unsafe,
-        toleratedSelectedDimmedCount = toleratedSelectedDimmedCount,
-    )
-}
-
-/**
- * The node session advances the persisted cursor to the next area's START as soon as an area Boss
- * is entered. After an app restart the game may still be on that Boss challenge/team page, so the
- * immediately preceding selected-route Boss is still the active encounter until a later node is
- * confirmed.
- */
-internal fun labyrinthPersistedCurrentNode(route: LabyrinthRouteJson?): LabyrinthNodeJson? {
-    route ?: return null
-    val currentBlockId = route.currentBlockId ?: return null
-    return route.nodes.firstOrNull { it.blockId == currentBlockId }
-}
-
-internal fun labyrinthPersistedBossNode(route: LabyrinthRouteJson?): LabyrinthNodeJson? {
-    route ?: return null
-    val current = labyrinthPersistedCurrentNode(route) ?: return null
-    val currentIndex = route.nodes.indexOfFirst { it.blockId == current.blockId }
-    if (currentIndex < 0) return null
-    if (current.blockType == LabyrinthNodeTypes.BOSS) return current
-    if (current.blockType != LabyrinthNodeTypes.START || currentIndex == 0) return null
-    val previous = route.nodes[currentIndex - 1]
-    return previous.takeIf {
-        it.blockType == LabyrinthNodeTypes.BOSS && it.area + 1 == current.area
-    }
-}
-
-fun labyrinthActiveBattleQuestId(
-    combatKind: LabyrinthCombatKind?,
-    route: LabyrinthRouteJson?,
-    area: Int? = null,
-    exEncounterStrategy: LabyrinthExEncounterStrategy? = null,
-): Int? = when (combatKind) {
-    LabyrinthCombatKind.BOSS -> labyrinthPersistedBossNode(route)?.questId
-    LabyrinthCombatKind.NORMAL -> labyrinthPersistedCurrentNode(route)?.questId
-    LabyrinthCombatKind.EX -> labyrinthPersistedCurrentNode(route).let { node ->
-        node?.questId ?: LabyrinthExEncounterCatalog.questIdFor(area ?: node?.area, exEncounterStrategy)
-    }
-    null -> null
-}
-
-/** The active battle can remain on an area Boss after the saved cursor advances to the next START. */
-internal fun labyrinthBattleTeamArea(
-    activeNodeArea: Int?,
-    combatKind: LabyrinthCombatKind?,
-    route: LabyrinthRouteJson?,
-    progressArea: Int?,
-): Int? = activeNodeArea
-    ?: (if (combatKind == LabyrinthCombatKind.BOSS) labyrinthPersistedBossNode(route)?.area else null)
-    ?: labyrinthPersistedCurrentNode(route)?.area
-    ?: progressArea
-
-internal data class BattleModelInputs(
-    val questId: Int?,
-    val difficulty: Int?,
-    val relicIds: List<Int>,
-    val markStacks: Map<LabyrinthRelicMark, Int>,
-    val reviveAvailable: Boolean,
-    val estimator: LabyrinthBattleValueEstimator?,
-    val exEncounterId: String? = null,
-    val alphaRupee: Int? = null,
-    val strategyStyle: LabyrinthBattleModelStyle = LabyrinthBattleModelStyle.BALANCED,
-    val isBossBattle: Boolean = false,
-) {
-    fun valueContext(
-        acquiredCharacterIds: List<String>,
-        profiles: Map<String, LabyrinthRoleProfile>,
-        ruleContext: LabyrinthRoleDecisionContext,
-        requireModelEstimator: Boolean = true,
-    ): BattleValueContext? {
-        if ((requireModelEstimator && estimator !is ContextualBattleValueEstimator) || acquiredCharacterIds.isEmpty()) return null
-        return buildBattleValueContext(
-            acquiredCharacterIds = acquiredCharacterIds,
-            profiles = profiles,
-            questId = questId ?: return null,
-            area = ruleContext.currentArea ?: return null,
-            difficulty = difficulty ?: return null,
-            ruleContext = ruleContext,
-            relicIds = relicIds,
-            markStacksByMark = markStacks,
-            alphaRupee = alphaRupee,
-            reviveAvailable = reviveAvailable,
-            strategyStyle = strategyStyle,
-            isBossBattle = isBossBattle,
-        )
-    }
-
-    fun skipTrace(
-        combatKind: LabyrinthCombatKind?,
-        area: Int?,
-        acquiredCharacterIds: List<String>,
-        profiles: Map<String, LabyrinthRoleProfile>,
-        ruleContext: LabyrinthRoleDecisionContext,
-    ): BattleModelTrace? {
-        if (estimator !is ContextualBattleValueEstimator) {
-            return BattleModelTrace(BattleModelDecisionStatus.MODEL_DISABLED, questId)
-        }
-        if (questId == null) {
-            val detail = when (combatKind) {
-                LabyrinthCombatKind.NORMAL -> "普通战节点缺少 questId"
-                LabyrinthCombatKind.BOSS -> "Boss 节点缺少 questId"
-                LabyrinthCombatKind.EX -> if (exEncounterId == null) "EX 遭遇未识别，无法确定 questId"
-                else "EX 遭遇 $exEncounterId 在${area?.let { "第${it}层" } ?: "未知层数"}没有 questId 映射"
-                null -> return BattleModelTrace(BattleModelDecisionStatus.CONTEXT_UNAVAILABLE, detail = "未确认战斗类型")
-            }
-            return BattleModelTrace(BattleModelDecisionStatus.NO_QUEST_ID, detail = detail)
-        }
-        val detail = when {
-            area == null || ruleContext.currentArea == null -> "缺少战斗所在层数"
-            difficulty == null -> "缺少迷宫难度"
-            acquiredCharacterIds.isEmpty() -> "没有已获得的角色"
-            valueContext(acquiredCharacterIds, profiles, ruleContext) == null -> "已获得角色无法匹配模型角色 ID"
-            else -> return null
-        }
-        return BattleModelTrace(BattleModelDecisionStatus.CONTEXT_UNAVAILABLE, questId, detail)
-    }
-}
-
-internal fun labyrinthBossEncounterStrategy(route: LabyrinthRouteJson?): LabyrinthExEncounterStrategy? {
-    val boss = labyrinthPersistedBossNode(route) ?: return null
-    val unitId = LabyrinthBossCatalog.unitIdForQuest(boss.area, boss.questId)
-    return LabyrinthBossEncounterCatalog.forUnitId(unitId)
-}
-
 private enum class LabyrinthEffectiveCharacterScanStage {
     IDLE,
     SWITCH_TO_EFFECTIVE,
@@ -336,986 +147,12 @@ private enum class LabyrinthEffectiveCharacterScanStage {
     COMPLETE,
 }
 
-internal fun labyrinthBattleRetryLimit(kind: LabyrinthCombatKind): Int = when (kind) {
-    LabyrinthCombatKind.BOSS -> 1
-    LabyrinthCombatKind.NORMAL,
-    LabyrinthCombatKind.EX,
-    -> 2
-}
-
-/**
- * Whether the retry-context stop conditions apply to a recognised battle-failure page.
- *
- * The blue "重新挑战" button of the three-button layout consumes the run's retry budget, so the
- * reroll-after-three-failures stop and the retry-limit / batch-limit stops belong to it. The
- * two-button layout's lower-right button reads "下一步": it advances the relic-revive chain, and
- * rerolling or ending the run there would throw away the run that was just revived. See
- * `213bad3:android/docs/relic-revive-battle-failure-audit.md`, section 「3. 实现级设计」.
- */
-internal fun labyrinthBattleFailureUsesRetryBudget(layout: LabyrinthBattleFailureLayout): Boolean =
-    layout != LabyrinthBattleFailureLayout.TWO_BUTTON
-
-/**
- * The post-entry tap a recognised battle-failure page offers.
- *
- * Both layouts expose the same lower-right blue button and therefore the same rect; only the kind
- * differs, and with it the accounting in `dispatchPostEntryTap`. Extracted so both layouts stay
- * pinned by tests instead of by reading the plan branch.
- */
-internal fun labyrinthBattleFailureTapPlan(
-    failure: LabyrinthBattleFailureObservation,
-    pendingSingleBossFallbackToMulti: Boolean,
-): LabyrinthPostEntryTapPlan = when (failure.layout) {
-    LabyrinthBattleFailureLayout.TWO_BUTTON -> LabyrinthPostEntryTapPlan(
-        LabyrinthPostEntryActionKind.BATTLE_FAILURE_NEXT,
-        "战斗失败页(遗物复活)：下一步",
-        failure.retryButtonRect,
-    )
-    LabyrinthBattleFailureLayout.THREE_BUTTON -> if (pendingSingleBossFallbackToMulti) {
-        LabyrinthPostEntryTapPlan(
-            LabyrinthPostEntryActionKind.BATTLE_RETRY_SWITCH_MULTI,
-            "Boss单队达到设定重试次数：切换多队重新挑战",
-            failure.retryButtonRect,
-        )
-    } else {
-        LabyrinthPostEntryTapPlan(
-            LabyrinthPostEntryActionKind.BATTLE_RETRY,
-            "战斗失败：重新挑战",
-            failure.retryButtonRect,
-        )
-    }
-}
-
-/** Number of automatic retry taps allowed before the current failed page becomes terminal. */
-internal fun labyrinthEffectiveBattleRetryLimit(
-    kind: LabyrinthCombatKind,
-    rerollAfterThreeFailures: Boolean,
-    singleBossFallbackRetryCount: Int? = null,
-): Int = maxOf(
-    labyrinthBattleRetryLimit(kind),
-    if (rerollAfterThreeFailures) 2 else 0,
-    if (kind == LabyrinthCombatKind.BOSS) singleBossFallbackRetryCount ?: 0 else 0,
-)
-
-/** battleRetryCount counts successful "重新挑战" taps; retryCount=2 means the third attempt failed. */
-internal fun labyrinthShouldSwitchSingleBossToMulti(
-    enabled: Boolean,
-    kind: LabyrinthCombatKind,
-    mode: LabyrinthBossTeamMode,
-    battleRetryCount: Int,
-    retryCountBeforeMulti: Int = 2,
-): Boolean = enabled &&
-    kind == LabyrinthCombatKind.BOSS &&
-    mode == LabyrinthBossTeamMode.SINGLE_TEAM &&
-    battleRetryCount >= retryCountBeforeMulti
-
-internal fun labyrinthShouldRerollAfterBattleFailure(
-    rerollAfterThreeFailures: Boolean,
-    battleRetryCount: Int,
-): Boolean = rerollAfterThreeFailures && battleRetryCount >= 2
-
-/**
- * A batch-owned run that exhausts its retries is a formal FAILED_MAX_RETRY, never a stop on the
- * failure page. 2026-09-17 live (batch 20260917-031313 run001): 「刷开局」 was off in the
- * strategy, so the EX retry limit fell into the interactive "保留在失败页" stop, the batch
- * received FatalUnknown and halted FAILED with the game parked on 战斗失败. The batch owns
- * the reroll and the failure-page invalidation, so the run only has to end with the right
- * outcome; the strategy toggle governs interactive runs alone.
- */
-internal fun labyrinthBatchOwnedRunEndsAtRetryLimit(
-    batchOwnsRun: Boolean,
-    battleRetryCount: Int,
-    retryLimit: Int,
-): Boolean = batchOwnsRun && battleRetryCount >= retryLimit
-
-/**
- * Any positively recognized route page or modal overlay ends an earlier post-entry UNKNOWN stretch,
- * even when that frame takes an early-return branch (such as map navigation or move confirmation)
- * before reaching [LabyrinthEntryRecognitionSession.handlePostEntryPage].
- */
-internal fun labyrinthClearsPostEntryUnknownTimer(result: LabyrinthEntryFrameResult): Boolean =
-    result.observation.state != LabyrinthEntryPageState.UNKNOWN ||
-        result.nodeMoveConfirmation != null ||
-        result.relicDetailObservation != null ||
-        result.relicRewardObservation != null ||
-        result.specialEquipment?.stage != null
-
-/**
- * Pages of the final settlement chain. When the entry planner reports one of them as "complete"
- * but no route executor is configured, the session must wait rather than stop: the game is still
- * inside a run and a stopped session would strand it on the score page.
- */
-internal fun labyrinthCompletionWaitsWithoutRoute(state: LabyrinthEntryPageState): Boolean = state in setOf(
-    LabyrinthEntryPageState.RUN_CLEAR_RESULT,
-    LabyrinthEntryPageState.RUN_CLEAR_CONGRATULATIONS,
-    LabyrinthEntryPageState.RUN_CLEAR_CHARACTER_SUMMARY,
-    LabyrinthEntryPageState.RUN_CLEAR_REWARD_ANIMATION,
-    LabyrinthEntryPageState.RUN_CLEAR_CHEST_ANIMATION,
-    LabyrinthEntryPageState.RUN_CLEAR_CHEST_RESULT,
-)
-
-internal fun labyrinthBattleKindLabel(kind: LabyrinthCombatKind): String = when (kind) {
-    LabyrinthCombatKind.NORMAL -> "普通战"
-    LabyrinthCombatKind.EX -> "EX战"
-    LabyrinthCombatKind.BOSS -> "Boss战"
-}
-
-/** A non-null message is also the safety gate that forbids post-entry auto clicks on this page. */
-internal fun labyrinthManualInputMessage(state: LabyrinthEntryPageState): String? = when (state) {
-    LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION -> "等待人工选择角色并确认"
-    else -> null
-}
-
-/**
- * A number of reward flows show only a tappable character portrait between two recognized
- * pages. The portrait itself is intentionally allowed to be UNKNOWN, but only when the
- * previous page proves that a reward/animation chain is in progress.
- */
-internal fun shouldArmCharacterAcquisitionFallback(
-    previousPage: LabyrinthEntryPageState?,
-    currentPage: LabyrinthEntryPageState,
-    activeNodeType: Int? = null,
-): Boolean {
-    if (currentPage != LabyrinthEntryPageState.UNKNOWN) return false
-    return when (previousPage) {
-        LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION,
-        LabyrinthEntryPageState.LINK_CHOICE,
-        LabyrinthEntryPageState.EVENT_CHOICE,
-        LabyrinthEntryPageState.EVENT_ANIMATION,
-        -> true
-
-        // Link rewards show an ITEM_REWARD popup containing the three granted characters and
-        // then enter the portrait sequence. Normal/EX/Boss rewards are followed by a role
-        // selection. A relic or plain event item reward can instead return directly to the map,
-        // so those node types must not arm the fallback here.
-        LabyrinthEntryPageState.ITEM_REWARD,
-        LabyrinthEntryPageState.BATTLE_RESULT,
-        -> activeNodeType in setOf(
-            LabyrinthNodeTypes.LINK,
-            LabyrinthNodeTypes.NORMAL_BATTLE,
-            LabyrinthNodeTypes.EX_BATTLE,
-            LabyrinthNodeTypes.BOSS,
-        )
-
-        else -> false
-    }
-}
-
-/**
- * Some event nodes open the same full-roster shell used by the initial 3-character selector, but
- * ask for exactly one free recruit. Route context owns this ambiguity: once the node we actually
- * tapped is EVENT, an INITIAL_CHARACTER_SELECTION frame with an opening-style viewport must never
- * be delegated to the opening-roster planner.
- */
-internal fun labyrinthEventFreeRoleSelectionOwnsFrame(
-    pageState: LabyrinthEntryPageState,
-    activeNodeType: Int?,
-    roleRewardPage: Boolean,
-    hasOpeningViewport: Boolean,
-    shopChoiceImprintPending: Boolean = false,
-    /**
-     * Whether a route has passed the opening start. Once it has, a full-roster picker can only have been
-     * opened by this run (an event's free pick or a shop 选择印记); the opening selector is over.
-     *
-     * The node-type and imprint-pending flags are better evidence when they survive, but they are
-     * exactly what gets lost across the page churn a purchase causes, and losing them used to
-     * leave the page with no owner at all rather than with a worse owner.
-     */
-    routeActive: Boolean = false,
-): Boolean =
-    pageState == LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION &&
-        !roleRewardPage &&
-        hasOpeningViewport &&
-        (
-            routeActive ||
-                activeNodeType == LabyrinthNodeTypes.EVENT ||
-                // A 选择印记 bought in the shop opens the same full-roster picker as an event's
-                // free pick. Without this the frame fell through to the opening-roster handler,
-                // which hunts for this guild's three fixed opening characters and reported
-                // "已到初始角色列表底部，复核剩余目标 1/3" while the shop's picker waited
-                // (2026-09-20 bundle 155513, 攻击型职能的选择印记).
-                (activeNodeType == LabyrinthNodeTypes.SHOP && shopChoiceImprintPending)
-            )
-
-/**
- * Whether a route page that has produced no action should be given up on.
- *
- * Almost every page state has some bounded retry of its own, but those bounds only count *taps*.
- * A page that decides "wait" never dispatches anything, so it increments nothing and no timeout
- * applies: before this, only UNKNOWN had a deadline. Every other wait branch -- shop titles that
- * never resolve, an EX challenge page whose encounter is never recognized, an event whose OCR
- * never reaches the trusted threshold, a failed battle whose retry conditions never come true --
- * could hold a run open indefinitely with a fixed status line and nothing happening.
- *
- * "Progress" is deliberately generous: a dispatched action, a page change, or merely a different
- * status message all count, because a changing message means some sub-state advanced (a shop
- * round, an OCR confirmation, a scan stage). Only a page that is truly frozen -- same page, same
- * message, no action at all for [limitMillis] -- gives up, and then it stops with that message as
- * the diagnosis rather than hanging.
- */
-internal fun labyrinthPageStallExpired(
-    stalledMillis: Long,
-    battlePage: Boolean,
-    limitMillis: Long = POST_ENTRY_STALL_TIMEOUT_MILLIS,
-): Boolean = when {
-    // Battle has its own fixed 5-minute deadline in LabyrinthBattleWaitPolicy, and it is the only
-    // page whose legitimate silence exceeds this budget.
-    //
-    // There used to be a second exemption here for "waiting for the operator to pick characters".
-    // It was a hole, not a safety valve: manual selection is not a mode this build offers
-    // (`manualCharacterSelection = false`), yet INITIAL_CHARACTER_SELECTION still falls back to
-    // that message, so any hang on a roster page exempted itself from the watchdog -- which is
-    // precisely the page that hung for 408 s in 2026-09-22 bundle 173753.
-    battlePage -> false
-    else -> stalledMillis >= limitMillis
-}
-
-/**
- * How long a hand-opened relic-detail popup may hold the route before the run stops.
- *
- * Generous on purpose: it exists only so an unattended run cannot be parked for ever, not to rush
- * anyone reading the list.
- */
-internal const val RELIC_DETAIL_HOLD_TIMEOUT_MILLIS = 300_000L
-
-/** How long the run asks for a human to close a stuck movement dialog before giving up. */
-internal const val ORPHAN_MOVE_CONFIRMATION_MANUAL_GRACE_MILLIS = 60_000L
-
-/**
- * Whether the single-action latch has been held long enough to be a fault rather than a wait.
- *
- * A dispatched gesture completes in well under a second; the executor is the only thing between
- * claiming the latch and releasing it. Holding it for a minute means the gesture call never came
- * back, and because every frame handler bails out while the latch is held, that state is
- * indistinguishable from a dead session: no clicks, no messages, no other timeout can fire.
- */
-internal fun labyrinthActionLatchStuck(
-    heldSinceMillis: Long,
-    nowMillis: Long,
-    limitMillis: Long = ACTION_LATCH_STUCK_TIMEOUT_MILLIS,
-): Boolean = heldSinceMillis != Long.MIN_VALUE && nowMillis - heldSinceMillis >= limitMillis
-
-/** A dispatched gesture that has not returned in this long is treated as never returning. */
-internal const val ACTION_LATCH_STUCK_TIMEOUT_MILLIS = 60_000L
-
-/**
- * How long a route page may show the same status with no action before the run stops.
- *
- * Long enough to clear the slowest legitimate silence: the shop's per-title OCR backstop is 20 s,
- * and a serial OCR queue can leave one shop slot waiting ~16 s for its turn, so a single
- * unchanged round can legitimately last around half a minute on a loaded device. 120 s leaves
- * several times that margin while still guaranteeing the run terminates.
- */
-internal const val POST_ENTRY_STALL_TIMEOUT_MILLIS = 120_000L
-
-/**
- * 编组页两次动作之间的点击防抖间隔，本会话内**任意**两次点击（特别装备流程与编组/开战共用）都受它约束。
- *
- * 取值 600 ms：识别节拍是 300 ms，600 ms 正好是一帧，不必再空等两帧；同时仍能把「弹窗关闭动画还没收完
- * 就点下一处」这类插队挡在间隔之外。真正的兜底是动作被吞之后的回收重试，间隔只负责降低吞点击的概率。
- */
-internal const val BATTLE_TEAM_ACTION_INTERVAL_MILLIS = 600L
-
-/** 任意节点编号 → 它所属的区域（1~5）；万位不合法时返回 null。 */
-internal fun labyrinthNodeAreaOf(blockId: Long?): Int? =
-    blockId?.let { (it / 10_000).toInt().takeIf { area -> area in 1..5 } }
-
-internal enum class LabyrinthEventFreeRoleBlockedAction { WAIT, STOP }
-
-/**
- * What a stalled event free-role page should do next.
- *
- * The page is answered from whatever is on screen: the roster only offers roles this run has not
- * got yet, so the top-scoring visible card is the answer and there is nothing to be gained by
- * walking the (very long) list. Short stalls are still ordinary -- the list animates and portraits
- * resolve a frame late -- so they wait. What must not happen is the unbounded wait this page used
- * to allow: an unreadable portrait or a recommendation that never cleared the safety bar parked
- * the run here with no timeout at all, so past [giveUpMillis] it stops with the reason instead.
- */
-internal fun labyrinthEventFreeRoleBlockedAction(
-    blockedMillis: Long,
-    settleMillis: Long = EVENT_FREE_ROLE_SETTLE_MILLIS,
-    giveUpMillis: Long = EVENT_FREE_ROLE_GIVE_UP_MILLIS,
-): LabyrinthEventFreeRoleBlockedAction =
-    if (blockedMillis >= giveUpMillis) {
-        LabyrinthEventFreeRoleBlockedAction.STOP
-    } else {
-        LabyrinthEventFreeRoleBlockedAction.WAIT
-    }
-
-/** A stalled free-role viewport is still considered to be settling for this long. */
-internal const val EVENT_FREE_ROLE_SETTLE_MILLIS = 3_000L
-/** A free-role page that still cannot act after this long stops rather than hanging. */
-internal const val EVENT_FREE_ROLE_GIVE_UP_MILLIS = 45_000L
-
-private const val MAP_SCROLL_DURATION_MILLIS = 450L
-
-/** Drag one viewport-sized segment while staying clear of the persistent bottom controls. */
-internal fun labyrinthMapSwipe(
-    frameWidth: Int,
-    frameHeight: Int,
-    direction: LabyrinthMapScanDirection,
-    avoidRects: List<EntryPixelRect> = emptyList(),
-): AutomationAction.Swipe? {
-    if (frameWidth <= 0 || frameHeight <= 0) return null
-    // Travel is measured in node columns, not in screen widths. The old gesture dragged 40% of
-    // the frame (768 px at 1920) while one column is ~540 px, so a single swipe jumped 1.4
-    // columns and could carry a node straight through the viewport; the scanner then could not
-    // attribute what had moved (geometryReliable=false, uncertainSwipes) and the search burned
-    // its budget. Staying under one pitch makes every column pass in front of at least one scan.
-    val pitch = labyrinthReferenceColumnPitch(frameHeight)
-    val travel = (pitch * MAP_SCROLL_PITCH_RATIO)
-        .coerceAtMost(frameWidth * MAP_SCROLL_MAX_FRAME_RATIO.toDouble())
-        .toFloat()
-    val centerPx = frameWidth * 0.56f
-    val (startPx, endPx) = when (direction) {
-        LabyrinthMapScanDirection.FORWARD -> (centerPx + travel / 2f) to (centerPx - travel / 2f)
-        LabyrinthMapScanDirection.BACKWARD -> (centerPx - travel / 2f) to (centerPx + travel / 2f)
-    }
-    val yRatios = listOf(0.58f, 0.46f, 0.34f, 0.70f, 0.24f)
-    val y = yRatios
-        .map { ratio -> frameHeight * ratio }
-        .minByOrNull { candidateY ->
-            avoidRects.sumOf { rect ->
-                fun pointPenalty(x: Float): Int {
-                    val margin = maxOf(24, minOf(rect.width, rect.height) / 12)
-                    val insideX = x >= rect.left - margin && x <= rect.left + rect.width + margin
-                    val insideY = candidateY >= rect.top - margin && candidateY <= rect.top + rect.height + margin
-                    return if (insideX && insideY) 1 else 0
-                }
-                pointPenalty(startPx) + pointPenalty(endPx)
-            }
-        }
-        ?: frameHeight * 0.58f
-    return AutomationAction.Swipe(
-        start = ScreenPoint(startPx, y),
-        end = ScreenPoint(endPx, y),
-        durationMillis = MAP_SCROLL_DURATION_MILLIS,
-        holdMillis = MAP_GESTURE_HOLD_MILLIS,
-    )
-}
-
-/** One scan step stays below a single column pitch so no column can slip past unscanned. */
-private const val MAP_SCROLL_PITCH_RATIO = 0.80
-/** Never exceed this share of the frame on unusually tall/narrow captures. */
-private const val MAP_SCROLL_MAX_FRAME_RATIO = 0.34f
-/** Hold still before lifting so the game reads ~0 velocity and does not fling the map. */
-internal const val MAP_GESTURE_HOLD_MILLIS = 220L
-
-private const val MAP_NUDGE_DURATION_MILLIS = 220L
-
-/**
- * Small side-lane camera perturbation used when the route target should already be nearby but the
- * current background makes classification unstable. Unlike the segmented map scan this gesture
- * deliberately stays near one side and moves only a small fraction of the viewport.
- */
-internal fun labyrinthMapNudge(
-    frameWidth: Int,
-    frameHeight: Int,
-    direction: LabyrinthMapScanDirection,
-    avoidRects: List<EntryPixelRect> = emptyList(),
-): AutomationAction.Swipe? {
-    if (frameWidth <= 0 || frameHeight <= 0) return null
-    val (startX, endX) = when (direction) {
-        LabyrinthMapScanDirection.FORWARD -> 0.82f to 0.70f
-        LabyrinthMapScanDirection.BACKWARD -> 0.18f to 0.30f
-    }
-    val startPx = frameWidth * startX
-    val endPx = frameWidth * endX
-    val minX = minOf(startPx, endPx)
-    val maxX = maxOf(startPx, endPx)
-    val y = listOf(0.58f, 0.46f, 0.34f, 0.70f, 0.24f)
-        .map { frameHeight * it }
-        .minByOrNull { candidateY ->
-            avoidRects.count { rect ->
-                val margin = maxOf(24, minOf(rect.width, rect.height) / 12)
-                val crossesX = maxX >= rect.left - margin && minX <= rect.left + rect.width + margin
-                val crossesY = candidateY >= rect.top - margin && candidateY <= rect.top + rect.height + margin
-                crossesX && crossesY
-            }
-        } ?: frameHeight * 0.58f
-    return AutomationAction.Swipe(
-        start = ScreenPoint(startPx, y),
-        end = ScreenPoint(endPx, y),
-        durationMillis = MAP_NUDGE_DURATION_MILLIS,
-        holdMillis = MAP_GESTURE_HOLD_MILLIS,
-    )
-}
-
-/** center -> left -> center -> right -> center, then repeat. */
-/**
- * The nudge cycle is BACKWARD, FORWARD, FORWARD, BACKWARD: it returns the camera to where it
- * started, so a further cycle cannot expose anything the previous one failed to classify.
- * 2026-09-15/18 bundles show it repeating 90 and 170 times on one node. Stop after a whole
- * number of cycles and re-arm the segmented scan, which does move the camera somewhere new.
- */
-internal fun labyrinthNodeRecoveryNudgeExhausted(
-    completedNudges: Int,
-    maximumNudges: Int = MAX_NODE_RECOVERY_NUDGES,
-): Boolean = completedNudges >= maximumNudges
-
-/** Whole nudge cycles (multiple of 4) before the search falls back to scrolling again. */
-internal const val MAX_NODE_RECOVERY_NUDGES = 8
-
-internal fun labyrinthNodeRecoveryNudgeDirection(completedNudges: Int): LabyrinthMapScanDirection {
-    require(completedNudges >= 0)
-    return when (completedNudges % 4) {
-        0, 3 -> LabyrinthMapScanDirection.BACKWARD
-        else -> LabyrinthMapScanDirection.FORWARD
-    }
-}
-
-/** Compatibility helper retained for policy tests and callers that explicitly need later columns. */
-internal fun labyrinthForwardMapSwipe(frameWidth: Int, frameHeight: Int): AutomationAction.Swipe? =
-    labyrinthMapSwipe(frameWidth, frameHeight, LabyrinthMapScanDirection.FORWARD)
-
-/**
- * Bounded fallback when no visual node survives classification and therefore no viewport
- * signature exists. Follow the protocol column first, then reverse for the second half of the
- * retry budget so an unknown camera position cannot leave execution waiting forever.
- */
-internal fun labyrinthBlindMapScanPlan(
-    currentNodeId: Long,
-    targetLogicalColumn: Int,
-    completedAttempts: Int,
-    reverseAfterAttempts: Int,
-): LabyrinthNodeScanPlan {
-    require(completedAttempts >= 0)
-    require(reverseAfterAttempts > 0)
-    val currentLogicalColumn = (currentNodeId / 100L % 100L).toInt()
-    val preferred = when {
-        targetLogicalColumn > currentLogicalColumn -> LabyrinthMapScanDirection.FORWARD
-        targetLogicalColumn < currentLogicalColumn -> LabyrinthMapScanDirection.BACKWARD
-        else -> LabyrinthMapScanDirection.FORWARD
-    }
-    val direction = if (completedAttempts < reverseAfterAttempts) {
-        preferred
-    } else {
-        when (preferred) {
-            LabyrinthMapScanDirection.FORWARD -> LabyrinthMapScanDirection.BACKWARD
-            LabyrinthMapScanDirection.BACKWARD -> LabyrinthMapScanDirection.FORWARD
-        }
-    }
-
-    return LabyrinthNodeScanPlan(
-        direction = direction,
-        reason = "blind-empty-classifications currentColumn=$currentLogicalColumn " +
-            "targetColumn=$targetLogicalColumn completed=$completedAttempts",
-    )
-}
-
-/** Only a recognized destination page proves that the game accepted a map-node tap. */
-internal fun labyrinthConfirmsNodeEntry(state: LabyrinthEntryPageState): Boolean = when (state) {
-    LabyrinthEntryPageState.CHARACTER_JOINED,
-    LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION,
-    LabyrinthEntryPageState.LINK_CHOICE,
-    LabyrinthEntryPageState.RELIC_CHOICE,
-    LabyrinthEntryPageState.EVENT_CHOICE,
-    LabyrinthEntryPageState.EVENT_ANIMATION,
-    LabyrinthEntryPageState.ITEM_REWARD,
-    LabyrinthEntryPageState.SHOP,
-    LabyrinthEntryPageState.SHOP_PURCHASE_CONFIRMATION,
-    LabyrinthEntryPageState.SHOP_PURCHASE_COMPLETE,
-    LabyrinthEntryPageState.SHOP_EXIT_CONFIRMATION,
-    LabyrinthEntryPageState.BATTLE_CHALLENGE,
-    LabyrinthEntryPageState.BATTLE_TEAM_SELECTION,
-    LabyrinthEntryPageState.BATTLE_IN_PROGRESS,
-    LabyrinthEntryPageState.BATTLE_RESULT,
-    LabyrinthEntryPageState.RUN_CLEAR_RESULT,
-    LabyrinthEntryPageState.RUN_CLEAR_CONGRATULATIONS,
-    LabyrinthEntryPageState.RUN_CLEAR_CHARACTER_SUMMARY,
-    LabyrinthEntryPageState.RUN_CLEAR_REWARD_ANIMATION,
-    LabyrinthEntryPageState.RUN_CLEAR_CHEST_ANIMATION,
-    LabyrinthEntryPageState.RUN_CLEAR_CHEST_RESULT,
-    -> true
-
-    else -> false
-}
-
-/**
- * A generic recognized page is not enough to advance the route: the destination must also be
- * compatible with the node that was clicked. This protects the route cursor from stale popups
- * and from a map false positive that happens to be followed by another page.
- */
-internal fun labyrinthNodeEntryMatchesExpectedType(
-    blockType: Int,
-    pageState: LabyrinthEntryPageState,
-): Boolean = when (blockType) {
-    LabyrinthNodeTypes.NORMAL_BATTLE,
-    LabyrinthNodeTypes.EX_BATTLE,
-    LabyrinthNodeTypes.BOSS,
-    -> pageState in setOf(
-        LabyrinthEntryPageState.BATTLE_CHALLENGE,
-        LabyrinthEntryPageState.BATTLE_TEAM_SELECTION,
-        LabyrinthEntryPageState.BATTLE_IN_PROGRESS,
-        LabyrinthEntryPageState.BATTLE_FAILED,
-        LabyrinthEntryPageState.BATTLE_RESULT,
-    )
-
-    // A link node opens LINK_CHOICE, but that page can be gone before the next sampled frame:
-    // the imprint pick is followed by the three-character ITEM_REWARD popup and then the role
-    // reward selection. Those pages are already accepted by labyrinthConfirmsNodeEntry; refusing
-    // them here left the route cursor one node behind while the reward chain kept running
-    // (2026-09-16 11:29 bundle: link#20601 cleared, role picked, cursor still at 20501).
-    LabyrinthNodeTypes.LINK -> pageState in setOf(
-        LabyrinthEntryPageState.LINK_CHOICE,
-        LabyrinthEntryPageState.ITEM_REWARD,
-        LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION,
-        LabyrinthEntryPageState.CHARACTER_JOINED,
-    )
-    LabyrinthNodeTypes.RELIC -> pageState == LabyrinthEntryPageState.RELIC_CHOICE
-    LabyrinthNodeTypes.EVENT -> pageState in setOf(
-        LabyrinthEntryPageState.EVENT_CHOICE,
-        LabyrinthEntryPageState.EVENT_ANIMATION,
-        LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION,
-        LabyrinthEntryPageState.CHARACTER_JOINED,
-        LabyrinthEntryPageState.ITEM_REWARD,
-    )
-    LabyrinthNodeTypes.SHOP -> pageState in setOf(
-        LabyrinthEntryPageState.SHOP,
-        LabyrinthEntryPageState.SHOP_PURCHASE_CONFIRMATION,
-        LabyrinthEntryPageState.SHOP_PURCHASE_COMPLETE,
-        LabyrinthEntryPageState.SHOP_EXIT_CONFIRMATION,
-    )
-    else -> false
-}
-
-/** Only a stable, actionable destination may override stale route node metadata. */
-internal fun labyrinthObservedDestinationType(
-    state: LabyrinthEntryPageState,
-    expectedType: Int? = null,
-): Int? = when (state) {
-    LabyrinthEntryPageState.SHOP,
-    LabyrinthEntryPageState.SHOP_PURCHASE_CONFIRMATION,
-    LabyrinthEntryPageState.SHOP_PURCHASE_COMPLETE,
-    LabyrinthEntryPageState.SHOP_EXIT_CONFIRMATION -> LabyrinthNodeTypes.SHOP
-    LabyrinthEntryPageState.EVENT_CHOICE,
-    LabyrinthEntryPageState.EVENT_ANIMATION -> LabyrinthNodeTypes.EVENT
-    LabyrinthEntryPageState.LINK_CHOICE -> LabyrinthNodeTypes.LINK
-    LabyrinthEntryPageState.RELIC_CHOICE -> LabyrinthNodeTypes.RELIC
-    LabyrinthEntryPageState.BATTLE_CHALLENGE,
-    LabyrinthEntryPageState.BATTLE_TEAM_SELECTION,
-    LabyrinthEntryPageState.BATTLE_IN_PROGRESS ->
-        expectedType.takeIf { it in setOf(LabyrinthNodeTypes.BOSS, LabyrinthNodeTypes.EX_BATTLE) }
-            ?: LabyrinthNodeTypes.NORMAL_BATTLE
-    // Generic reward/transition screens do not identify the node that produced them.
-    else -> null
-}
-
-internal fun labyrinthIsDelayedGenericRewardPage(state: LabyrinthEntryPageState): Boolean =
-    state == LabyrinthEntryPageState.CHARACTER_JOINED ||
-        state == LabyrinthEntryPageState.ITEM_REWARD ||
-        state == LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION
-
-internal fun labyrinthCanConfirmNodeEntryForPending(
-    expectedBlockType: Int,
-    pageState: LabyrinthEntryPageState,
-    moveConfirmationDispatched: Boolean,
-): Boolean {
-    if (!labyrinthConfirmsNodeEntry(pageState)) return false
-    if (!moveConfirmationDispatched && labyrinthIsDelayedGenericRewardPage(pageState)) return false
-    return labyrinthNodeEntryMatchesExpectedType(expectedBlockType, pageState)
-}
-
-internal fun labyrinthShouldAdvanceCursorOnTypeMismatch(
-    expectedBlockType: Int,
-    observedType: Int,
-    currentNodeBlockType: Int?,
-): Boolean {
-    if (observedType == expectedBlockType) return true
-    val expectedBattle = expectedBlockType in setOf(
-        LabyrinthNodeTypes.NORMAL_BATTLE,
-        LabyrinthNodeTypes.EX_BATTLE,
-        LabyrinthNodeTypes.BOSS,
-    )
-    val observedBattle = observedType in setOf(
-        LabyrinthNodeTypes.NORMAL_BATTLE,
-        LabyrinthNodeTypes.EX_BATTLE,
-        LabyrinthNodeTypes.BOSS,
-    )
-    if (expectedBattle && !observedBattle) return false
-    if (observedBattle && !expectedBattle && expectedBlockType != LabyrinthNodeTypes.EVENT) return false
-    if (currentNodeBlockType != null && observedType == currentNodeBlockType) return false
-    return true
-}
-
-internal fun labyrinthEventCompletionReady(
-    firstNodeSelectionAtMillis: Long,
-    stableFrames: Int,
-    nowMillis: Long,
-    settleMillis: Long = 3_000L,
-    requiredFrames: Int = 2,
-): Boolean = firstNodeSelectionAtMillis != Long.MIN_VALUE &&
-    stableFrames >= requiredFrames &&
-    (nowMillis - firstNodeSelectionAtMillis) >= settleMillis
-
-internal fun labyrinthMidRunPlanningReady(
-    nodeSearchMode: String,
-    visibleNodes: List<NodeClassification>,
-    steadyFrames: Int,
-    firstSteadyAt: Long,
-    nowMillis: Long,
-): Boolean =
-    (steadyFrames >= 2 && nodeSearchMode != NODE_SEARCH_MODE_DEFERRED && visibleNodes.any { it.isClickable }) ||
-        (steadyFrames >= 3 && firstSteadyAt != Long.MIN_VALUE && nowMillis - firstSteadyAt >= 2_000L)
-
-internal fun labyrinthShouldRollbackCursorOnTypeConflict(
-    currentNode: LabyrinthMapNode?,
-    nextNode: LabyrinthMapNode?,
-    previousNode: LabyrinthMapNode?,
-    lastMatch: com.landosol.toolbox.labyrinth.node.NodeMatchResult?,
-    conflictDetectedBlockType: Int?,
-    alreadyRolledBack: Boolean,
-): Boolean {
-    if (alreadyRolledBack || currentNode == null || nextNode == null || previousNode == null) return false
-    if (currentNode.area != nextNode.area || previousNode.area != currentNode.area) return false
-    if (currentNode.column != nextNode.column - 1) return false
-    val prevColStillClickable = lastMatch?.topologyMappings.orEmpty().any { mapping ->
-        mapping.bindingKind == com.landosol.toolbox.labyrinth.node.NodeTopologyBindingKind.FULL_COLUMN &&
-            mapping.topologyConfidence >= 0.90 &&
-            mapping.isClickable &&
-            mapping.logicalColumn == currentNode.column
-    }
-    if (prevColStillClickable) return true
-    val detectedMatchesCurrent = conflictDetectedBlockType != null &&
-        conflictDetectedBlockType != nextNode.blockType &&
-        conflictDetectedBlockType == currentNode.blockType
-    return detectedMatchesCurrent && lastMatch?.conflicts.orEmpty().any { conflict ->
-        conflict.blockId == nextNode.blockId &&
-            conflict.sourceClickable &&
-            (conflict.topologyConfidence ?: 0.0) >= 0.90
-    }
-}
-
-/** Coarse signature used to detect that a map swipe produced no viewport movement. */
-internal fun labyrinthNodeViewportSignature(classifications: List<NodeClassification>): String =
-    classifications
-        .mapNotNull { node ->
-            node.screenRect?.let { rect ->
-                listOf(
-                    node.blockType,
-                    if (node.isClickable) 1 else 0,
-                    (rect.left + rect.width / 2) / NODE_VIEWPORT_SIGNATURE_BUCKET_PX,
-                    (rect.top + rect.height / 2) / NODE_VIEWPORT_SIGNATURE_BUCKET_PX,
-                ).joinToString(":")
-            }
-        }
-        .sorted()
-        .joinToString("|")
-
-/** Only read-only diagnostics may draw the normal target box into frames captured by MediaProjection. */
-internal fun labyrinthShowsNextNodeOverlayBox(dryRun: Boolean): Boolean = dryRun
-
-/**
- * Node diagnostics are drawn only while the session is paused. While running, MediaProjection
- * can capture the annotation layer and feed its colored boxes back into node recognition.
- */
-internal fun labyrinthShowsPausedNodeDiagnostics(paused: Boolean): Boolean = paused
-
-private const val MIN_NODE_SELECTION_FRAMES_BEFORE_TRANSITION_RETRY = 2
-
-/**
- * Node recognition can take roughly as long as the transition timeout on a dense map. One stale
- * map frame captured around the tap must not erase the pending transition before the next frame
- * can observe the movement dialog.
- */
-internal fun labyrinthKeepsPendingNodeTransition(
-    elapsedMillis: Long,
-    timeoutMillis: Long,
-    nodeSelectionFramesSinceAction: Int,
-): Boolean =
-    elapsedMillis < timeoutMillis ||
-        nodeSelectionFramesSinceAction < MIN_NODE_SELECTION_FRAMES_BEFORE_TRANSITION_RETRY
-
-/**
- * Whether the completed "有效效果" roster sweep of the node being left is still the answer for the
- * node being entered. The sweep is a property of the encounter, which an EX fight and its Boss
- * share; any other transition is a different encounter or no encounter at all.
- */
-internal fun labyrinthKeepsEffectiveScanAcrossNodes(previousNodeType: Int?, nextNodeType: Int): Boolean =
-    previousNodeType == LabyrinthNodeTypes.EX_BATTLE && nextNodeType == LabyrinthNodeTypes.BOSS
-
-/**
- * Order-independent fingerprint of the owned roster. The filtered list only shows owned roles, so
- * a sweep taken before a role joined can be stale even though the encounter is unchanged.
- */
-internal fun labyrinthEffectiveScanRosterStamp(characterIds: Collection<String>): Long =
-    characterIds.map(::canonicalLabyrinthRoleId).sorted().fold(characterIds.size.toLong()) { acc, id ->
-        acc * 1_000_003L + id.hashCode()
-    }
-
-/**
- * Whether a node-page frame captured now would actually be read by [handleNodeSelectionFrame].
- *
- * The frame is thrown away in two situations: the map is still settling after a popup was closed
- * (`settleRemainingMillis > 0`), and the session is still waiting for the game to react to a node
- * tap (`pendingTransitionHeld`). The typed/full node scan costs 3-8 s per frame on a dense map;
- * 2026-09-20 bundle 225220 spent 75 s of its 130 s node-stage budget scanning 42 frames that ended
- * in one of those two early returns. Skipping the scan there changes no decision: the frame that
- * would have been read next is the first one that passes both gates, and the tracker still sees it.
- */
-internal fun labyrinthNodeScanConsumable(
-    settleRemainingMillis: Long,
-    pendingTransitionHeld: Boolean,
-    relicAcquisitionHeld: Boolean = false,
-    relicVerificationHeld: Boolean = false,
-): Boolean = settleRemainingMillis <= 0L && !pendingTransitionHeld &&
-    !relicAcquisitionHeld && !relicVerificationHeld
-
-/**
- * Milliseconds a post-entry tap's cooldown still has to run when a frame captured at
- * [frameTimestampMillis] is being decided; `<= 0` means the frame may act.
- *
- * The cooldown used to count from the capture time of the frame that *decided* the previous tap.
- * The tap itself lands asynchronously, 0.3-1.1 s later on the 2026-09-20 bundle 225220 device,
- * and a joined-character popup needs a further ~0.3-0.8 s to fade. So a frame captured before
- * the tap had even reached the screen — or 292 ms after it — still showed the popup, passed a
- * 650 ms cooldown measured from the older stamp, and closed it a second time. Three of the eight
- * popups in that run were double-closed; one second tap went through the fading popup onto the
- * map node behind it and raised a movement dialog that then had to be cancelled.
- *
- * Counting from the moment the gesture actually landed ([landedAtMillis]) when that is later
- * than the deciding frame makes the cooldown mean what it says: time the game has had to react.
- */
-internal fun labyrinthPostEntryCooldownRemaining(
-    frameTimestampMillis: Long,
-    dispatchedAtMillis: Long,
-    landedAtMillis: Long,
-    intervalMillis: Long,
-): Long {
-    if (dispatchedAtMillis == Long.MIN_VALUE) return 0L
-    val reference = maxOf(dispatchedAtMillis, landedAtMillis)
-    return intervalMillis - (frameTimestampMillis - reference)
-}
-
-/**
- * After a node or its movement-confirmation button was tapped, the game can render one or more
- * transitional frames before its semantic page becomes recognizable. Those frames must not erase
- * the pending route transition; otherwise the game can enter/finish a node while the local route
- * cursor remains one step behind.
- *
- * This does not authorize any click. It only keeps the already-dispatched semantic transition
- * alive until a real destination page confirms it or the bounded entry timeout expires.
- */
-internal fun labyrinthPreservesPendingNodeTransitionAcrossPage(
-    pageState: LabyrinthEntryPageState,
-    confirmationDispatchedAtMillis: Long?,
-    nowMillis: Long,
-    timeoutMillis: Long,
-    dispatchedAtMillis: Long? = null,
-): Boolean {
-    val startedAt = confirmationDispatchedAtMillis ?: dispatchedAtMillis ?: return false
-    val elapsed = (nowMillis - startedAt).coerceAtLeast(0L)
-    if (elapsed >= timeoutMillis) return false
-    return pageState in setOf(
-        LabyrinthEntryPageState.UNKNOWN,
-        LabyrinthEntryPageState.NODE_MAP_VIEW,
-        LabyrinthEntryPageState.GAME_LOADING_PROGRESS,
-        LabyrinthEntryPageState.PRE_HOME_DATA_LOADING,
-    )
-}
-
-/**
- * While a destination-type mismatch is still being tolerated (see NODE_ENTRY_MISMATCH_STABLE_FRAMES),
- * the pending transition must survive the page change that carried the mismatched frame.
- * Otherwise the tolerance never gets a second frame to look at: the semantic page invalidates the
- * proposal immediately, and receipt recovery is refused whenever the source node has more than one
- * reachable successor (2026-09-16 17:40 bundle: link#10503 read as RELIC_CHOICE for one frame,
- * then LINK_CHOICE with no pending transition; reachable=[10501,10502,10503]).
- */
-internal fun labyrinthPreservesPendingNodeTransitionForEntryMismatch(
-    mismatchFrames: Int,
-    stableFrames: Int,
-    confirmationDispatchedAtMillis: Long?,
-    nowMillis: Long,
-    timeoutMillis: Long,
-    dispatchedAtMillis: Long? = null,
-): Boolean {
-    if (mismatchFrames <= 0 || mismatchFrames >= stableFrames) return false
-    val startedAt = confirmationDispatchedAtMillis ?: dispatchedAtMillis ?: return false
-    return (nowMillis - startedAt).coerceAtLeast(0L) < timeoutMillis
-}
-
-/** Same physical node across frames: centre drift within 18% of the crop (at least 16 px). */
-internal fun labyrinthNodeClickRectsAreStable(
-    previous: EntryPixelRect?,
-    current: EntryPixelRect?,
-): Boolean {
-    if (previous == null || current == null) return previous == current
-    val previousCenterX = previous.left + previous.width / 2
-    val previousCenterY = previous.top + previous.height / 2
-    val currentCenterX = current.left + current.width / 2
-    val currentCenterY = current.top + current.height / 2
-    val xTolerance = maxOf(16, minOf(previous.width, current.width) * 18 / 100)
-    val yTolerance = maxOf(16, minOf(previous.height, current.height) * 18 / 100)
-    return kotlin.math.abs(previousCenterX - currentCenterX) <= xTolerance &&
-        kotlin.math.abs(previousCenterY - currentCenterY) <= yTolerance
-}
-
-/** A complete, ordered column binding is the strongest slot evidence the mapper produces. */
-internal fun labyrinthNodeMappingHasStrongOrderedTopology(
-    mapping: NodePositionMapping,
-    minimumConfidence: Double = 0.90,
-    columnNodeCount: Int? = null,
-): Boolean = !mapping.routeSemanticRepair &&
-    mapping.topologyBindingKind == NodeTopologyBindingKind.FULL_COLUMN &&
-    (columnNodeCount == null || columnNodeCount >= 2) &&
-    (mapping.topologyConfidence ?: 0.0) >= minimumConfidence
-
-/**
- * A route target located by a strong FULL_COLUMN binding moments ago must not be re-bound to a
- * different screen rect by weaker evidence while the camera has not moved.
- *
- * 2026-09-16 19:17 bundle: link#30402 was bound at (802,350) inside a fully detected three-node
- * column (topology 0.99). Two seconds later the map's glow animation left a single "link" crop
- * straddling rows 1 and 2 at (820,220); route-semantic-repair adopted it as 30402, three such
- * frames satisfied the stability gate, and the tap at y=332 landed on the event node above.
- * Without a map gesture in between, one lone crop carries no row-order evidence and cannot
- * outrank the complete column that was just seen.
- */
-internal fun labyrinthNodeClickContradictsRecentStrongBinding(
-    rememberedRect: EntryPixelRect?,
-    rememberedAtMillis: Long,
-    nowMillis: Long,
-    memoryMillis: Long,
-    candidateRect: EntryPixelRect?,
-    candidateHasStrongOrderedTopology: Boolean,
-): Boolean {
-    if (rememberedRect == null || candidateRect == null) return false
-    if (candidateHasStrongOrderedTopology) return false
-    if (rememberedAtMillis == Long.MIN_VALUE) return false
-    if ((nowMillis - rememberedAtMillis).coerceAtLeast(0L) >= memoryMillis) return false
-    return !labyrinthNodeClickRectsAreStable(rememberedRect, candidateRect)
-}
-
 private enum class LabyrinthRunTerminalOutcome { CLEARED, FAILED_MAX_RETRY, RETIRED_SCORE_TARGET }
-
-private data class PendingNodeTransition(
-    val blockId: Long,
-    val blockType: Int,
-    val label: String,
-    val dispatchedAtMillis: Long,
-    val confirmationDispatchedAtMillis: Long? = null,
-    val confirmationAttempts: Int = 0,
-    val nodeSelectionFramesSinceAction: Int = 0,
-)
 
 private data class ConfirmedNodeEntryReceipt(
     val transition: PendingNodeTransition,
     val sourceId: Long,
 )
-
-internal enum class LabyrinthPostBossStage {
-    NONE,
-    BEFORE_SCORE,
-    SCORE_RESULT,
-    CHEST_SEQUENCE,
-    FINAL_ITEM_REWARD,
-    WAITING_FOR_DAWN_HOME,
-}
-
-/**
- * Reconcile settlement progress with the recognized page. A close tap can merely skip the
- * score animation, so a lingering RESULT must remain retryable. Once a chest or final item
- * page is recognized, it also proves that RESULT has closed, even if the last RESULT frame
- * arrived during the tap cooldown. Unknown/map frames are not evidence of that transition.
- */
-internal fun labyrinthPostBossStageOnPage(
-    current: LabyrinthPostBossStage,
-    page: LabyrinthEntryPageState,
-    chestObserved: Boolean = false,
-): LabyrinthPostBossStage = when (page) {
-    LabyrinthEntryPageState.RUN_CLEAR_RESULT -> when (current) {
-        LabyrinthPostBossStage.NONE, LabyrinthPostBossStage.BEFORE_SCORE -> LabyrinthPostBossStage.SCORE_RESULT
-        LabyrinthPostBossStage.CHEST_SEQUENCE -> if (chestObserved) current else LabyrinthPostBossStage.SCORE_RESULT
-        else -> current
-    }
-    LabyrinthEntryPageState.RUN_CLEAR_CHEST_ANIMATION,
-    LabyrinthEntryPageState.RUN_CLEAR_CHEST_RESULT,
-    -> if (current == LabyrinthPostBossStage.SCORE_RESULT) LabyrinthPostBossStage.CHEST_SEQUENCE else current
-    LabyrinthEntryPageState.ITEM_REWARD -> when (current) {
-        LabyrinthPostBossStage.SCORE_RESULT,
-        LabyrinthPostBossStage.CHEST_SEQUENCE -> LabyrinthPostBossStage.FINAL_ITEM_REWARD
-        else -> current
-    }
-    else -> current
-}
-
-/**
- * The chest-result dialog (宝箱开封结果) is a centred modal with one 确认 button at the bottom
- * centre (1080p ≈ (958,958)), the same shape as the RESULT page's 关闭. The bottom-right point used
- * for the character summary's 下一步 misses it entirely.
- */
-internal fun labyrinthChestResultFallbackTap(): LabyrinthFallbackTap = LabyrinthFallbackTap.BOTTOM_CENTER
-
-/** A session popup always takes priority over the normal page classifier and route actions. */
-internal data class LabyrinthSessionBlockObservation(
-    val kind: SessionBlockKind,
-    val returnTitleRect: EntryPixelRect?,
-    val actionLabel: String = "返回标题",
-) {
-    val blocksNormalActions: Boolean get() = kind != SessionBlockKind.NONE
-}
-
-internal fun labyrinthSessionBlockObservation(
-    result: LabyrinthEntryFrameResult,
-    classifier: SessionBlockClassifier = SessionBlockClassifier(),
-): LabyrinthSessionBlockObservation {
-    // 「特别装备」的两个弹窗是本特性的新 chrome，却与这里「故意做宽」的蓝标题模板同壳：
-    // 一旦某帧把它读成会话失效，自动化会去点「返回标题」并把整局丢掉。
-    // 窄排除：只在观测确实给出弹窗 stage（≥0.70 的模板证据）时生效；stage 为 null 时——包括
-    // 真实的过期/掉线弹窗——本函数逐字不变（反向断言见 LabyrinthSpecialEquipmentSessionFlowTest）。
-    if (result.specialEquipment?.stage != null) {
-        return LabyrinthSessionBlockObservation(SessionBlockKind.NONE, returnTitleRect = null)
-    }
-    // The reconnect detector uses a deliberately broad blue-title template. A normal labyrinth
-    // movement dialog shares that chrome, so its more specific two-button detector must win.
-    if (result.nodeMoveConfirmation != null) {
-        return LabyrinthSessionBlockObservation(SessionBlockKind.NONE, returnTitleRect = null)
-    }
-    // A plain one-button 确认 dialog (无法获得报酬) shares the title chrome too. 2026-09-18 live:
-    // it read as a session block and the run waited 255 actions for a 返回标题 that never came.
-    if (labyrinthGenericConfirmDialogRect(result) != null) {
-        return LabyrinthSessionBlockObservation(SessionBlockKind.NONE, returnTitleRect = null)
-    }
-    val dateChangeTitleScore =
-        result.observation.anchorScores[EntryAnchorId.SESSION_DATE_CHANGE_TITLE]
-    if (dateChangeTitleScore >= SESSION_DATE_CHANGE_TITLE_MIN_SCORE) {
-        val confirmRect = result.anchorMatches[EntryAnchorId.SESSION_DATE_CHANGE_CONFIRM]
-            ?.takeIf { it.score >= SESSION_DATE_CHANGE_CONFIRM_MIN_SCORE }
-            ?.rect
-        return LabyrinthSessionBlockObservation(
-            kind = SessionBlockKind.RELOGIN_REQUIRED,
-            returnTitleRect = confirmRect,
-            actionLabel = "确认",
-        )
-    }
-    // The shop's own dialogs (purchase confirmation / purchase complete / exit confirmation)
-    // reuse the blue title bar the broad reconnect template was cut from, and a transition frame
-    // between them classifies UNKNOWN while the shop chrome stays on screen. 2026-09-18 live:
-    // every purchase produced "检测到账号会话失效". Without a recognised 返回标题 button there is
-    // nothing to act on anyway; a genuine expiry inside the shop still shows that button.
-    if (
-        labyrinthShopBackgroundVisible(result) &&
-        result.observation.anchorScores[EntryAnchorId.SESSION_RETURN_TITLE] < SESSION_RETURN_TITLE_MIN_SCORE
-    ) {
-        return LabyrinthSessionBlockObservation(SessionBlockKind.NONE, returnTitleRect = null)
-    }
-    val kind = classifier.classify(
-        scores = result.observation.anchorScores.toSessionBlockScores(),
-        pageTitleScore = result.observation.stateScores[LabyrinthEntryPageState.TITLE_WAITING_TAP] ?: 0.0,
-    )
-    val returnTitleRect = if (
-        kind == SessionBlockKind.RECONNECT_PROMPTED || kind == SessionBlockKind.RELOGIN_REQUIRED
-    ) {
-        result.anchorMatches[EntryAnchorId.SESSION_RETURN_TITLE]
-            ?.takeIf { it.score >= SESSION_RETURN_TITLE_MIN_SCORE }
-            ?.rect
-    } else {
-        null
-    }
-    return LabyrinthSessionBlockObservation(kind, returnTitleRect)
-}
 
 @Serializable
 data class LabyrinthPathBDecisionSummary(
@@ -1467,7 +304,7 @@ class LabyrinthEntryRecognitionSession(
     private val shadowBattleRecorder = LabyrinthShadowBattleRecorder()
     @Volatile private var plannedShopImprintIsChoice: Boolean? = null
     val kernelBundle = LabyrinthKernelBundle(
-        kernelRuntime, roleRewardChoicePlanner, relicChoicePolicy, object : ShopPurchaseTarget() {
+        kernelRuntime, object : ShopPurchaseTarget() {
             override var relicId by this@LabyrinthEntryRecognitionSession::plannedShopPurchaseRelicId
             override var startedAt by this@LabyrinthEntryRecognitionSession::plannedShopPurchaseStartedAt
             override var confirmedRelic by this@LabyrinthEntryRecognitionSession::pendingShopPurchase
@@ -1654,12 +491,7 @@ class LabyrinthEntryRecognitionSession(
                 combatContext, battleRetryCount, awaitingRetryBattleAfterFailure,
                 synchronized(currentBattleTeamSignatures) { currentBattleTeamSignatures.toSet() },
                 synchronized(failedBattleTeamSignatures) { failedBattleTeamSignatures.toSet() },
-                synchronized(committedBattleCharacterIds) { committedBattleCharacterIds.toSet() },
-                bossTeamMode, bossEditorPreparationStage, BattleSpecialEquipmentPhase.valueOf(specialEquipmentFlowStage.name),
-                null, activeNodeArea, currentExEncounterStrategy, exEncounterFallbackApproved, exSlot3ProbePending,
-                exSlot3ProbeAttempts, exEncounterProbeStartedAt.takeUnless { it == Long.MIN_VALUE },
-                lastNormalBattleTeamSignature, bossEditorBlocked, lastBossTabDiagnostic,
-                battleTeamActionUnconfirmedAttempts, emptySet(),
+                bossTeamMode, specialEquipmentFlowStage,
             ),
         )
 
@@ -1693,7 +525,7 @@ class LabyrinthEntryRecognitionSession(
                     encounterStack.peek()?.takeIf { frame -> frame.kind == KernelEncounterKind.MAP }?.id,
                 )
             },
-            pendingNodeClickStableFrames, nodeMoveConfirmationStableFrames, nodeScrollAttempts,
+            pendingNodeClickStableFrames, moveConfirmation.stableFrames, nodeScrollAttempts,
             nodeRecoveryNudgeCount, direction,
         )
     }
@@ -1828,6 +660,7 @@ class LabyrinthEntryRecognitionSession(
     private val frameWorkerRunning = AtomicBoolean(false)
     private val actionPlannerLock = Any()
     private val nodeActionPlanner = LabyrinthNodeActionPlanner()
+    private val overlayBuilder = LabyrinthSessionOverlayBuilder(nodeActionPlanner) { nodeSession?.getLastMatchResult() }
     private val nodeViewportScanner = LabyrinthNodeViewportScanner()
     private val sessionBlockClassifier = SessionBlockClassifier()
     private val _state = MutableStateFlow(LabyrinthEntryRecognitionSessionState())
@@ -2365,21 +1198,15 @@ class LabyrinthEntryRecognitionSession(
     private var confirmedNodeEntryReceipt: ConfirmedNodeEntryReceipt? = null
     @Volatile
     private var nodeTapAttempts = 0
-    @Volatile
-    private var nodeMoveConfirmationStableFrames = 0
-    @Volatile
-    private var lastNodeMoveConfirmationRect: EntryPixelRect? = null
+    private val moveConfirmation = LabyrinthSessionMoveConfirmation(
+        publish = ::publishNodeMoveConfirmationMessage,
+        finish = { id, reason -> finishFromPlanner(id, reason) },
+        confirm = { id, pending, rect -> if (beginGuardedAction()) dispatchNodeMoveConfirmation(id, pending, rect) },
+        dismiss = ::dismissOrphanNodeMoveConfirmation,
+    )
     @Volatile
     private var nodeEntryMismatchFrames = 0
     private var nodeEntryMismatchPage: LabyrinthEntryPageState? = null
-    @Volatile
-    private var orphanMoveConfirmationStableFrames = 0
-    @Volatile
-    private var orphanMoveConfirmationDismissAttempts = 0
-    /** Consecutive frames with no movement dialog; proof a cancel worked, which refills the budget. */
-    private var orphanMoveConfirmationClearFrames = 0
-    @Volatile
-    private var lastOrphanMoveConfirmationDismissAt = Long.MIN_VALUE
     @Volatile
     private var lastNodeScrollSourceSignature: String? = null
     @Volatile
@@ -2408,9 +1235,6 @@ class LabyrinthEntryRecognitionSession(
     /** First frame of an uninterrupted relic-detail popup; that popup is a human's to close. */
     @Volatile
     private var relicDetailHoldSince = Long.MIN_VALUE
-    /** First frame after the stray-dialog cancel budget ran out. */
-    @Volatile
-    private var orphanMoveConfirmationExhaustedSince = Long.MIN_VALUE
     @Volatile
     private var postEntryStallMessage: String? = null
     private val battleWait = battleDomain.battleWait
@@ -2447,27 +1271,25 @@ class LabyrinthEntryRecognitionSession(
     private var postBossStartedAt = Long.MIN_VALUE
     @Volatile
     private var combatContext: LabyrinthCombatContext? = null
-    @Volatile
-    private var currentExEncounterStrategy: LabyrinthExEncounterStrategy? = null
-    /**
-     * An EX detail probe may reliably confirm that this is an EX encounter while its monster name
-     * has no entry in the local guide catalog.  That must not turn a playable challenge into a
-     * terminal batch failure: after closing the automation-owned detail modal, this flag permits
-     * the normal EX team-selection and challenge flow without claiming that a dedicated guide
-     * exists.  It is reset for every new route node/session.
-     */
-    @Volatile
-    private var exEncounterFallbackApproved = false
-    @Volatile
-    private var exSlot3ProbePending = false
-    @Volatile
-    private var exSlot3ProbeAttempts = 0
-    @Volatile
-    private var exEncounterProbeStartedAt = Long.MIN_VALUE
-    /** Last non-UNKNOWN page the EX handler saw; a challenge page after any other page is a fresh visit. */
-    private var exLastKnownPage: LabyrinthEntryPageState? = null
-    @Volatile
-    private var exIdentityProbeDescription = "EX识别目标"
+    private val exEncounter = object : LabyrinthSessionExEncounter(
+        _state, POST_ENTRY_STABLE_FRAMES, POST_ENTRY_ACTION_INTERVAL_MILLIS,
+    ) {
+        override val activeSessionId by this@LabyrinthEntryRecognitionSession::activeSessionId
+        override var combatContext by this@LabyrinthEntryRecognitionSession::combatContext
+        override var activeNodeType by this@LabyrinthEntryRecognitionSession::activeNodeType
+        override var activeNodeArea by this@LabyrinthEntryRecognitionSession::activeNodeArea
+        override val validatedRoute by this@LabyrinthEntryRecognitionSession::validatedRoute
+        override val lastPostEntryActionAt by this@LabyrinthEntryRecognitionSession::lastPostEntryActionAt
+        override val postEntryStableFrames by this@LabyrinthEntryRecognitionSession::postEntryStableFrames
+        override fun invalidateRecommendation() { lastBattleTeamRecommendationKey = null }
+        override fun clearEffectiveCharacters() = synchronized(effectiveExCharacterIds) { effectiveExCharacterIds.clear() }
+        override fun finish(sessionId: AutomationSessionId, reason: String) = finishFromPlanner(sessionId, reason)
+        override fun dispatch(sessionId: AutomationSessionId, kind: LabyrinthPostEntryActionKind,
+            label: String, rect: EntryPixelRect, timestampMillis: Long) =
+            dispatchPostEntryTap(sessionId, kind, label, rect, timestampMillis)
+        override fun logFallback(displayName: String) =
+            nodeLog("ex-guide-fallback name=$displayName action=close-detail-and-continue", warning = true)
+    }
     /** Official “有效效果” roles for the current encounter; populated by the later filter scan. */
     private val effectiveExCharacterIds = linkedSetOf<String>()
     private val effectiveRosterSearch = LabyrinthBattleRosterSearch()
@@ -2726,7 +1548,7 @@ class LabyrinthEntryRecognitionSession(
         relicStackLedger.clear()
         relicStackLedger.clearPending()
         resetNodeExecutionState()
-        resetExEncounterTracking()
+        exEncounter.reset()
         resetEffectiveCharacterScan()
         runScoreCollector = LabyrinthRunScoreCollector()
         runStartedAt = clock()
@@ -3547,7 +2369,7 @@ class LabyrinthEntryRecognitionSession(
                     warning = true,
                 )
                 pendingNodeTransition = null
-                resetNodeMoveConfirmationTracking()
+                moveConfirmation.resetConfirmation()
                 resetPendingNodeClickStability()
                 finishFromPlanner(
                     sessionId,
@@ -3692,73 +2514,18 @@ class LabyrinthEntryRecognitionSession(
                 // the node search below must not run; press the dialog's cancel button instead.
                 // The shop exit dialog shares this chrome; while shop controls are visible the
                 // dialog is the shop handler's and must be left alone.
-                val shopBackground = labyrinthShopBackgroundVisible(result)
-                orphanMoveConfirmationClearFrames = 0
-                if (shopBackground) {
-                    orphanMoveConfirmationStableFrames = 0
-                } else {
-                    orphanMoveConfirmationStableFrames++
-                }
-                if (!shopBackground && labyrinthShouldDismissOrphanNodeMoveConfirmation(
-                        pageState = pageState,
-                        hasPendingNodeTransition = false,
-                        canRecover = false,
-                        stableFrames = orphanMoveConfirmationStableFrames,
-                        dismissAttempts = orphanMoveConfirmationDismissAttempts,
-                        lastDismissAt = lastOrphanMoveConfirmationDismissAt,
-                        now = timestampMillis,
-                        shopBackgroundVisible = false,
-                    )
-                ) {
-                    dismissOrphanNodeMoveConfirmation(
-                        sessionId = sessionId,
-                        cancelRect = result.nodeMoveConfirmation.cancelButtonRect,
-                        timestampMillis = timestampMillis,
-                    )
-                } else if (shopBackground) {
-                    // Fall through: the shop / shop-exit handlers own this frame.
-                } else if (orphanMoveConfirmationDismissAttempts >= MAX_ORPHAN_MOVE_CONFIRMATION_DISMISS_ATTEMPTS) {
-                    // The cancel button was pressed its full budget and the dialog is still up.
-                    // Asking for a human and then waiting for one indefinitely is the one thing
-                    // an unattended run must not do: every map gesture lands on this dialog, so
-                    // nothing else can make progress either.
-                    if (orphanMoveConfirmationExhaustedSince == Long.MIN_VALUE) {
-                        orphanMoveConfirmationExhaustedSince = timestampMillis
-                    }
-                    val heldFor = timestampMillis - orphanMoveConfirmationExhaustedSince
-                    if (heldFor >= ORPHAN_MOVE_CONFIRMATION_MANUAL_GRACE_MILLIS) {
-                        finishFromPlanner(
-                            sessionId,
-                            "移动确认弹窗取消${orphanMoveConfirmationDismissAttempts}次无效，" +
-                                "等待手动关闭${heldFor / 1000}秒后仍未消失；已停止并保留诊断状态",
-                        )
-                        return
-                    }
-                    publishNodeMoveConfirmationMessage(sessionId, "移动确认弹窗多次取消无效，请手动关闭后继续")
-                    return
-                } else {
-                    publishNodeMoveConfirmationMessage(sessionId, "检测到非自动触发的移动确认弹窗，准备点击取消")
-                    return
-                }
-                if (!shopBackground) return
+                if (moveConfirmation.handleOrphan(sessionId, pageState, result.nodeMoveConfirmation.cancelButtonRect,
+                        timestampMillis, labyrinthShopBackgroundVisible(result))) return
             }
         } else if (result.nodeMoveConfirmation == null) {
-            orphanMoveConfirmationStableFrames = 0
-            orphanMoveConfirmationExhaustedSince = Long.MIN_VALUE
-            // The screen cleared, so the previous cancel worked. Give the budget back: it is there
-            // to stop tapping at a dialog that will not close, not to cap how many separate stray
-            // dialogs one run may recover from.
-            orphanMoveConfirmationClearFrames++
-            if (labyrinthOrphanMoveConfirmationBudgetRestored(orphanMoveConfirmationClearFrames)) {
-                resetOrphanMoveConfirmationTracking()
-            }
+            moveConfirmation.observeClearFrame()
         }
         if (!current.dryRun && labyrinthNodeMoveConfirmationOwnsFrame(
                 pageState = pageState,
                 hasPendingNodeTransition = pendingNodeTransition != null,
             )
         ) {
-            if (handleNodeMoveConfirmationFrame(sessionId, result, timestampMillis)) {
+            if (moveConfirmation.handleFrame(sessionId, result, pendingNodeTransition, timestampMillis)) {
                 return
             }
         }
@@ -4006,8 +2773,8 @@ class LabyrinthEntryRecognitionSession(
         nodeTapAttempts = 0
         nodeEntryMismatchFrames = 0
         nodeEntryMismatchPage = null
-        resetNodeMoveConfirmationTracking()
-        resetOrphanMoveConfirmationTracking()
+        moveConfirmation.resetConfirmation()
+        moveConfirmation.resetOrphan()
         nodeScrollAttempts = 0
         resetNodeRecoveryNudgeTracking()
         lastNodeSwipeAvoidRects = emptyList()
@@ -4848,8 +3615,7 @@ class LabyrinthEntryRecognitionSession(
             resetNodeScrollSearchGate()
             if (!preservePendingNodeMoveConfirmation) {
                 pendingNodeTransition = null
-                nodeMoveConfirmationStableFrames = 0
-                lastNodeMoveConfirmationRect = null
+                moveConfirmation.resetConfirmation()
             }
             _state.value.routeProgress?.let { progress ->
                 if (progress.nextNodeLabel != null || progress.nextNodeRect != null) {
@@ -5484,7 +4250,7 @@ class LabyrinthEntryRecognitionSession(
             activeNodeArea, currentCombatContext?.kind, validatedRoute, current.routeProgress?.currentArea,
         )
         val encounterStrategy = when (currentCombatContext?.kind) {
-            LabyrinthCombatKind.EX -> currentExEncounterStrategy
+            LabyrinthCombatKind.EX -> exEncounter.strategy
             LabyrinthCombatKind.BOSS -> labyrinthBossEncounterStrategy(validatedRoute)
             else -> null
         }
@@ -5499,7 +4265,7 @@ class LabyrinthEntryRecognitionSession(
         )
         val defenseStacks = markStacks.getValue(LabyrinthRelicMark.DEFENSE)
         val modelInputs = battleModelInputs(
-            currentCombatContext?.kind, battleArea, currentExEncounterStrategy, current.observedRelics, markStacks,
+            currentCombatContext?.kind, battleArea, exEncounter.strategy, current.observedRelics, markStacks,
         )
         val targetCount = encounterStrategy?.targetCount ?: currentCombatContext?.targetCount ?: 1
         val requestedBossTeamCount = if (
@@ -6763,398 +5529,6 @@ class LabyrinthEntryRecognitionSession(
         )
     }
 
-    /**
-     * Resolve the actual EX encounter before the challenge button is allowed to fire.
-     *
-     * Route block ids are deliberately ignored here: EX placement is randomized and event nodes
-     * can also enter an EX.  A single EX is identified from challenge-page text.  A multi-monster
-     * EX requires the stable five-info-button layout, then exactly slot 3 is opened and its fixed
-     * detail-name row is OCR'd.  A missing local guide never borrows another encounter's guide:
-     * the automation closes its own detail modal and proceeds with the generic EX battle path.
-     */
-    private fun continueUnknownExAfterDetail(
-        sessionId: AutomationSessionId,
-        close: EntryPixelRect?,
-        observedName: String?,
-        timestampMillis: Long,
-    ) {
-        val displayName = observedName?.takeIf(String::isNotBlank) ?: "OCR无可靠文本"
-        if (close == null) {
-            // The modal belongs to this session, but without its own close control a generic
-            // coordinate tap could affect the monster list behind it. Keep waiting for the
-            // structural close anchor instead of converting an unknown guide into a blind tap.
-            if (activeSessionId == sessionId) {
-                _state.value = _state.value.copy(
-                    message = "$exIdentityProbeDescription 未匹配本地攻略（$displayName）；等待详情关闭按钮确认",
-                )
-            }
-            return
-        }
-        if (lastPostEntryActionAt != Long.MIN_VALUE &&
-            timestampMillis - lastPostEntryActionAt < POST_ENTRY_ACTION_INTERVAL_MILLIS
-        ) return
-
-        // This is deliberately narrower than a global UNKNOWN fallback. It is enabled only after
-        // the session itself opened an EX monster-detail modal, so it cannot dismiss a panel the
-        // user opened manually. The existing EX team planner still runs, simply without a
-        // encounter-specific guide.
-        exEncounterFallbackApproved = true
-        lastBattleTeamRecommendationKey = null
-        nodeLog("ex-guide-fallback name=$displayName action=close-detail-and-continue", warning = true)
-        dispatchPostEntryTap(
-            sessionId = sessionId,
-            kind = LabyrinthPostEntryActionKind.EX_CLOSE_DETAIL,
-            label = "EX攻略未建档：关闭魔物详情并继续挑战",
-            rect = close,
-            timestampMillis = timestampMillis,
-        )
-        if (activeSessionId == sessionId) {
-            _state.value = _state.value.copy(
-                combatContext = combatContext,
-                message = "$exIdentityProbeDescription 未匹配本地攻略（$displayName）；已关闭详情并按通用EX流程继续",
-            )
-        }
-    }
-
-    private fun handleExEncounterRecognitionFrame(
-        sessionId: AutomationSessionId,
-        result: LabyrinthEntryFrameResult,
-        timestampMillis: Long,
-    ): Boolean {
-        val observation = result.exEncounter
-        val page = result.observation.state
-
-        val freshChallengeVisit = labyrinthExIdentityProbeRestarts(
-            lastKnownPage = exLastKnownPage,
-            page = page,
-            encounterResolved = currentExEncounterStrategy != null,
-        )
-        if (page != LabyrinthEntryPageState.UNKNOWN) exLastKnownPage = page
-        if (freshChallengeVisit && combatContext?.kind == LabyrinthCombatKind.EX) {
-            // Coming back from a lost battle (重新挑战) or the map: give name OCR and the detail
-            // probe their full budget again instead of inheriting the previous visit's clock.
-            exSlot3ProbePending = false
-            exSlot3ProbeAttempts = 0
-            exEncounterProbeStartedAt = timestampMillis
-            AppLogger.d("LabyrinthNode", "ex-identity-probe-restarted page=$page")
-        }
-
-        // Restarting/reinstalling the app clears the in-memory activeNodeType/combatContext while
-        // the game may remain on an already-entered Boss challenge page.  The route cursor is
-        // persisted as soon as node entry is confirmed, so use that semantic evidence as the
-        // restart-safe fallback instead of forcing the Boss title through the normal/extreme OCR
-        // gate.  Live traversal still prefers activeNodeType from the actual dispatched node tap.
-        val persistedBossNode = labyrinthPersistedBossNode(validatedRoute)
-        val bossRouteEvidence = activeNodeType == LabyrinthNodeTypes.BOSS ||
-            (activeNodeType == null && combatContext == null && persistedBossNode != null)
-
-        // Boss uses the same BATTLE_CHALLENGE shell, but its title is "首领战格子" rather than
-        // "战斗格子（普通/极难）".  The route node type is already semantic evidence that this
-        // is a Boss; recover that context here before the ordinary/EX difficulty gate runs.
-        // This also heals a transient/null combatContext or a restarted session without asking
-        // the Boss title to match either of the normal/extreme suffix templates.
-        if (
-            page == LabyrinthEntryPageState.BATTLE_CHALLENGE &&
-            bossRouteEvidence &&
-            combatContext?.kind != LabyrinthCombatKind.BOSS
-        ) {
-            activeNodeType = LabyrinthNodeTypes.BOSS
-            activeNodeArea = activeNodeArea ?: persistedBossNode?.area
-            combatContext = LabyrinthCombatContext(
-                kind = LabyrinthCombatKind.BOSS,
-                teamIndex = 1,
-                targetCount = combatContext?.targetCount ?: 1,
-            )
-            currentExEncounterStrategy = null
-            exEncounterFallbackApproved = false
-            exSlot3ProbePending = false
-            exEncounterProbeStartedAt = Long.MIN_VALUE
-            lastBattleTeamRecommendationKey = null
-            if (activeSessionId == sessionId) {
-                _state.value = _state.value.copy(
-                    combatContext = combatContext,
-                    message = "已确认首领节点挑战页；Boss不参与普通/极难二分类",
-                )
-            }
-        }
-
-        // The game can enter EX from an event even though the route node itself is EVENT.  “极难”
-        // is game-visible evidence and therefore has priority over the route-derived combat kind.
-        if (page == LabyrinthEntryPageState.BATTLE_CHALLENGE &&
-            observation?.extremeChallenge == true &&
-            combatContext?.kind != LabyrinthCombatKind.EX
-        ) {
-            combatContext = LabyrinthCombatContext(
-                kind = LabyrinthCombatKind.EX,
-                targetCount = when {
-                    observation.multiMonsterLikely -> 5
-                    observation.specialDualLikely -> 2
-                    else -> 1
-                },
-            )
-            currentExEncounterStrategy = null
-            exEncounterFallbackApproved = false
-            exSlot3ProbePending = false
-            exSlot3ProbeAttempts = 0
-            exEncounterProbeStartedAt = timestampMillis
-            synchronized(effectiveExCharacterIds) { effectiveExCharacterIds.clear() }
-            lastBattleTeamRecommendationKey = null
-            _state.value = _state.value.copy(
-                combatContext = combatContext,
-                message = "挑战页识别到极难，已按EX遭遇接管；正在识别具体攻略",
-            )
-        }
-
-        // EVENT arena choices can open an ordinary challenge page while the route-derived
-        // combatContext is still null (the clicked map node itself is EVENT).  Once the challenge
-        // title has positively resolved as non-EX, restore an explicit NORMAL context so retry,
-        // team recommendation and failure policy never run with an untyped battle.
-        val persistedCurrentNode = labyrinthPersistedCurrentNode(validatedRoute)
-        val eventRouteEvidence = activeNodeType == LabyrinthNodeTypes.EVENT ||
-            (activeNodeType == null && persistedCurrentNode?.blockType == LabyrinthNodeTypes.EVENT)
-        if (
-            page == LabyrinthEntryPageState.BATTLE_CHALLENGE &&
-            eventRouteEvidence &&
-            observation?.challengeDifficultyResolved == true &&
-            observation.extremeChallenge != true &&
-            combatContext == null
-        ) {
-            if (activeNodeType == null) {
-                activeNodeType = LabyrinthNodeTypes.EVENT
-                activeNodeArea = persistedCurrentNode?.area
-            }
-            combatContext = LabyrinthCombatContext(LabyrinthCombatKind.NORMAL)
-            lastBattleTeamRecommendationKey = null
-            if (activeSessionId == sessionId) {
-                _state.value = _state.value.copy(
-                    combatContext = combatContext,
-                    message = "事件进入普通战挑战页，已恢复普通战上下文",
-                )
-            }
-        }
-
-        // Challenge-title OCR is asynchronous. In particular, an EVENT may enter an EX while the
-        // route-derived combat context is still null/non-EX. The first recognized challenge frame
-        // must therefore wait for a positive "战斗格子" title read before a normal challenge is
-        // allowed. Otherwise the generic challenge branch can win the race one frame before
-        // "极难" arrives.
-        if (page == LabyrinthEntryPageState.BATTLE_CHALLENGE &&
-            combatContext?.kind != LabyrinthCombatKind.BOSS &&
-            combatContext?.kind != LabyrinthCombatKind.EX &&
-            observation?.challengeDifficultyResolved != true
-        ) {
-            if (exEncounterProbeStartedAt == Long.MIN_VALUE) exEncounterProbeStartedAt = timestampMillis
-            if (timestampMillis - exEncounterProbeStartedAt >= EX_ENCOUNTER_SINGLE_NAME_TIMEOUT_MILLIS) {
-                finishFromPlanner(
-                    sessionId,
-                    "挑战页标题在限定时间内未可靠确认普通/极难；不执行盲目挑战",
-                )
-            } else if (activeSessionId == sessionId) {
-                _state.value = _state.value.copy(
-                    message = "挑战页：正在确认普通/极难，确认前禁止点击挑战",
-                )
-            }
-            return true
-        }
-
-        // A monster-detail modal is action-owned only when this session opened slot 3.  Manually
-        // opened details remain read-only, which prevents a generic UNKNOWN fallback from closing
-        // a panel the user is inspecting.
-        if (observation?.monsterDetailOpen == true) {
-            if (!exSlot3ProbePending) {
-                if (activeSessionId == sessionId) {
-                    _state.value = _state.value.copy(
-                        message = "检测到魔物详情；非程序发起的EX识别，保持人工控制",
-                    )
-                }
-                return true
-            }
-            if (!observation.trusted || observation.encounterId == null) {
-                if (exEncounterProbeStartedAt != Long.MIN_VALUE &&
-                    timestampMillis - exEncounterProbeStartedAt >= EX_ENCOUNTER_DETAIL_TIMEOUT_MILLIS
-                ) {
-                    continueUnknownExAfterDetail(
-                        sessionId = sessionId,
-                        close = observation.closeButtonRect,
-                        observedName = observation.monsterDetailText,
-                        timestampMillis = timestampMillis,
-                    )
-                } else if (activeSessionId == sessionId) {
-                    _state.value = _state.value.copy(
-                        message = "正在识别$exIdentityProbeDescription：${observation.monsterDetailText ?: "等待两次独立OCR"}",
-                    )
-                }
-                return true
-            }
-            val strategy = LabyrinthExEncounterCatalog.all.firstOrNull { it.id == observation.encounterId }
-            if (strategy == null || strategy.identityName.startsWith("？？？")) {
-                continueUnknownExAfterDetail(
-                    sessionId = sessionId,
-                    close = observation.closeButtonRect,
-                    observedName = observation.encounterName ?: observation.encounterId,
-                    timestampMillis = timestampMillis,
-                )
-                return true
-            }
-            currentExEncounterStrategy = strategy
-            combatContext = (combatContext ?: LabyrinthCombatContext(LabyrinthCombatKind.EX)).copy(
-                kind = LabyrinthCombatKind.EX,
-                targetCount = strategy.targetCount,
-            )
-            lastBattleTeamRecommendationKey = null
-            val close = observation.closeButtonRect
-            if (close == null) {
-                if (activeSessionId == sessionId) {
-                    _state.value = _state.value.copy(
-                        combatContext = combatContext,
-                        message = "已识别EX：${strategy.identityName}，但详情关闭按钮结构未确认",
-                    )
-                }
-                return true
-            }
-            if (lastPostEntryActionAt != Long.MIN_VALUE &&
-                timestampMillis - lastPostEntryActionAt < POST_ENTRY_ACTION_INTERVAL_MILLIS
-            ) return true
-            dispatchPostEntryTap(
-                sessionId = sessionId,
-                kind = LabyrinthPostEntryActionKind.EX_CLOSE_DETAIL,
-                label = "EX识别完成：关闭魔物详情",
-                rect = close,
-                timestampMillis = timestampMillis,
-            )
-            if (activeSessionId == sessionId) {
-                _state.value = _state.value.copy(
-                    combatContext = combatContext,
-                    message = "已识别EX：${strategy.identityName}；关闭详情后按攻略编组",
-                )
-            }
-            return true
-        }
-
-        if (page != LabyrinthEntryPageState.BATTLE_CHALLENGE) return false
-        val isEx = combatContext?.kind == LabyrinthCombatKind.EX || observation?.extremeChallenge == true
-        if (!isEx) return false
-
-        // Single-target EX can be identified directly from the stable challenge-page text.
-        if (currentExEncounterStrategy == null && observation?.trusted == true && observation.encounterId != null) {
-            LabyrinthExEncounterCatalog.all.firstOrNull { it.id == observation.encounterId }?.let { strategy ->
-                currentExEncounterStrategy = strategy
-                combatContext = (combatContext ?: LabyrinthCombatContext(LabyrinthCombatKind.EX)).copy(
-                    kind = LabyrinthCombatKind.EX,
-                    targetCount = strategy.targetCount,
-                )
-                lastBattleTeamRecommendationKey = null
-                if (activeSessionId == sessionId) {
-                    _state.value = _state.value.copy(
-                        combatContext = combatContext,
-                        message = "已识别EX：${strategy.identityName}；准备按攻略进入编组",
-                    )
-                }
-            }
-        }
-        // A guide-less EX was confirmed from an automation-owned details modal and deliberately
-        // dismissed.  Do not reopen the modal or wait for a strategy that cannot arrive; allow
-        // the existing generic EX team-selection path to take over instead.
-        if (currentExEncounterStrategy != null || exEncounterFallbackApproved) return false
-
-        if (exEncounterProbeStartedAt == Long.MIN_VALUE) exEncounterProbeStartedAt = timestampMillis
-        if (exSlot3ProbePending) {
-            if (timestampMillis - exEncounterProbeStartedAt >= EX_ENCOUNTER_OPEN_DETAIL_TIMEOUT_MILLIS) {
-                if (exSlot3ProbeAttempts >= MAX_EX_SLOT3_PROBE_ATTEMPTS) {
-                    finishFromPlanner(sessionId, "已尝试打开$exIdentityProbeDescription 详情${exSlot3ProbeAttempts}次仍未出现详情页，停止EX自动挑战")
-                } else {
-                    exSlot3ProbePending = false
-                    exEncounterProbeStartedAt = timestampMillis
-                    if (activeSessionId == sessionId) {
-                        _state.value = _state.value.copy(message = "$exIdentityProbeDescription 详情未出现，准备有限重试")
-                    }
-                }
-            }
-            return true
-        }
-
-        val structuredProbe = when {
-            observation?.multiMonsterLikely == true ->
-                "第3只魔物" to observation.slot3InfoButtonRect
-            observation?.specialDualLikely == true ->
-                "特殊EX右侧本体" to observation.specialDualIdentityInfoButtonRect
-            else -> null
-        }
-        if (structuredProbe != null) {
-            val (probeDescription, rect) = structuredProbe
-            exIdentityProbeDescription = probeDescription
-            if (rect == null) {
-                if (activeSessionId == sessionId) {
-                    _state.value = _state.value.copy(message = "已确认EX布局，但$probeDescription 信息按钮未达到安全识别线")
-                }
-                return true
-            }
-            if (exSlot3ProbeAttempts >= MAX_EX_SLOT3_PROBE_ATTEMPTS) {
-                finishFromPlanner(sessionId, "$probeDescription 详情探测达到上限，未识别具体EX；不发起挑战")
-                return true
-            }
-            if (postEntryStableFrames < POST_ENTRY_STABLE_FRAMES) return true
-            exSlot3ProbeAttempts++
-            // Set pending before dispatch so a very fast next capture cannot be treated as a
-            // manually opened modal while the executor callback is still finishing.
-            exSlot3ProbePending = true
-            exEncounterProbeStartedAt = timestampMillis
-            dispatchPostEntryTap(
-                sessionId = sessionId,
-                kind = LabyrinthPostEntryActionKind.EX_PROBE_DETAIL,
-                label = "识别EX：查看$probeDescription 详情",
-                rect = rect,
-                timestampMillis = timestampMillis,
-            )
-            return true
-        }
-
-        // Give direct challenge-page OCR a short chance, then fall back to the fixed Details
-        // button for a single-target EX.  Opening Details is non-destructive and lets the existing
-        // detail-modal resolver read the name from a much cleaner row.  This also covers future
-        // single EX names whose challenge-page text shifts slightly between client revisions.
-        val singleDetailRect = labyrinthSingleExDetailProbeRect(
-            pageState = page,
-            isEx = isEx,
-            encounterResolved = currentExEncounterStrategy != null,
-            multiMonsterLikely = observation?.multiMonsterLikely == true,
-            specialDualLikely = observation?.specialDualLikely == true,
-            elapsedMillis = timestampMillis - exEncounterProbeStartedAt,
-            stableFrames = postEntryStableFrames,
-            attempts = exSlot3ProbeAttempts,
-            frameWidth = result.frameWidth,
-            frameHeight = result.frameHeight,
-            maxAttempts = MAX_EX_SLOT3_PROBE_ATTEMPTS,
-        )
-        if (singleDetailRect != null) {
-            exIdentityProbeDescription = "单体魔物"
-            exSlot3ProbeAttempts++
-            exSlot3ProbePending = true
-            exEncounterProbeStartedAt = timestampMillis
-            dispatchPostEntryTap(
-                sessionId = sessionId,
-                kind = LabyrinthPostEntryActionKind.EX_PROBE_DETAIL,
-                label = "识别EX：查看单体魔物详情",
-                rect = singleDetailRect,
-                timestampMillis = timestampMillis,
-            )
-            return true
-        }
-
-        // If neither direct OCR nor the bounded detail probe can establish identity, retain the
-        // old safe stop rather than challenging an unknown EX.
-        if (timestampMillis - exEncounterProbeStartedAt >= EX_ENCOUNTER_SINGLE_NAME_TIMEOUT_MILLIS) {
-            finishFromPlanner(
-                sessionId,
-                "已确认EX挑战页，但单体名称OCR/详情识别均未建立可信身份；不发起盲目挑战",
-            )
-        } else if (activeSessionId == sessionId) {
-            _state.value = _state.value.copy(
-                message = "EX挑战页：等待单体名称OCR；失败后将安全打开详情识别",
-            )
-        }
-        return true
-    }
 
     /**
      * EVENT-only full-roster selector.  This deliberately does not reuse the opening roster's
@@ -7599,7 +5973,7 @@ class LabyrinthEntryRecognitionSession(
         }
         postEntryStableFrames++
 
-        if (handleExEncounterRecognitionFrame(sessionId, result, timestampMillis)) return
+        if (exEncounter.handleFrame(sessionId, result, timestampMillis)) return
 
         if (roleRewardPage) {
             if (!roleRewardBatchActive) roleRewardJoinedSequenceStarted = false
@@ -8243,8 +6617,8 @@ class LabyrinthEntryRecognitionSession(
                         combatContext = combatContext,
                         challengeDifficultyResolved = result.exEncounter?.challengeDifficultyResolved == true,
                         extremeChallenge = result.exEncounter?.extremeChallenge == true,
-                        exEncounterResolved = currentExEncounterStrategy != null,
-                        exGuideFallbackApproved = exEncounterFallbackApproved,
+                        exEncounterResolved = exEncounter.strategy != null,
+                        exGuideFallbackApproved = exEncounter.fallbackApproved,
                     )
                 ) {
                     LabyrinthPostEntryTapPlan(
@@ -9399,7 +7773,7 @@ class LabyrinthEntryRecognitionSession(
                             val area = labyrinthBattleTeamArea(
                                 activeNodeArea, battleKind, validatedRoute, _state.value.routeProgress?.currentArea,
                             )
-                            val exStrategy = if (battleKind == LabyrinthCombatKind.EX) currentExEncounterStrategy else null
+                            val exStrategy = if (battleKind == LabyrinthCombatKind.EX) exEncounter.strategy else null
                             val modelInputs = battleModelInputs(
                                 kind = battleKind,
                                 area = area,
@@ -9526,17 +7900,6 @@ class LabyrinthEntryRecognitionSession(
         lastBattleTeamActionAt = Long.MIN_VALUE
     }
 
-    private fun resetExEncounterTracking() {
-        currentExEncounterStrategy = null
-        exEncounterFallbackApproved = false
-        exSlot3ProbePending = false
-        exSlot3ProbeAttempts = 0
-        exEncounterProbeStartedAt = Long.MIN_VALUE
-        exLastKnownPage = null
-        exIdentityProbeDescription = "EX识别目标"
-        // The official "有效效果" sweep describes the encounter rather than the node, so it is
-        // cleared by [resetEffectiveCharacterScan] instead of here.
-    }
 
     /**
      * Drops the official "有效效果" roster sweep, forcing a fresh filtered-list scan.
@@ -9598,7 +7961,7 @@ class LabyrinthEntryRecognitionSession(
             activeNodeArea, context.kind, validatedRoute, current.routeProgress?.currentArea,
         )
         val encounterStrategy = when (context.kind) {
-            LabyrinthCombatKind.EX -> currentExEncounterStrategy
+            LabyrinthCombatKind.EX -> exEncounter.strategy
             LabyrinthCombatKind.BOSS -> labyrinthBossEncounterStrategy(validatedRoute)
             else -> null
         }
@@ -9645,7 +8008,7 @@ class LabyrinthEntryRecognitionSession(
         val teamIndex = context.teamIndex
         val unavailableReason = battleTeamRecommendationUnavailableReason
         val modelInputs = battleModelInputs(
-            context.kind, battleArea, currentExEncounterStrategy, current.observedRelics, markStacks,
+            context.kind, battleArea, exEncounter.strategy, current.observedRelics, markStacks,
         )
         val computeFeasibility = {
             val battleValueContext = modelInputs.valueContext(acquiredCharacterIds, battleRoleProfiles, decisionContext)
@@ -10094,8 +8457,7 @@ class LabyrinthEntryRecognitionSession(
                     }
                     when (kind) {
                         LabyrinthPostEntryActionKind.EX_CLOSE_DETAIL -> {
-                            exSlot3ProbePending = false
-                            exEncounterProbeStartedAt = Long.MIN_VALUE
+                            exEncounter.detailClosed()
                         }
                         LabyrinthPostEntryActionKind.BATTLE_FAILURE_NEXT -> {
                             // "下一步" advances the relic-revive chain, it does not retry: spending
@@ -10182,9 +8544,7 @@ class LabyrinthEntryRecognitionSession(
                 is AutomationActionResult.Rejected -> {
                     if (shopPurchaseRelicId != null) shopDomain.clearPlannedPurchase(::cancelShopRelicAcquisition)
                     if (kind == LabyrinthPostEntryActionKind.EX_PROBE_DETAIL) {
-                        exSlot3ProbePending = false
-                        exSlot3ProbeAttempts = (exSlot3ProbeAttempts - 1).coerceAtLeast(0)
-                        exEncounterProbeStartedAt = Long.MIN_VALUE
+                        exEncounter.probeRejected()
                     }
                     if (actionResult.reason == GAME_NOT_FOREGROUND_REASON) {
                         postEntryAttempts = (postEntryAttempts - 1).coerceAtLeast(0)
@@ -10285,7 +8645,7 @@ class LabyrinthEntryRecognitionSession(
         nodeEntryMismatchPage = null
         confirmedNodeEntryReceipt = null
         nodeTapAttempts = 0
-        resetNodeMoveConfirmationTracking()
+        moveConfirmation.resetConfirmation()
         nodeScrollAttempts = 0
         resetNodeRecoveryNudgeTracking()
         resetNodeScrollSearchGate()
@@ -10492,7 +8852,7 @@ class LabyrinthEntryRecognitionSession(
                 return
             }
             pendingNodeTransition = null
-            resetNodeMoveConfirmationTracking()
+            moveConfirmation.resetConfirmation()
             resetPendingNodeClickStability()
             if (nodeTapAttempts >= MAX_NODE_TAP_ATTEMPTS) {
                 nodeTapAttempts = 0
@@ -11132,7 +9492,7 @@ class LabyrinthEntryRecognitionSession(
 
     private fun prepareNodeTransitionContext(blockType: Int, area: Int?) {
         resetNodeSelectionSteady()
-        resetNodeMoveConfirmationTracking()
+        moveConfirmation.resetConfirmation()
         lastPublishedShopPathBTarget = null
         nodeEntryMismatchFrames = 0
         nodeEntryMismatchPage = null
@@ -11160,7 +9520,7 @@ class LabyrinthEntryRecognitionSession(
         plannedShopImprintIsChoice = null
         resetBattleRetryTracking()
         shadowBattleRecorder.onNodeTransition()
-        resetExEncounterTracking()
+        exEncounter.reset()
         // Walking out of an EX fight straight into the Boss of the same encounter used to wipe the
         // "有效效果" sweep that had just completed, so the Boss editor re-swept the whole filtered
         // roster for an identical answer. Keep that sweep across this one hand-off; every other
@@ -11224,56 +9584,6 @@ class LabyrinthEntryRecognitionSession(
                 overlayCoordinator.update(sessionId, buildOverlayPresentation(sessionId))
             }
         }
-        return true
-    }
-
-    private fun handleNodeMoveConfirmationFrame(
-        sessionId: AutomationSessionId,
-        result: LabyrinthEntryFrameResult,
-        timestampMillis: Long,
-    ): Boolean {
-        val confirmation = result.nodeMoveConfirmation ?: run {
-            resetNodeMoveConfirmationTracking()
-            return false
-        }
-        val pending = pendingNodeTransition ?: run {
-            resetNodeMoveConfirmationTracking()
-            publishNodeMoveConfirmationMessage(
-                sessionId,
-                "检测到移动确认弹窗，但没有待确认的自动节点，请手动处理",
-            )
-            return true
-        }
-        if (timestampMillis < pending.dispatchedAtMillis) {
-            resetNodeMoveConfirmationTracking()
-            publishNodeMoveConfirmationMessage(sessionId, "等待节点点击后的新画面")
-            return true
-        }
-        val rect = confirmation.confirmButtonRect
-        if (lastNodeMoveConfirmationRect == rect) {
-            nodeMoveConfirmationStableFrames++
-        } else {
-            lastNodeMoveConfirmationRect = rect
-            nodeMoveConfirmationStableFrames = 1
-        }
-        if (nodeMoveConfirmationStableFrames < NODE_MOVE_CONFIRMATION_STABLE_FRAMES) {
-            publishNodeMoveConfirmationMessage(sessionId, "已识别移动确认弹窗，正在确认稳定性")
-            return true
-        }
-        val lastConfirmationAt = pending.confirmationDispatchedAtMillis
-        if (
-            lastConfirmationAt != null &&
-            timestampMillis - lastConfirmationAt < NODE_MOVE_CONFIRMATION_RETRY_INTERVAL_MILLIS
-        ) {
-            publishNodeMoveConfirmationMessage(sessionId, "已点击移动确认，等待游戏响应")
-            return true
-        }
-        if (pending.confirmationAttempts >= MAX_NODE_MOVE_CONFIRMATION_ATTEMPTS) {
-            finishFromPlanner(sessionId, "移动确认按钮多次无响应：${pending.label}")
-            return true
-        }
-        if (!beginGuardedAction()) return true
-        dispatchNodeMoveConfirmation(sessionId, pending, rect)
         return true
     }
 
@@ -11361,14 +9671,13 @@ class LabyrinthEntryRecognitionSession(
             endGuardedAction()
             return
         }
-        val attempt = orphanMoveConfirmationDismissAttempts + 1
-        lastOrphanMoveConfirmationDismissAt = timestampMillis
+        val attempt = moveConfirmation.beginDismissal(timestampMillis)
         traceAction("取消误触的移动确认")
         nodeLog(
             "node-move-confirm-dismiss rect=$cancelRect attempt=$attempt/$MAX_ORPHAN_MOVE_CONFIRMATION_DISMISS_ATTEMPTS",
             warning = true,
         )
-        launchRouteInput(authorization, onSuppressed = { lastOrphanMoveConfirmationDismissAt = Long.MIN_VALUE }) {
+        launchRouteInput(authorization, onSuppressed = moveConfirmation::dismissalSuppressed) {
             val tap = AutomationAction.Tap(
                 ScreenPoint(
                     x = cancelRect.left + cancelRect.width / 2f,
@@ -11384,8 +9693,7 @@ class LabyrinthEntryRecognitionSession(
             recordRouteReceipt(authorization, result, nodeTransition = false)
             when (result) {
                 is AutomationActionResult.Executed -> {
-                    orphanMoveConfirmationDismissAttempts = attempt
-                    orphanMoveConfirmationStableFrames = 0
+                    moveConfirmation.dismissalExecuted(attempt)
                     // The map behind the dialog is untouched, but the recovery counters that
                     // accumulated while it was open describe a blocked screen, not the map.
                     resetNodeScrollSearchGate()
@@ -11418,18 +9726,6 @@ class LabyrinthEntryRecognitionSession(
         if (activeSessionId != sessionId || _state.value.message == message) return
         _state.value = _state.value.copy(message = message)
         overlayCoordinator.update(sessionId, buildOverlayPresentation(sessionId))
-    }
-
-    private fun resetNodeMoveConfirmationTracking() {
-        nodeMoveConfirmationStableFrames = 0
-        lastNodeMoveConfirmationRect = null
-    }
-
-    private fun resetOrphanMoveConfirmationTracking() {
-        orphanMoveConfirmationStableFrames = 0
-        orphanMoveConfirmationDismissAttempts = 0
-        orphanMoveConfirmationClearFrames = 0
-        lastOrphanMoveConfirmationDismissAt = Long.MIN_VALUE
     }
 
     private fun publishWaitingForGameForeground(sessionId: AutomationSessionId) {
@@ -11475,7 +9771,7 @@ class LabyrinthEntryRecognitionSession(
             nodeEntryMismatchFrames = 0
             nodeEntryMismatchPage = null
             resetPendingNodeClickStability()
-            resetNodeMoveConfirmationTracking()
+            moveConfirmation.resetConfirmation()
             return
         }
         if (!labyrinthNodeEntryMatchesExpectedType(pending.blockType, pageState)) {
@@ -11530,7 +9826,7 @@ class LabyrinthEntryRecognitionSession(
                 nodeEntryMismatchPage = null
                 resetPendingNodeClickStability()
                 nodeTapAttempts = 0
-                resetNodeMoveConfirmationTracking()
+                moveConfirmation.resetConfirmation()
                 resetNodeScrollSearchGate()
                 if (activeSessionId == sessionId) {
                     _state.value = _state.value.copy(
@@ -11587,7 +9883,7 @@ class LabyrinthEntryRecognitionSession(
         pendingNodeTransition = null
         resetPendingNodeClickStability()
         nodeTapAttempts = 0
-        resetNodeMoveConfirmationTracking()
+        moveConfirmation.resetConfirmation()
         nodeScrollAttempts = 0
         resetNodeRecoveryNudgeTracking()
         resetNodeScrollSearchGate()
@@ -12464,7 +10760,7 @@ class LabyrinthEntryRecognitionSession(
             detail = detail,
             dryRun = current.dryRun,
             paused = current.paused,
-            boxes = buildPageOwnedOverlayBoxes(pageOwner, current, result),
+            boxes = overlayBuilder.buildPageOwnedOverlayBoxes(pageOwner, current, result),
             renderBoxesOnDevice = false,
         )
     }
@@ -12478,471 +10774,6 @@ class LabyrinthEntryRecognitionSession(
                 val stacks = entry.stacks?.toString() ?: "?"
                 "$mark$stacks"
             }
-
-    private fun buildPageOwnedOverlayBoxes(
-        owner: LabyrinthPageUiOwner,
-        current: LabyrinthEntryRecognitionSessionState,
-        result: LabyrinthEntryFrameResult?,
-    ): List<AutomationOverlayBox> = when (owner) {
-        LabyrinthPageUiOwner.NODE_SELECTION ->
-            buildNextNodeOverlayBoxes(current, result) + buildPausedNodeDiagnosticsBoxes(current, result)
-        LabyrinthPageUiOwner.CHARACTER_SELECTION,
-        LabyrinthPageUiOwner.CHARACTER_JOINED,
-        -> buildCharacterPageOverlayBoxes(current, result)
-        LabyrinthPageUiOwner.BATTLE_TEAM_SELECTION -> buildBattleTeamOverlayBoxes(current, result)
-        LabyrinthPageUiOwner.LINK_CHOICE -> buildLinkChoiceOverlayBoxes(result)
-        LabyrinthPageUiOwner.RELIC_CHOICE -> buildRelicChoiceOverlayBoxes(result)
-        LabyrinthPageUiOwner.SHOP -> buildShopOverlayBoxes(result)
-        LabyrinthPageUiOwner.EVENT_CHOICE -> buildEventChoiceOverlayBoxes(current, result)
-        else -> emptyList()
-    }
-
-    private fun buildEventChoiceOverlayBoxes(
-        current: LabyrinthEntryRecognitionSessionState,
-        result: LabyrinthEntryFrameResult?,
-    ): List<AutomationOverlayBox> {
-        val event = result?.eventChoiceSelection ?: return emptyList()
-        val frameWidth = result.frameWidth.takeIf { it > 0 } ?: return emptyList()
-        val frameHeight = result.frameHeight.takeIf { it > 0 } ?: return emptyList()
-        val selectedChoiceId = (current.eventChoiceDecision as? LabyrinthEventChoiceDecision.Select)?.choiceId
-        return event.choices.mapNotNull { visual ->
-            val rect = visual.buttonRect
-            val left = (rect.left.toFloat() / frameWidth).coerceIn(0f, 1f)
-            val top = (rect.top.toFloat() / frameHeight).coerceIn(0f, 1f)
-            val width = (rect.width.toFloat() / frameWidth).coerceAtMost(1f - left)
-            val height = (rect.height.toFloat() / frameHeight).coerceAtMost(1f - top)
-            if (width <= 0f || height <= 0f) return@mapNotNull null
-            val selected = visual.choice.id == selectedChoiceId
-            AutomationOverlayBox(
-                left = left,
-                top = top,
-                width = width,
-                height = height,
-                label = buildString {
-                    append(if (selected) "推荐 " else "事件 ")
-                    append(visual.choice.id)
-                    append(' ')
-                    append(visual.choice.name)
-                    append(" / 蓝${"%.2f".format(visual.buttonConfidence)}")
-                    append(" / 亮蓝${"%.2f".format(visual.enabledConfidence)}")
-                },
-                recognized = event.trusted && visual.enabledConfidence >= 0.35,
-                selected = selected,
-                labelAbove = true,
-            )
-        }
-    }
-
-    private fun buildCharacterPageOverlayBoxes(
-        current: LabyrinthEntryRecognitionSessionState,
-        result: LabyrinthEntryFrameResult?,
-    ): List<AutomationOverlayBox> {
-        result ?: return emptyList()
-        val frameWidth = result.frameWidth.takeIf { it > 0 } ?: 1920
-        val frameHeight = result.frameHeight.takeIf { it > 0 } ?: 1080
-        val chosenId = (current.roleRewardChoiceDecision as? LabyrinthRoleRewardChoiceDecision.Select)
-            ?.characterId
-            ?.let(::canonicalLabyrinthRoleId)
-        val roleMatches = result.characterMatches.map { match ->
-            CharacterOverlaySource(
-                characterId = match.characterId,
-                suspectedId = match.suspectedCharacterId,
-                displayName = match.displayName ?: match.suspectedDisplayName,
-                confidence = match.confidence,
-                rivalMargin = match.rivalMargin,
-                // The reward page has a stricter irreversible-action gate than the shared icon
-                // matcher.  Reflect that in the overlay too: a weak shared "trusted" match must
-                // still be shown as tentative until the icon is strong or name OCR confirms it.
-                trusted = labyrinthRoleRewardIdentityIsActionSafe(match),
-                selected = match.characterId?.let(::canonicalLabyrinthRoleId) == chosenId,
-                rect = match.screenRect,
-                nameEvidenceText = match.nameEvidenceText,
-                nameEvidenceScore = match.nameEvidenceScore,
-                nameEvidenceMargin = match.nameEvidenceMargin,
-                nameAssisted = match.nameAssisted,
-            )
-        }
-        val openingMatches = result.openingCharacterMatches.map { match ->
-            CharacterOverlaySource(
-                characterId = match.characterId,
-                suspectedId = match.suspectedCharacterId,
-                displayName = match.displayName ?: match.suspectedDisplayName,
-                confidence = match.confidence,
-                rivalMargin = match.rivalMargin,
-                trusted = match.trusted,
-                selected = match.selected,
-                rect = match.screenRect,
-            )
-        }
-        return (roleMatches + openingMatches).mapNotNull { source ->
-            val rect = source.rect
-            val left = (rect.left.toFloat() / frameWidth).coerceIn(0f, 1f)
-            val top = (rect.top.toFloat() / frameHeight).coerceIn(0f, 1f)
-            val width = (rect.width.toFloat() / frameWidth).coerceAtMost(1f - left)
-            val height = (rect.height.toFloat() / frameHeight).coerceAtMost(1f - top)
-            if (width <= 0f || height <= 0f) return@mapNotNull null
-            val identity = source.displayName ?: source.suspectedId ?: "未识别"
-            val nameEvidence = source.nameEvidenceText
-                ?.replace("\n", "")
-                ?.replace("\r", "")
-                ?.take(8)
-                ?.takeIf(String::isNotBlank)
-                ?.let { text ->
-                    " / 字${"%.2f".format(source.nameEvidenceScore)}" +
-                        " 差${"%.2f".format(source.nameEvidenceMargin)}[$text]"
-                }
-                .orEmpty()
-            AutomationOverlayBox(
-                left = left,
-                top = top,
-                width = width,
-                height = height,
-                label = if (source.trusted) {
-                    buildString {
-                        append(identity)
-                        if (source.nameAssisted) append(" ✓字")
-                        append(" ${"%.2f".format(source.confidence)} / 差${"%.2f".format(source.rivalMargin)}")
-                        append(nameEvidence)
-                    }
-                } else {
-                    "疑似$identity，不点击 ${"%.2f".format(source.confidence)} / 差${"%.2f".format(source.rivalMargin)}$nameEvidence"
-                },
-                recognized = source.trusted,
-                selected = source.selected,
-                labelAbove = true,
-            )
-        }
-    }
-
-    private data class CharacterOverlaySource(
-        val characterId: String?,
-        val suspectedId: String?,
-        val displayName: String?,
-        val confidence: Double,
-        val rivalMargin: Double,
-        val trusted: Boolean,
-        val selected: Boolean,
-        val rect: EntryPixelRect,
-        val nameEvidenceText: String? = null,
-        val nameEvidenceScore: Double = 0.0,
-        val nameAssisted: Boolean = false,
-        val nameEvidenceMargin: Double = 0.0,
-    )
-
-    /**
-     * Show enlarged node diagnostics only after the user pauses the session. The annotation layer
-     * is visible to MediaProjection, so drawing these boxes while recognition is running would
-     * make the boxes themselves possible node candidates.
-     */
-    private fun buildPausedNodeDiagnosticsBoxes(
-        current: LabyrinthEntryRecognitionSessionState,
-        result: LabyrinthEntryFrameResult?,
-    ): List<AutomationOverlayBox> {
-        if (!labyrinthShowsPausedNodeDiagnostics(current.paused)) return emptyList()
-        if (result?.observation?.state != LabyrinthEntryPageState.NODE_SELECTION) return emptyList()
-
-        val frameWidth = result.frameWidth.takeIf { it > 0 } ?: 1920
-        val frameHeight = result.frameHeight.takeIf { it > 0 } ?: 1080
-        val matchResult = nodeSession?.getLastMatchResult()
-        val boxes = mutableListOf<AutomationOverlayBox>()
-        result.nodeClassifications.forEach { classification ->
-            val sourceRect = classification.screenRect ?: return@forEach
-            val rect = expandNodeDiagnosticsRect(sourceRect, frameWidth, frameHeight) ?: return@forEach
-            val mapping = matchResult?.visibleNodes?.firstOrNull { it.screenRect == sourceRect }
-            val conflict = matchResult?.conflicts?.firstOrNull { it.screenRect == sourceRect }
-            val topology = matchResult?.topologyMappings?.firstOrNull { it.screenRect == sourceRect }
-            val mappingLabel = when {
-                conflict != null -> " → TYPE_CONFLICT ${conflict.blockId} " +
-                    "路线=${LabyrinthNodeTypes.labelOf(conflict.expectedBlockType)}"
-                topology != null -> " → 拓扑 ${topology.blockId} " +
-                    "${LabyrinthNodeTypes.labelOf(topology.expectedBlockType)} " +
-                    "T=${"%.2f".format(topology.topologyConfidence)}"
-                mapping != null -> " → ${mapping.blockId} ${LabyrinthNodeTypes.labelOf(mapping.blockType)}"
-                else -> " → 未映射"
-            }
-            toNodeDiagnosticsOverlayBox(
-                rect = rect,
-                frameWidth = frameWidth,
-                frameHeight = frameHeight,
-                label = "候选 ${classification.column}/${classification.row} 视觉=" +
-                    "${LabyrinthNodeTypes.labelOf(classification.blockType)} " +
-                    "类别${"%.2f".format(classification.typeConfidence)} " +
-                    "结构${"%.2f".format(classification.confidence)}" +
-                    (if (classification.isClickable) " 可点" else " 不可点") +
-                    mappingLabel,
-                recognized = classification.isClickable,
-                selected = conflict != null,
-            )?.let(boxes::add)
-        }
-
-        matchResult?.conflicts
-            ?.filter { conflict ->
-                conflict.screenRect != null &&
-                    result.nodeClassifications.none { it.screenRect == conflict.screenRect }
-            }
-            ?.forEach { conflict ->
-                val sourceRect = conflict.screenRect ?: return@forEach
-                val rect = expandNodeDiagnosticsRect(sourceRect, frameWidth, frameHeight) ?: return@forEach
-                toNodeDiagnosticsOverlayBox(
-                    rect = rect,
-                    frameWidth = frameWidth,
-                    frameHeight = frameHeight,
-                    label = "TYPE_CONFLICT ${conflict.blockId} " +
-                        "视觉=${LabyrinthNodeTypes.labelOf(conflict.detectedBlockType)} " +
-                        "路线=${LabyrinthNodeTypes.labelOf(conflict.expectedBlockType)}",
-                    recognized = true,
-                    selected = true,
-                )?.let(boxes::add)
-            }
-
-        val targetRect = current.routeProgress?.nextNodeRect
-        val targetLabel = current.routeProgress?.nextNodeLabel
-        if (targetRect != null && targetLabel != null) {
-            expandNodeDiagnosticsRect(targetRect, frameWidth, frameHeight)?.let { rect ->
-                toNodeDiagnosticsOverlayBox(
-                    rect = rect,
-                    frameWidth = frameWidth,
-                    frameHeight = frameHeight,
-                    label = "目标 $targetLabel",
-                    recognized = true,
-                    selected = true,
-                )?.let(boxes::add)
-            }
-
-            val (clickX, clickY) = nodeActionPlanner.getBaseClickPosition(targetRect)
-            val markerSize = minOf(DEBUG_CLICK_MARKER_SIZE_PX, frameWidth, frameHeight)
-            if (markerSize > 0) {
-                val marker = EntryPixelRect(
-                    left = (clickX - markerSize / 2).coerceIn(0, frameWidth - markerSize),
-                    top = (clickY - markerSize / 2).coerceIn(0, frameHeight - markerSize),
-                    width = markerSize,
-                    height = markerSize,
-                )
-                toNodeDiagnosticsOverlayBox(
-                    rect = marker,
-                    frameWidth = frameWidth,
-                    frameHeight = frameHeight,
-                    label = "点击点 $clickX,$clickY",
-                    recognized = true,
-                    selected = true,
-                )?.let(boxes::add)
-            }
-        }
-        return boxes
-    }
-
-    private fun expandNodeDiagnosticsRect(
-        rect: EntryPixelRect,
-        frameWidth: Int,
-        frameHeight: Int,
-    ): EntryPixelRect? {
-        if (frameWidth <= 0 || frameHeight <= 0) return null
-        val left = (rect.left - DEBUG_NODE_BOX_MARGIN_X_PX).coerceAtLeast(0)
-        val top = (rect.top - DEBUG_NODE_BOX_MARGIN_Y_PX).coerceAtLeast(0)
-        val right = (rect.left + rect.width + DEBUG_NODE_BOX_MARGIN_X_PX).coerceAtMost(frameWidth)
-        val bottom = (rect.top + rect.height + DEBUG_NODE_BOX_MARGIN_Y_PX).coerceAtMost(frameHeight)
-        if (right <= left || bottom <= top) return null
-        return EntryPixelRect(left, top, right - left, bottom - top)
-    }
-
-    private fun toNodeDiagnosticsOverlayBox(
-        rect: EntryPixelRect,
-        frameWidth: Int,
-        frameHeight: Int,
-        label: String,
-        recognized: Boolean,
-        selected: Boolean,
-    ): AutomationOverlayBox? {
-        val left = (rect.left.toFloat() / frameWidth).coerceIn(0f, 1f)
-        val top = (rect.top.toFloat() / frameHeight).coerceIn(0f, 1f)
-        val width = (rect.width.toFloat() / frameWidth).coerceAtMost(1f - left)
-        val height = (rect.height.toFloat() / frameHeight).coerceAtMost(1f - top)
-        if (width <= 0f || height <= 0f) return null
-        return AutomationOverlayBox(
-            left = left,
-            top = top,
-            width = width,
-            height = height,
-            label = label,
-            recognized = recognized,
-            selected = selected,
-        )
-    }
-
-    private fun buildNextNodeOverlayBoxes(
-        current: LabyrinthEntryRecognitionSessionState,
-        result: LabyrinthEntryFrameResult?,
-    ): List<AutomationOverlayBox> {
-        // MediaProjection includes this overlay in later frames. During execution a cyan target
-        // rectangle would therefore become new node-recognition input and reinforce a bad match.
-        if (!labyrinthShowsNextNodeOverlayBox(current.dryRun)) return emptyList()
-        val progress = current.routeProgress ?: return emptyList()
-        val rect = progress.nextNodeRect ?: return emptyList()
-        val label = progress.nextNodeLabel ?: return emptyList()
-        val frameWidth = result?.frameWidth?.takeIf { it > 0 } ?: 1920
-        val frameHeight = result?.frameHeight?.takeIf { it > 0 } ?: 1080
-        val left = (rect.left.toFloat() / frameWidth).coerceIn(0f, 1f)
-        val top = (rect.top.toFloat() / frameHeight).coerceIn(0f, 1f)
-        val width = (rect.width.toFloat() / frameWidth).coerceAtMost(1f - left)
-        val height = (rect.height.toFloat() / frameHeight).coerceAtMost(1f - top)
-        if (width <= 0f || height <= 0f) return emptyList()
-        return listOf(
-            AutomationOverlayBox(
-                left = left,
-                top = top,
-                width = width,
-                height = height,
-                label = if (current.dryRun) "将点击：$label" else "下一节点：$label",
-                recognized = true,
-                selected = true,
-            ),
-        )
-    }
-
-    private fun buildBattleTeamOverlayBoxes(
-        current: LabyrinthEntryRecognitionSessionState,
-        result: LabyrinthEntryFrameResult?,
-    ): List<AutomationOverlayBox> {
-        val team = result?.battleTeamSelection ?: return emptyList()
-        val frameWidth = result.frameWidth.takeIf { it > 0 } ?: 1920
-        val frameHeight = result.frameHeight.takeIf { it > 0 } ?: 1080
-        val plan = current.battleTeamSelectionPlan
-        return (team.visibleCharacters + team.selectedCharacters).mapNotNull { character ->
-            val rect = character.screenRect
-            val left = (rect.left.toFloat() / frameWidth).coerceIn(0f, 1f)
-            val top = (rect.top.toFloat() / frameHeight).coerceIn(0f, 1f)
-            val width = (rect.width.toFloat() / frameWidth).coerceAtMost(1f - left)
-            val height = (rect.height.toFloat() / frameHeight).coerceAtMost(1f - top)
-            if (width <= 0f || height <= 0f) {
-                null
-            } else {
-                val selectTarget = plan?.visibleSelectTargets?.firstOrNull { it.slotId == character.slotId }
-                val deselectTarget = plan?.visibleDeselectTargets?.firstOrNull { it.slotId == character.slotId }
-                val unsafeTarget = plan?.unsafeVisibleMatches?.firstOrNull { it.slotId == character.slotId }
-                AutomationOverlayBox(
-                    left = left,
-                    top = top,
-                    width = width,
-                    height = height,
-                    label = when {
-                        selectTarget != null -> "将选择：${selectTarget.displayName}"
-                        deselectTarget != null -> "将取消：${deselectTarget.displayName}"
-                        unsafeTarget != null -> "低置信度，不点击：${unsafeTarget.displayName}"
-                        else -> character.displayName ?: buildString {
-                            append("未确认")
-                            character.suspectedDisplayName?.let { append("（疑似$it）") }
-                            append(" ${"%.2f".format(character.confidence)} / 差${"%.2f".format(character.rivalMargin)}")
-                        }
-                    },
-                    recognized = character.characterId != null,
-                    selected = character.selected,
-                    labelAbove = true,
-                )
-            }
-        }
-    }
-
-    private fun buildLinkChoiceOverlayBoxes(
-        result: LabyrinthEntryFrameResult?,
-    ): List<AutomationOverlayBox> {
-        val link = result?.linkChoiceSelection ?: return emptyList()
-        val frameWidth = result.frameWidth.takeIf { it > 0 } ?: 1920
-        val frameHeight = result.frameHeight.takeIf { it > 0 } ?: 1080
-        return link.choices.mapNotNull { choice ->
-            // Show the same lower selection button that the action executor will tap. The card
-            // and badge remain available in the recognition result for diagnostics.
-            val rect = choice.selectionButtonRect
-            val left = (rect.left.toFloat() / frameWidth).coerceIn(0f, 1f)
-            val top = (rect.top.toFloat() / frameHeight).coerceIn(0f, 1f)
-            val width = (rect.width.toFloat() / frameWidth).coerceAtMost(1f - left)
-            val height = (rect.height.toFloat() / frameHeight).coerceAtMost(1f - top)
-            if (width <= 0f || height <= 0f) {
-                null
-            } else {
-                val rank = choice.priorityRank.takeIf { it != Int.MAX_VALUE }?.let { "优先$it" } ?: "未识别"
-                AutomationOverlayBox(
-                    left = left,
-                    top = top,
-                    width = width,
-                    height = height,
-                    label = "${choice.element.label} · $rank · ${"%.2f".format(choice.confidence)}",
-                    recognized = choice.recognized,
-                    selected = false,
-                )
-            }
-        }
-    }
-
-    private fun buildRelicChoiceOverlayBoxes(
-        result: LabyrinthEntryFrameResult?,
-    ): List<AutomationOverlayBox> {
-        val relics = result?.relicChoiceSelection ?: return emptyList()
-        val frameWidth = result.frameWidth.takeIf { it > 0 } ?: 1920
-        val frameHeight = result.frameHeight.takeIf { it > 0 } ?: 1080
-        return relics.choices.mapNotNull { relic ->
-            val rect = relic.screenRect
-            val left = (rect.left.toFloat() / frameWidth).coerceIn(0f, 1f)
-            val top = (rect.top.toFloat() / frameHeight).coerceIn(0f, 1f)
-            val width = (rect.width.toFloat() / frameWidth).coerceAtMost(1f - left)
-            val height = (rect.height.toFloat() / frameHeight).coerceAtMost(1f - top)
-            if (width <= 0f || height <= 0f) {
-                null
-            } else {
-                val identity = relic.displayName ?: relic.suspectedDisplayName ?: "未确认"
-                val attribute = relic.attribute ?: relic.suspectedAttribute ?: "未知属性"
-                val currentStacks = relic.currentMarkStacks?.let { " · 当前$it" }.orEmpty()
-                AutomationOverlayBox(
-                    left = left,
-                    top = top,
-                    width = width,
-                    height = height,
-                    label = if (relic.recognized) {
-                        "$identity · $attribute$currentStacks · ${"%.2f".format(relic.confidence)} / 差${"%.2f".format(relic.rivalMargin)}"
-                    } else {
-                        "疑似$identity · $attribute$currentStacks · ${"%.2f".format(relic.confidence)} / 差${"%.2f".format(relic.rivalMargin)}"
-                    },
-                    recognized = relic.recognized,
-                    selected = false,
-                )
-            }
-        }
-    }
-
-    private fun buildShopOverlayBoxes(
-        result: LabyrinthEntryFrameResult?,
-    ): List<AutomationOverlayBox> {
-        val shop = result?.shopObservation ?: return emptyList()
-        val frameWidth = result.frameWidth.takeIf { it > 0 } ?: 1920
-        val frameHeight = result.frameHeight.takeIf { it > 0 } ?: 1080
-        return shop.items.mapNotNull { item ->
-            val rect = item.screenRect
-            val left = (rect.left.toFloat() / frameWidth).coerceIn(0f, 1f)
-            val top = (rect.top.toFloat() / frameHeight).coerceIn(0f, 1f)
-            val width = (rect.width.toFloat() / frameWidth).coerceAtMost(1f - left)
-            val height = (rect.height.toFloat() / frameHeight).coerceAtMost(1f - top)
-            if (width <= 0f || height <= 0f) {
-                null
-            } else {
-                val status = when (item.status) {
-                    LabyrinthShopItemStatus.AVAILABLE -> "可购买"
-                    LabyrinthShopItemStatus.DISABLED -> "不可购买/余额不足"
-                    LabyrinthShopItemStatus.UNKNOWN -> "按钮未确认"
-                }
-                val relic = item.relicMatch?.takeIf(LabyrinthRelicMatch::recognized)
-                val relicLabel = relic?.displayName?.let { " · $it" }.orEmpty()
-                AutomationOverlayBox(
-                    left = left,
-                    top = top,
-                    width = width,
-                    height = height,
-                    label = "${item.slotId.removePrefix("shop_item_")}号商品$relicLabel · $status · " +
-                        "模板${"%.2f".format(item.buyButtonScore)} / 可用态${"%.2f".format(item.buyButtonEnabledEvidence)}",
-                    recognized = item.purchasable,
-                    selected = false,
-                )
-            }
-        }
-    }
 
     private fun recycle(frame: CapturedFrame) {
         if (!frame.bitmap.isRecycled) frame.bitmap.recycle()
@@ -13042,11 +10873,8 @@ class LabyrinthEntryRecognitionSession(
         const val NODE_CLICK_INTERVAL_MILLIS = 2_500L
         const val NODE_ENTRY_CONFIRMATION_TIMEOUT_MILLIS = 6_000L
         const val NODE_MOVE_CONFIRMATION_APPEAR_TIMEOUT_MILLIS = 6_000L
-        const val NODE_MOVE_CONFIRMATION_RETRY_INTERVAL_MILLIS = 2_000L
-        const val NODE_MOVE_CONFIRMATION_STABLE_FRAMES = 2
         /** Consecutive destination frames that must disagree with the clicked type before stopping. */
         const val NODE_ENTRY_MISMATCH_STABLE_FRAMES = 3
-        const val MAX_NODE_MOVE_CONFIRMATION_ATTEMPTS = 3
         const val MAX_NODE_TAP_ATTEMPTS = 3
         const val MAX_NODE_SCROLL_ATTEMPTS = 6
         const val NODE_CONFLICT_NUDGE_STREAK = 4
@@ -13059,9 +10887,9 @@ class LabyrinthEntryRecognitionSession(
         const val NODE_TARGET_VISIBLE_MAX_WAIT_FRAMES = 12
         const val NODE_TARGET_VISIBLE_MAX_WAIT_MILLIS = 6_000L
         const val MAX_NODE_ERROR_STREAK = 20
+
         const val POST_ENTRY_STABLE_FRAMES = 2
         const val POST_ENTRY_ACTION_INTERVAL_MILLIS = 1_500L
-
         const val MAX_EVENT_CHOICE_COMMIT_ATTEMPTS = 3
         /** Lost-tap retries allowed on a single-pick choice page before the run stops. */
         const val MAX_SELECTION_COMMIT_ATTEMPTS = 3
@@ -13092,10 +10920,6 @@ class LabyrinthEntryRecognitionSession(
         const val EFFECTIVE_SCAN_SCROLL_DURATION_MILLIS = 360L
         const val EFFECTIVE_SCAN_UNSAFE_SETTLE_MILLIS = 1_500L
         val EFFECTIVE_SCAN_CONTEXT_IDS = listOf("__effective-effect-scan__")
-        const val EX_ENCOUNTER_OPEN_DETAIL_TIMEOUT_MILLIS = 5_000L
-        const val EX_ENCOUNTER_DETAIL_TIMEOUT_MILLIS = 10_000L
-        const val EX_ENCOUNTER_SINGLE_NAME_TIMEOUT_MILLIS = 10_000L
-        const val MAX_EX_SLOT3_PROBE_ATTEMPTS = 2
         const val MAX_EVENT_ACTIONS = 16
         const val MAX_CHARACTER_ACQUISITION_CLICKS = 40
         const val CHARACTER_ACQUISITION_TIMEOUT_MILLIS = 30_000L
@@ -13108,36 +10932,5 @@ class LabyrinthEntryRecognitionSession(
         const val SESSION_RETURN_TITLE_ACTION_INTERVAL_MILLIS = 1_500L
         const val EVENT_FREE_ROLE_INVITE_DISABLED_MIN_SCORE = 0.72
         const val MAX_SESSION_RETURN_TITLE_ATTEMPTS = 6
-        const val DEBUG_NODE_BOX_MARGIN_X_PX = 36
-        const val DEBUG_NODE_BOX_MARGIN_Y_PX = 48
-        const val DEBUG_CLICK_MARKER_SIZE_PX = 56
     }
-}
-
-private const val SESSION_RETURN_TITLE_MIN_SCORE = 0.45
-private const val SESSION_DATE_CHANGE_TITLE_MIN_SCORE = 0.72
-private const val SESSION_DATE_CHANGE_CONFIRM_MIN_SCORE = 0.55
-private const val NODE_VIEWPORT_SIGNATURE_BUCKET_PX = 32
-
-/**
- * 连续多少帧落在非编组页才算「稳定地离开编组页」。
- *
- * 取 2 与 `POST_ENTRY_STABLE_FRAMES` / `SESSION_BLOCK_STABLE_FRAMES` 同量级：弹窗关合动画、Boss 切队、
- * 战斗结算过渡都会插进来一两帧误分类，而 UNKNOWN 根本不累计。
- */
-internal const val SPECIAL_EQUIPMENT_LEAVE_STABLE_FRAMES = 2
-
-/** 超限逃生点击（点弹窗1「取消」）之后等弹窗关闭的上限；超期仍未关就停机并保留诊断。 */
-internal const val SPECIAL_EQUIPMENT_ESCAPE_TIMEOUT_MILLIS = 8_000L
-
-/** Planning estimators run synchronously on T2, so rule seeding must stay single-threaded (`searchThreads = 1`). */
-internal fun createPlanningBattlePassEstimator(
-    estimator: LabyrinthBattleValueEstimator?,
-    profiles: Map<String, LabyrinthRoleProfile>,
-    scoring: LabyrinthTeamScoringConfig?,
-    requireLeadVanguard: Boolean,
-): ModelBattlePassEstimator? {
-    val contextual = estimator as? ContextualBattleValueEstimator ?: return null
-    val optimizer = scoring?.let { LabyrinthTeamOptimizer(LabyrinthTeamScorer(it), searchThreads = 1) }
-    return ModelBattlePassEstimator(contextual, profiles, optimizer, requireLeadVanguard = requireLeadVanguard)
 }

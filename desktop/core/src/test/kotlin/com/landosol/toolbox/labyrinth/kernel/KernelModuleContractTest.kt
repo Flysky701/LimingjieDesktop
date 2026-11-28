@@ -32,7 +32,8 @@ class KernelModuleContractTest {
         runtime.emit(KernelDomain.EVENT, KernelEventKinds.EVENT_CATALOG_MATCHED, GameEventObservedPayload("event", 1, true))
         bundle.recovery.restoreTracking(SessionBlockKind.RELOGIN_REQUIRED, 1, 0, 0, Long.MIN_VALUE)
         bundle.settlement.beginFinalSettlement(1L)
-        bundle.reward.beginFrame(1, 1, 1, LabyrinthEntryPageState.RELIC_CHOICE)
+        runtime.emit(KernelDomain.REWARD, KernelEventKinds.FRAME_OBSERVED,
+            FrameObservedPayload(LabyrinthEntryPageState.RELIC_CHOICE.name, 1L))
         bundle.shop.onEnterShopNode()
         bundle.encounterStack.push(KernelEncounterFrame("parent", KernelEncounterKind.EVENT))
         bundle.battle.enterNestedBattle("parent", LabyrinthCombatKind.EX, 1)
