@@ -1,9 +1,5 @@
 package com.landosol.toolbox.desktop.app
 
-import com.landosol.toolbox.labyrinth.kernel.KernelEvent
-import com.landosol.toolbox.labyrinth.kernel.RunLedgerPayload
-import com.landosol.toolbox.labyrinth.kernel.BattleSamplePayload
-import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthReplayExporter
 import com.landosol.toolbox.core.AppContext
 import com.landosol.toolbox.core.MonotonicClock
 import com.landosol.toolbox.core.logging.AppLogger
@@ -21,10 +17,8 @@ import com.landosol.toolbox.desktop.app.adapters.cndb.*
 import com.landosol.toolbox.desktop.app.adapters.device.*
 import com.landosol.toolbox.desktop.app.control.*
 import com.landosol.toolbox.desktop.app.strategy.BattleModelStatus
-import com.landosol.toolbox.desktop.app.strategy.DesktopBattleModel
-import com.landosol.toolbox.desktop.app.strategy.battleDecisionPrefix
-import com.landosol.toolbox.desktop.app.strategy.desktopDecisionText
-import com.landosol.toolbox.desktop.app.strategy.resolveBattleBundleLocation
+import com.landosol.toolbox.desktop.app.strategy.DesktopBattleModelLifecycle
+import com.landosol.toolbox.desktop.app.strategy.PathBDecisionLogObserver
 import com.landosol.toolbox.desktop.app.adapters.storage.RunHistoryStore
 import com.landosol.toolbox.desktop.app.adapters.storage.DesktopRunRecord
 import com.landosol.toolbox.security.CredentialStore
@@ -73,9 +67,6 @@ import com.landosol.toolbox.automation.overlay.AutomationOverlayCoordinator
 import com.landosol.toolbox.data.local.AppDatabase
 import com.landosol.toolbox.labyrinth.LabyrinthEntryActionPlanner
 import com.landosol.toolbox.labyrinth.LabyrinthEntryActionPlannerConfig
-import com.landosol.toolbox.labyrinth.LabyrinthEventChoiceDecision
-import com.landosol.toolbox.labyrinth.LabyrinthPathBDecisionSummary
-import com.landosol.toolbox.labyrinth.LabyrinthRoleRewardChoiceDecision
 import com.landosol.toolbox.labyrinth.LabyrinthRoleDecisionDataLoader
 import com.landosol.toolbox.labyrinth.LabyrinthCnDatabaseUpdateResult
 import com.landosol.toolbox.labyrinth.LabyrinthRoleDecisionDataResult
@@ -134,20 +125,6 @@ class DesktopAppGraph(
         AppLogger.clearTrace(traceId)
     }
 
-    private val battleModel = DesktopBattleModel(
-        locationResolver = { resolveBattleBundleLocation(settings.state.value.battleOnnxBundlePath, dataDirectory) },
-        log = { log.add(it, kind = UserLogKind.WARNING, domain = "BattleModel") },
-        onInfo = { log.add(it, kind = UserLogKind.KEY, domain = "BattleModel") },
-    )
-    val battleModelStatus: StateFlow<BattleModelStatus> get() = battleModel.status
-
-    fun refreshBattleModelStatus(forceReload: Boolean = false): BattleModelStatus = synchronized(startLock) {
-        // Preserve the estimator already selected for the current recognition run.
-        if (closed || (!dataOnly && (taskStarting.value || labyrinthEntryRecognitionSession.state.value.running))) {
-            return@synchronized battleModelStatus.value
-        }
-        battleModel.inspect(settings.state.value.battleOnnxEnabled, forceReload, ephemeralCheck = dataOnly)
-    }
     val ux by lazy { com.landosol.toolbox.desktop.app.ui.DesktopUxController(this) }
     private val noticeState = MutableStateFlow<List<String>>(emptyList())
     val notices = noticeState.asStateFlow()
@@ -165,6 +142,17 @@ class DesktopAppGraph(
     private val appConfig = AppConfigStore(dataDirectory) { addNotice("配置损坏，原文件已备份为 ${it.fileName}") }
     val settings = DesktopSettingsStore(appConfig)
     val preferences = DesktopPreferencesStore(appConfig)
+    private val battleModel = DesktopBattleModelLifecycle(dataDirectory, settings.state, log, ephemeralCheck = dataOnly)
+    val battleModelStatus: StateFlow<BattleModelStatus> get() = battleModel.status
+
+    fun refreshBattleModelStatus(forceReload: Boolean = false): BattleModelStatus = synchronized(startLock) {
+        // Preserve the estimator already selected for the current recognition run.
+        if (closed || (!dataOnly && (taskStarting.value || labyrinthEntryRecognitionSession.state.value.running))) {
+            return@synchronized battleModelStatus.value
+        }
+        battleModel.inspect(forceReload)
+    }
+
     private var inheritTaskDefaults = sharedData != null && !appConfig.state.value.uiPreferencesSaved
     fun markRuntimePreferencesEdited() { inheritTaskDefaults = false }
     private val network = NetworkProxyController().also { it.setMode(settings.state.value.networkMode) }
@@ -173,16 +161,19 @@ class DesktopAppGraph(
     private val recognitionScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + failures)
     private val resetScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + failures)
     val identityStore = FileDeviceIdentityStore(dataDirectory) { log.add(it, true) }
+    val captchaHost = LoopbackCaptchaHost()
+
+    // The shared host exposes device discovery. The worker owns capture, input, and inference.
+    val device: DeviceService = (suppliedDevice ?: ManagedDeviceService(dataDirectory, { settings.state.value.adbPath },
+        onEvent = { log.add(it, domain = "Device") },
+        onLost = { reason -> AppLogger.w("Device", reason); stopAll(reason) }))
+        .let { if (dataOnly) DiscoveryOnlyDevice(it) else it }
     val ocr: OcrEngine = if (dataOnly) DataOnlyOcr() else OnnxOcrEngine()
     private val scoreSidecar = if (dataOnly) null else RunScoreSidecar(
         save = { id, score -> if (runHistory.supplementScore(id, score)) log.add("本局分数已补记：$score", kind = UserLogKind.KEY) },
         notice = { log.add(it) },
     )
-    val captchaHost = LoopbackCaptchaHost()
-    val device: DeviceService = (suppliedDevice ?: ManagedDeviceService(dataDirectory, { settings.state.value.adbPath },
-        onEvent = { log.add(it, domain = "Device") },
-        onLost = { reason -> AppLogger.w("Device", reason); stopAll(reason) }))
-        .let { if (dataOnly) DiscoveryOnlyDevice(it) else it }
+
     private val sharedIdentity = MutableStateFlow<Pair<String, String>?>(null)
     private data class SharedHistoryEvent(val record: DesktopRunRecord? = null, val flush: CompletableDeferred<Unit>? = null, val scoreOnly: Boolean = false)
     private val sharedHistoryEvents = Channel<SharedHistoryEvent>(Channel.UNLIMITED)
@@ -344,69 +335,14 @@ class DesktopAppGraph(
 
     data class ReplayExportStats(val episodes: Int, val battleSamples: Int)
 
-    private data class ExportableReplayBatch(
-        val episodes: List<com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthReplayEpisodeJson>,
-        val battleSamples: Int,
-    )
+    private val replayExport = DesktopReplayExportService(dataDirectory, { database.labyrinthRouteDao() }, log)
 
-    private suspend fun collectReplayBatch(): ExportableReplayBatch = withContext(Dispatchers.IO) {
-        val routeJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
-        val entities = database.labyrinthRouteDao().getRecent(500)
-        data class RouteEntry(val createdAt: Long, val route: com.landosol.toolbox.labyrinth.LabyrinthRouteJson)
-        val byEnterId = linkedMapOf<Long, RouteEntry>()
-        entities.forEach { entity ->
-            val parsed = runCatching {
-                routeJson.decodeFromString(com.landosol.toolbox.labyrinth.LabyrinthRouteJson.serializer(), entity.routeJson)
-            }.getOrNull() ?: return@forEach
-            val existing = byEnterId[parsed.enterId]
-            if (existing == null) {
-                byEnterId[parsed.enterId] = RouteEntry(entity.createdAt, parsed)
-            } else {
-                // Keep earliest recorded start time for matching battle samples, and latest route JSON.
-                byEnterId[parsed.enterId] = RouteEntry(minOf(existing.createdAt, entity.createdAt), existing.route)
-            }
-        }
-        val routesAsc = byEnterId.values.sortedBy { it.createdAt }
-        val journalDir = dataDirectory.resolve("kernel-journals").toFile()
-        val routesByKey = routesAsc.associateBy { LabyrinthReplayExporter.runKey(it.route.enterId) }
-        val eventsByEnterId = mutableMapOf<Long, MutableList<KernelEvent>>()
-        var totalSamples = 0
-        if (journalDir.isDirectory) {
-            journalDir.listFiles().orEmpty().filter { it.isDirectory }.forEach { sessionDir ->
-                val loaded = runCatching {
-                    com.landosol.toolbox.labyrinth.kernel.KernelJournalReader.verifyAndLoad(sessionDir)
-                }.getOrNull() ?: return@forEach
-                loaded.events.forEach eventLoop@{ event ->
-                    val key = when (val payload = event.payload) {
-                        is RunLedgerPayload -> payload.replayRunKey
-                        is BattleSamplePayload -> payload.replayRunKey
-                        else -> return@eventLoop
-                    }
-                    val matched = if (key != null) routesByKey[key] else routesAsc.lastOrNull { it.createdAt <= event.timestampMillis }
-                    if (matched != null) {
-                        eventsByEnterId.getOrPut(matched.route.enterId) { mutableListOf() }.add(event)
-                        if (event.payload is BattleSamplePayload) totalSamples++
-                    }
-                }
-            }
-        }
-        val episodes = routesAsc.map { entry ->
-            LabyrinthReplayExporter.fromJournalEvents(entry.route,
-                eventsByEnterId[entry.route.enterId].orEmpty().sortedWith(compareBy({ it.timestampMillis }, { it.eventSeq })))
-        }
-        ExportableReplayBatch(episodes, totalSamples)
+    suspend fun replayStats(): ReplayExportStats = replayExport.replayStats().let {
+        ReplayExportStats(it.episodes, it.battleSamples)
     }
 
-    suspend fun replayStats(): ReplayExportStats = collectReplayBatch().let { batch ->
-        ReplayExportStats(batch.episodes.size, batch.battleSamples)
-    }
-
-    suspend fun exportReplays(target: Path): ReplayExportStats = collectReplayBatch().let { batch ->
-        withContext(Dispatchers.IO) {
-            com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthReplayExporter.exportJsonl(batch.episodes, target.toFile())
-        }
-        log.add("匿名回放已导出：${target.fileName}（${batch.episodes.size} 局 · ${batch.battleSamples} 条战斗样本）")
-        ReplayExportStats(batch.episodes.size, batch.battleSamples)
+    suspend fun exportReplays(target: Path): ReplayExportStats = replayExport.exportReplays(target).let {
+        ReplayExportStats(it.episodes, it.battleSamples)
     }
     private var rerollHostJob: Job? = null
     @Volatile private var closed = false
@@ -449,10 +385,6 @@ class DesktopAppGraph(
         }
         autoRunScope.launch { labyrinthController.uiState.collect { state -> (state.progress ?: state.message)?.let { log.add(it) } } }
         autoRunScope.launch { automationOverlayCoordinator.state.collect { it?.let { log.add("${it.status} ${it.detail.orEmpty()}") } } }
-        if (!dataOnly) autoRunScope.launch {
-            device.state.first { it is DeviceConnectionState.Ready }
-            ocr.warmUp()
-        }
         if (startupUpdates) databaseUpdateScope.launch {
             when (val result = labyrinthCnDatabaseRepository.updateIfNeeded()) {
                 is LabyrinthCnDatabaseUpdateResult.UpToDate ->
@@ -465,64 +397,28 @@ class DesktopAppGraph(
             ux.refreshDatabase()
         }
         refreshBattleModelStatus()
+        if (dataOnly) {
+            autoRunScope.launch { battleModel.observeSharedSettings { refreshBattleModelStatus() } }
+        } else {
+            startDeviceRuntimeObservers()
+        }
+    }
+
+    private fun startDeviceRuntimeObservers() {
         autoRunScope.launch {
-            val modelSettings = settings.state.map { it.battleOnnxEnabled to it.battleOnnxBundlePath }.distinctUntilChanged()
-            if (dataOnly) {
-                modelSettings.collect { refreshBattleModelStatus() }
-            } else {
-                val recognizing = labyrinthEntryRecognitionSession.state.map { it.running }.distinctUntilChanged()
-                combine(modelSettings, recognizing, taskStarting) { config, running, starting ->
-                    config.takeUnless { running || starting }
-                }.distinctUntilChanged().collect { pending ->
-                    if (pending != null) refreshBattleModelStatus()
-                }
+            device.state.first { it is DeviceConnectionState.Ready }
+            ocr.warmUp()
+        }
+        autoRunScope.launch {
+            battleModel.observeRuntimeSettings(labyrinthEntryRecognitionSession.state, taskStarting) {
+                refreshBattleModelStatus()
             }
         }
-        if (!dataOnly) autoRunScope.launch {
-            labyrinthEntryRecognitionSession.state.distinctUntilChanged { previous, next ->
-                previous.running == next.running && previous.combatContext == next.combatContext &&
-                    previous.battleTeamRecommendation == next.battleTeamRecommendation &&
-                    previous.battleTeamRecommendationUnavailableReason == next.battleTeamRecommendationUnavailableReason
-            }.collect { state ->
-                if (!state.running) return@collect
-                state.battleTeamRecommendation?.let {
-                    log.add(it.desktopDecisionText(state.combatContext), kind = UserLogKind.KEY)
-                }
-                state.battleTeamRecommendationUnavailableReason?.let {
-                    log.add("${battleDecisionPrefix(state.combatContext)} 编组建议不可用：$it", kind = UserLogKind.WARNING)
-                }
-            }
+        autoRunScope.launch {
+            battleModel.observeRecommendations(labyrinthEntryRecognitionSession.state)
         }
-        if (!dataOnly) autoRunScope.launch {
-            var visit: Pair<Any?, Int?>? = null
-            val logged = mutableSetOf<LabyrinthPathBDecisionSummary>()
-            labyrinthEntryRecognitionSession.state.collect { state ->
-                val nextVisit = (state.sessionId to state.routeProgress?.visitedCount).takeIf { state.running }
-                if (visit != nextVisit) {
-                    visit = nextVisit
-                    logged.clear()
-                }
-                if (nextVisit == null) return@collect
-                fun report(summary: LabyrinthPathBDecisionSummary?) {
-                    if (summary == null || !logged.add(summary)) return
-                    val source = if (summary.source == "PathB-NN") "PathB(NN)" else "PathB(官方分)"
-                    val message = "$source ${summary.title}：${summary.target}；${summary.detail}"
-                    log.add(message, kind = UserLogKind.KEY, domain = APP_LOG_TAG)
-                }
-                (state.roleRewardChoiceDecision as? LabyrinthRoleRewardChoiceDecision.Select)?.let { decision ->
-                    decision.planningSource?.takeIf { it.startsWith("PathB") }?.let { source ->
-                        report(LabyrinthPathBDecisionSummary(source, "角色三选一", decision.displayName,
-                            decision.explanation.joinToString("；")))
-                    }
-                }
-                (state.eventChoiceDecision as? LabyrinthEventChoiceDecision.Select)?.let { decision ->
-                    decision.planningSource?.takeIf { it.startsWith("PathB") }?.let { source ->
-                        report(LabyrinthPathBDecisionSummary(source, "事件选择", "${decision.eventId} ${decision.label}",
-                            decision.explanation))
-                    }
-                }
-                report(state.pathBDecisionSummary)
-            }
+        autoRunScope.launch {
+            PathBDecisionLogObserver(log, APP_LOG_TAG).observe(labyrinthEntryRecognitionSession.state)
         }
     }
 

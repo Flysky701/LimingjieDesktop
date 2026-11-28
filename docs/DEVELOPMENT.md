@@ -1,6 +1,6 @@
 # 桌面开发与构建
 
-`LimingjieDesktop` 是独立的 Windows 原生桌面项目。`:core` 直接构建 Kotlin/JVM 桌面源码，Android 垫片、`android/` 源码树和上游自动同步均已退役。构建使用 x64 JDK 21。以下命令从仓库根目录执行。
+`LimingjieDesktop` 是独立的 Windows 原生桌面项目。构建使用 x64 JDK 21。以下命令从仓库根目录执行。
 
 | 任务 | 命令 |
 | --- | --- |
@@ -25,14 +25,16 @@
 | 模块 | 职责 |
 | --- | --- |
 | `:app` | Compose UI、共享数据服务与每设备独立 JVM。入口为 `Main.kt`，总控为 `SharedSupervisorModel`。 |
-| `:core` | 桌面核心业务、迷宫七域内核、Room 持久化与资源。Gradle 从模块内源码和输入直接构建。 |
+| `:core` | 纯 Kotlin/JVM 模块，负责桌面业务、迷宫内核、Room 持久化与资源，无 Compose、Lifecycle 或 `org.json` 依赖。 |
 | `:device` | ADB、设备身份与签名、截图和 MaaTouch。断线停止任务，重连不自动恢复。 |
 | `:ocr` | 固定 ONNX 模型、异步识别及独立评估。提交时复制调用方 Bitmap，关闭时释放资源。独立评估使用 `:core` 的匹配器。 |
 | `:platform` | 数据目录、Windows DPAPI、防睡眠和进程管理。 |
 
 `DesktopBindings` 每实例安装一次，退出按对象身份释放。`:core` 的 OCR 回调使用 Swing 主线程。动作前校验分辨率与实时前台，同账号或同 UID 的运行由租约互斥。凭据强制使用 Windows DPAPI 加密，日志须脱敏，设备画像缺失时阻止登录。配置同步原子写入，大型数据库在同目录原子替换，损坏时先备份。
 
-配置分三个域。应用环境和界面偏好在 `settings/app.json`，策略库和刷开局设置在 `settings/strategies.json`，两个文件均由 `AtomicConfigStore<T>` 管理。账号凭据和 SDK 会话保存在独立的 DPAPI 存储。主服务持有共享数据，设备 worker 使用运行快照和缓存。`ControlModelCodec` 通过生成式序列化处理常用配置和设备画像，保持既有 `ControlSnapshot` 格式。参见 [数据与备份](USER-GUIDE.md#数据与备份)和[架构决策](DECISIONS.md)。
+主进程通过 `DesktopAppGraph(dataOnly = true)` 提供共享数据服务、设备发现和战斗模型状态检查。设备 Worker 使用 `dataOnly = false`，以独立 JVM 运行采集、OCR 和任务，按配置加载战斗估值模型，并记录编组和 Path B 决策。Worker 从主进程取得账号和策略快照，凭据与 SDK 会话仅保留在内存中。`ControlModelCodec` 全量使用编译期生成的序列化器，无 `kotlin-reflect` 依赖，保持既有 `ControlSnapshot` 格式。参见 [架构决策](DECISIONS.md)。
+
+应用环境和界面偏好保存在 `settings/app.json`，策略库和刷开局设置保存在 `settings/strategies.json`，两个文件均由 `AtomicConfigStore<T>` 管理。主进程的账号凭据和 SDK 会话保存在独立的 DPAPI 存储。参见 [数据与备份](USER-GUIDE.md#数据与备份)。
 
 ## 日志与诊断
 
@@ -40,11 +42,9 @@
 
 进程内的 `LabyrinthDiagnosticsRecorder` 直接生成诊断 ZIP。`latest-snapshot.json` 包含最近的详细识别和独立快观察，`state-history.jsonl` 和 `fast/history.ndjson` 分别保留最多 600 条记录。诊断包包含 `process.log`、有内容时的 `user-console.log` 和已绑定的 `kernel/events.ndjson`。`manifest.json` 记录最近一次会话的 `traceId`，`incidents/` 下的无损 PNG 与采集时的 JSON 元数据成对存放，最多保留 10 条、合计 30 MiB。通过完整的 `traceId` 可查询同一运行的内核事件、进程日志和事故现场。参见 [迷宫事件内核](KERNEL_REFACTOR.md#因果与落盘)。
 
-## 测试与 CI
+## 测试资料
 
-Windows CI 在桌面构建输入变更的 PR 和 `main` 推送、`desktop-v*` 标签推送及手动触发时运行。默认执行 `check`，勾选 `full_checks` 加上 `-Pfull -PincludeOcrEval`。桌面标签或 `package_candidate` 触发 `:app:packagePortableZip`。同时启用 `full_checks` 与打包时，追加 `-PincludePackagedRuntime`，并对解压后的便携包运行 `--self-test`。
-
-打包时，GitHub 托管运行器默认从 LimingjieNN 的固定提交获取战斗模型。设置仓库变量 `LIMINGJIE_NN_BUNDLE_URL` 可改用自定义 ZIP，根目录须直接包含 `tower_a.onnx`、`tower_b.onnx`、`manifest.json`、`golden_io.json` 和 `feature_pack.json`。两种来源都由 Gradle 核对文件校验和。日常检查和单独的 OCR 评估使用仓库内的输入。OCR 的报告 `ocr-eval.json` 和差异表 `ocr-eval-diff.tsv` 位于 `desktop/ocr/build/reports/`，样本来源见 [OCR 样本清单](../desktop/ocr/evaluation/manifest.json)。
+OCR 评估使用仓库内的样本。报告 `ocr-eval.json` 和差异表 `ocr-eval-diff.tsv` 位于 `desktop/ocr/build/reports/`。参见 [OCR 样本清单](../desktop/ocr/evaluation/manifest.json)。
 
 `src/probe` 中的手动探针（`:device:probeDevice`、`:app:probeGraph`）用于连接本机设备调试，不包含在常规 `test` / `check` 中。
 
