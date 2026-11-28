@@ -1,6 +1,7 @@
 package com.landosol.toolbox.desktop.app.adapters.storage
 
 import com.landosol.toolbox.desktop.shared.AtomicFiles
+import com.landosol.toolbox.core.config.checkJsonStructure
 import com.landosol.toolbox.core.logging.LogRedactor
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -81,6 +82,7 @@ class RunHistoryStore(directory: Path, private val notice: (String) -> Unit, pri
     }
 
     private fun decode(line: String): DesktopRunRecord {
+        checkJsonStructure(line)
         val json = Json.parseToJsonElement(line).jsonObject
         fun optionalString(key: String): String? =
             if (json[key] == null || json[key] == JsonNull) null else json.string(key)

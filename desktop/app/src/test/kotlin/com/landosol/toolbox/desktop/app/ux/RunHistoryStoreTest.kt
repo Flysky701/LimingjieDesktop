@@ -9,6 +9,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.nio.file.Files
+import java.nio.file.StandardOpenOption.APPEND
 import java.util.concurrent.Executors
 
 class RunHistoryStoreTest {
@@ -125,6 +126,29 @@ class RunHistoryStoreTest {
         val loaded=RunHistoryStore(root,notices::add);assertEquals(1,loaded.records.value.size);assertTrue(notices.isNotEmpty())
         loaded.finish("1","完成","无异常");assertEquals("完成",RunHistoryStore(root,{}).records.value.single().result)
     }
+
+    @Test fun duplicateJsonKeysCountAsDamagedLinesAndCannotOverwriteGoodRuns() {
+        val root = directory.root.toPath()
+        val clock = 200 * day
+        val store = RunHistoryStore(root, {}, { clock })
+        val good = DesktopRunRecord("kept", clock - 1, "样例", "任务", "目标",
+            strategy = StrategyIdentity("strategy", "原策略", 1))
+        store.put(good)
+        val journal = root.resolve("runs.jsonl")
+        val duplicateId = """{"id":"other","id":"kept","startedAt":$clock,"alias":"样例","type":"任务","goal":"目标","result":"已结束"}"""
+        val duplicateStrategy = Files.readAllLines(journal).single()
+            .replace("\"revision\":1", "\"revision\":1,\"revision\":2")
+        Files.writeString(journal, "$duplicateId\n$duplicateStrategy\n", APPEND)
+        val later = good.copy(id = "later", startedAt = clock)
+        store.put(later)
+
+        val notices = mutableListOf<String>()
+        val reopened = RunHistoryStore(root, notices::add, { clock })
+
+        assertEquals(listOf(good, later), reopened.records.value)
+        assertEquals(listOf("运行记录有 2 行损坏，已跳过；其余记录可用。"), notices)
+    }
+
     @Test fun unfinishedTasksAreRecoveredOnceAndRetentionKeepsNewest() {
         val root=directory.root.toPath();var clock=200*day;val store=RunHistoryStore(root,{}, {clock},limit=3)
         (0..4).forEach{i->store.put(DesktopRunRecord("$i",clock+i,"样例","任务","目标"))}

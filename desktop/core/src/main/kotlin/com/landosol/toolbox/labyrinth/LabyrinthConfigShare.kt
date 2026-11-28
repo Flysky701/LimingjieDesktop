@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.core.config.checkJsonStructure
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
@@ -166,7 +167,7 @@ object LabyrinthConfigShareCodec {
             Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
                 .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString()
         } catch (_: Exception) { throw IllegalArgumentException("分享码文本编码无效") }
-        checkStructure(text)
+        checkJsonStructure(text, MAX_DEPTH)
         val root = try { json.parseToJsonElement(text) as? JsonObject } catch (_: Exception) { null }
             ?: throw IllegalArgumentException("分享码不是有效的配置对象")
         require(root.keys == setOf("format", "schemaVersion", "appVersion", "exportedAtMillis", "modules")) { "分享码头信息缺失或不受支持" }
@@ -274,41 +275,6 @@ object LabyrinthConfigShareCodec {
     private inline fun <reified T> decodeValue(value: JsonElement): T = try {
         json.decodeFromJsonElement<T>(value)
     } catch (_: Exception) { throw IllegalArgumentException("配置字段类型、数值或枚举无效") }
-
-    /** Rejects excessive depth and duplicate object keys before the JSON tree can discard information. */
-    private fun checkStructure(text: String) {
-        data class Frame(val objectFrame: Boolean, val keys: MutableSet<String> = hashSetOf(), var expectingKey: Boolean = true)
-        val stack = mutableListOf<Frame>()
-        var index = 0
-        while (index < text.length) {
-            when (text[index]) {
-                '{', '[' -> {
-                    stack += Frame(text[index] == '{')
-                    require(stack.size <= MAX_DEPTH) { "配置嵌套层数过多" }
-                }
-                '}', ']' -> { require(stack.isNotEmpty()) { "配置结构损坏" }; stack.removeAt(stack.lastIndex) }
-                ',' -> stack.lastOrNull()?.let { if (it.objectFrame) it.expectingKey = true }
-                '"' -> {
-                    val start = index++
-                    while (index < text.length && text[index] != '"') {
-                        if (text[index] == '\\') index++
-                        index++
-                    }
-                    require(index < text.length) { "配置字符串不完整" }
-                    stack.lastOrNull()?.let { frame ->
-                        if (frame.objectFrame && frame.expectingKey) {
-                            val key = try { json.decodeFromString<String>(text.substring(start, index + 1)) }
-                                catch (_: Exception) { throw IllegalArgumentException("配置字段名无效") }
-                            require(frame.keys.add(key)) { "配置包含重复字段，已拒绝导入" }
-                            frame.expectingKey = false
-                        }
-                    }
-                }
-            }
-            index++
-        }
-        require(stack.isEmpty()) { "配置结构不完整" }
-    }
 
     private fun inflate(bytes: ByteArray): ByteArray {
         require(bytes.size >= 18 && bytes[0] == 0x1f.toByte() && bytes[1] == 0x8b.toByte() && bytes[2] == 8.toByte() && bytes[3] == 0.toByte()) { "分享码压缩格式不受支持或已损坏" }

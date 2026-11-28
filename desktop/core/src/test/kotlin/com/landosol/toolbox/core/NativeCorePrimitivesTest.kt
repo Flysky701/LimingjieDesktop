@@ -37,6 +37,22 @@ class NativeCorePrimitivesTest {
         assertEquals("{broken", requireNotNull(backup).readText())
     }
 
+    @Test fun preferencesBackUpFilesWithDuplicateJsonKeys() {
+        val file = temp.root.resolve("shared_prefs/sample.json")
+        assertTrue(file.parentFile.mkdirs())
+        val raw = """{"setting":{"type":"string","value":"original"},"sett\u0069ng":{"type":"string","value":"overwritten"}}"""
+        file.writeText(raw)
+
+        val backups = mutableListOf<File>()
+        val prefs = AppContext(temp.root, backups::add).preferences("sample")
+
+        assertTrue(prefs.keys.isEmpty())
+        assertFalse(file.exists())
+        val backup = backups.single()
+        assertTrue(backup.name.startsWith("sample.corrupt-"))
+        assertEquals(raw, backup.readText())
+    }
+
     @Test fun atomicReplacementPreservesTheOriginalDuringARead() {
         val path = temp.root.toPath().resolve("settings.json")
         AtomicFiles.write(path, "original".toByteArray())

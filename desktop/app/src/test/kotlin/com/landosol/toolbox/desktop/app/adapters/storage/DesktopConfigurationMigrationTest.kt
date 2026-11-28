@@ -1,5 +1,6 @@
 package com.landosol.toolbox.desktop.app.adapters.storage
 
+import com.landosol.toolbox.core.AppContext
 import com.landosol.toolbox.desktop.app.control.ControlModelCodec
 import com.landosol.toolbox.desktop.platform.*
 import com.landosol.toolbox.labyrinth.*
@@ -119,6 +120,23 @@ class DesktopConfigurationMigrationTest {
         val backup = Files.list(file.parent).use { paths -> paths.filter { it.fileName.toString().startsWith("strategies.before-upgrade-") }.toList().single() }
         assertEquals(old, Files.readString(backup))
         val reopened = DesktopStrategyStore(root, { error("no remigration") }, {}, legacyRerolls = { error("no remigration") })
+        assertEquals(store.library.value, reopened.library.value)
+    }
+
+    @Test fun legacyRerollPreferencesDefaultOnlyTheCorruptAccount() {
+        val root = directory.root.toPath()
+        val file = Files.createDirectories(root.resolve("shared_prefs")).resolve("labyrinth-reroll-settings.json")
+        val saved = LabyrinthRerollSettings(guildId = 10, maxAttempts = "621", retireExisting = false)
+        val encoded = JsonPrimitive(Json.encodeToString(LabyrinthRerollSettings.serializer(), saved))
+        val raw = """{"account.23":{"type":"string","value":null},"account.17":{"type":"string","value":$encoded}}"""
+        Files.writeString(file, raw)
+
+        val context = AppContext(directory.root) { fail("unexpected recovery of $it") }
+        val store = DesktopStrategyStore(context, transient = false) { fail(it) }
+        assertEquals(mapOf(17L to saved, 23L to LabyrinthRerollSettings()), store.library.value.rerolls)
+        assertEquals(raw, Files.readString(file))
+
+        val reopened = DesktopStrategyStore(AppContext(directory.root), transient = false) { fail(it) }
         assertEquals(store.library.value, reopened.library.value)
     }
 

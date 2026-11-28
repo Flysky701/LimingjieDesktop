@@ -18,7 +18,7 @@ class DesktopLabyrinthConfigurationStore(private val decodeLegacyLibrary: (JsonE
             val old = JsonLabyrinthRerollSettingsStore(
                 read = { prefs.getString(it, null) }, write = { _, _ -> error("旧配置仅用于读取") },
             )
-            prefs.all.keys.filter { it.startsWith("account.") }.mapNotNull { key ->
+            prefs.keys.filter { it.startsWith("account.") }.mapNotNull { key ->
                 key.removePrefix("account.").toLongOrNull()?.takeIf { it > 0 }?.let { it to old.load(it) }
             }.toMap()
         }, transient, onRecovered)

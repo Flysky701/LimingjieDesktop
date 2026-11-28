@@ -1,6 +1,7 @@
 package com.landosol.toolbox.core
 
 import com.landosol.toolbox.desktop.shared.AtomicFiles
+import com.landosol.toolbox.core.config.checkJsonStructure
 import com.landosol.toolbox.core.logging.AppLogger
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
@@ -19,6 +20,8 @@ import java.nio.file.Files
 
 interface KeyValuePrefs {
     val all: Map<String, *>
+    /** Snapshot of preference names, independent of value decoding. */
+    val keys: Set<String>
     fun getString(key: String, defValue: String?): String?
     fun getInt(key: String, defValue: Int): Int
     fun getLong(key: String, defValue: Long): Long
@@ -41,7 +44,9 @@ interface KeyValuePrefs {
 
 internal class JsonPreferences(private val file: File, onRecovered: (File) -> Unit) : KeyValuePrefs {
     private var values = if (!file.exists()) JsonObject(emptyMap()) else try {
-        Json.parseToJsonElement(file.readText(Charsets.UTF_8)) as? JsonObject
+        val text = file.readText(Charsets.UTF_8)
+        checkJsonStructure(text)
+        Json.parseToJsonElement(text) as? JsonObject
             ?: throw SerializationException("Expected a preferences object")
     } catch (_: SerializationException) {
         val backup = File(file.parentFile, "${file.nameWithoutExtension}.corrupt-${System.currentTimeMillis()}.json")
@@ -56,6 +61,8 @@ internal class JsonPreferences(private val file: File, onRecovered: (File) -> Un
     }
     override val all: Map<String, *>
         get() = synchronized(this) { values.mapValues { (_, entry) -> entry.jsonObject.decodedValue() } }
+    override val keys: Set<String>
+        get() = synchronized(this) { values.keys.toSet() }
     private fun JsonObject.decodedValue(): Any {
         val value = getValue("value")
         return when (getValue("type").jsonPrimitive.content) {
