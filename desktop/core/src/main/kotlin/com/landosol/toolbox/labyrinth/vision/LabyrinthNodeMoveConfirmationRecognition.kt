@@ -1,7 +1,9 @@
 package com.landosol.toolbox.labyrinth.vision
 
 import com.landosol.toolbox.vision.PixelImage
+import kotlinx.serialization.Serializable
 
+@Serializable
 data class LabyrinthNodeMoveConfirmationObservation(
     val confidence: Double,
     val confirmButtonRect: EntryPixelRect,

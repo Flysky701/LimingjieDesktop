@@ -1,8 +1,10 @@
 package com.landosol.toolbox.labyrinth.vision
 
 import com.landosol.toolbox.vision.PixelImage
+import kotlinx.serialization.Serializable
 
 /** Which 结束确认 dialog is showing on top of the battle-failure page. */
+@Serializable
 enum class LabyrinthBattleEndConfirmationStage {
     /** 取消 / 撤退（无报酬） / 返回（有报酬） */
     CHOICE,
@@ -10,6 +12,7 @@ enum class LabyrinthBattleEndConfirmationStage {
     RETREAT_CONFIRM,
 }
 
+@Serializable
 data class LabyrinthBattleEndConfirmationObservation(
     val stage: LabyrinthBattleEndConfirmationStage,
     val confidence: Double,

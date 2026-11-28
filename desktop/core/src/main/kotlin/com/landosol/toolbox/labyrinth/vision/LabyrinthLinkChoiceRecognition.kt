@@ -1,6 +1,7 @@
 package com.landosol.toolbox.labyrinth.vision
 
 import com.landosol.toolbox.vision.PixelImage
+import kotlinx.serialization.Serializable
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.floor
@@ -10,6 +11,7 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /** The five element types displayed on a link-mark choice card. */
+@Serializable
 enum class LabyrinthLinkElement(val label: String) {
     FIRE("火"),
     DARK("暗"),
@@ -23,6 +25,7 @@ enum class LabyrinthLinkElement(val label: String) {
  * The order is deliberately kept outside the recognizer. The same observation can therefore be
  * reused later by an in-game choice policy without changing the image recognition code.
  */
+@Serializable
 data class LabyrinthLinkChoicePriority(
     val orderedElements: List<LabyrinthLinkElement> = DEFAULT_ORDER,
 ) {
@@ -64,6 +67,7 @@ data class LabyrinthLinkChoiceElementTemplate(
     val image: PixelImage,
 )
 
+@Serializable
 data class LabyrinthLinkChoiceMatch(
     val slotId: String,
     val element: LabyrinthLinkElement,
@@ -77,6 +81,7 @@ data class LabyrinthLinkChoiceMatch(
     val recognized: Boolean get() = element != LabyrinthLinkElement.UNKNOWN
 }
 
+@Serializable
 data class LabyrinthLinkChoiceObservation(
     val choices: List<LabyrinthLinkChoiceMatch>,
     val priority: LabyrinthLinkChoicePriority = LabyrinthLinkChoicePriority.DEFAULT,

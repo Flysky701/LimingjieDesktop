@@ -2,6 +2,7 @@ package com.landosol.toolbox.account
 
 import com.landosol.toolbox.protocol.bilibili.CaptchaChallenge
 import com.landosol.toolbox.protocol.bilibili.GameServer
+import kotlinx.serialization.Serializable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -17,6 +18,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+@Serializable
 data class AccountEditorState(
     val id: Long? = null,
     val alias: String = "",
@@ -35,6 +37,7 @@ data class AccountEditorState(
         get() = server != null && accountServerChangeRequiresPassword(savedServerId, server)
 }
 
+@Serializable
 data class AccountUiState(
     val accounts: List<AccountListItem> = emptyList(),
     val editor: AccountEditorState? = null,
@@ -43,6 +46,7 @@ data class AccountUiState(
     val message: String? = null,
 )
 
+@Serializable
 data class AccountCaptchaState(
     val accountId: Long,
     val accountAlias: String,

@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth
 
+import kotlinx.serialization.Serializable
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -31,6 +32,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+@Serializable
 enum class LabyrinthCurrentOpeningReadStatus {
     NOT_READ,
     READING,
@@ -43,6 +45,7 @@ enum class LabyrinthCurrentOpeningReadStatus {
     CANCELLED,
 }
 
+@Serializable
 data class LabyrinthUiState(
     val selectedAccount: AccountListItem? = null,
     val guildOptions: List<LabyrinthGuildOption> = LabyrinthRerollOptions.guilds,

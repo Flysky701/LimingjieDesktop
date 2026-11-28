@@ -1,5 +1,7 @@
 package com.landosol.toolbox.labyrinth
 
+import kotlinx.serialization.Serializable
+
 /**
  * Per-frame diagnostic record for the replay harness (phase zero of the revised plan).
  *
@@ -8,6 +10,7 @@ package com.landosol.toolbox.labyrinth
  * the route wanted and how expensive the node search was. `expectedPages` is reserved for the
  * approval gate and is written as the full page set until that gate exists.
  */
+@Serializable
 data class LabyrinthFrameTrace(
     /** Pages the current flow phase allows. Full set until the approval gate lands. */
     val expectedPages: List<String> = emptyList(),

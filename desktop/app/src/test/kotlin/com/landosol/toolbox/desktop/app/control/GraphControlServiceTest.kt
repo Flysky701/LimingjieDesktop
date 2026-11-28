@@ -13,11 +13,9 @@ import com.landosol.toolbox.desktop.app.adapters.storage.DesktopGoal
 import com.landosol.toolbox.desktop.app.adapters.storage.DesktopPreferences
 import com.landosol.toolbox.desktop.app.adapters.storage.DesktopRunRecord
 import com.landosol.toolbox.desktop.app.adapters.storage.StrategyLibrary
-import com.landosol.toolbox.desktop.app.strategy.BattleModelStatus
 import com.landosol.toolbox.desktop.app.ui.RunConsoleState
 import com.landosol.toolbox.desktop.device.*
 import com.landosol.toolbox.desktop.ocr.OcrEngineStatus
-import com.landosol.toolbox.desktop.ocr.OcrEngineTelemetry
 import com.landosol.toolbox.desktop.platform.DesktopSettings
 import com.landosol.toolbox.desktop.platform.AppConfig
 import com.landosol.toolbox.desktop.platform.UserResourceLeases
@@ -32,11 +30,6 @@ import com.landosol.toolbox.labyrinth.node.NodeColumnKey
 import com.landosol.toolbox.labyrinth.node.NodeMatchResult
 import com.landosol.toolbox.labyrinth.node.NodeViewportPixels
 import com.landosol.toolbox.labyrinth.vision.*
-import kotlin.reflect.KClass
-import kotlin.reflect.KType
-import kotlin.reflect.full.primaryConstructor
-import kotlin.reflect.full.memberProperties
-import kotlin.reflect.full.createType
 import com.landosol.toolbox.protocol.bilibili.GameServer
 import com.landosol.toolbox.protocol.bilibili.BilibiliGameSession
 import com.landosol.toolbox.protocol.bilibili.GameAccountProfile
@@ -62,37 +55,32 @@ class GraphControlServiceTest {
     @get:Rule val directory = TemporaryFolder()
 
     @Test fun generatedSerializersMatchTheConstructorBasedWireFormat() {
-        // Independent v1 encoder for the field types used by these seven models.
-        fun legacy(value: Any?): JsonElement = when (value) {
-            null -> JsonNull
-            is String -> JsonPrimitive(value)
-            is Number -> JsonPrimitive(value)
-            is Boolean -> JsonPrimitive(value)
-            is Enum<*> -> JsonPrimitive(value.name)
-            is Iterable<*> -> JsonArray(value.map(::legacy))
-            is Map<*, *> -> JsonObject(value.entries.associate { (key, item) -> key.toString() to legacy(item) })
-            else -> buildJsonObject {
-                val type = value::class
-                put("_type", type.simpleName)
-                val properties = type.memberProperties.associateBy { it.name }
-                for (parameter in checkNotNull(type.primaryConstructor).parameters) {
-                    val name = checkNotNull(parameter.name)
-                    put(name, legacy(properties.getValue(name).getter.call(value)))
-                }
-            }
-        }
-
+        val legacyJson = Json { encodeDefaults = true }
         val goal = DesktopGoal(4, 2, clears = false)
         val config = AppConfig(DesktopSettings(windowY = -10), DesktopPreferences(goals = listOf(goal)), true)
         val strategy = LabyrinthStrategySettings(personalRoleScores = mapOf("_type" to 3),
             openingRosters = mapOf(4 to listOf(listOf("101"))))
         val identity = DeviceIdentitySnapshot("test", "brand", "model", "14", 34, listOf("x86"), "id", 1920, 1080,
             mapOf("_type" to GamePackageIdentity("v", 12, "test")), 15L)
-        for (model in listOf(config, config.environment, config.ui, goal, strategy, LabyrinthRerollSettings(), identity)) {
-            val wire = legacy(model)
-            assertEquals(model::class.simpleName, wire.toString(), ControlModelCodec.encode(model).toString())
-            assertEquals(model, ControlModelCodec.decode(wire, model::class.createType()))
-        }
+        val reroll = LabyrinthRerollSettings()
+
+        val goalWire = tagged("DesktopGoal", legacyJson.encodeToJsonElement(goal))
+        val settingsWire = tagged("DesktopSettings", legacyJson.encodeToJsonElement(config.environment))
+        val preferencesWire = tagged("DesktopPreferences", legacyJson.encodeToJsonElement(config.ui),
+            "goals" to JsonArray(listOf(goalWire)))
+        assertWire(goalWire, goal)
+        assertWire(settingsWire, config.environment)
+        assertWire(preferencesWire, config.ui)
+        assertWire(tagged("AppConfig", legacyJson.encodeToJsonElement(config),
+            "environment" to settingsWire, "ui" to preferencesWire), config)
+        assertWire(tagged("LabyrinthStrategySettings", legacyJson.encodeToJsonElement(strategy)), strategy)
+        val nodePlan = tagged("LabyrinthCustomNodePlan", legacyJson.encodeToJsonElement(reroll.customNodePlan))
+        assertWire(tagged("LabyrinthRerollSettings", legacyJson.encodeToJsonElement(reroll),
+            "customNodePlan" to nodePlan), reroll)
+        val packageInfo = tagged("GamePackageIdentity", legacyJson.encodeToJsonElement(identity.packages.getValue("_type")))
+        assertWire(tagged("DeviceIdentitySnapshot", legacyJson.encodeToJsonElement(identity),
+            "packages" to JsonObject(mapOf("_type" to packageInfo))), identity)
+
         val entries = Json.parseToJsonElement("""{"personalRoleScores":[{"_k":"101","_v":4}]}""")
         assertEquals(mapOf("101" to 4), ControlModelCodec.decode<LabyrinthStrategySettings>(entries).personalRoleScores)
     }
@@ -398,6 +386,7 @@ class GraphControlServiceTest {
                 LabyrinthRelicMatch("choice-1", "1", "示例遗物", "火", "+1", "示例效果", .95, rect, iconRect = rect))),
             frameWidth = 1920, frameHeight = 1080, stageMillis = mapOf("nodes" to 7L),
             nodeSearchMode = "typed", nodeSearchWindowCount = 12, nodeViewportSignature = "synthetic", nodeViewportPixels = pixels,
+            shopRefreshDialog = LabyrinthShopRefreshDialog(LabyrinthShopRefreshDialogKind.REFRESH, fee = 300, confirmed = true),
         )
         val member = LabyrinthRecommendedTeamMember("100101", "示例角色")
         val nodeBindings = NodeMatchResult(
@@ -408,7 +397,12 @@ class GraphControlServiceTest {
             isComplete = false,
             columnNodeCounts = mapOf(NodeColumnKey(3, 2) to 3),
         )
-        assertEquals(nodeBindings, ControlModelCodec.decode<NodeMatchResult>(ControlModelCodec.encode(nodeBindings)))
+        val bindingsWire = ControlModelCodec.encode(nodeBindings)
+        assertEquals(
+            Json.parseToJsonElement("""[{"_k":{"_type":"NodeColumnKey","area":3,"column":2},"_v":3}]"""),
+            bindingsWire.jsonObject.getValue("columnNodeCounts"),
+        )
+        assertEquals(nodeBindings, ControlModelCodec.decode<NodeMatchResult>(bindingsWire))
         val state = LabyrinthEntryRecognitionSessionState(status = LabyrinthEntryRecognitionStatus.RUNNING,
             sessionId = AutomationSessionId(17L), dryRun = true, paused = true, receivedFrameCount = 7, frameCount = 5,
             lastResult = result, joinedCharacters = listOf(LabyrinthJoinedCharacter("100101", "示例角色", 0, .99, 1, 2)),
@@ -429,6 +423,9 @@ class GraphControlServiceTest {
         try {
             mutable.value = state
             val document = service.snapshot(false)
+            val lastResult = document.getValue("console").jsonObject.getValue("entry").jsonObject.getValue("lastResult").jsonObject
+            assertEquals("LabyrinthShopRefreshDialog",
+                lastResult.getValue("shopRefreshDialog").jsonObject.getValue("_type").jsonPrimitive.content)
             val restored = ControlModelCodec.decode<RunConsoleState>(document.getValue("console"))
             assertEquals(state.copy(lastResult = result.copy(
                 nodeViewportPixels = null,
@@ -445,90 +442,29 @@ class GraphControlServiceTest {
         } finally { mutable.value = original }
     }
 
-    @Test fun snapshotModelsContainOnlyCodecSupportedTypes() {
-        val strippedProperties = setOf(
-            LabyrinthEntryFrameResult::class to "nodeViewportPixels",
-            LabyrinthEventChoiceObservation::class to "sourceCatalog",
+    @Test fun controlModelsReadLegacySealedTagsAndKeepTheirWireShape() {
+        assertWire<DeviceConnectionState>(
+            Json.parseToJsonElement("""{"_type":"Verifying","serial":"test-device","detail":"正在核验"}"""),
+            DeviceConnectionState.Verifying("test-device", "正在核验"),
         )
-        val primitivesAndJson = setOf<KClass<*>>(
-            String::class, Char::class, Boolean::class, Int::class, Long::class,
-            Float::class, Double::class, Short::class, Byte::class,
-            IntArray::class, LongArray::class, FloatArray::class, DoubleArray::class, ByteArray::class,
-            JsonElement::class, JsonObject::class, JsonArray::class, JsonPrimitive::class,
+        assertWire<OcrEngineStatus>(Json.parseToJsonElement("""{"_type":"Ready"}"""), OcrEngineStatus.Ready)
+        assertWire<GameClientResolution>(
+            Json.parseToJsonElement("""{"_type":"Available","server":"CN_BILIBILI"}"""),
+            GameClientResolution.Available(GameServer.CN_BILIBILI),
         )
-        val collections = setOf<KClass<*>>(
-            List::class, Set::class, Collection::class, Iterable::class, Map::class,
-        )
-        val visited = mutableSetOf<KClass<*>>()
-        val unsupported = mutableListOf<String>()
+        assertWire(Json.parseToJsonElement("""{"_type":"AutomationSessionId","value":17}"""), AutomationSessionId(17))
+        assertWire(JsonPrimitive("Infinity"), Double.POSITIVE_INFINITY)
 
-        val auditor = object {
-            fun auditClass(type: KClass<*>, path: String) {
-                if (type in primitivesAndJson || type.java.isEnum) return
-                if (type in collections) return
-                if (!visited.add(type)) return
-                if (type.isSealed) {
-                    val children = type.sealedSubclasses
-                    if (children.isEmpty()) unsupported += "$path: sealed ${type.qualifiedName} has no subclasses"
-                    children.forEach { auditClass(it, "$path->${it.simpleName}") }
-                    return
-                }
-                if (type.objectInstance != null) return
-                val qualified = type.qualifiedName.orEmpty()
-                if (!qualified.startsWith("com.landosol.toolbox.") || !(type.isData || type.isValue)) {
-                    unsupported += "$path: $qualified"
-                    return
-                }
-                val constructor = type.primaryConstructor
-                if (constructor == null) {
-                    unsupported += "$path: missing primaryConstructor on $qualified"
-                    return
-                }
-                constructor.parameters.forEach { param ->
-                    val name = param.name ?: "<unnamed>"
-                    if ((type to name) in strippedProperties) return@forEach
-                    auditType(param.type, "$path.$name")
-                }
-            }
+        val legacy = Json.parseToJsonElement("""{"device":{"_type":"Disconnected"},"futureField":true}""")
+        assertEquals(RunConsoleState(), ControlModelCodec.decode<RunConsoleState>(legacy))
+    }
 
-            fun auditType(type: KType, path: String) {
-                val klass = type.classifier as? KClass<*> ?: run {
-                    unsupported += "$path: non-KClass type $type"
-                    return
-                }
-                if (klass in collections) {
-                    type.arguments.forEachIndexed { idx, proj ->
-                        val argType = proj.type ?: run {
-                            unsupported += "$path[$idx]: star projection on $type"
-                            return@forEachIndexed
-                        }
-                        auditType(argType, "$path[$idx]")
-                    }
-                    return
-                }
-                auditClass(klass, path)
-            }
-        }
+    private fun tagged(name: String, value: JsonElement, vararg fields: Pair<String, JsonElement>): JsonObject =
+        JsonObject(mapOf("_type" to JsonPrimitive(name)) + value.jsonObject + fields)
 
-        val roots = listOf(
-            RunConsoleState::class,
-            DesktopSettings::class,
-            DesktopPreferences::class,
-            AccountUiState::class,
-            LabyrinthStrategySettings::class,
-            StrategyLibrary::class,
-            VisualResolutionStatus::class,
-            OcrEngineStatus::class,
-            OcrEngineTelemetry::class,
-            BattleModelStatus::class,
-            DeviceIdentitySnapshot::class,
-            GameClientResolution::class,
-            DeviceDescriptor::class,
-            DesktopRunRecord::class,
-            UserLogLine::class,
-        )
-        roots.forEach { root -> auditor.auditClass(root, root.simpleName ?: root.toString()) }
-        assertTrue("Unsupported control model types reachable from snapshot: $unsupported", unsupported.isEmpty())
+    private inline fun <reified T> assertWire(wire: JsonElement, value: T) {
+        assertEquals(wire.toString(), ControlModelCodec.encode(value).toString())
+        assertEquals(value, ControlModelCodec.decode<T>(wire))
     }
 
     @Test fun noticesDismissAndReplayExportAndOverwriteDiagnosticsWork() = runBlocking {

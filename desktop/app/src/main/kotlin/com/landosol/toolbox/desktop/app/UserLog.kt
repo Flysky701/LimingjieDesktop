@@ -4,6 +4,7 @@ import com.landosol.toolbox.core.logging.AppLogger
 import com.landosol.toolbox.core.logging.LogRedactor
 import com.landosol.toolbox.core.logging.RunTelemetryBus
 import com.landosol.toolbox.core.logging.TelemetryLevel
+import kotlinx.serialization.Serializable
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -11,7 +12,9 @@ import kotlinx.coroutines.flow.asStateFlow
 
 private const val MAX_NORMAL_ENTRIES = 2000
 
+@Serializable
 enum class UserLogKind(val label: String) { KEY("关键"), NORMAL("普通"), WARNING("警告"), ERROR("错误") }
+@Serializable
 data class UserLogLine(val time: String, val text: String, val error: Boolean, val kind: UserLogKind = if(error) UserLogKind.ERROR else UserLogKind.NORMAL, val repeats: Int = 1)
 class UserLog(private val traceId: () -> String? = AppLogger::currentTraceId) {
     private val entries = MutableStateFlow<List<UserLogLine>>(emptyList())

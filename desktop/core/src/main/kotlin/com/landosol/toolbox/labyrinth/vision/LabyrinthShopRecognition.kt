@@ -1,11 +1,13 @@
 package com.landosol.toolbox.labyrinth.vision
 
 import com.landosol.toolbox.vision.PixelImage
+import kotlinx.serialization.Serializable
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
+@Serializable
 enum class LabyrinthShopDialogState {
     NONE,
     PURCHASE_CONFIRMATION,
@@ -13,6 +15,7 @@ enum class LabyrinthShopDialogState {
     EXIT_CONFIRMATION,
 }
 
+@Serializable
 enum class LabyrinthShopItemStatus {
     AVAILABLE,
     DISABLED,
@@ -20,16 +23,20 @@ enum class LabyrinthShopItemStatus {
 }
 
 /** Visibility is geometry evidence, independent of stock/button recognition. */
+@Serializable
 enum class LabyrinthShopItemVisibility { FULL, PARTIAL, UNSEEN, UNRESOLVED }
 
+@Serializable
 enum class LabyrinthShopItemKind {
     UNKNOWN,
     RELIC,
     ROLE_IMPRINT,
 }
 
+@Serializable
 enum class LabyrinthShopCategoryState { READY, READING, EXHAUSTED }
 
+@Serializable
 data class LabyrinthShopItemMatch(
     val slotId: String,
     val screenRect: EntryPixelRect,
@@ -144,6 +151,7 @@ object LabyrinthShopItemText {
     }
 }
 
+@Serializable
 data class LabyrinthShopObservation(
     val items: List<LabyrinthShopItemMatch>,
     val dialogState: LabyrinthShopDialogState = LabyrinthShopDialogState.NONE,

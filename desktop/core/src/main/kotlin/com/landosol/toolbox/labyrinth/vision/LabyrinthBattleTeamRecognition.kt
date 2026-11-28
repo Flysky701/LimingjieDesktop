@@ -2,6 +2,7 @@ package com.landosol.toolbox.labyrinth.vision
 
 import com.landosol.toolbox.vision.PixelImage
 import com.landosol.toolbox.labyrinth.LabyrinthCharacterAttribute
+import kotlinx.serialization.Serializable
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -11,6 +12,7 @@ import kotlin.math.sin
 /** Shared safety floor for both recognition and read-only selection planning. */
 const val LABYRINTH_BATTLE_CHARACTER_SAFE_CONFIDENCE = LABYRINTH_CHARACTER_ICON_SAFE_CONFIDENCE
 
+@Serializable
 enum class LabyrinthBattleElementFilter(val label: String) {
     ALL("全部"),
     FIRE("火"),
@@ -22,6 +24,7 @@ enum class LabyrinthBattleElementFilter(val label: String) {
     UNKNOWN("未知"),
 }
 
+@Serializable
 data class LabyrinthBattleFilterObservation(
     val filter: LabyrinthBattleElementFilter,
     val screenRect: EntryPixelRect,
@@ -29,6 +32,7 @@ data class LabyrinthBattleFilterObservation(
     val selected: Boolean,
 )
 
+@Serializable
 data class LabyrinthBattleScrollbarObservation(
     val trackRect: EntryPixelRect,
     val thumbRect: EntryPixelRect?,
@@ -39,6 +43,7 @@ data class LabyrinthBattleScrollbarObservation(
     val contentEndVisible: Boolean = false,
 )
 
+@Serializable
 enum class LabyrinthBattleTeamRecognitionState {
     STABLE,
     WAITING_FOR_STABILITY,
@@ -53,6 +58,7 @@ data class LabyrinthBattleCharacterTemplate(
     val aliases: List<String> = emptyList(),
 )
 
+@Serializable
 data class LabyrinthBattleCharacterMatch(
     val slotId: String,
     val characterId: String?,
@@ -70,6 +76,7 @@ data class LabyrinthBattleCharacterMatch(
     val iconCandidates: List<LabyrinthCharacterIconCandidate> = emptyList(),
 )
 
+@Serializable
 data class LabyrinthBattleTeamObservation(
     val currentFilter: LabyrinthBattleElementFilter,
     val filters: List<LabyrinthBattleFilterObservation>,

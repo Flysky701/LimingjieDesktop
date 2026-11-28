@@ -4,6 +4,7 @@ import com.landosol.toolbox.desktop.shared.AtomicFiles
 import com.landosol.toolbox.core.logging.LogRedactor
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -21,6 +22,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption.*
 
+@Serializable
 data class DesktopRunRecord(val id: String, val startedAt: Long, val alias: String, val type: String, val goal: String,
     val endedAt: Long? = null, val result: String = "运行中", val reason: String = "", val cleared: Int = 0, val singleRun: Boolean = false,
     val deviceId: String? = null, val deviceName: String? = null, val accountId: Long? = null,

@@ -8,6 +8,7 @@ import java.util.zip.ZipOutputStream
 
 plugins {
     alias(libs.plugins.kotlin.jvm)
+    alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.compose)
 }
@@ -17,7 +18,6 @@ kotlin { jvmToolchain(21) }
 dependencies {
     implementation(project(":core")); implementation(project(":device")); implementation(project(":ocr")); implementation(project(":platform"))
     implementation(compose.desktop.currentOs); implementation(compose.material3)
-    implementation(kotlin("reflect"))
     implementation(libs.onnx)
     testImplementation(libs.junit); testImplementation(libs.coroutines.test)
     testImplementation(compose.desktop.uiTestJUnit4)

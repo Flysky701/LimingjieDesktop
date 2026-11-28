@@ -14,6 +14,7 @@ import kotlinx.serialization.Serializable
  * Run lifetime       — one labyrinth entry; owned by LabyrinthEntryRecognitionSession
  * ```
  */
+@Serializable
 enum class LabyrinthBatchGoalMode {
     /** Any run that reaches a terminal outcome counts, cleared or not. */
     ATTEMPTS,
@@ -38,6 +39,7 @@ data class LabyrinthBatchGoal(
     val isSatisfied: Boolean get() = completedCount >= targetCount
 }
 
+@Serializable
 enum class LabyrinthBatchStage {
     IDLE,
     REROLLING,
@@ -69,6 +71,7 @@ data class LabyrinthBatchReusableOpening(
 }
 
 /** Terminal outcome of one run, as reported by the single-run FSM. */
+@Serializable
 enum class LabyrinthRunOutcome {
     CLEARED,
     FAILED_MAX_RETRY,

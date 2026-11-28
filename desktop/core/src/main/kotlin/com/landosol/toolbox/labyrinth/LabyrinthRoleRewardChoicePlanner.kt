@@ -10,6 +10,8 @@ import com.landosol.toolbox.labyrinth.vision.EntryReferenceSize
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleCharacterMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthCharacterMatch
 import com.landosol.toolbox.labyrinth.vision.ReferenceFitMapper
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerialName
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.math.abs
 
@@ -47,7 +49,10 @@ internal fun labyrinthRoleRewardIdentityIsActionSafe(match: LabyrinthCharacterMa
 internal fun labyrinthRoleRewardNeedsNameVerification(match: LabyrinthCharacterMatch): Boolean =
     !match.nameAssisted && !labyrinthRoleRewardIdentityIsActionSafe(match)
 
+@Serializable
 sealed interface LabyrinthRoleRewardChoiceDecision {
+    @Serializable
+    @SerialName("Select")
     data class Select(
         val characterId: String,
         val displayName: String,
@@ -59,6 +64,8 @@ sealed interface LabyrinthRoleRewardChoiceDecision {
         val planningSource: String? = null,
     ) : LabyrinthRoleRewardChoiceDecision
 
+    @Serializable
+    @SerialName("Wait")
     data class Wait(
         val reason: String,
     ) : LabyrinthRoleRewardChoiceDecision

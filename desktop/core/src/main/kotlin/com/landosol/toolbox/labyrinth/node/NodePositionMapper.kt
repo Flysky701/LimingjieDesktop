@@ -2,10 +2,12 @@ package com.landosol.toolbox.labyrinth.node
 
 import com.landosol.toolbox.labyrinth.vision.EntryPixelRect
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
+import kotlinx.serialization.Serializable
 
 /**
  * 节点位置映射结果
  */
+@Serializable
 data class NodePositionMapping(
     val blockId: Long,
     val blockType: Int,
@@ -32,6 +34,7 @@ data class NodePositionMapping(
     val typeConfidence: Double = visualConfidence,
 )
 
+@Serializable
 enum class NodePositionConflictReason {
     TYPE_CONFLICT,
 }
@@ -42,6 +45,7 @@ enum class NodePositionConflictReason {
  * may identify which block occupies a screen slot, but it must never overwrite the visual type and
  * turn a contradictory crop into an auto-click target.
  */
+@Serializable
 data class NodePositionConflict(
     val blockId: Long,
     val expectedBlockType: Int,
@@ -74,6 +78,7 @@ data class NodePositionMapResult(
 /**
  * 列的定位键。blockId 为 AACCNN：AA=区域(Area)，CC=列(Column)。
  */
+@Serializable
 data class NodeColumnKey(
     val area: Int,
     val column: Int,

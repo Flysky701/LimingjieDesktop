@@ -1,5 +1,6 @@
 package com.landosol.toolbox.automation.capture
 
+import kotlinx.serialization.Serializable
 import java.util.concurrent.atomic.AtomicLong
 
 /** Diagnostic-only process-lifetime counters; never used for scheduling or decisions. */
@@ -26,6 +27,7 @@ object CaptureTelemetry {
         interval.get(), orientation.get(), noConsumer.get(), errors.get())
 }
 
+@Serializable
 data class FrameQueueSnapshot(val seen: Long, val accepted: Long, val intervalDropped: Long,
     val invalidDropped: Long, val replaced: Long)
 

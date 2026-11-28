@@ -1,12 +1,24 @@
 package com.landosol.toolbox.desktop.ocr
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerialName
 import kotlinx.coroutines.flow.StateFlow
 
+@Serializable
 sealed interface OcrEngineStatus {
+    @Serializable
+    @SerialName("NotLoaded")
     data object NotLoaded : OcrEngineStatus
+    @Serializable
+    @SerialName("Loading")
     data object Loading : OcrEngineStatus
+    @Serializable
+    @SerialName("Ready")
     data object Ready : OcrEngineStatus
+    @Serializable
+    @SerialName("Failed")
     data class Failed(val reason: String) : OcrEngineStatus
 }
+@Serializable
 data class OcrEngineTelemetry(
     val submitted: Long = 0L,
     val queueDrops: Long = 0L,

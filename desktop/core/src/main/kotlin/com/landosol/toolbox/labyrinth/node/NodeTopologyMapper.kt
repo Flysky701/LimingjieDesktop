@@ -2,9 +2,11 @@ package com.landosol.toolbox.labyrinth.node
 
 import com.landosol.toolbox.labyrinth.vision.EntryPixelRect
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
+import kotlinx.serialization.Serializable
 import kotlin.math.abs
 import kotlin.math.min
 
+@Serializable
 enum class NodeTopologyBindingKind {
     FULL_COLUMN,
     PARTIAL_COLUMN,
@@ -18,6 +20,7 @@ enum class NodeTopologyBindingKind {
  * [detectedBlockType] is deliberately retained only as evidence. It does not participate in the
  * blockId binding itself. The caller may use it afterwards as a semantic consistency check.
  */
+@Serializable
 data class NodeTopologyMapping(
     val blockId: Long,
     val expectedBlockType: Int,
@@ -32,6 +35,7 @@ data class NodeTopologyMapping(
     val bindingKind: NodeTopologyBindingKind,
 )
 
+@Serializable
 data class NodeTopologyObservedColumn(
     val visualColumn: Int,
     val centerX: Int,

@@ -2,10 +2,12 @@ package com.landosol.toolbox.labyrinth.node
 
 import com.landosol.toolbox.vision.PixelImage
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
+import kotlinx.serialization.Serializable
 
 /**
  * 节点匹配结果
  */
+@Serializable
 data class NodeMatchResult(
     val currentNodeId: Long?,
     val currentNodeType: Int,

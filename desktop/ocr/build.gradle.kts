@@ -1,8 +1,8 @@
 import java.security.MessageDigest
 
-plugins { alias(libs.plugins.kotlin.jvm) }
+plugins { alias(libs.plugins.kotlin.jvm); alias(libs.plugins.kotlin.serialization) }
 kotlin { jvmToolchain(21) }
-dependencies { implementation(libs.coroutines.core); implementation(libs.onnx); testImplementation(libs.junit) }
+dependencies { implementation(libs.coroutines.core); implementation(libs.serialization.json); implementation(libs.onnx); testImplementation(libs.junit) }
 
 val modelHashes = mapOf(
     "ch_PP-OCRv5_det_mobile.onnx" to "4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae",

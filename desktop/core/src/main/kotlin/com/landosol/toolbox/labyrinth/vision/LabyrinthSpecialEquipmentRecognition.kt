@@ -1,6 +1,7 @@
 package com.landosol.toolbox.labyrinth.vision
 
 import com.landosol.toolbox.vision.PixelImage
+import kotlinx.serialization.Serializable
 
 /**
  * 哪个「特别装备」弹窗正开着。
@@ -9,6 +10,7 @@ import com.landosol.toolbox.vision.PixelImage
  * 编组页仍在屏幕上但被压暗（蓝钮内芯平均亮度 93.9 → 44.4，8 帧逐帧一致），
  * 所以含弹窗2 的帧不得当作「弹窗1 + 装备确定」解读，也不得对下层矩形派发点击。
  */
+@Serializable
 enum class LabyrinthSpecialEquipmentStage {
     /** 「特别装备设定」：底行三按钮 左白「取消」/ 中白「自动装备」/ 右蓝「装备确定」。 */
     MAIN_DIALOG,
@@ -23,6 +25,7 @@ enum class LabyrinthSpecialEquipmentStage {
  * [stage] 为 null 表示这一帧不是特别装备弹窗（上层据此知道「不是特别装备界面」）；此时若
  * [onBattleTeamSelectionPage] 成立，观测仍会给出编组页入口按钮的矩形或找不到的原因。
  */
+@Serializable
 data class LabyrinthSpecialEquipmentObservation(
     val stage: LabyrinthSpecialEquipmentStage?,
     /** 识别置信度：产生本 stage 的那几项锚点分数的最小值；没有 stage 时为 0.0。 */

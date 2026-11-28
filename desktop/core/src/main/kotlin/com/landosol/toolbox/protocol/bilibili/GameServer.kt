@@ -1,5 +1,7 @@
 package com.landosol.toolbox.protocol.bilibili
 
+import kotlinx.serialization.Serializable
+
 /**
  * 账号所属服务器。B 服与渠道服是两套独立的游戏服务器；各联运渠道（小米、华为等）
  * 共用同一个渠道服网关，只是客户端包名不同。
@@ -10,6 +12,7 @@ package com.landosol.toolbox.protocol.bilibili
  * [storageId] 写入账号表的 `serverId` 列，一经发布不可改名。取值与社区流传的
  * 「1.0.9 七渠道可选版」一致，从该版本升级的账号保留所属服务器。
  */
+@Serializable
 enum class GameServer(
     val storageId: String,
     val displayName: String,

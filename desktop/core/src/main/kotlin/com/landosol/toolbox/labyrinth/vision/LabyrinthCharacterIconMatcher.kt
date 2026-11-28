@@ -3,6 +3,7 @@ package com.landosol.toolbox.labyrinth.vision
 import com.landosol.toolbox.vision.PixelImage
 import com.landosol.toolbox.labyrinth.LabyrinthCharacterAttribute
 import com.landosol.toolbox.labyrinth.concurrent.LabyrinthFourThreadRuntime
+import kotlinx.serialization.Serializable
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutorService
 import kotlin.math.roundToInt
@@ -53,6 +54,7 @@ data class LabyrinthCharacterIconMask(
     val maxYRatio: Double = 1.0,
 )
 
+@Serializable
 data class LabyrinthCharacterIconCandidate(
     val characterId: String,
     val displayName: String,

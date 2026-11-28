@@ -77,6 +77,7 @@ enum class LabyrinthRoleDamageType {
     NONE,
 }
 
+@Serializable
 enum class LabyrinthTeamDamageType {
     PHYSICAL,
     MAGIC,

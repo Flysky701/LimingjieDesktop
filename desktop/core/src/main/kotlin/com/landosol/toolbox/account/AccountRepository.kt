@@ -8,11 +8,13 @@ import com.landosol.toolbox.protocol.bilibili.AccountLoginMaterial
 import com.landosol.toolbox.protocol.bilibili.GameServer
 import com.landosol.toolbox.protocol.bilibili.SdkSessionStore
 import com.landosol.toolbox.protocol.bilibili.GameSessionRegistry
+import kotlinx.serialization.Serializable
 import java.util.UUID
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 
+@Serializable
 data class AccountListItem(
     val id: Long,
     val alias: String,

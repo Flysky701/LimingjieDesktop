@@ -30,6 +30,7 @@ import com.landosol.toolbox.labyrinth.kernel.reward.RewardActionKind
 import com.landosol.toolbox.labyrinth.kernel.settlement.SettlementPlan
 import com.landosol.toolbox.labyrinth.kernel.shop.ShopPlanOutcome
 import com.landosol.toolbox.labyrinth.kernel.shop.ShopPurchaseTarget
+import kotlinx.serialization.Serializable
 import java.util.WeakHashMap
 import java.io.File
 
@@ -121,9 +122,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+@Serializable
 enum class LabyrinthEntryRecognitionStatus { IDLE, RUNNING, STOPPED, ERROR }
 
 /** 按已保存路线执行/回放的进度快照，供 UI 与悬浮窗展示。 */
+@Serializable
 data class LabyrinthRouteProgress(
     val currentArea: Int,
     val visitedCount: Int,
@@ -133,9 +136,11 @@ data class LabyrinthRouteProgress(
     val complete: Boolean = false,
 )
 
+@Serializable
 enum class LabyrinthCombatKind { NORMAL, EX, BOSS }
 
 /** Context carried across challenge, team editor, battle and result pages. */
+@Serializable
 data class LabyrinthCombatContext(
     val kind: LabyrinthCombatKind,
     val teamIndex: Int = 1,
@@ -1312,6 +1317,7 @@ internal fun labyrinthSessionBlockObservation(
     return LabyrinthSessionBlockObservation(kind, returnTitleRect)
 }
 
+@Serializable
 data class LabyrinthPathBDecisionSummary(
     val source: String,
     val title: String,
@@ -1319,6 +1325,7 @@ data class LabyrinthPathBDecisionSummary(
     val detail: String,
 )
 
+@Serializable
 data class LabyrinthScoreTargetStatus(
     val targetScore: Long,
     val confirmedPts: Long,
@@ -1330,6 +1337,7 @@ data class LabyrinthScoreTargetStatus(
     val reason: String,
 )
 
+@Serializable
 data class LabyrinthEntryRecognitionSessionState(
     val status: LabyrinthEntryRecognitionStatus = LabyrinthEntryRecognitionStatus.IDLE,
     val sessionId: AutomationSessionId? = null,

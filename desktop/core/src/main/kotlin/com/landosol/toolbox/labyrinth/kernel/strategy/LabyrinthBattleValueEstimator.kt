@@ -8,6 +8,7 @@ import com.landosol.toolbox.labyrinth.LabyrinthRoleProfile
 import com.landosol.toolbox.labyrinth.LabyrinthTeamScorer
 import com.landosol.toolbox.labyrinth.canonicalLabyrinthRoleId
 import com.landosol.toolbox.labyrinth.withKnownRoleIdentities
+import kotlinx.serialization.Serializable
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
@@ -97,6 +98,7 @@ fun interface LabyrinthBattleValueEstimator {
 
 enum class BattleValueSource { RULE, MODEL }
 
+@Serializable
 enum class BattleConfidenceTier(val label: String) {
     SAFE("稳妥推荐"),
     MARGINAL("边缘尝试"),
@@ -115,6 +117,7 @@ enum class BattleConfidenceTier(val label: String) {
     }
 }
 
+@Serializable
 enum class BattleModelDecisionStatus(val label: String) {
     ADOPTED("NN选队"),
     LOW_CONFIDENCE_FALLBACK("NN低胜率回退"),
@@ -125,6 +128,7 @@ enum class BattleModelDecisionStatus(val label: String) {
     NO_ELIGIBLE_CANDIDATE("无合法候选"),
 }
 
+@Serializable
 data class BattleModelTrace(
     val status: BattleModelDecisionStatus,
     val questId: Int? = null,
@@ -137,6 +141,7 @@ data class BattleQuestCatalogMeta(
     val dbVersion: String = "",
 )
 
+@Serializable
 data class BattleModelAssessment(
     val tier: BattleConfidenceTier,
     val pWin: Double,

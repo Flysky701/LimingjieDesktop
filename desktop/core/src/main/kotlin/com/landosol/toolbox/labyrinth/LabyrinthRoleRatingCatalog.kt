@@ -1,7 +1,9 @@
 package com.landosol.toolbox.labyrinth
 
 import com.landosol.toolbox.gamedata.GameIconPackDocument
+import kotlinx.serialization.Serializable
 
+@Serializable
 data class LabyrinthRoleRatingItem(
     val id: String,
     val name: String,

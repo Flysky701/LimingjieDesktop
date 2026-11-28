@@ -1,5 +1,6 @@
 package com.landosol.toolbox.automation
 
+import kotlinx.serialization.Serializable
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.sync.Mutex
 
@@ -10,6 +11,7 @@ enum class AutomationMode {
 }
 
 @JvmInline
+@Serializable
 value class AutomationSessionId(val value: Long)
 
 data class AutomationSession(

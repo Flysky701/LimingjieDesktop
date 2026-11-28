@@ -5,6 +5,7 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthEventChoiceObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEventOcrDiagnostics
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEventVisualIdentity
 import com.landosol.toolbox.labyrinth.vision.canRetainEventCalculationDuringOcrExpiry
+import kotlinx.serialization.Serializable
 import kotlinx.coroutines.CoroutineScope
 import com.landosol.toolbox.labyrinth.kernel.event.GameEventRuleEvaluation
 
@@ -18,6 +19,7 @@ internal fun labyrinthEventPlanningSemanticKey(
     acquiredIds.toList(), context, stacks.toMap(), rejectedIds.toList())
 
 /** Independent event-lane telemetry; timestamps are wall-clock, never action permission. */
+@Serializable
 data class LabyrinthEventPlanningDiagnostics(
     val eventId: String? = null,
     val phase: String = "IDLE",

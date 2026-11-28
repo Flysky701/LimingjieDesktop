@@ -341,7 +341,7 @@ class ControlSessionUi(val port:ControlSessionPort,previous:ControlSessionUi?=nu
         fun saveEditor(){val value=editor.value ?: return;scope.launch{working.value=true;try{request(ControlOps.ACCOUNT_SAVE,controlArgs("editor" to ControlModelCodec.encode(value)));editor.value=null;message.value=null}catch(cancelled:CancellationException){throw cancelled}catch(e:Exception){message.value=e.message}finally{working.value=false}}}
         fun confirmDelete(){val id=deletion.value?.id ?: return;scope.launch{working.value=true;try{request(ControlOps.ACCOUNT_DELETE,buildJsonObject{put("id",id)});deletion.value=null;message.value=null}catch(cancelled:CancellationException){throw cancelled}catch(e:Exception){message.value=e.message}finally{working.value=false}}}
     }
-    private suspend fun patch(op:String,before:Any,after:Any){
+    private suspend inline fun <reified T> patch(op:String,before:T,after:T){
         val old=ControlModelCodec.encode(before).jsonObject
         val next=ControlModelCodec.encode(after).jsonObject
         request(op,JsonObject(next.filter{(key,value)->key!="_type"&&old[key]!=value}))

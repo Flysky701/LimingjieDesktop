@@ -1,6 +1,9 @@
 package com.landosol.toolbox.labyrinth
 
+import kotlinx.serialization.Serializable
+
 /** Diagnostic snapshot only; it is not an acquisition receipt. */
+@Serializable
 data class LabyrinthRoleRoundDiagnostic(
     val generation: Long, val phase: String, val selectedId: String?, val token: Long?,
     val dispatchedAtMillis: Long?, val feedbackAfterMillis: Long?, val newRoundEvidenceFrames: Int,

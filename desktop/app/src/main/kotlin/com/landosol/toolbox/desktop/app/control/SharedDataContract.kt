@@ -5,6 +5,7 @@ import com.landosol.toolbox.desktop.app.adapters.storage.DesktopPreferences
 import com.landosol.toolbox.desktop.platform.DesktopSettings
 import com.landosol.toolbox.labyrinth.LabyrinthRerollSettings
 import com.landosol.toolbox.labyrinth.LabyrinthStrategySettings
+import kotlinx.serialization.Serializable
 
 /** Passed through worker environment, never command lines, snapshots, logs, or device files. */
 data class SharedDataEndpoint(val port: Int, val token: String, val authorityId: String) {
@@ -23,9 +24,11 @@ data class SharedDataEndpoint(val port: Int, val token: String, val authorityId:
     }
 }
 
+@Serializable
 data class SharedAccountMetadata(val id: Long, val alias: String, val serverId: String, val gameUid: String?, val updatedAt: Long)
 
 /** Ephemeral task data; credentials remain in worker memory and never enter its durable cache. */
+@Serializable
 data class SharedTaskData(
     val account: SharedAccountMetadata,
     val loginId: String,

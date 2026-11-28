@@ -1,6 +1,9 @@
 package com.landosol.toolbox.labyrinth.vision
 
+import kotlinx.serialization.Serializable
+
 /** Diagnostic outcomes only; none of these values authorize recognition or selection. */
+@Serializable
 enum class LabyrinthInitial1088RefinementOutcome {
     SKIPPED_TRUSTED,
     BLOCKED_PERMISSION,
@@ -11,11 +14,13 @@ enum class LabyrinthInitial1088RefinementOutcome {
 }
 
 /** Distinct character identities, not competing icon variants of the same character. */
+@Serializable
 data class LabyrinthInitial1088RefinementCandidate(
     val characterId: String,
     val score: Double,
 )
 
+@Serializable
 data class LabyrinthInitial1088RefinementSnapshot(
     val score: Double,
     val margin: Double,
@@ -27,6 +32,7 @@ data class LabyrinthInitial1088RefinementSnapshot(
  * Per-card, immutable evidence from the existing opening-1088 refinement path.
  * Rectangles use frame pixels; no frame image or Android logging dependency is retained.
  */
+@Serializable
 data class LabyrinthInitial1088RefinementEvidence(
     val outcome: LabyrinthInitial1088RefinementOutcome,
     val before: LabyrinthInitial1088RefinementSnapshot,

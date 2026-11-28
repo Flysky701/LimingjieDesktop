@@ -64,7 +64,7 @@ class GraphControlService(
     private val encoded = HashMap<String, Pair<Any?, JsonElement>>()
     private var historyRevision = 0L
     private var logRevision = 0L
-    private fun cachedModel(name: String, source: Any?) = cached(name, source) { model(source) }
+    private inline fun <reified T> cachedModel(name: String, source: T) = cached(name, source) { model(source) }
     private fun cached(name: String, source: Any?, encode: () -> JsonElement): JsonElement {
         encoded[name]?.let { if (it.first === source || it.first == source) return it.second }
         return encode().also { encoded[name] = source to it }
@@ -85,6 +85,7 @@ class GraphControlService(
         refreshCaptcha()
         val accounts = graph.accounts.uiState.value
         val entry = graph.labyrinthEntryRecognitionSession.state.value
+        // Keep local-only evidence out of the snapshot cache key as well as the wire payload.
         val sanitizedLastResult = entry.lastResult?.let { last ->
             last.copy(
                 nodeViewportPixels = null,
@@ -714,7 +715,7 @@ class GraphControlService(
         require(goals.all { goal -> goal.count in 1..99 && LabyrinthRerollOptions.guilds.any { it.guildId == goal.guildId } }) { "请选择有效公会，次数须为 1–99" }
     }
 
-    private fun model(value: Any?): JsonElement = ControlModelCodec.encode(value)
+    private inline fun <reified T> model(value: T): JsonElement = ControlModelCodec.encode(value)
     private inline fun <reified T> decode(value: JsonElement): T = ControlModelCodec.decode(value)
     private fun patch(current: JsonElement, fields: JsonObject) = JsonObject(current.jsonObject + fields)
     private fun accepted() = buildJsonObject { put("accepted", true) }

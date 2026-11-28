@@ -1,18 +1,22 @@
 package com.landosol.toolbox.labyrinth
 
 import com.landosol.toolbox.protocol.labyrinth.ClearedDifficulty
+import kotlinx.serialization.Serializable
 
+@Serializable
 data class LabyrinthGuildOption(
     val guildId: Int,
     val name: String,
 )
 
+@Serializable
 enum class LabyrinthThirdBlockChoice(val label: String) {
     RELIC("必须遗物"),
     EVENT("必须事件"),
     EITHER("两者都行"),
 }
 
+@Serializable
 enum class LabyrinthRouteEvaluationMode(val label: String, val summary: String) {
     VALUE_ROUTE(
         label = "高价值路线",
@@ -32,12 +36,14 @@ enum class LabyrinthRouteEvaluationMode(val label: String, val summary: String) 
     ),
 }
 
+@Serializable
 enum class LabyrinthBossDifficulty(val label: String) {
     EASY("简单"),
     NORMAL("普通"),
     HARD("困难"),
 }
 
+@Serializable
 data class LabyrinthBossOption(
     val unitId: Int,
     val name: String,

@@ -1,11 +1,13 @@
 package com.landosol.toolbox.automation.overlay
 
 import com.landosol.toolbox.automation.AutomationSessionId
+import kotlinx.serialization.Serializable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /** A normalized screen annotation drawn above the game without receiving touch events. */
+@Serializable
 data class AutomationOverlayBox(
     val left: Float,
     val top: Float,
@@ -23,6 +25,7 @@ data class AutomationOverlayBox(
     }
 }
 
+@Serializable
 data class AutomationOverlayPresentation(
     val sessionId: AutomationSessionId,
     val title: String,

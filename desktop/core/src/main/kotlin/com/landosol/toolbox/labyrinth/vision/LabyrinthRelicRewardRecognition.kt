@@ -1,11 +1,14 @@
 package com.landosol.toolbox.labyrinth.vision
 
 import com.landosol.toolbox.vision.PixelImage
+import kotlinx.serialization.Serializable
 import kotlin.math.roundToInt
 
+@Serializable
 enum class LabyrinthRelicRewardKind { RELIC_EFFECT }
 
 /** Relic-effect rewards already granted by the panel. */
+@Serializable
 data class LabyrinthRelicRewardObservation(
     val kind: LabyrinthRelicRewardKind? = null,
     val titleConfirmed: Boolean = false,

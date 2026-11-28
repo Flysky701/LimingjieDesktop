@@ -2,6 +2,7 @@ package com.landosol.toolbox.labyrinth.vision
 
 import com.landosol.toolbox.vision.PixelImage
 import com.landosol.toolbox.labyrinth.LabyrinthCharacterAttribute
+import kotlinx.serialization.Serializable
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.min
@@ -20,6 +21,7 @@ data class LabyrinthCharacterTemplateSet(
     val templates: List<LabyrinthCharacterTemplate> = emptyList(),
 )
 
+@Serializable
 data class LabyrinthCharacterMatch(
     val slotId: String,
     val characterId: String?,

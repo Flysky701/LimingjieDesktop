@@ -1,6 +1,7 @@
 package com.landosol.toolbox.labyrinth.vision
 
 import com.landosol.toolbox.vision.PixelImage
+import kotlinx.serialization.Serializable
 
 /** Catalog-backed template for one maze relic icon. */
 data class LabyrinthRelicTemplate(
@@ -14,6 +15,7 @@ data class LabyrinthRelicTemplate(
     val rarity: Int = 0,
 )
 
+@Serializable
 data class LabyrinthRelicMatch(
     val slotId: String,
     val relicId: String?,
@@ -41,6 +43,7 @@ data class LabyrinthRelicMatch(
     val recognized: Boolean get() = relicId != null
 }
 
+@Serializable
 data class LabyrinthRelicChoiceObservation(
     val choices: List<LabyrinthRelicMatch>,
 ) {
@@ -48,6 +51,7 @@ data class LabyrinthRelicChoiceObservation(
 }
 
 /** One mark/count pair shown in the compact relic summary panel on the node map. */
+@Serializable
 data class LabyrinthNodeRelicMarkStack(
     val slotId: String,
     val attribute: String?,
@@ -61,6 +65,7 @@ data class LabyrinthNodeRelicMarkStack(
     val recognized: Boolean get() = !attribute.isNullOrBlank() && stacks != null
 }
 
+@Serializable
 data class LabyrinthNodeRelicStackObservation(
     val entries: List<LabyrinthNodeRelicMarkStack>,
 ) {

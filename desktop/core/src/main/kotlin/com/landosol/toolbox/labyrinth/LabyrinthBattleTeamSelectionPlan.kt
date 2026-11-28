@@ -10,13 +10,17 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleElementFilter
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleFilterObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleTeamObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleTeamRecognitionState
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
+@Serializable
 enum class LabyrinthBattleTeamSelectionTargetKind {
     SELECT,
     DESELECT,
 }
 
 /** A recognized coordinate that a later execution stage may use. This class never executes it. */
+@Serializable
 data class LabyrinthBattleTeamSelectionTarget(
     val kind: LabyrinthBattleTeamSelectionTargetKind,
     val characterId: String,
@@ -117,6 +121,7 @@ internal fun labyrinthBossEditorPreparationDecision(
 }
 
 /** Diagnostic-only match which deliberately did not become an executable target. */
+@Serializable
 data class LabyrinthBattleTeamUnsafeMatch(
     val kind: LabyrinthBattleTeamSelectionTargetKind,
     val characterId: String,
@@ -132,6 +137,7 @@ data class LabyrinthBattleTeamUnsafeMatch(
  * [isStillValid] is the future execution hand-off gate: a plan cannot survive a session,
  * recommendation, selected-team, filter, or viewport change.
  */
+@Serializable
 data class LabyrinthBattleTeamSelectionPlan(
     val sessionId: AutomationSessionId,
     val recommendedIds: List<String>,
@@ -167,7 +173,7 @@ data class LabyrinthBattleTeamSelectionPlan(
      */
     val holdCurrentTeam: Boolean = false,
 ) {
-    val dryRun: Boolean = false
+    @Transient val dryRun: Boolean = false
 
     fun isStillValid(
         currentSessionId: AutomationSessionId,

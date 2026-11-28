@@ -167,6 +167,7 @@ internal fun LabyrinthRouteJson.withAdvancedCurrentBlock(currentBlockId: Long): 
     return copy(currentBlockId = currentBlockId)
 }
 
+@Serializable
 enum class LabyrinthRouteVerdict(val label: String) {
     PENDING_VERIFICATION("待联网验证"),
     TARGET("目标路线"),

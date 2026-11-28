@@ -19,6 +19,7 @@ import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 
 /** Only these preference modules are portable; account identity and task state are never encoded. */
+@Serializable
 enum class LabyrinthConfigModule(val label: String) {
     STRATEGY("全局策略"),
     PERSONAL_SCORES("个人角色评分"),

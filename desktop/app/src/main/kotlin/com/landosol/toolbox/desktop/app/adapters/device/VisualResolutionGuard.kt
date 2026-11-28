@@ -1,10 +1,12 @@
 package com.landosol.toolbox.desktop.app.adapters.device
 
 import com.landosol.toolbox.desktop.device.*
+import kotlinx.serialization.Serializable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+@Serializable
 data class VisualResolutionStatus(val width: Int? = null, val height: Int? = null, val message: String) {
     val supported: Boolean get() = (width == 1920 && height == 1080) || (width == 1280 && height == 720)
     val dimensionsLabel: String get() = if (width == null || height == null) "画面尺寸待检查" else "$width×$height"

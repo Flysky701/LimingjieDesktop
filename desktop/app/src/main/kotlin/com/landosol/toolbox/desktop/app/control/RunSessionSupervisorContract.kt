@@ -1,5 +1,6 @@
 package com.landosol.toolbox.desktop.app.control
 
+import kotlinx.serialization.Serializable
 import java.nio.file.Path
 import kotlinx.coroutines.flow.StateFlow
 
@@ -7,6 +8,7 @@ import kotlinx.coroutines.flow.StateFlow
  * deviceId is the inventory's canonical ID; aliases for a verified boot share this ID.
  * bootId is a current-boot proof, NOT a permanent hardware identity.
  */
+@Serializable
 data class RuntimeDeviceTarget(
     val deviceId: String,
     val serial: String,

@@ -2,19 +2,32 @@ package com.landosol.toolbox.automation
 
 import com.landosol.toolbox.account.SelectedAccountServer
 import com.landosol.toolbox.protocol.bilibili.GameServer
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerialName
 
+@Serializable
 sealed interface GameClientResolution {
+    @Serializable
+    @SerialName("Available")
     data class Available(val server: GameServer) : GameClientResolution
 
     /** 选中账号所属服务器的客户端未安装。不退而求其次操作别的渠道包。 */
+    @Serializable
+    @SerialName("NotInstalled")
     data class NotInstalled(val server: GameServer) : GameClientResolution
 
     /** 选中账号的服务器值读不懂。不猜、不按已安装的包推断，要求用户在账号编辑里重新选择。 */
+    @Serializable
+    @SerialName("UnknownServer")
     data class UnknownServer(val storageId: String) : GameClientResolution
 
     /** 没有选中账号，且装了不止一个客户端，无法判断该操作哪一个。 */
+    @Serializable
+    @SerialName("Ambiguous")
     data class Ambiguous(val servers: List<GameServer>) : GameClientResolution
 
+    @Serializable
+    @SerialName("Unavailable")
     data object Unavailable : GameClientResolution
 }
 

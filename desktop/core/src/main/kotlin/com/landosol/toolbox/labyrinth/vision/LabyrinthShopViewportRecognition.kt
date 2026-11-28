@@ -1,9 +1,11 @@
 package com.landosol.toolbox.labyrinth.vision
 
 import com.landosol.toolbox.vision.PixelImage
+import kotlinx.serialization.Serializable
 import kotlin.math.roundToInt
 
 /** Scroll-thumb offset along its available travel, not a count of goods or OCR signatures. */
+@Serializable
 data class LabyrinthShopViewport(val atTop: Boolean, val atBottom: Boolean, val position: Int) {
     init { require(position in 0..1000) }
 }

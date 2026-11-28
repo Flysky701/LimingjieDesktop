@@ -4,6 +4,7 @@ import com.landosol.toolbox.labyrinth.vision.EntryPixelRect
 import com.landosol.toolbox.labyrinth.vision.GradientTemplateMatcher
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryTemplateSet
 import com.landosol.toolbox.vision.PixelImage
+import kotlinx.serialization.Serializable
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -11,6 +12,7 @@ import kotlin.math.sqrt
 /**
  * 节点分类结果
  */
+@Serializable
 data class NodeClassification(
     val column: Int,
     val row: Int,

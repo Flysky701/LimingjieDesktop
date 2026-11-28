@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth.batch
 
+import kotlinx.serialization.Serializable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -61,6 +62,7 @@ interface LabyrinthBatchPorts {
 }
 
 /** Explicit reasons the batch cannot continue; surfaced verbatim to the user. */
+@Serializable
 enum class LabyrinthBatchHaltReason {
     CAPTURE_LOST,
     ACCESSIBILITY_LOST,

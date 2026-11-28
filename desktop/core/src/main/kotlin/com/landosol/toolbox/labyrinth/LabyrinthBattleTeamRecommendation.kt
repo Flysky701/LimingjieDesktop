@@ -7,14 +7,17 @@ import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValueContext
 import com.landosol.toolbox.labyrinth.kernel.strategy.ContextualBattleValueEstimator
 import com.landosol.toolbox.labyrinth.kernel.strategy.LabyrinthBattleValueEstimator
 import com.landosol.toolbox.labyrinth.kernel.strategy.ModelGuidedBattleTeamSearcher
+import kotlinx.serialization.Serializable
 import java.util.Locale
 
+@Serializable
 data class LabyrinthRecommendedTeamMember(
     val characterId: String,
     val displayName: String,
 )
 
 /** Five-member recommendation consumed by the guarded battle-team executor. */
+@Serializable
 data class LabyrinthBattleTeamRecommendation(
     val members: List<LabyrinthRecommendedTeamMember>,
     val damageType: LabyrinthTeamDamageType,

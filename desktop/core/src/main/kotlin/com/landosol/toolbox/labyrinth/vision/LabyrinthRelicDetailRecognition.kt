@@ -1,8 +1,10 @@
 package com.landosol.toolbox.labyrinth.vision
 
 import com.landosol.toolbox.labyrinth.LabyrinthRelicMark
+import kotlinx.serialization.Serializable
 
 /** Only visible, individually confirmed series; absent/clipped rows never imply zero. */
+@Serializable
 data class LabyrinthRelicDetailObservation(
     val titleConfirmed: Boolean,
     val entries: Map<LabyrinthRelicMark, Int> = emptyMap(),

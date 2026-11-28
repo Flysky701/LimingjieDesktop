@@ -4,9 +4,11 @@ import com.landosol.toolbox.vision.PixelImage
 import com.landosol.toolbox.labyrinth.vision.EntryPixelRect
 import com.landosol.toolbox.labyrinth.vision.GradientTemplateMatcher
 import com.landosol.toolbox.labyrinth.vision.PixelImageScaler
+import kotlinx.serialization.Serializable
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+@Serializable
 data class FinalBossPlatformMatch(
     val labelRect: EntryPixelRect,
     val confidence: Double,

@@ -27,6 +27,7 @@ data class LabyrinthResume(
     val map: List<LabyrinthMapNode>,
 )
 
+@Serializable
 data class LabyrinthMapNode(
     val area: Int,
     val column: Int,

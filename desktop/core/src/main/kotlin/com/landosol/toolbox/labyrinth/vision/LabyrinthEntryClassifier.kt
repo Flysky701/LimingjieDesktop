@@ -1,5 +1,8 @@
 package com.landosol.toolbox.labyrinth.vision
 
+import kotlinx.serialization.Serializable
+
+@Serializable
 enum class LabyrinthEntryPageState {
     TITLE_WAITING_TAP,
     GAME_LOADING_PROGRESS,
@@ -36,6 +39,7 @@ enum class LabyrinthEntryPageState {
     UNKNOWN,
 }
 
+@Serializable
 data class LabyrinthEntryPageObservation(
     val state: LabyrinthEntryPageState,
     val confidence: Double,

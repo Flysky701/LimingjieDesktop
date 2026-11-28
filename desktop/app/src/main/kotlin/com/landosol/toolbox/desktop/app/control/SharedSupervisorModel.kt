@@ -10,8 +10,10 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 
+@Serializable
 internal data class RememberedRunConfiguration(
     val deviceId: String, val bootId: String, val sessionId: String, val boundAccountId: Long? = null,
 )

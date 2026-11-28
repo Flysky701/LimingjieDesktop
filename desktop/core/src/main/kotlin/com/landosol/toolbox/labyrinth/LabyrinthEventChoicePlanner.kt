@@ -15,9 +15,14 @@ import com.landosol.toolbox.labyrinth.kernel.planning.marginalGoldPts
 import com.landosol.toolbox.labyrinth.kernel.planning.normalWinDeltaPts
 import com.landosol.toolbox.labyrinth.kernel.planning.relicDeltaPts
 import com.landosol.toolbox.labyrinth.kernel.planning.unitDeltaPts
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerialName
 import kotlin.math.max
 
+@Serializable
 sealed interface LabyrinthEventChoiceDecision {
+    @Serializable
+    @SerialName("Select")
     data class Select(
         val eventId: String,
         val choiceId: String,
@@ -35,6 +40,8 @@ sealed interface LabyrinthEventChoiceDecision {
         val planningSource: String? = null,
     ) : LabyrinthEventChoiceDecision
 
+    @Serializable
+    @SerialName("Wait")
     data class Wait(val reason: String) : LabyrinthEventChoiceDecision
 }
 

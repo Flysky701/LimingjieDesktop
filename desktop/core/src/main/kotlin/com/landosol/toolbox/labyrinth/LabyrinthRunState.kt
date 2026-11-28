@@ -7,7 +7,9 @@ import com.landosol.toolbox.data.local.LabyrinthRunRelicStackEntity
 import com.landosol.toolbox.data.local.LabyrinthRunStateEntity
 import com.landosol.toolbox.labyrinth.vision.LabyrinthCharacterMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthRelicMatch
+import kotlinx.serialization.Serializable
 
+@Serializable
 data class LabyrinthJoinedCharacter(
     val characterId: String,
     val displayName: String,
@@ -17,6 +19,7 @@ data class LabyrinthJoinedCharacter(
     val lastSeenAt: Long,
 )
 
+@Serializable
 data class LabyrinthObservedRelic(
     val relicId: String,
     val displayName: String,

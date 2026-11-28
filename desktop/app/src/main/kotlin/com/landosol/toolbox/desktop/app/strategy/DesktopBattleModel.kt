@@ -6,6 +6,7 @@ import com.landosol.toolbox.labyrinth.kernel.strategy.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -15,6 +16,7 @@ import java.nio.file.Path
 import java.nio.file.attribute.FileTime
 import java.util.concurrent.CancellationException
 
+@Serializable
 enum class BattleModelHealth(val label: String) {
     DISABLED("已关闭"),
     READY("已就绪"),
@@ -23,6 +25,7 @@ enum class BattleModelHealth(val label: String) {
     FALLBACK("推理回退"),
 }
 
+@Serializable
 enum class BattleBundleSource(val label: String) {
     SYSTEM_PROPERTY("JVM 参数"),
     ENV_VAR("环境变量"),
@@ -32,6 +35,7 @@ enum class BattleBundleSource(val label: String) {
     UNRESOLVED("默认路径（未找到）"),
 }
 
+@Serializable
 data class BattleModelStatus(
     val enabled: Boolean = false,
     val health: BattleModelHealth = BattleModelHealth.DISABLED,

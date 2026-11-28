@@ -1,5 +1,7 @@
 package com.landosol.toolbox.protocol.bilibili
 
+import kotlinx.serialization.Serializable
+
 class SdkLoginCredentials(
     val loginId: String,
     val password: String,
@@ -7,6 +9,7 @@ class SdkLoginCredentials(
     override fun toString(): String = "SdkLoginCredentials(REDACTED)"
 }
 
+@Serializable
 data class CaptchaChallenge(
     val gt: String,
     val challenge: String,

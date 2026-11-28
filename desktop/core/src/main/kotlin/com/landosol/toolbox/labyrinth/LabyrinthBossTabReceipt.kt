@@ -1,8 +1,10 @@
 package com.landosol.toolbox.labyrinth
 
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
+import kotlinx.serialization.Serializable
 
 internal enum class LabyrinthBossTabAck { WAIT, ACKNOWLEDGED, TIMED_OUT }
+@Serializable
 data class LabyrinthBossTabDiagnostic(
     val sourceIndex: Int, val expectedIndex: Int, val phase: String,
     val dispatchedAtMillis: Long, val feedbackAfterMillis: Long?,

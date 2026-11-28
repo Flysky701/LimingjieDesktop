@@ -3,6 +3,7 @@ package com.landosol.toolbox.labyrinth
 import com.landosol.toolbox.labyrinth.node.NodeSearchHint
 import com.landosol.toolbox.labyrinth.concurrent.LabyrinthFourThreadRuntime
 import com.landosol.toolbox.labyrinth.concurrent.WorkToken
+import kotlinx.serialization.Serializable
 
 /** Immutable T2 request, borrowed only for the lifetime of a synchronous vision root. */
 object LabyrinthBalancedVisionContext {
@@ -65,6 +66,7 @@ object LabyrinthBalancedVisionContext {
  * Defaults access the runtime; production publication already runs on its control dispatcher.
  * Environment-only diagnostics must use the lightweight startup selection instead.
  */
+@Serializable
 data class LabyrinthBalancedDiagnostics(
     val enabled: Boolean = true,
     val businessThreadBudget: Int = LabyrinthFourThreadRuntime.businessThreadBudget,

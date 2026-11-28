@@ -1,7 +1,9 @@
 package com.landosol.toolbox.labyrinth.vision
 
 import com.landosol.toolbox.vision.PixelImage
+import kotlinx.serialization.Serializable
 
+@Serializable
 data class LabyrinthExChallengeObservation(
     val infoButtonRects: List<EntryPixelRect>,
     val infoButtonScores: List<Double>,
@@ -12,6 +14,7 @@ data class LabyrinthExChallengeObservation(
     val confidence: Double,
 )
 
+@Serializable
 data class LabyrinthExEncounterObservation(
     /** OCR text from the challenge header/body, used for 极难 and single-EX identity. */
     val challengeText: String? = null,

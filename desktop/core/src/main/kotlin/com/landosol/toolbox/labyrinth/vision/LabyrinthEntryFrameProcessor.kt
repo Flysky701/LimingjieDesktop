@@ -8,6 +8,12 @@ import com.landosol.toolbox.labyrinth.node.LabyrinthNodeClassifier
 import com.landosol.toolbox.labyrinth.node.NodeSearchHint
 import com.landosol.toolbox.labyrinth.node.NodeClassification
 import com.landosol.toolbox.labyrinth.node.NodeTemplateSet
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 import java.util.IdentityHashMap
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -341,6 +347,7 @@ enum class EntryReferenceMapping {
     FIT,
 }
 
+@Serializable
 data class EntryPixelRect(val left: Int, val top: Int, val width: Int, val height: Int) {
     init {
         require(left >= 0 && top >= 0 && width > 0 && height > 0)
@@ -364,6 +371,7 @@ data class LabyrinthEntryTemplateSet(val values: Map<String, PixelImage>) {
     operator fun get(id: String): PixelImage = requireNotNull(values[id]) { "Missing entry template: $id" }
 }
 
+@Serializable
 data class LabyrinthEntryFrameResult(
     val observation: LabyrinthEntryPageObservation,
     val matchedFeatures: List<String>,
@@ -406,18 +414,48 @@ data class LabyrinthEntryFrameResult(
     val nodeRevalidationCount: Int = 0,
     /** Pixel-only map viewport signature, independent from successful node classification. */
     val nodeViewportSignature: String = "",
-    val nodeViewportPixels: com.landosol.toolbox.labyrinth.node.NodeViewportPixels? = null,
+    @Transient val nodeViewportPixels: com.landosol.toolbox.labyrinth.node.NodeViewportPixels? = null,
     val finalBossPlatforms: List<FinalBossPlatformMatch> = emptyList(),
     val finalBossPlatformCandidates: List<FinalBossPlatformMatch> = emptyList(),
     val runResultScore: Long? = null,
     /** Quantized top-HUD digest sampled only on BATTLE_IN_PROGRESS frames for stall/progress bounds. */
     val battleHudDigest: Long? = null,
     /** Dual-OCR semantic refresh/exit evidence, separate from legacy shop dialog classification. */
+    @Serializable(with = ShopRefreshDialogSerializer::class)
     val shopRefreshDialog: LabyrinthShopRefreshDialog? = null,
     /** Exact request context, attached by the session after recognition; diagnostic only. */
     val initial1088RefinementContext: com.landosol.toolbox.labyrinth.LabyrinthInitial1088RefinementContext? = null,
 )
 
+/** Keeps the dialog's IPC shape alongside the frame serializer. */
+@Serializable
+@SerialName("LabyrinthShopRefreshDialog")
+private data class ShopRefreshDialogWire(
+    val kind: LabyrinthShopRefreshDialogKind = LabyrinthShopRefreshDialogKind.UNKNOWN,
+    val fee: Int? = null,
+    val confirmed: Boolean = false,
+    val text: String? = null,
+    val evidenceId: Long? = null,
+    val capturedAtMillis: Long = Long.MIN_VALUE,
+    val isErrorPrompt: Boolean = false,
+)
+
+private object ShopRefreshDialogSerializer : KSerializer<LabyrinthShopRefreshDialog> {
+    private val wire = ShopRefreshDialogWire.serializer()
+    override val descriptor = wire.descriptor
+
+    override fun serialize(encoder: Encoder, value: LabyrinthShopRefreshDialog) {
+        val (kind, fee, confirmed, text, evidenceId, capturedAtMillis, isErrorPrompt) = value
+        wire.serialize(encoder, ShopRefreshDialogWire(kind, fee, confirmed, text, evidenceId, capturedAtMillis, isErrorPrompt))
+    }
+
+    override fun deserialize(decoder: Decoder): LabyrinthShopRefreshDialog {
+        val (kind, fee, confirmed, text, evidenceId, capturedAtMillis, isErrorPrompt) = wire.deserialize(decoder)
+        return LabyrinthShopRefreshDialog(kind, fee, confirmed, text, evidenceId, capturedAtMillis, isErrorPrompt)
+    }
+}
+
+@Serializable
 data class EntryAnchorMatch(
     val score: Double,
     val rect: EntryPixelRect,

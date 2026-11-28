@@ -1,8 +1,10 @@
 package com.landosol.toolbox.labyrinth
 
 import com.landosol.toolbox.automation.capture.FrameQueueSnapshot
+import kotlinx.serialization.Serializable
 
 /** All elapsed fields are diagnostic-only; session handling includes persistence/planning/overlay. */
+@Serializable
 data class LabyrinthFrameTiming(
     val frameSequence: Long,
     val captureConvertMillis: Long?,

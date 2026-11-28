@@ -1,6 +1,7 @@
 package com.landosol.toolbox.labyrinth.vision
 
 import com.landosol.toolbox.vision.PixelImage
+import kotlinx.serialization.Serializable
 
 /**
  * Which button row the failure page renders. Both variants share the blue "战斗失败" heading, the
@@ -11,6 +12,7 @@ import com.landosol.toolbox.vision.PixelImage
  * Pixel evidence and the design rationale live in
  * `213bad3:android/docs/relic-revive-battle-failure-audit.md`.
  */
+@Serializable
 enum class LabyrinthBattleFailureLayout {
     /** "伤害报告" + pale "结束" (lower left) + blue "重新挑战" (lower right). */
     THREE_BUTTON,
@@ -23,6 +25,7 @@ enum class LabyrinthBattleFailureLayout {
     TWO_BUTTON,
 }
 
+@Serializable
 data class LabyrinthBattleFailureObservation(
     val confidence: Double,
     /** The "结束" button; null exactly when [layout] is [LabyrinthBattleFailureLayout.TWO_BUTTON]. */

@@ -1,6 +1,9 @@
 package com.landosol.toolbox.labyrinth
 
+import kotlinx.serialization.Serializable
+
 /** A temporary battle-only relaxation; it never changes acquisition or role ratings. */
+@Serializable
 enum class LabyrinthBattleFormationFallbackReason(val description: String) {
     INSUFFICIENT_NON_PROTECTORS("非掩护者不足五名，临时恢复稳定模式并使用完整可用候选池"),
     NO_UNFAILED_FORMATION("非常激进模式没有合法且未失败的阵容，临时恢复稳定模式并使用完整可用候选池"),

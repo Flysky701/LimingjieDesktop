@@ -6,6 +6,8 @@ import com.landosol.toolbox.gamedata.EventResource
 import com.landosol.toolbox.gamedata.NormalizedOcrRect
 import com.landosol.toolbox.labyrinth.LabyrinthCustomEventCatalog
 import com.landosol.toolbox.labyrinth.kernel.event.GameEventCatalogRegistry
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -18,6 +20,7 @@ data class LabyrinthEventTextMatch(
     val trusted: Boolean,
 )
 
+@Serializable
 data class LabyrinthEventChoiceVisual(
     val choice: EventChoiceResource,
     val buttonRect: EntryPixelRect,
@@ -40,6 +43,7 @@ data class LabyrinthEventChoiceVisual(
     val enabledConfidence: Double = buttonConfidence,
 )
 
+@Serializable
 data class LabyrinthEventChoiceObservation(
     val event: EventResource,
     val choices: List<LabyrinthEventChoiceVisual>,
@@ -49,9 +53,10 @@ data class LabyrinthEventChoiceObservation(
     val stableFrames: Int,
     val trusted: Boolean,
     val catalogMatched: Boolean = true,
-    val sourceCatalog: GameEventCatalogRegistry? = null,
+    @Transient val sourceCatalog: GameEventCatalogRegistry? = null,
 )
 
+@Serializable
 data class LabyrinthEventOcrCacheDiagnostics(
     val status: String,
     val ageMillis: Long?,
@@ -67,6 +72,7 @@ data class LabyrinthEventOcrCacheDiagnostics(
     val cacheLifetimeMillis: Long,
 )
 
+@Serializable
 data class LabyrinthEventOcrDiagnostics(
     val status: String,
     val cropRect: EntryPixelRect? = null,

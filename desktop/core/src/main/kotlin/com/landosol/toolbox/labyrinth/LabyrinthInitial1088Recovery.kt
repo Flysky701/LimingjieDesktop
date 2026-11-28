@@ -3,8 +3,10 @@ package com.landosol.toolbox.labyrinth
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthInitial1088RefinementEvidence
 import com.landosol.toolbox.labyrinth.vision.LabyrinthInitial1088RefinementOutcome
+import kotlinx.serialization.Serializable
 
 /** Captured with the vision request, not reconstructed from a later control state. */
+@Serializable
 data class LabyrinthInitial1088RefinementContext(
     val allowed: Boolean,
     val reason: String,
@@ -34,6 +36,7 @@ internal class LabyrinthInitial1088HandoffEvidence(private val maximumMillis: Lo
     fun reset() { recordedAt = Long.MIN_VALUE }
 }
 
+@Serializable
 data class LabyrinthInitial1088RecoveryDiagnostic(
     val status: String,
     val reason: String,
