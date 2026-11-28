@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth.kernel
 
+import com.landosol.toolbox.labyrinth.LedgerEntry
 import kotlinx.serialization.Serializable
 import com.landosol.toolbox.labyrinth.kernel.strategy.ShadowBattleSample
 
@@ -19,6 +20,7 @@ object KernelEventKinds {
     const val ACTION_DISPATCHED = "ACTION_DISPATCHED"
     const val ACTION_RECEIPT_OBSERVED = "ACTION_RECEIPT_OBSERVED"
     const val HOOK_INVOKED = "HOOK_INVOKED"
+    const val LEDGER_COMMITTED = "LEDGER_COMMITTED"
     const val BATTLE_SAMPLE_OBSERVED = "BATTLE_SAMPLE_OBSERVED"
 }
 
@@ -43,7 +45,14 @@ data class KernelEventEnvelope<out P : KernelEventPayload>(
     val damageObserved: Boolean = true,
     val timeSource: String = "sim",
     val reviveTriggered: Boolean = false,
-) : KernelEventPayload
+    val replayRunKey: String? = null,
+) : KernelEventPayload {
+    val realElapsedSec get() = sample.realElapsedSec ?: sample.runs.singleOrNull()?.elapsedSec?.takeIf { timeSource == "wall_clock" }
+    val gameRemainingSec get() = if (timeSource == "wall_clock") null else sample.gameRemainingSec
+        ?: sample.runs.singleOrNull()?.let { run -> run.elapsedSec?.let { (run.limitTime - it).coerceAtLeast(0.0) } }
+    val teamIndex get() = sample.teamIndex
+}
+@Serializable data class RunLedgerPayload(val replayRunKey: String, val entry: LedgerEntry) : KernelEventPayload
 @Serializable data class SessionLifecyclePayload(val sessionId: String, val phase: String) : KernelEventPayload
 @Serializable data class FrameObservedPayload(val pageState: String, val capturedAtMillis: Long) : KernelEventPayload
 @Serializable data class StateReducedPayload(

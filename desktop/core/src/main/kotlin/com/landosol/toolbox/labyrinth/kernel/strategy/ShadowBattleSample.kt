@@ -5,6 +5,7 @@ import com.landosol.toolbox.labyrinth.kernel.KernelDomain
 import com.landosol.toolbox.labyrinth.kernel.KernelEventKinds
 import com.landosol.toolbox.labyrinth.kernel.KernelRuntime
 import java.util.UUID
+import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -29,17 +30,19 @@ data class ObservedBattleResult(
 data class ShadowBattleRun(
     val seed: Int, val result: Int,
     @SerialName("outcome_class") val outcomeClass: Int,
-    @SerialName("battle_frames") val battleFrames: Int,
+    @SerialName("battle_frames") val battleFrames: Int?,
     @SerialName("limit_time") val limitTime: Int,
-    @SerialName("elapsed_sec") val elapsedSec: Double,
-    @SerialName("rem_time_ratio") val remTimeRatio: Double,
+    @SerialName("elapsed_sec") val elapsedSec: Double?,
+    @SerialName("rem_time_ratio") val remTimeRatio: Double?,
     @SerialName("total_damage") val totalDamage: Long,
     @SerialName("damage_ratio") val damageRatio: Double,
     @SerialName("enemy_final_hps") val enemyFinalHps: List<Long>,
 )
 
+@OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+@ConsistentCopyVisibility
 @Serializable
-class ShadowBattleSample internal constructor(
+data class ShadowBattleSample internal constructor(
     @SerialName("sample_id") val sampleId: String,
     @SerialName("round_id") val roundId: String,
     val source: String,
@@ -61,6 +64,16 @@ class ShadowBattleSample internal constructor(
     @SerialName("outcome_counts") val outcomeCounts: List<Int>,
     @SerialName("mean_damage_ratio") val meanDamageRatio: Double,
     @SerialName("mean_win_rem_time") val meanWinRemTime: Double?,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) @SerialName("time_source") val timeSource: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) @SerialName("real_elapsed_sec") val realElapsedSec: Double? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) @SerialName("game_remaining_sec") val gameRemainingSec: Double? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) @SerialName("team_index") val teamIndex: Int? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) @SerialName("planned_teams") val plannedTeams: Int? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) @SerialName("is_continuation") val isContinuation: Boolean? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) @SerialName("damage_observed") val damageObserved: Boolean? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) @SerialName("revive_triggered") val reviveTriggered: Boolean? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) @SerialName("submitted_teams")
+    val submittedTeams: List<List<Int>> = emptyList(),
 )
 
 /** Only catalog facts, anonymous local UUIDs and numeric battle telemetry cross the journal boundary. */
@@ -79,9 +92,10 @@ fun shadowBattleSample(
         observed.result == 2 || (observed.hasExactFrames && observed.battleFrames >= observed.limitSeconds * 60L - 2) -> 1
         else -> 2
     }
-    val elapsed = observed.battleFrames / 60.0
-    val remaining = (1.0 - elapsed / observed.limitSeconds).coerceIn(0.0, 1.0)
-    val run = ShadowBattleRun(observed.seed, observed.result, outcome, observed.battleFrames, observed.limitSeconds,
+    val frames = observed.battleFrames.takeIf { observed.hasExactFrames }
+    val elapsed = frames?.div(60.0)
+    val remaining = elapsed?.let { (1.0 - it / observed.limitSeconds).coerceIn(0.0, 1.0) }
+    val run = ShadowBattleRun(observed.seed, observed.result, outcome, frames, observed.limitSeconds,
         elapsed, remaining, observed.totalDamage, observed.damageRatio, observed.enemyFinalHps.toList())
     return ShadowBattleSample(sampleId.toString(), roundId.toString(), "live", dbVersion, context.questId,
         canonicalWaveSig, bucket, context.area, context.difficulty, labyrinthGuildId, team.toList(), owned, owned.size,
@@ -94,10 +108,11 @@ fun shadowBattleSample(
 fun KernelRuntime.recordBattleSample(
     sample: ShadowBattleSample,
     damageObserved: Boolean = true,
-    timeSource: String = "sim",
+    timeSource: String = sample.timeSource ?: "sim",
     reviveTriggered: Boolean = false,
+    replayRunKey: String? = null,
 ) = emit(
     KernelDomain.BATTLE,
     KernelEventKinds.BATTLE_SAMPLE_OBSERVED,
-    BattleSamplePayload(sample, damageObserved, timeSource, reviveTriggered),
+    BattleSamplePayload(sample, damageObserved, timeSource, reviveTriggered, replayRunKey),
 )

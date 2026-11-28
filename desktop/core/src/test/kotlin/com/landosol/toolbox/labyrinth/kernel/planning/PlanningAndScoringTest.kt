@@ -1,5 +1,12 @@
 package com.landosol.toolbox.labyrinth.kernel.planning
 
+import com.landosol.toolbox.labyrinth.LabyrinthAlphaRupeeLedger
+import com.landosol.toolbox.labyrinth.LabyrinthRouteJson
+import com.landosol.toolbox.labyrinth.LedgerEntry
+import com.landosol.toolbox.labyrinth.LedgerKind
+import com.landosol.toolbox.labyrinth.LedgerShelfItem
+import com.landosol.toolbox.labyrinth.kernel.*
+import com.landosol.toolbox.protocol.labyrinth.LabyrinthOpeningRelicState
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes as Node
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthEnter
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
@@ -8,6 +15,49 @@ import org.junit.Test
 
 class PlanningAndScoringTest {
     private val official = ScoreSettings.currentOfficial()
+
+    @Test fun legacyReplayAndJournalLedgerRoundTrip() {
+        val json = LabyrinthReplayExporter.replayJson
+        val legacy = """{"episode_id":"old","difficulty":5,"allNodes":[],"initial_state":{"difficulty":5},"confirmed_balances":null,"future_field":null}"""
+        val old = json.decodeFromString<LabyrinthReplayEpisodeJson>(legacy)
+        assertNull(old.initialState.initialGold)
+        assertNull(old.initialState.guildId)
+        assertNull(old.endReason)
+        assertTrue(old.ledgerEntries.isEmpty())
+        assertTrue(old.battleTeamAttempts.isEmpty())
+
+        val route = LabyrinthRouteJson(42, 2, 5, 1, false, false, "", emptyList(), emptyList(), emptyList(),
+            openingRelics = LabyrinthOpeningRelicState(2, setOf(31, 21)))
+        val runtime = KernelRuntime()
+        val ledger = LabyrinthAlphaRupeeLedger { entry -> runtime.emit(KernelDomain.RUNTIME,
+            KernelEventKinds.LEDGER_COMMITTED, RunLedgerPayload(LabyrinthReplayExporter.runKey(42), entry)) }
+        ledger.commit(LedgerEntry("opening", LedgerKind.OPENING, 1, balanceAfter = 1000))
+        ledger.onAssetsConfirmed(listOf("1001"), listOf("40003"), 1, null, initial = true)
+        ledger.commit(LedgerEntry("enter", LedgerKind.NODE_ENTERED, 2, 301, 3, Node.SHOP))
+        ledger.commit(LedgerEntry("shelf", LedgerKind.SHELF, 3, 301, shelf = listOf(
+            LedgerShelfItem("a", "RELIC", "AVAILABLE", "40001", null, false, 1))))
+        ledger.onShopCoinsObserved(3000, true, 4, 301)
+        ledger.onShopPurchaseCommitted(1800, 5, "purchase", "40001", 301)
+        ledger.onEventChoiceCommitted("11073", 6, "event", 302, "ITEM_REWARD")
+        ledger.commit(LedgerEntry("end", LedgerKind.END, 7, outcome = "CLEARED", settledScore = 42000))
+        val journal = LoadedKernelJournal(KernelJournalSnapshot(traceId = "test", revision = 0, eventCount = 0,
+            lastEventSeq = 0, updatedAtMillis = 7), runtime.log.filter(domain = KernelDomain.RUNTIME))
+        val episode = LabyrinthReplayExporter.toReplayEpisode(route, journal)
+        val decoded = json.decodeFromString<LabyrinthReplayEpisodeJson>(LabyrinthReplayExporter.encodeJsonl(listOf(episode)))
+        assertEquals(ledger.entries, decoded.ledgerEntries)
+        assertEquals(2, decoded.initialState.guildId)
+        assertEquals(listOf(21, 31), decoded.initialState.enhanceNodeIds)
+        assertEquals(listOf("1001"), decoded.initialState.initialCharacterIds)
+        assertEquals(listOf(40003), decoded.initialState.initialRelicIds)
+        assertEquals(1000, decoded.initialState.initialGold)
+        assertEquals(301L, decoded.nodeTransitions.single().blockId)
+        assertEquals(3000, decoded.confirmedBalances.single().balanceAfter)
+        assertEquals("40001", decoded.observedShelves.single().shelf.single().relicId)
+        assertEquals(-1800, decoded.shopTransactions.single().goldDelta)
+        assertEquals("ITEM_REWARD", decoded.eventChoices.single().outcome)
+        assertEquals("CLEARED", decoded.endReason)
+        assertEquals(42000L, decoded.settledScore)
+    }
 
     @Test fun officialSettlementDeltasAndFinalBossGate() {
         val counts = ScoreCounts(AreaClears.Count(5), BlockClears.Count(45), 30, 15, 5, 4, 5)

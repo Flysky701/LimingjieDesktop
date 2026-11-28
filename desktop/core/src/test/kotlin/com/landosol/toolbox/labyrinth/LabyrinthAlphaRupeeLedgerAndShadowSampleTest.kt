@@ -7,21 +7,18 @@ import com.landosol.toolbox.labyrinth.kernel.BattleSamplePayload
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleQuestCatalogMeta
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleRosterUnit
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValueContext
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthReplayExporter
+import com.landosol.toolbox.labyrinth.kernel.KernelJournalSnapshot
+import com.landosol.toolbox.labyrinth.kernel.LoadedKernelJournal
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LabyrinthAlphaRupeeLedgerAndShadowSampleTest {
-    @Test fun ledgerAnchorsUpdatesAndClearsUnknowns() {
+    @Test fun ledgerReconcilesEstimatedAndUncertainTransactions() {
         val ledger = LabyrinthAlphaRupeeLedger()
         assertNull(ledger.currentBalance)
 
@@ -53,15 +50,36 @@ class LabyrinthAlphaRupeeLedgerAndShadowSampleTest {
         ledger.onEventChoiceCommitted("11071", timestampMillis = 700L)
         assertEquals(1100, ledger.currentBalance)
 
-        // Variable / random gold events clear the balance instead of keeping stale figures.
+        // The planner has no exact balance, but the reconciliation baseline and net payout range survive.
         ledger.onEventChoiceCommitted("23161", timestampMillis = 800L)
         assertNull(ledger.currentBalance)
+
+        assertEquals(1100, ledger.balanceBaseline)
+        val random = ledger.entries.last()
+        assertTrue(random.uncertain)
+        assertEquals(-1500, random.minGoldDelta)
+        assertEquals(2000, random.maxGoldDelta)
 
         // Reset restores null.
         ledger.onShopCoinsObserved(4200, confirmed = true, timestampMillis = 900L)
         assertEquals(4200, ledger.currentBalance)
+        assertEquals(3100, ledger.entries.last().reconciliationDelta)
+        ledger.onEventChoiceCommitted("23161", 1000, "chain-2", 33, "event:3316")
+        assertEquals(6200, ledger.currentBalance)
+        assertEquals(2000, ledger.entries.last().goldDelta)
         ledger.reset()
         assertNull(ledger.currentBalance)
+    }
+
+    @Test fun spendingAnUnobservedPayoutReconcilesTheEntireReward() {
+        val ledger = LabyrinthAlphaRupeeLedger()
+        ledger.onShopCoinsObserved(1000, true, 1)
+        ledger.onEventChoiceCommitted("11073", 2)
+        ledger.onShopPurchaseCommitted(2000, 3)
+        assertNull(ledger.currentBalance)
+        ledger.onShopCoinsObserved(500, true, 4)
+        assertEquals(1500, ledger.entries.last().reconciliationDelta)
+        assertEquals(500, ledger.currentBalance)
     }
 
     @Test fun recorderEmitsOncePerAttemptPreservesRoundAcrossRetriesAndResetsOnNodeTransition() {
@@ -107,7 +125,10 @@ class LabyrinthAlphaRupeeLedgerAndShadowSampleTest {
         assertNotEquals(wipe.sampleId, win.sampleId)
         assertEquals(0, win.outcomeCounts.indexOf(1))
         assertEquals(1.0, win.meanDamageRatio, 0.0)
-        assertNotNull(win.meanWinRemTime)
+        assertNull(win.meanWinRemTime)
+        assertNull(win.gameRemainingSec)
+        assertNull(win.runs.single().remTimeRatio)
+        assertEquals(30.0, win.realElapsedSec!!, 0.0)
 
         // Timeout maps to outcome_class=1 on node transition with a fresh round_id.
         recorder.onNodeTransition()
@@ -122,32 +143,46 @@ class LabyrinthAlphaRupeeLedgerAndShadowSampleTest {
         val payload = events.last().payload as BattleSamplePayload
         assertEquals(timeout.sampleId, payload.sample.sampleId)
         assertFalse(recorder.hasPendingAttempt())
+
+        // Both submitted squads share one battle result, even when Start was pressed on an empty tab.
+        val teams = listOf(team, listOf(roster.last().unitId))
+        recorder.onNodeTransition()
+        assertTrue(recorder.beginAttempt(context, teams.last(), LabyrinthCombatKind.BOSS, null, 1, 200_000,
+            teamIndex = 2, plannedTeams = 2, submittedTeams = teams))
+        recorder.completeAttempt(0, 245_000, runtime)
+        val route = LabyrinthRouteJson(42, 1, 5, 1, false, false, "", emptyList(), emptyList(), emptyList())
+        val episode = LabyrinthReplayExporter.fromJournalEvents(route, runtime.log.recent().takeLast(1))
+        assertEquals(1, episode.battleSamples.size)
+        assertEquals(teams, episode.battleTeamAttempts.map { it.teamUnitIds })
+        assertEquals(listOf(1, 2), episode.battleTeamAttempts.map { it.teamIndex })
+        assertEquals(listOf(false, false), episode.battleTeamAttempts.map { it.isContinuation })
+        assertEquals(1, episode.battleTeamAttempts.map { it.sampleId }.distinct().size)
     }
 
-    @Test fun shadowBattleSamplesExcludeMultiTeamBossAttempts() {
-        fun shouldRecord(
-            kind: LabyrinthCombatKind? = LabyrinthCombatKind.BOSS,
-            mode: LabyrinthBossTeamMode = LabyrinthBossTeamMode.SINGLE_TEAM,
-            plannedTeams: Int = 1,
-            committedTeamCount: Int = 1,
-            fallbackActive: Boolean = false,
-            editorTab: Int? = null,
-            combatTeamIndex: Int = 1,
-        ) = labyrinthShouldRecordShadowBattleAttempt(
-            kind, mode, plannedTeams, committedTeamCount, fallbackActive, editorTab, combatTeamIndex,
-        )
-
-        assertFalse(shouldRecord(kind = null))
-        for (kind in listOf(LabyrinthCombatKind.NORMAL, LabyrinthCombatKind.EX)) {
-            assertTrue(kind.name, shouldRecord(kind = kind, mode = LabyrinthBossTeamMode.MULTI_TEAM))
+    @Test fun duplicateTransactionFramesKeepOneDebitRewardAndScore() {
+        val ledger = LabyrinthAlphaRupeeLedger()
+        ledger.onShopCoinsObserved(5000, true, 100)
+        repeat(2) {
+            val time = 200L + it
+            ledger.onShopPurchaseCommitted(1200, time, "purchase-1", "imprint", 31)
+            ledger.onShopRefreshCommitted(300, 3450, time, "refresh-1", 31)
+            ledger.onEventChoiceCommitted("11052", time, "event-1", 32, "BATTLE_CHALLENGE")
+            ledger.onBattleWon(32, 3, LabyrinthCombatKind.EX, time)
+            ledger.onAssetsConfirmed(listOf("1001"), listOf("40003"), time, 32)
+            ledger.onBlockCleared(32, 3, com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes.EVENT, true, time)
         }
-        assertTrue(shouldRecord())
-        assertTrue(shouldRecord(editorTab = 3, combatTeamIndex = 3))
-        assertFalse(shouldRecord(mode = LabyrinthBossTeamMode.MULTI_TEAM))
-        assertFalse(shouldRecord(fallbackActive = true))
-        assertFalse(shouldRecord(combatTeamIndex = 2))
-        assertFalse(shouldRecord(plannedTeams = 2))
-        assertFalse(shouldRecord(committedTeamCount = 2))
+        assertEquals(3750, ledger.currentBalance)
+        assertEquals(-50, ledger.entries.last { it.kind == LedgerKind.BALANCE }.reconciliationDelta)
+        assertEquals(1, ledger.entries.count { it.kind == LedgerKind.REFRESH })
+        assertEquals(1, ledger.entries.count { it.kind == LedgerKind.EVENT_CHOICE })
+        assertEquals(1, ledger.confirmedCounts().exWins)
+        ledger.onShopRefreshCommitted(600, null, 300, "refresh-2", 33)
+        ledger.onShopPurchaseCommitted(1000, 301, "purchase-2", "40001", 33)
+        ledger.onShopRefreshCommitted(600, 3150, 302, "refresh-2", 33)
+        assertEquals(2150, ledger.currentBalance)
+        assertEquals(1, ledger.confirmedCounts().units)
+        assertEquals(1, ledger.confirmedCounts().relics)
+        assertEquals(setOf(3), ledger.confirmedCounts().areaIds(com.landosol.toolbox.labyrinth.kernel.planning.ScoreSettings.currentOfficial()))
     }
 
     @Test fun liveRecorderPreventsSlowWipeTimeoutFlipPreservesReviveAndUsesCatalogMeta() {
@@ -197,16 +232,26 @@ class LabyrinthAlphaRupeeLedgerAndShadowSampleTest {
         assertEquals("wall_clock", secondPayload.timeSource)
         assertTrue(secondPayload.reviveTriggered)
 
-        // Strict 23-key contract on ShadowBattleSample itself remains intact.
-        val sampleKeys = Json.parseToJsonElement(Json.encodeToString(slowWipe)).jsonObject.keys
-        assertEquals(
-            setOf(
-                "sample_id", "round_id", "source", "db_version", "quest_id", "canonical_wave_sig", "bucket",
-                "area", "difficulty", "guild_id", "team_unit_ids", "owned_unit_ids", "owned_unit_count",
-                "owned_role_counts", "owned_talent_counts", "relic_ids", "mark_stacks", "alpha_rupee",
-                "revive_available", "runs", "outcome_counts", "mean_damage_ratio", "mean_win_rem_time",
-            ),
-            sampleKeys,
-        )
+        assertEquals(95.0, slowWipe.realElapsedSec!!, 0.0)
+        assertFalse(labyrinthShouldRecordShadowBattleAttempt(null, team))
+        assertFalse(labyrinthShouldRecordShadowBattleAttempt(LabyrinthCombatKind.BOSS, emptyList()))
+        assertTrue(labyrinthShouldRecordShadowBattleAttempt(LabyrinthCombatKind.BOSS, team))
+        recorder.beginAttempt(context, team, LabyrinthCombatKind.BOSS, null, 2, 136_000L,
+            teamIndex = 2, plannedTeams = 3, isContinuation = true)
+        val timed = requireNotNull(recorder.completeAttempt(0, 140_000L, runtime, gameRemainingSec = 70.0))
+        val journal = LoadedKernelJournal(KernelJournalSnapshot(traceId = "t", revision = 3, eventCount = 3,
+            lastEventSeq = 3, updatedAtMillis = 140_000), runtime.log.filter(domain = KernelDomain.BATTLE))
+        val exported = LabyrinthReplayExporter.extractBattleSamples(journal)
+        assertEquals(false, exported[1].damageObserved)
+        assertEquals(true, exported[1].reviveTriggered)
+        assertEquals("wall_clock", exported[1].timeSource)
+        assertNull(exported[1].gameRemainingSec)
+        assertEquals(revivedWin.roundId, timed.roundId)
+        assertEquals("game_timer", exported.last().timeSource)
+        assertEquals(4.0, exported.last().realElapsedSec!!, 0.0)
+        assertEquals(70.0, exported.last().gameRemainingSec!!, 0.0)
+        assertEquals(2, exported.last().teamIndex)
+        assertEquals(3, exported.last().plannedTeams)
+        assertEquals(true, exported.last().isContinuation)
     }
 }

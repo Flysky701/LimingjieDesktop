@@ -1,5 +1,9 @@
 package com.landosol.toolbox.desktop.app
 
+import com.landosol.toolbox.labyrinth.kernel.KernelEvent
+import com.landosol.toolbox.labyrinth.kernel.RunLedgerPayload
+import com.landosol.toolbox.labyrinth.kernel.BattleSamplePayload
+import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthReplayExporter
 import com.landosol.toolbox.core.AppContext
 import com.landosol.toolbox.core.MonotonicClock
 import com.landosol.toolbox.core.logging.AppLogger
@@ -355,27 +359,31 @@ class DesktopAppGraph(
         }
         val routesAsc = byEnterId.values.sortedBy { it.createdAt }
         val journalDir = dataDirectory.resolve("kernel-journals").toFile()
-        val samplesByEnterId = mutableMapOf<Long, MutableList<com.landosol.toolbox.labyrinth.kernel.strategy.ShadowBattleSample>>()
+        val routesByKey = routesAsc.associateBy { LabyrinthReplayExporter.runKey(it.route.enterId) }
+        val eventsByEnterId = mutableMapOf<Long, MutableList<KernelEvent>>()
         var totalSamples = 0
         if (journalDir.isDirectory) {
             journalDir.listFiles().orEmpty().filter { it.isDirectory }.forEach { sessionDir ->
                 val loaded = runCatching {
                     com.landosol.toolbox.labyrinth.kernel.KernelJournalReader.verifyAndLoad(sessionDir)
                 }.getOrNull() ?: return@forEach
-                loaded.events.forEach { event ->
-                    val sample = (event.payload as? com.landosol.toolbox.labyrinth.kernel.BattleSamplePayload)?.sample
-                        ?: return@forEach
-                    totalSamples++
-                    val matched = routesAsc.lastOrNull { it.createdAt <= event.timestampMillis } ?: return@forEach
-                    samplesByEnterId.getOrPut(matched.route.enterId) { mutableListOf() }.add(sample)
+                loaded.events.forEach eventLoop@{ event ->
+                    val key = when (val payload = event.payload) {
+                        is RunLedgerPayload -> payload.replayRunKey
+                        is BattleSamplePayload -> payload.replayRunKey
+                        else -> return@eventLoop
+                    }
+                    val matched = if (key != null) routesByKey[key] else routesAsc.lastOrNull { it.createdAt <= event.timestampMillis }
+                    if (matched != null) {
+                        eventsByEnterId.getOrPut(matched.route.enterId) { mutableListOf() }.add(event)
+                        if (event.payload is BattleSamplePayload) totalSamples++
+                    }
                 }
             }
         }
         val episodes = routesAsc.map { entry ->
-            com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthReplayExporter.toReplayEpisode(
-                route = entry.route,
-                battleSamples = samplesByEnterId[entry.route.enterId].orEmpty(),
-            )
+            LabyrinthReplayExporter.fromJournalEvents(entry.route,
+                eventsByEnterId[entry.route.enterId].orEmpty().sortedWith(compareBy({ it.timestampMillis }, { it.eventSeq })))
         }
         ExportableReplayBatch(episodes, totalSamples)
     }

@@ -26,6 +26,11 @@ class LabyrinthShadowBattleRecorder {
         val labyrinthGuildId: Int,
         val startedAtMillis: Long,
         val limitSeconds: Int,
+        val teamIndex: Int,
+        val plannedTeams: Int,
+        val isContinuation: Boolean,
+        val submittedTeams: List<List<Int>>,
+        val replayRunKey: String?,
         var reviveTriggered: Boolean = false,
     )
 
@@ -67,10 +72,17 @@ class LabyrinthShadowBattleRecorder {
         startedAtMillis: Long,
         limitSeconds: Int = DEFAULT_BATTLE_LIMIT_SECONDS,
         catalogMeta: BattleQuestCatalogMeta? = null,
+        teamIndex: Int = 1,
+        plannedTeams: Int = 1,
+        isContinuation: Boolean = false,
+        submittedTeams: List<List<Int>> = listOf(teamUnitIds),
+        replayRunKey: String? = null,
     ): Boolean {
         val ownedIds = context.ownedUnits.mapTo(hashSetOf()) { it.unitId }
-        val normalizedTeam = teamUnitIds.distinct()
-        if (normalizedTeam.size !in 1..5 || normalizedTeam.size != teamUnitIds.size || !ownedIds.containsAll(normalizedTeam) || limitSeconds <= 0) {
+        val validTeams = submittedTeams.isNotEmpty() && submittedTeams.last() == teamUnitIds && submittedTeams.all {
+            it.size in 1..5 && it.distinct().size == it.size && ownedIds.containsAll(it)
+        }
+        if (!validTeams || teamIndex !in 1..plannedTeams || limitSeconds <= 0) {
             pendingAttempt = null
             return false
         }
@@ -82,7 +94,7 @@ class LabyrinthShadowBattleRecorder {
         val resolvedDbVersion = catalogMeta?.dbVersion?.takeIf { it.isNotEmpty() && DB_VERSION_REGEX.matches(it) }.orEmpty()
         pendingAttempt = PendingBattleAttempt(
             context = context,
-            teamUnitIds = normalizedTeam,
+            teamUnitIds = teamUnitIds.toList(),
             sampleId = UUID.randomUUID(),
             roundId = roundId,
             canonicalWaveSig = resolvedWaveSig,
@@ -91,6 +103,11 @@ class LabyrinthShadowBattleRecorder {
             labyrinthGuildId = labyrinthGuildId,
             startedAtMillis = startedAtMillis,
             limitSeconds = limitSeconds,
+            teamIndex = teamIndex,
+            plannedTeams = plannedTeams,
+            isContinuation = isContinuation,
+            submittedTeams = submittedTeams.map { it.toList() },
+            replayRunKey = replayRunKey,
         )
         return true
     }
@@ -100,20 +117,21 @@ class LabyrinthShadowBattleRecorder {
         resultCode: Int,
         observedAtMillis: Long,
         runtime: KernelRuntime,
+        gameRemainingSec: Double? = null,
     ): ShadowBattleSample? {
         val pending = pendingAttempt ?: return null
         pendingAttempt = null
         if (resultCode !in 0..2) return null
-        val elapsedSec = ((observedAtMillis - pending.startedAtMillis).coerceAtLeast(0L) / 1000.0)
-            .coerceIn(0.0, pending.limitSeconds.toDouble())
-        val battleFrames = (elapsedSec * 60.0).toInt().coerceIn(0, pending.limitSeconds * 60)
+        val realElapsedSec = (observedAtMillis - pending.startedAtMillis).coerceAtLeast(0L) / 1000.0
+        val remaining = gameRemainingSec?.takeIf { it in 0.0..pending.limitSeconds.toDouble() }
+        val timeSource = if (remaining == null) "wall_clock" else "game_timer"
         val observed = ObservedBattleResult(
             result = resultCode,
-            battleFrames = battleFrames,
+            battleFrames = remaining?.let { ((pending.limitSeconds - it) * 60).toInt() } ?: 0,
             limitSeconds = pending.limitSeconds,
             damageRatio = if (resultCode == 0) 1.0 else 0.0,
             totalDamage = 0L,
-            hasExactFrames = false,
+            hasExactFrames = remaining != null,
         )
         val sample = shadowBattleSample(
             context = pending.context,
@@ -125,11 +143,16 @@ class LabyrinthShadowBattleRecorder {
             bucket = pending.bucket,
             labyrinthGuildId = pending.labyrinthGuildId,
             dbVersion = pending.dbVersion,
+        ).copy(
+            timeSource = timeSource, realElapsedSec = realElapsedSec, gameRemainingSec = remaining,
+            teamIndex = pending.teamIndex, plannedTeams = pending.plannedTeams, isContinuation = pending.isContinuation,
+            submittedTeams = pending.submittedTeams, damageObserved = false, reviveTriggered = pending.reviveTriggered,
         )
         runtime.recordBattleSample(
             sample = sample,
             damageObserved = false,
-            timeSource = "wall_clock",
+            timeSource = timeSource,
+            replayRunKey = pending.replayRunKey,
             reviveTriggered = pending.reviveTriggered,
         )
         return sample
@@ -170,21 +193,5 @@ class LabyrinthShadowBattleRecorder {
     }
 }
 
-internal fun labyrinthShouldRecordShadowBattleAttempt(
-    kind: LabyrinthCombatKind?,
-    bossTeamMode: LabyrinthBossTeamMode,
-    plannedTeams: Int,
-    committedTeamCount: Int,
-    bossFallbackMultiTeamActive: Boolean,
-    bossEditorTeamIndex: Int?,
-    combatTeamIndex: Int,
-): Boolean {
-    if (kind == null) return false
-    if (kind != LabyrinthCombatKind.BOSS) return true
-    val sequentialBossContinuation = bossEditorTeamIndex == null && combatTeamIndex > 1
-    return bossTeamMode == LabyrinthBossTeamMode.SINGLE_TEAM &&
-        !bossFallbackMultiTeamActive &&
-        !sequentialBossContinuation &&
-        plannedTeams <= 1 &&
-        committedTeamCount <= 1
-}
+internal fun labyrinthShouldRecordShadowBattleAttempt(kind: LabyrinthCombatKind?, team: List<Int>): Boolean =
+    kind != null && team.isNotEmpty()
