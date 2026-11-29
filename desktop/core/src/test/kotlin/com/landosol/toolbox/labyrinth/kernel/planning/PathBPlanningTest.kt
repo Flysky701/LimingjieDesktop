@@ -309,13 +309,16 @@ class PathBPlanningTest {
         val result = context(route)
         assertEquals(7, result.difficulty)
         assertEquals(3, result.currentArea)
-        assertEquals(listOf(boss, BattleExam(77050101, 5, isBoss = true)), result.upcomingExams)
-        assertEquals(2, result.remainingShops)
+        assertEquals(listOf(3L, 5L, 6L, 7L), result.upcomingExams.map { it.blockId })
+        assertEquals(listOf(true, false, false, false), result.upcomingExams.map { it.immediateAssets })
+        assertTrue(result.upcomingExams.last().isFinalBoss)
+        assertEquals(1, result.remainingShops)
+        assertEquals(listOf(8L), result.reachableShops.map { it.blockId })
         assertTrue(result.enhanceNode21)
         assertEquals(result.cacheFingerprint, context(route.copy(allNodes = map.reversed())).cacheFingerprint)
         assertEquals(result.cacheFingerprint, context(route.copy(allNodes = emptyList())).cacheFingerprint)
         assertNotEquals(result.cacheFingerprint, context(route, tag = "other").cacheFingerprint)
-        assertEquals(listOf(5), context(route, area = 4).upcomingExams.map { it.area })
+        assertEquals(listOf(4, 5, 5), context(route, area = 4).upcomingExams.map { it.area })
     }
 
     @Test fun liveCalibratedShelvesMatchEmpiricalArchetypesAndSymmetryBreakingIsExact() {

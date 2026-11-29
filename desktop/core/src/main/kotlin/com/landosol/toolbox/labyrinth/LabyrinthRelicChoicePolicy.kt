@@ -239,12 +239,12 @@ class LabyrinthRelicChoicePolicy(
         val key = EstimateKey(planning, state, awards)
         lastEvaluation?.takeIf { it.first == key }?.let { return it.second }
         val evaluation = tryPathB {
-            evaluateRelicChoices(state, awards.keys, planning.upcomingExams, planning.passEstimator,
+            evaluateRelicChoices(state, awards.keys, planning.selectedExams, planning.passEstimator,
                 planning.scoreSettings,
                 shelfModel = com.landosol.toolbox.labyrinth.kernel.planning.ShopShelfModel.forOwnedRelics(state.relicIds),
                 relicMarks = awards)
         }?.takeIf { results ->
-            results.all { it.totalScore.isFinite() && (planning.upcomingExams.isEmpty() || it.usedModel) }
+            results.all { it.totalScore.isFinite() && (planning.selectedExams.isEmpty() || it.usedModel) }
         }
         lastEvaluation = key to evaluation
         return evaluation

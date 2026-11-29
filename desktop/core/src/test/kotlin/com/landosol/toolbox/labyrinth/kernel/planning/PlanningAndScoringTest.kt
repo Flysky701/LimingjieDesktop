@@ -22,6 +22,7 @@ class PlanningAndScoringTest {
         val old = json.decodeFromString<LabyrinthReplayEpisodeJson>(legacy)
         assertNull(old.initialState.initialGold)
         assertNull(old.initialState.guildId)
+        assertNull(old.initialState.enhanceNodeIds)
         assertNull(old.endReason)
         assertTrue(old.ledgerEntries.isEmpty())
         assertTrue(old.battleTeamAttempts.isEmpty())
@@ -29,6 +30,9 @@ class PlanningAndScoringTest {
         val route = LabyrinthRouteJson(42, 2, 5, 1, false, false, "", emptyList(), emptyList(), emptyList(),
             openingRelics = LabyrinthOpeningRelicState(2, setOf(31, 21)))
         val runtime = KernelRuntime()
+        val noNodes = route.copy(openingRelics = LabyrinthOpeningRelicState(2, emptySet()))
+        assertEquals(emptyList<Int>(), LabyrinthReplayExporter.toReplayEpisode(noNodes).initialState.enhanceNodeIds)
+        assertNull(LabyrinthReplayExporter.toReplayEpisode(route.copy(openingRelics = null)).initialState.enhanceNodeIds)
         val ledger = LabyrinthAlphaRupeeLedger { entry -> runtime.emit(KernelDomain.RUNTIME,
             KernelEventKinds.LEDGER_COMMITTED, RunLedgerPayload(LabyrinthReplayExporter.runKey(42), entry)) }
         ledger.commit(LedgerEntry("opening", LedgerKind.OPENING, 1, balanceAfter = 1000))

@@ -1,8 +1,14 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.labyrinth.kernel.planning.BattleEncounterOrigin
+import com.landosol.toolbox.labyrinth.kernel.planning.BattleIncomeRules
+import com.landosol.toolbox.labyrinth.kernel.planning.EnhancementEffects
+import com.landosol.toolbox.labyrinth.kernel.planning.OpeningEconomy
 import com.landosol.toolbox.labyrinth.kernel.planning.AreaClears
 import com.landosol.toolbox.labyrinth.kernel.planning.BlockClears
 import com.landosol.toolbox.labyrinth.kernel.planning.ScoreCounts
+import com.landosol.toolbox.labyrinth.kernel.planning.ShopItem
+import com.landosol.toolbox.labyrinth.kernel.planning.ShopItemKind
 import com.landosol.toolbox.labyrinth.kernel.planning.ShopDiscountModel
 import com.landosol.toolbox.labyrinth.kernel.planning.defaultEventTree
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes
@@ -11,7 +17,7 @@ import kotlinx.serialization.Serializable
 @Serializable
 enum class LedgerKind {
     OPENING, BALANCE, PURCHASE, REFRESH, EVENT_CHOICE, BATTLE_WIN, UNIT, RELIC,
-    NODE_ENTERED, BLOCK_CLEARED, AREA_CLEARED, SHELF, END,
+    NODE_ENTERED, BLOCK_CLEARED, AREA_CLEARED, SHELF, END, BATTLE_PAYOUT, BATTLE_ATTEMPT,
 }
 
 @Serializable
@@ -44,7 +50,23 @@ data class LedgerEntry(
     val balanceUncertain: Boolean = false,
     val initial: Boolean = false,
     val shelf: List<LedgerShelfItem> = emptyList(),
+    val shelfEdge: String? = null,
     val settledScore: Long? = null,
+    val encounterKey: String? = null,
+    val winningTeamIndex: Int? = null,
+    val gameRemainingSec: Double? = null,
+    val observedAward: Int? = null,
+    val compatibleEnhancementMasks: Set<Int>? = null,
+    val goldMasses: Map<Int, Double>? = null,
+    /** Conditional receipt support by the four-bit five-floor enhancement mask. */
+    val enhancementMinimum: Map<Int, Int>? = null,
+    val enhancementMaximum: Map<Int, Int>? = null,
+)
+
+data class WalletEvidence(
+    val confirmedAnchor: Int?, val projectedBaseline: Int?, val minBalance: Int?, val maxBalance: Int?,
+    val masses: Map<Int, Double>?, val revision: Int,
+    val enhancementBalances: Map<Int, IntRange> = emptyMap(),
 )
 
 /** One transaction book per run. Unresolved payouts retain their baseline for the next OCR anchor. */
@@ -60,6 +82,29 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
     private var lastShelf: LedgerEntry? = null
     val currentBalance: Int? @Synchronized get() = balanceBaseline.takeUnless { uncertainBalance }
 
+    private var conditional = emptyMap<Int, IntRange>()
+    private var confirmedAnchor: Int? = null
+    private var minBalance: Int? = null
+    private var maxBalance: Int? = null
+    private var masses: Map<Int, Double>? = null
+
+    @Synchronized
+    fun walletEvidence() = WalletEvidence(confirmedAnchor, balanceBaseline, minBalance, maxBalance, masses, book.size, conditional)
+
+    @Synchronized
+    fun onOpening(guildId: Int, nodes: Set<Int>?, now: Long, observedTotal: Int? = null) {
+        if ("opening" in book) {
+            if (observedTotal != null && book.values.none { it.kind == LedgerKind.BALANCE || it.goldDelta != null })
+                onShopCoinsObserved(observedTotal, true, now, txKey = "opening:confirmed")
+            return
+        }
+        val byMask = OpeningEconomy.alternatives(nodes).associate { OpeningEconomy.mask(it) to OpeningEconomy.from(guildId, it, openingTotal = observedTotal).gold }
+        val totals = byMask.values
+        commit(LedgerEntry("opening", LedgerKind.OPENING, now, estimated = observedTotal == null,
+            balanceAfter = totals.max(), uncertain = totals.min() != totals.max(),
+            minGoldDelta = totals.min(), maxGoldDelta = totals.max(), enhancementMinimum = byMask, enhancementMaximum = byMask))
+    }
+
     @get:Synchronized
     var lastUpdatedAtMillis: Long = Long.MIN_VALUE
         private set
@@ -67,6 +112,11 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
     @Synchronized
     fun reset() {
         book.clear()
+        conditional = emptyMap()
+        confirmedAnchor = null
+        minBalance = null
+        maxBalance = null
+        masses = null
         lastShelf = null
         anchorBlockId = null
         balanceBaseline = null
@@ -81,16 +131,59 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
         val anchor = entry.kind == LedgerKind.BALANCE || entry.kind == LedgerKind.OPENING
         val reconciliation = if (anchor) balanceBaseline?.let { base -> entry.balanceAfter?.minus(base) } else null
         if (anchor) {
+            val known = entry.balanceAfter
+            conditional = if (entry.kind == LedgerKind.OPENING && entry.enhancementMinimum != null) {
+                entry.enhancementMinimum.mapValues { (mask, min) -> min..requireNotNull(entry.enhancementMaximum)[mask]!! }
+            } else if (known != null) {
+                val possible = conditional.filterValues { known in it }.keys.ifEmpty { conditional.keys }
+                possible.associateWith { known..known }
+            } else emptyMap()
             balanceBaseline = entry.balanceAfter
-            uncertainBalance = false
-            walletAnchored = entry.kind == LedgerKind.BALANCE
+            uncertainBalance = entry.uncertain
+            minBalance = entry.minGoldDelta ?: entry.balanceAfter
+            maxBalance = entry.maxGoldDelta ?: entry.balanceAfter
+            masses = entry.balanceAfter?.takeUnless { entry.uncertain }?.let { mapOf(it to 1.0) }
+            if (!entry.estimated) confirmedAnchor = entry.balanceAfter
+            uncertainBalance = uncertainBalance || entry.estimated
+            walletAnchored = !entry.estimated
             anchorBlockId = entry.blockId
         } else if (entry.goldDelta != null || entry.uncertain) {
             // A purchase can spend an unresolved reward. Keep the signed projection so the next
             // anchor reconciles the whole missing payout, even if the projection falls below zero.
+            val lo = entry.minGoldDelta ?: entry.goldDelta
+            val hi = entry.maxGoldDelta ?: entry.goldDelta
+            conditional = conditional.mapValues { (mask, r) ->
+                val lower = entry.enhancementMinimum?.get(mask) ?: lo
+                val upper = entry.enhancementMaximum?.get(mask) ?: hi
+                (lower?.let { (r.first + it).coerceAtLeast(0) } ?: 0)..(r.last + (upper ?: 0)).coerceAtLeast(0)
+            }
+            minBalance = minBalance?.let { if (lo == null) 0 else (it + lo).coerceAtLeast(0) }
+            maxBalance = maxBalance?.let { (it + (hi ?: 0)).coerceAtLeast(0) }
+            val deltas = entry.goldMasses ?: lo?.takeIf { it == hi }?.let { mapOf(it to 1.0) }
+            masses = masses?.let { before -> deltas?.let {
+                val after = mutableMapOf<Int, Double>()
+                for ((balance, mass) in before) for ((delta, p) in deltas) {
+                    val next = balance + delta
+                    if (next >= 0) after[next] = after.getOrDefault(next, 0.0) + mass * p
+                }
+                val total = after.values.sum()
+                after.takeIf { total > 0 }?.mapValues { (_, mass) -> mass / total }
+            } }
             balanceBaseline = balanceBaseline?.plus(entry.goldDelta ?: 0)
             uncertainBalance = uncertainBalance || entry.uncertain || (balanceBaseline ?: 0) < 0
             walletAnchored = false
+        }
+        entry.compatibleEnhancementMasks?.let { masks ->
+            conditional = conditional.filterKeys(masks::contains).ifEmpty { conditional }
+        }
+        if (conditional.isNotEmpty()) {
+            minBalance = conditional.values.minOf { it.first }
+            maxBalance = conditional.values.maxOf { it.last }
+        }
+        if (entry.kind == LedgerKind.BATTLE_PAYOUT && minBalance != null && minBalance == maxBalance &&
+            confirmedAnchor != null && balanceBaseline == minBalance) {
+            uncertainBalance = false
+            masses = mapOf(requireNotNull(minBalance) to 1.0)
         }
         if (anchor || entry.goldDelta != null || entry.uncertain) lastUpdatedAtMillis = entry.timestampMillis
         val committed = entry.copy(balanceAfter = balanceBaseline, reconciliationDelta = reconciliation, balanceUncertain = uncertainBalance)
@@ -108,11 +201,42 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
     }
 
     @Synchronized
-    fun onShelfObserved(items: List<LedgerShelfItem>, blockId: Long?, refreshIndex: Int, timestampMillis: Long) {
+    fun onShelfObserved(items: List<LedgerShelfItem>, blockId: Long?, refreshIndex: Int, timestampMillis: Long, edge: String? = null) {
         val visit = "$blockId:$refreshIndex"
-        if (lastShelf?.let { it.txKey.startsWith("shelf:$visit:") && it.shelf == items } == true) return
-        val entry = LedgerEntry("shelf:$visit:$timestampMillis", LedgerKind.SHELF, timestampMillis, blockId, shelf = items)
+        if (lastShelf?.let { it.txKey.startsWith("shelf:$visit:") && it.shelf == items && it.shelfEdge == edge } == true) return
+        val txKey = "shelf:$visit:$timestampMillis" + if (edge == "full") ":full" else ""
+        val entry = LedgerEntry(txKey, LedgerKind.SHELF, timestampMillis, blockId, shelf = items, shelfEdge = edge)
         if (commit(entry)) lastShelf = entry
+    }
+
+    /** Only the completed scan establishes stock, including rows between the viewport edges. */
+    @Synchronized
+    fun observedShelf(block: Long, refresh: Int): List<ShopItem>? {
+        val stock = book.values.toList().asReversed().asSequence()
+            .filter { it.blockId == block }
+            .takeWhile { it.kind != LedgerKind.REFRESH && it.kind != LedgerKind.PURCHASE }
+            .firstOrNull { it.kind == LedgerKind.SHELF && it.shelfEdge == "full" &&
+                it.txKey.startsWith("shelf:$block:$refresh:") }?.shelf ?: return null
+        return buildList {
+            for ((slot, item) in stock.withIndex()) {
+                if (item.status == "DISABLED") continue
+                if (item.status != "AVAILABLE") return null
+                val imprint = item.kind == "ROLE_IMPRINT" && item.role != null
+                val price = estimatedShopItemPrice(item.rarity, imprint, item.choiceImprint, false, false) ?: return null
+                val kind = when {
+                    imprint -> if (item.choiceImprint) ShopItemKind.ROLE_CHOICE_IMPRINT else ShopItemKind.ROLE_IMPRINT
+                    item.relicId?.toIntOrNull() == null -> return null
+                    else -> when (item.rarity) {
+                        1 -> ShopItemKind.RELIC_1STAR
+                        2 -> ShopItemKind.RELIC_2STAR
+                        3 -> ShopItemKind.RELIC_3STAR
+                        4 -> ShopItemKind.RELIC_4STAR
+                        else -> return null
+                    }
+                }
+                add(ShopItem("slot:$slot", kind, price, relicId = item.relicId?.toIntOrNull()))
+            }
+        }
     }
 
     @Synchronized
@@ -130,35 +254,133 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
             goldDelta = price?.let { -it }, estimated = price != null, uncertain = price == null))
     }
 
+    fun onEstimatedPurchase(rarity: Int?, imprint: Boolean, choice: Boolean?, nodes: Set<Int>?, relic40003: Boolean,
+                            now: Long, txKey: String, itemId: String?, blockId: Long?) {
+        val prices = OpeningEconomy.alternatives(nodes).flatMap { ids ->
+            (choice?.let(::listOf) ?: listOf(false, true)).mapNotNull {
+                estimatedShopItemPrice(rarity, imprint, it, 21 in ids, relic40003)?.let { price -> OpeningEconomy.mask(ids) to -price }
+            }
+        }.groupBy({ it.first }, { it.second })
+        val lo = prices.values.flatten().minOrNull()
+        val hi = prices.values.flatten().maxOrNull()
+        commit(LedgerEntry(txKey, LedgerKind.PURCHASE, now, blockId, itemId = itemId, estimated = true,
+            goldDelta = lo?.takeIf { it == hi }, uncertain = lo == null || lo != hi, minGoldDelta = lo, maxGoldDelta = hi,
+            enhancementMinimum = prices.mapValues { it.value.min() }, enhancementMaximum = prices.mapValues { it.value.max() }))
+    }
+
+    @Synchronized
     fun onEventChoiceCommitted(choiceId: String?, timestampMillis: Long, txKey: String = "event:$timestampMillis",
-                               blockId: Long? = null, outcome: String? = null) {
+                               blockId: Long? = null, outcome: String? = null, confirmedDebit: Int? = null, observedAward: Int? = null) {
         val id = choiceId?.trim()
         // Arena prize is credited with the winning battle receipt.
         val arena = id?.toIntOrNull() in arenaPrizes
         val nextEvent = outcome?.substringAfter("event:", "")?.toIntOrNull()
-        val observedDelta = eventOptionsByChoice[id]?.takeIf { nextEvent != null }?.let { option ->
-            option.branches.singleOrNull { it.nextEventId == nextEvent }?.let { it.goldDelta - option.conditionValue }
+        fun acquisition(coins: Int) = if ("relic:40009" in book && coins > 0) coins * 7 / 10 else coins
+        val option = eventOptionsByChoice[id]
+        val observedDelta = option?.let {
+            val branch = when {
+                nextEvent != null -> it.branches.singleOrNull { b -> b.nextEventId == nextEvent }
+                outcome == "NODE_SELECTION" && it.branches.any { b -> b.nextEventId != null } ->
+                    it.branches.singleOrNull { b -> b.nextEventId == null }
+                else -> null
+            }
+            branch?.let { b -> acquisition(b.goldDelta) - it.conditionValue }
         }
-        val range = if (arena) null else eventRanges[id]
-        val delta = observedDelta ?: DETERMINISTIC_GOLD_EVENT_DELTAS[id] ?: range?.first?.takeIf { it == range.last }
+        val possibilities = option?.branches?.groupBy { acquisition(it.goldDelta) - option.conditionValue }
+            ?.mapValues { (_, branches) -> branches.sumOf { it.probability } }
+        val range = when {
+            arena -> null
+            possibilities != null -> possibilities.keys.min()..possibilities.keys.max()
+            else -> eventRanges[id]?.let { acquisition(it.first)..acquisition(it.last) }
+        }
+        val paidSlate = id == "11071" || id == "11072"
+        val unresolvedDebit = paidSlate && confirmedDebit == null
+        val delta = when {
+            paidSlate -> confirmedDebit?.let { (observedAward ?: 0) - it }
+            observedAward != null -> observedAward - (confirmedDebit ?: option?.conditionValue ?: 0)
+            else -> observedDelta ?: DETERMINISTIC_GOLD_EVENT_DELTAS[id]?.let(::acquisition) ?: range?.first?.takeIf { it == range.last }
+        }
         commit(LedgerEntry(txKey, LedgerKind.EVENT_CHOICE, timestampMillis, blockId, choiceId = id, outcome = outcome,
-            goldDelta = delta, minGoldDelta = range?.first, maxGoldDelta = range?.last,
-            uncertain = (range != null && delta == null) || id == null))
+            goldDelta = delta, minGoldDelta = delta ?: range?.first, maxGoldDelta = if (unresolvedDebit) 0 else delta ?: range?.last,
+            goldMasses = possibilities?.takeIf { delta == null && !unresolvedDebit && !arena },
+            uncertain = unresolvedDebit || (range != null && delta == null) || id == null))
     }
 
     @Synchronized
-    fun onBattleWon(blockId: Long, area: Int, kind: LabyrinthCombatKind, timestampMillis: Long, observedGold: Int? = null) {
-        if ("win:$blockId" in book) return
-        val choice = book.values.lastOrNull { it.blockId == blockId && it.kind == LedgerKind.EVENT_CHOICE }?.choiceId
-        val prize = choice?.toIntOrNull()?.let { arenaPrizes[it] }
-        // The map planning model supplies estimates until the shop wallet confirms the reward.
-        val delta = observedGold ?: prize ?: when (kind) {
-            LabyrinthCombatKind.NORMAL -> 300
-            LabyrinthCombatKind.EX -> 500
-            LabyrinthCombatKind.BOSS -> if (area == 5) 0 else 600
+    fun encounterKey(blockId: Long, eventInstance: String? = null, encounterOrdinal: Int = 1): String {
+        val instance = eventInstance ?: book.values.lastOrNull { it.blockId == blockId && it.kind == LedgerKind.EVENT_CHOICE }?.txKey
+        return when {
+            instance != null -> "win:$blockId:event:$instance:$encounterOrdinal"
+            encounterOrdinal == 1 -> "win:$blockId" // Also the key in pre-ordinal journals.
+            else -> "win:$blockId:map:$encounterOrdinal"
         }
-        commit(LedgerEntry("win:$blockId", LedgerKind.BATTLE_WIN, timestampMillis, blockId, area,
-            choiceId = choice, battleKind = kind, goldDelta = delta, estimated = observedGold == null && prize == null))
+    }
+
+    @Synchronized
+    fun onBattleWon(blockId: Long, area: Int, kind: LabyrinthCombatKind, timestampMillis: Long,
+                    observedGold: Int? = null, enhanceNodeIds: Set<Int>? = null, relicIds: Set<Int> = emptySet(),
+                    gameRemainingSec: Double? = null, winningTeamIndex: Int? = null,
+                    eventInstance: String? = null, encounterOrdinal: Int = 1) {
+        val choice = book.values.lastOrNull { it.blockId == blockId && it.kind == LedgerKind.EVENT_CHOICE }
+        val instance = eventInstance ?: choice?.txKey
+        val key = encounterKey(blockId, instance, encounterOrdinal)
+        val prizes = when (choice?.choiceId) {
+            "arena.normal" -> arenaPrizes.filterKeys { it % 10 == 1 }.values
+            "arena.extreme" -> arenaPrizes.filterKeys { it % 10 == 2 }.values
+            else -> listOfNotNull(choice?.choiceId?.toIntOrNull()?.let(arenaPrizes::get))
+        }.map { if (40009 in relicIds || "relic:40009" in book) it * 7 / 10 else it }
+        val origin = if (instance == null) BattleEncounterOrigin.MAP else BattleEncounterOrigin.EVENT
+        val prior = book[key]
+        val corrections = if (prior == null) emptyList() else book.values.filter { it.encounterKey == key && it.kind == LedgerKind.BATTLE_PAYOUT }
+        val teamIndex = winningTeamIndex ?: corrections.lastOrNull { it.winningTeamIndex != null }?.winningTeamIndex ?: prior?.winningTeamIndex
+        val remaining = gameRemainingSec ?: corrections.lastOrNull { it.gameRemainingSec != null }?.gameRemainingSec ?: prior?.gameRemainingSec
+        val owned = if ("relic:40009" in book) relicIds + 40009 else relicIds
+        fun payout(nodes: Set<Int>, timer: Double, team: Int, upper: Boolean = false) = BattleIncomeRules.goldOnWin(kind,
+            teamIndex ?: team, remaining ?: timer, area == 5, EnhancementEffects(nodes, owned), origin,
+            if (upper) prizes.maxOrNull() else prizes.minOrNull())
+        val alternatives = OpeningEconomy.alternatives(enhanceNodeIds)
+        val low = observedGold ?: alternatives.mapNotNull { payout(it, 0.0, 3) }.minOrNull()
+        val high = observedGold ?: alternatives.mapNotNull { payout(it, 90.0, 1, upper = true) }.maxOrNull()
+        val delta = observedGold ?: payout(alternatives.first(), 30.0, 1)
+        fun limits(timer: Double, team: Int, upper: Boolean = false) = alternatives.mapNotNull { ids ->
+            (observedGold ?: payout(ids, timer, team, upper))?.let { OpeningEconomy.mask(ids) to it }
+        }.toMap()
+        val compatible = observedGold?.let { actual ->
+            alternatives.filter { ids ->
+                val min = payout(ids, 0.0, 3)
+                val max = payout(ids, 90.0, 1, upper = true)
+                min == null || max == null || actual in min..max
+            }.mapTo(mutableSetOf(), OpeningEconomy::mask)
+        }
+        val minimum = limits(0.0, 3)
+        val maximum = limits(90.0, 1, upper = true)
+        if (prior != null) {
+            if (!prior.estimated || corrections.any { !it.estimated } || low == null || high == null) return
+            if (observedGold == null && gameRemainingSec == null && winningTeamIndex == null) return
+            val refinement = if (observedGold != null) "payout:$key" else "timer:$key:$teamIndex:$remaining"
+            if (refinement in book) return
+            val anchored = book.values.dropWhile { it.txKey != key }.any { it.kind == LedgerKind.BALANCE }
+            val receipts = listOf(prior) + corrections
+            val oldDelta = receipts.sumOf { it.goldDelta ?: 0 }
+            val oldLow = receipts.sumOf { it.minGoldDelta ?: it.goldDelta ?: 0 }
+            val oldHigh = receipts.sumOf { it.maxGoldDelta ?: it.goldDelta ?: 0 }
+            commit(LedgerEntry(refinement, LedgerKind.BATTLE_PAYOUT, timestampMillis, blockId, area,
+                encounterKey = key, winningTeamIndex = teamIndex, gameRemainingSec = remaining, observedAward = observedGold,
+                compatibleEnhancementMasks = compatible,
+                goldDelta = if (anchored) 0 else (delta ?: low) - oldDelta, estimated = observedGold == null,
+                minGoldDelta = if (anchored) 0 else low - oldLow, maxGoldDelta = if (anchored) 0 else high - oldHigh,
+                enhancementMinimum = minimum.mapValues { (mask, amount) -> if (anchored) 0 else amount -
+                    receipts.sumOf { it.enhancementMinimum?.get(mask) ?: it.minGoldDelta ?: it.goldDelta ?: 0 } },
+                enhancementMaximum = maximum.mapValues { (mask, amount) -> if (anchored) 0 else amount -
+                    receipts.sumOf { it.enhancementMaximum?.get(mask) ?: it.maxGoldDelta ?: it.goldDelta ?: 0 } }))
+            return
+        }
+        commit(LedgerEntry(key, LedgerKind.BATTLE_WIN, timestampMillis, blockId, area,
+            choiceId = choice?.choiceId, battleKind = kind, encounterKey = key, goldDelta = delta,
+            winningTeamIndex = teamIndex, gameRemainingSec = remaining, observedAward = observedGold,
+            compatibleEnhancementMasks = compatible, estimated = observedGold == null, uncertain = low == null || low != high,
+            minGoldDelta = low, maxGoldDelta = high,
+            enhancementMinimum = minimum, enhancementMaximum = maximum))
     }
 
     fun onAssetsConfirmed(units: Collection<String>, relics: Collection<String>, timestampMillis: Long,

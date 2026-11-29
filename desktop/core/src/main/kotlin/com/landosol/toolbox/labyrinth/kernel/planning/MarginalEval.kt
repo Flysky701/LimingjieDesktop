@@ -1,7 +1,9 @@
 package com.landosol.toolbox.labyrinth.kernel.planning
 
+import com.landosol.toolbox.labyrinth.LabyrinthCombatKind
 import com.landosol.toolbox.labyrinth.LabyrinthRelicMark
 import com.landosol.toolbox.labyrinth.canonicalLabyrinthRoleId
+import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValueSource
 import com.landosol.toolbox.labyrinth.kernel.strategy.labyrinthCharacterIdToUnitId
 import kotlin.math.abs
 
@@ -13,7 +15,26 @@ data class BattleExam(
     val maxTeams: Int = 3,
     val isEx: Boolean = false,
     val expectedTimeSec: Double = 0.0,
-)
+    val limitSeconds: Double = 90.0,
+    val origin: BattleEncounterOrigin = BattleEncounterOrigin.MAP,
+    val isFinalBoss: Boolean = false,
+    val eventAward: Int? = null,
+    val blockId: Long? = null,
+    val eventInstance: String? = null,
+    val immediateAssets: Boolean = true,
+) {
+    companion object {
+        const val UNRECOGNIZED_QUEST = 0
+    }
+
+    internal val kind get() = when {
+        isBoss -> LabyrinthCombatKind.BOSS
+        isEx -> LabyrinthCombatKind.EX
+        else -> LabyrinthCombatKind.NORMAL
+    }
+}
+
+data class ShopVisitState(val blockId: Long, val refreshesUsed: Int = 0, val shelf: List<ShopItem>? = null)
 
 data class PlanningState(
     val difficulty: Int,
@@ -28,15 +49,45 @@ data class PlanningState(
     val targetScore: Long = 0L,
     val confirmedPts: Long = 0L,
     val scoreRemainder: Int = 0,
+    val enhanceNodeIds: Set<Int>? = null,
+    val walletEvidence: com.landosol.toolbox.labyrinth.WalletEvidence? = null,
+    val cursorBlockId: Long? = null,
+    val openShop: ShopVisitState? = null,
+    val pendingEventId: Int? = null,
+    val reviveUsed: Int = 0,
+    val guildId: Int = 0,
+    val confirmedAreaIds: Set<Int> = emptySet(),
+    val remainingPolicy: com.landosol.toolbox.labyrinth.LabyrinthRoutePolicy? = null,
 ) {
-    internal val discount: ShopDiscountModel get() = ShopDiscountModel(enhanceNode21, 40003 in relicIds)
+    internal val discount: ShopDiscountModel get() = ShopDiscountModel(enhanceNodeIds?.contains(21) ?: enhanceNode21, 40003 in relicIds)
 }
+
+enum class BattleOutcomeResult { WIN, TIMEOUT, WIPE }
+
+data class BattleOutcome(
+    val probability: Double,
+    val result: BattleOutcomeResult,
+    val teamsActuallyUsed: Int,
+    val winningTeamIndex: Int?,
+    val winRemRatio: Double?,
+    val gameRemainingSec: Double?,
+    val goldEstimate: Int?,
+    val realElapsedSec: Double,
+)
 
 data class PassEstimate(
     val pPass: Double,
     val expectedTeams: Double,
     val teamWinProbs: List<Double> = emptyList(),
     val selectedTeams: List<List<Int>> = emptyList(),
+    val source: BattleValueSource? = null,
+    val firstTeamKillProb: Double = teamWinProbs.firstOrNull() ?: pPass,
+    val predictedWinRemRatio: Double? = null,
+    val outcomes: List<BattleOutcome> = emptyList(),
+    val expectedGold: Double = 0.0,
+    val expectedRealTimeSec: Double = 0.0,
+    val selectionReason: String? = null,
+    val retryOverheadSec: Double = 0.0,
 )
 
 fun interface BattlePassEstimator {
@@ -70,7 +121,10 @@ fun passProfile(
     var expectedTimeSec = 0.0
     val selectedTeamsByQuest = linkedMapOf<Int, List<List<Int>>>()
     val conditional = exams.map { exam ->
-        val estimate = when (estimator) {
+        val estimate = if (!exam.immediateAssets || exam.questId == BattleExam.UNRECOGNIZED_QUEST) {
+            val prior = if (exam.isBoss) 0.99 else if (exam.isEx) 0.98 else 0.995
+            PassEstimate(prior, 1.0)
+        } else when (estimator) {
             is SeedAwareBattlePassEstimator -> estimator.estimate(state, exam, seedTeamsByQuest[exam.questId].orEmpty())
             else -> estimator?.estimate(state, exam)
         } ?: return null
@@ -82,7 +136,10 @@ fun passProfile(
         val alive = withCharge + withoutCharge
         val retry = if (exam.isBoss) 0.0 else withCharge * (1.0 - p)
         expectedTeams += (alive + retry) * estimate.expectedTeams
-        expectedTimeSec += (alive + retry) * exam.expectedTimeSec
+        val modeledTime = estimate.outcomes.isNotEmpty() && estimate.expectedRealTimeSec > 0.0
+        val attemptTime = if (modeledTime) estimate.expectedRealTimeSec else exam.expectedTimeSec
+        expectedTimeSec += (alive + retry) * attemptTime
+        if (modeledTime) expectedTimeSec += retry * estimate.retryOverheadSec
         withCharge *= p
         withoutCharge = (withoutCharge + retry) * p
         if (alive > 0.0) (withCharge + withoutCharge) / alive else 0.0
@@ -153,10 +210,10 @@ fun awardCollections(
         (addedRelics.size.toLong() + newRelics) * settings.relicPts
     val ticks = state.scoreRemainder + base * settings.scoreRates.getValue(state.difficulty)
     return state.copy(
-        ownedCharacterIds = state.ownedCharacterIds + addedUnits,
+        ownedCharacterIds = owned + addedUnits,
         relicIds = state.relicIds + addedRelics,
         markStacks = marks,
-        reviveAvailable = state.reviveAvailable || REVIVE_RELIC_ID in addedRelics,
+        reviveAvailable = state.reviveAvailable || (state.reviveUsed == 0 && REVIVE_RELIC_ID in addedRelics),
         confirmedPts = state.confirmedPts + Math.floorDiv(ticks, 100L),
         scoreRemainder = Math.floorMod(ticks, 100L).toInt(),
     )
@@ -277,6 +334,7 @@ data class EventBranchSpec(
     val newUnits: Int = 0,
     val newRelics: Int = 0,
     val elapsedSec: Double = 0.0,
+    val battleKindWon: LabyrinthCombatKind? = null,
 )
 
 data class EventOptionSpec(
@@ -321,6 +379,52 @@ private fun checkProbabilityMass(probabilities: Iterable<Double>) {
 private val eventRanking = compareByDescending<EventChoiceEval> { it.totalScore }
     .thenBy { it.expectedTimeSec }.thenBy { it.choiceId }
 
+internal fun applyEventBranch(state: PlanningState, principal: Int, branch: EventBranchSpec,
+                              settings: ScoreSettings, relicMarks: Map<Int, RelicMarkAward> = emptyMap()): PlanningState {
+    val gold = state.alphaRupee?.let { Math.addExact(it - principal, branch.goldDelta) }
+    require(gold == null || gold >= 0) { "Event branch spends more gold than available" }
+    val delta = branch.goldDelta.toLong() - principal
+    val wallet = state.walletEvidence
+    val shiftedWallet = if (gold == null && wallet != null && delta != 0L) {
+        fun shifted(balance: Int) = (balance + delta).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+        val masses = wallet.masses?.entries?.groupingBy { shifted(it.key) }
+            ?.fold(0.0) { total, entry -> total + entry.value }
+        wallet.copy(
+            minBalance = wallet.minBalance?.let(::shifted), maxBalance = wallet.maxBalance?.let(::shifted),
+            masses = masses, enhancementBalances = wallet.enhancementBalances.mapValues { (_, range) ->
+                shifted(range.first)..shifted(range.last)
+            },
+        )
+    } else wallet
+    val battleBase = when (branch.battleKindWon) {
+        LabyrinthCombatKind.NORMAL -> settings.normalPts
+        LabyrinthCombatKind.EX -> settings.exPts
+        LabyrinthCombatKind.BOSS -> settings.bossPts
+        null -> 0
+    }
+    val ticks = state.scoreRemainder + battleBase.toLong() * settings.scoreRates.getValue(state.difficulty)
+    return awardCollections(state.copy(alphaRupee = gold, walletEvidence = shiftedWallet,
+        confirmedPts = state.confirmedPts + ticks / 100, scoreRemainder = (ticks % 100).toInt()), settings, branch.characterIds,
+        branch.relicIds, branch.newUnits, branch.newRelics, relicMarks)
+}
+
+/** Production event variants extend the unchanged cross-language reference tree. */
+internal fun officialEventTree(normal: Double, ex: Double, guild9: Boolean): Map<Int, List<EventOptionSpec>> {
+    val tree = defaultEventTree(normal, ex).toMutableMap()
+    for (event in 1101..1104) tree[event] = (1..2).map { slot ->
+        EventOptionSpec(event * 10 + slot, listOf(EventBranchSpec(goldDelta = 200, newUnits = 2)))
+    }
+    for (event in listOf(1105, 1109, 1113, 1117)) tree[event] = tree.getValue(event).map { option ->
+        option.copy(branches = option.branches.mapIndexed { index, branch ->
+            if (index == 0) branch.copy(battleKindWon =
+                if (option.choiceId % 10 == 1) LabyrinthCombatKind.NORMAL else LabyrinthCombatKind.EX) else branch
+        })
+    }
+    return if (!guild9) tree else tree.mapValues { (_, options) -> options.map { option ->
+        option.copy(branches = option.branches.map { it.copy(goldDelta = it.goldDelta * 7 / 10) })
+    } }
+}
+
 /** Resolves each continuation after observing its parent branch and checking the new wallet. */
 fun evaluateEventOptions(
     state: PlanningState,
@@ -338,6 +442,7 @@ fun evaluateEventOptions(
     targetScore: Long = state.targetScore,
     lambdaRate: Double = 0.0,
     firstContinuation: Boolean = false,
+    continuation: ((PlanningState) -> RouteDpResult)? = null,
 ): List<EventChoiceEval> {
     require(lambdaRate.isFinite() && lambdaRate >= 0.0)
     checkProbabilityMass(futureScoreDistribution.values)
@@ -346,7 +451,8 @@ fun evaluateEventOptions(
         shopDistributionFn?.invoke(s)?.also { checkProbabilityMass(it.values) }
             ?: if (shopCurve == null) shopPayouts(s, settings, shelfModel) else null
 
-    val initialShop = payouts(state)?.expectedPts() ?: shopCurve?.invoke(state) ?: 0.0
+    val suffixes = mutableMapOf<PlanningState, RouteDpResult>()
+    val initialShop = if (continuation == null) payouts(state)?.expectedPts() ?: shopCurve?.invoke(state) ?: 0.0 else 0.0
     val initialProfile = passProfile(state, exams, estimator)
     val beforeSeeds = initialProfile?.selectedTeamsByQuest.orEmpty()
     fun points(profile: BattlePassProfile) = battlePoints(exams, profile, settings, state.difficulty)
@@ -361,6 +467,14 @@ fun evaluateEventOptions(
         var usedModel = exams.isNotEmpty() && initialProfile != null
         for (outcome in outcomes) {
             val (prob, after, elapsed) = outcome
+            if (continuation != null) {
+                val suffix = suffixes.getOrPut(after) { continuation(after) }
+                direct += prob * (after.confirmedPts - state.confirmedPts)
+                shop += prob * (suffix.expectedScore - after.confirmedPts)
+                hit += prob * suffix.probReachTarget
+                time += prob * (elapsed + suffix.expectedTimeSec)
+                continue
+            }
             val distribution = payouts(after)
             val balance = distribution?.expectedPts() ?: shopCurve?.invoke(after) ?: 0.0
             val afterSeeds = if (after == state || beforeSeeds.isEmpty()) beforeSeeds
@@ -396,10 +510,7 @@ fun evaluateEventOptions(
         val principal = if (deductConditionPrincipal) option.conditionValue else 0
         val outcomes = option.branches.flatMapIndexed { index, branch ->
             if (branch.probability == 0.0) return@flatMapIndexed emptyList()
-            val gold = wallet?.let { Math.addExact(it - principal, branch.goldDelta) }
-            require(gold == null || gold >= 0) { "Event branch spends more gold than available" }
-            val after = awardCollections(start.state.copy(alphaRupee = gold), settings, branch.characterIds,
-                branch.relicIds, branch.newUnits, branch.newRelics, relicMarks)
+            val after = applyEventBranch(start.state, principal, branch, settings, relicMarks)
             val leaf = EventChoiceOutcome(branch.probability, after, start.elapsedSec + option.timeSec + branch.elapsedSec,
                 start.choices + option.choiceId, start.branchIndices + index)
             val next = branch.nextEventId ?: return@flatMapIndexed listOf(leaf)

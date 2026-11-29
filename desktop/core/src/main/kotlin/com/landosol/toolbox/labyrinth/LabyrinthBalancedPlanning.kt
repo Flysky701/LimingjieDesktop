@@ -161,7 +161,10 @@ internal fun labyrinthBalancedBattleRecommendation(
     if (planner == null) return LabyrinthBalancedBattlePlanningOutput(
         LabyrinthBattleTeamRecommendationResult.Unavailable(unavailableReason ?: "角色决策资料未加载"), false)
     return try {
-        val valueContext = if (allowSupplementLead) battleValueContext?.copy(isBossBattle = true) else battleValueContext
+        val valueContext = battleValueContext?.copy(
+            isBossBattle = allowSupplementLead || battleValueContext.isBossBattle,
+            startingTeamIndex = if (allowSupplementLead || battleValueContext.isBossBattle) teamIndex else 1,
+        )
         val result = if (retryNumber > 0) planner.retryRecommendation(
             acquiredCharacterIds = eligibleIds, context = context,
             failedTeamSignatures = failedSignatures, retryNumber = retryNumber,

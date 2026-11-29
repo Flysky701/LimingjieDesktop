@@ -1,6 +1,7 @@
 package com.landosol.toolbox.labyrinth
 
 import com.landosol.toolbox.labyrinth.kernel.planning.RouteDpResult
+import com.landosol.toolbox.labyrinth.kernel.planning.withOpeningRequirements
 import com.landosol.toolbox.labyrinth.kernel.planning.RouteGraph
 import com.landosol.toolbox.labyrinth.kernel.planning.ScoreSettings
 import com.landosol.toolbox.labyrinth.kernel.planning.evaluateOfficialScoreRoute
@@ -351,47 +352,21 @@ class LabyrinthOpeningRouteMatcher(
         val current = currentBlockId?.let { byId[it] ?: return RouteSearchResult.NoRoute }
         val areas = policy.targetAreas(difficulty).filter { current == null || it >= current.area }
         if (areas.isEmpty() || !areas.containsAll(policy.requiredAreas)) return RouteSearchResult.NoRoute
+        // The production layout has the five official floor lengths. Small partial fixtures can
+        // exercise the same screen when they explicitly supply six candidate map EX encounters.
+        val screenSix = current == null && areas == (1..5).toList() &&
+            (nodes.count { it.blockType == LabyrinthNodeTypes.EX_BATTLE } >= 6 || areas.all { area ->
+                nodes.any { it.area == area && it.column >= requireNotNull(policy.lastColumn(area)) }
+            })
         val graph = officialRouteGraph(nodes.filter { it.area in areas }, areas, policy, current)
-            ?: return RouteSearchResult.NoRoute
+            ?: return if (screenSix) RouteSearchResult.Rejected("没有满足约束的通关路线，可随通关达成的地图 EX 为 0 个")
+                else RouteSearchResult.NoRoute
         val enforceTarget = policy.targetScore > 0L && currentBlockId == null
-        val best = if (policy.requiredBlockTypes.isEmpty()) {
-            if (enforceTarget) {
-                val evaluation = evaluateOpeningScoreTarget(
-                    graph = graph,
-                    difficulty = difficulty,
-                    targetScore = policy.targetScore,
-                    settings = settings,
-                    guildId = guildId,
-                    enhanceNodeIds = enhanceNodeIds,
-                )
-                if (evaluation.shouldRetire) {
-                    return RouteSearchResult.Rejected(evaluation.gate.reason, fatal = false)
-                }
-                evaluation.bestRoute
-            } else {
-                evaluateOfficialScoreRoute(
-                    graph = graph,
-                    difficulty = difficulty,
-                    settings = settings,
-                    guildId = guildId,
-                    enhanceNodeIds = enhanceNodeIds,
-                ).dp.bestRoute
-            }
-        } else {
-            val requiredResult = scoreWithRequiredBlockTypes(
-                graph = graph,
-                settings = settings,
-                difficulty = difficulty,
-                requiredTypes = policy.requiredBlockTypes,
-                targetScore = if (enforceTarget) policy.targetScore else 0L,
-                guildId = guildId,
-                enhanceNodeIds = enhanceNodeIds,
-            ) ?: return RouteSearchResult.NoRoute
-            if (requiredResult.rejectedReason != null) {
-                return RouteSearchResult.Rejected(requiredResult.rejectedReason, fatal = false)
-            }
-            requiredResult.route
-        }
+        val result = scoreWithRequiredBlockTypes(graph, settings, difficulty, policy.requiredBlockTypes,
+            if (enforceTarget) policy.targetScore else 0L, guildId, enhanceNodeIds, if (screenSix) 6 else 0)
+            ?: return RouteSearchResult.NoRoute
+        result.rejectedReason?.let { return RouteSearchResult.Rejected(it) }
+        val best = result.route
         return RouteSearchResult.Found(LabyrinthRoute(enterId, best.map { byId.getValue(it.blockId) }))
     }
 
@@ -481,33 +456,15 @@ class LabyrinthOpeningRouteMatcher(
         targetScore: Long = 0L,
         guildId: Int = 0,
         enhanceNodeIds: Set<Int>? = null,
+        requiredEx: Int,
     ): RequiredBlockScoreResult? {
-        // Paths with different outstanding requirements need separate DP continuations.
-        val statesByBlock = mutableMapOf<Long, MutableMap<Set<Int>, Long>>()
-        var nextId = 0L
-        fun stateId(blockId: Long, pending: Set<Int>): Long =
-            statesByBlock.getOrPut(blockId, ::mutableMapOf)
-                .getOrPut(pending - graph.nodes.getValue(blockId).blockType) { nextId++ }
-
-        val starts = graph.starts.map { stateId(it, requiredTypes) }
-        val originals = mutableMapOf<Long, LabyrinthMapNode>()
-        val children = mutableMapOf<Long, List<Long>>()
-        val areaEnds = mutableSetOf<Long>()
-        val clearEnds = mutableSetOf<Long>()
-        for (blockId in graph.order) {
-            val original = graph.nodes.getValue(blockId)
-            for ((pending, id) in statesByBlock.remove(blockId).orEmpty()) {
-                originals[id] = original
-                children[id] = graph.children.getValue(blockId).map { stateId(it, pending) }
-                if (blockId in graph.areaEnds) areaEnds += id
-                if (blockId in graph.clearEnds && pending.isEmpty()) clearEnds += id
-            }
+        val eligible = graph.withOpeningRequirements(requiredTypes, requiredEx)
+        val expanded = eligible.graph ?: return when {
+            eligible.attainable >= 0 -> RequiredBlockScoreResult(emptyList(),
+                "符合路线条件的单条通关路径最多经过 ${eligible.attainable} 个地图 EX，需要 ${requiredEx} 个")
+            requiredEx > 0 -> RequiredBlockScoreResult(emptyList(), "没有满足约束的通关路线，可随通关达成的地图 EX 为 0 个")
+            else -> null
         }
-        if (clearEnds.isEmpty()) return null
-        val expanded = RouteGraph(
-            originals.mapValues { (id, node) -> node.copy(blockId = id, nextBlockIds = children.getValue(id)) },
-            children, starts, originals.keys.toList(), areaEnds, clearEnds,
-        )
         if (targetScore > 0L) {
             val evaluation = evaluateOpeningScoreTarget(
                 graph = expanded,
@@ -520,7 +477,7 @@ class LabyrinthOpeningRouteMatcher(
             return if (evaluation.shouldRetire) {
                 RequiredBlockScoreResult(emptyList(), evaluation.gate.reason)
             } else {
-                RequiredBlockScoreResult(evaluation.bestRoute.map { originals.getValue(it.blockId) })
+                RequiredBlockScoreResult(evaluation.bestRoute)
             }
         }
         return RequiredBlockScoreResult(
@@ -530,7 +487,7 @@ class LabyrinthOpeningRouteMatcher(
                 settings = settings,
                 guildId = guildId,
                 enhanceNodeIds = enhanceNodeIds,
-            ).dp.bestRoute.map { originals.getValue(it.blockId) },
+            ).dp.bestRoute,
         )
     }
 

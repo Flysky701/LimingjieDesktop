@@ -1,5 +1,7 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.labyrinth.kernel.planning.toPlanningRouteGraph
+
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes as Node
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
 import kotlinx.serialization.json.Json
@@ -203,6 +205,48 @@ class RouteSearchOfficialDpTest {
         val relaxed = policy.copy(perfectStart = false, thirdBlockChoice = LabyrinthThirdBlockChoice.EITHER, targetScore = 0L)
         val route = found(LabyrinthOpeningRouteMatcher().search(7, full, difficulty = 5, policy = relaxed, guildId = 1, enhanceNodeIds = setOf(21)))
         assertTrue("Expected EVENT->SHOP branch, got ${route.blockIds}", 112L in route.blockIds && 113L in route.blockIds)
+    }
+
+    @Test
+    fun `six EX must share one legal clear including the explicit cross-floor connector`() {
+        fun tile(area: Int, col: Int, id: Long, type: Int, vararg next: Long, quest: Int? = null) =
+            LabyrinthMapNode(area, col, 1, id, type, quest, next.toList(), false)
+        val map = listOf(
+            tile(1, 1, 101, Node.START, 102, 112),
+            tile(1, 2, 102, Node.EX_BATTLE, 104), tile(1, 2, 112, Node.EX_BATTLE, 113),
+            tile(1, 3, 113, Node.EVENT, 114), tile(1, 4, 114, Node.LINK, 115),
+            tile(1, 5, 115, Node.RELIC, 116), tile(1, 6, 116, Node.LINK, 117),
+            tile(1, 7, 117, Node.RELIC, 118), tile(1, 8, 118, Node.LINK, 119), tile(1, 9, 119, Node.START, 211),
+            tile(1, 9, 104, Node.START, 201, 211),
+            tile(2, 1, 201, Node.EX_BATTLE, 202), tile(2, 1, 211, Node.EVENT, 212),
+            tile(2, 2, 202, Node.EX_BATTLE, 301), tile(2, 2, 212, Node.EX_BATTLE, 301),
+            tile(3, 1, 301, Node.EX_BATTLE, 303), tile(3, 3, 303, Node.EVENT, 304),
+            tile(3, 4, 304, Node.BOSS, 401, quest = 770330401),
+            tile(4, 1, 401, Node.EX_BATTLE, 501),
+            tile(5, 1, 501, Node.EX_BATTLE, 503), tile(5, 3, 503, Node.EVENT, 504),
+            tile(5, 4, 504, Node.BOSS, quest = 770530301),
+        ).map { if (it.blockId == 104L) it.copy(nextBlockIds = listOf(201)) else it }
+        val unrestricted = com.landosol.toolbox.labyrinth.kernel.planning.evaluateOfficialScoreRoute(
+            map.toPlanningRouteGraph(), 5, guildId = 1, enhanceNodeIds = emptySet()).dp
+        assertEquals(5, unrestricted.bestRoute.count { it.blockType == Node.EX_BATTLE })
+        val constraints = policy.copy(requiredBlockTypes = setOf(Node.EVENT), thirdBlockChoice = LabyrinthThirdBlockChoice.EVENT)
+        for (target in listOf(0L, 1000L)) {
+            val p = constraints.copy(targetScore = target)
+            val route = found(search(map, p))
+            assertEquals(6, route.nodes.count { it.blockType == Node.EX_BATTLE })
+            assertTrue(201L in route.blockIds && 211L !in route.blockIds)
+            val split = map.map { if (it.blockId == 104L) it.copy(nextBlockIds = listOf(211)) else it }
+            val rejected = search(split, p) as RouteSearchResult.Rejected
+            assertFalse(rejected.fatal)
+            assertTrue(rejected.message, rejected.message.contains("5"))
+            val blocked = search(map.map { if (it.blockId == 104L) it.copy(nextBlockIds = listOf(201,211)) else it },
+                p.copy(forbiddenBlockIds = setOf(201))) as RouteSearchResult.Rejected
+            assertFalse(blocked.fatal)
+            assertTrue(blocked.message.contains("5"))
+            val noClear = search(map, p.copy(forbiddenBlockIds = setOf(504))) as RouteSearchResult.Rejected
+            assertFalse(noClear.fatal)
+            assertTrue(noClear.message, noClear.message.contains("0"))
+        }
     }
 
     private fun search(nodes: List<LabyrinthMapNode>, policy: LabyrinthRoutePolicy = this.policy): RouteSearchResult =

@@ -11,8 +11,11 @@ data class ScoreSettings(
     val normalPts: Int,
     val exPts: Int,
     val bossPts: Int,
-    val shopRefreshCosts: List<Int> = listOf(300, 600, 1200, 2400, 4800, 9999),
+    val shopRefreshCosts: List<Int> = listOf(300, 600),
 ) {
+    val maxShopRefreshes: Int get() = minOf(2, shopRefreshCosts.size)
+    fun refreshFeeOrNull(used: Int): Int? = if (used in 0 until maxShopRefreshes) shopRefreshCosts[used] else null
+
     companion object {
         fun currentOfficial(): ScoreSettings = ScoreSettings(
             areaClearPts = (1..5).associateWith { 500 },

@@ -6,6 +6,9 @@ import com.landosol.toolbox.labyrinth.canonicalLabyrinthRoleId
 import com.landosol.toolbox.labyrinth.formatBattleWinProbability
 import com.landosol.toolbox.labyrinth.hasEligibleVanguardAtActualFront
 import com.landosol.toolbox.labyrinth.isEligibleBattleVanguard
+import com.landosol.toolbox.labyrinth.kernel.planning.BattleExam
+import com.landosol.toolbox.labyrinth.kernel.planning.EnhancementEffects
+import com.landosol.toolbox.labyrinth.kernel.planning.PassEstimate
 import com.landosol.toolbox.labyrinth.labyrinthBattleTeamSignature
 
 internal class ModelGuidedBattleTeamSearcher(
@@ -16,8 +19,6 @@ internal class ModelGuidedBattleTeamSearcher(
         val teams: List<List<LabyrinthRoleProfile>>,
         val assessment: BattleModelAssessment,
     )
-
-    private data class EvaluatedTeam(val unitIds: List<Int>, val value: BattleValue, val utility: Double)
 
     sealed interface Outcome {
         data class Resolved(val result: Result) : Outcome
@@ -57,10 +58,15 @@ internal class ModelGuidedBattleTeamSearcher(
         }
         val context = valueContext.ruleContext
         val isBoss = valueContext.isBossBattle || requestedBossTeamCount > 1 || context.optimizeBossVanguardSynergy
+        val exam = BattleExam(valueContext.questId, valueContext.area, isBoss, isEx = valueContext.isExBattle,
+            isFinalBoss = valueContext.isFinalBoss, origin = valueContext.origin)
+        val evaluator = OrderedBattlePackEvaluator(exam, EnhancementEffects(valueContext.enhanceNodeIds, valueContext.relicIds),
+            startingTeamIndex = valueContext.startingTeamIndex)
         val teamPriority = compareByDescending<EvaluatedTeam> { it.utility }
             .thenByDescending { it.value.pWin }
             .thenByDescending { it.value.damageMean }
             .thenByDescending { it.value.winRemTime }
+            .then(battleTeamIdOrder)
         val requireVanguard = context.frontlineSurvivalGateEnabled && !supplementLead
         val vanguardGate = optimizer?.scoringConfig?.vanguardGate(context)
         val positionOrder = compareBy<Int> { eligibleByUnitId.getValue(it).position ?: Int.MAX_VALUE }
@@ -246,7 +252,9 @@ internal class ModelGuidedBattleTeamSearcher(
         if (evaluated.isEmpty()) return noEligibleCandidate
 
         val ranked = evaluated.values.sortedWith(teamPriority)
-        val rawLeadSolo = ranked.first()
+        val bossSoloEstimate = if (exam.isBoss && exam.area == 3 && !exam.isFinalBoss && requestedBossTeamCount == 1)
+            evaluator.select(ranked, 1) else null
+        val rawLeadSolo = bossSoloEstimate?.selectedTeams?.single()?.let(evaluated::getValue) ?: ranked.first()
         val fullTeamSlots = eligibleByUnitId.size / TEAM_SIZE
         val autoDowngraded = requestedBossTeamCount == 1 && autoDowngradeBossMaxTeams > 1 &&
             rawLeadSolo.value.pWin < valueContext.strategyStyle.bossSoloMinPWin && fullTeamSlots >= 2
@@ -267,20 +275,23 @@ internal class ModelGuidedBattleTeamSearcher(
         } else {
             rawLeadSolo
         }
-        val safePacked = if (effectiveTeamCount > 1) {
-            packTeams(ranked, effectiveTeamCount, teamPriority)
-        } else listOf(leadSolo)
+        var estimate = if (effectiveTeamCount > 1) {
+            packTeams(evaluator, effectiveTeamCount, evaluated)
+        } else if (leadSolo == rawLeadSolo && bossSoloEstimate != null) bossSoloEstimate
+        else evaluator.evaluate(listOf(leadSolo))
         val supplements = linkedMapOf<List<Int>, EvaluatedTeam>()
-        val supplementPacked = if (safePacked.size < effectiveTeamCount) {
-            val remainingIds = eligibleByUnitId.keys - safePacked.flatMap { it.unitIds }.toSet()
+        if (estimate.selectedTeams.size < effectiveTeamCount) {
+            val remainingIds = eligibleByUnitId.keys - estimate.selectedTeams.flatten().toSet()
             if (remainingIds.size >= teamSize) {
                 rankCandidates(remainingIds, enforceVanguard = false, ruleSeeds = emptyList(), evaluated = supplements)
                     ?.let { return it }
+                if (supplements.isNotEmpty()) {
+                    estimate = packTeams(evaluator, effectiveTeamCount, evaluated, supplements)
+                }
             }
-            packTeams(supplements.values, effectiveTeamCount - safePacked.size, teamPriority)
-        } else emptyList()
-        val packing = safePacked + supplementPacked
-        val joint = if (packing.size >= 2) combinedMultiTeamPassProb(packing.map { it.value }) else null
+        }
+        val packing = estimate.selectedTeams.map { evaluated[it] ?: supplements.getValue(it) }
+        val joint = estimate.pPass.takeIf { packing.size >= 2 }
         val lead = packing.first().value
         val effectiveProb = joint ?: lead.pWin
         val tier = BattleConfidenceTier.classify(effectiveProb)
@@ -317,6 +328,10 @@ internal class ModelGuidedBattleTeamSearcher(
                 autoDowngradedToMultiTeam = autoDowngraded,
                 adoptionNote = adoptionNote,
                 ruleLeadWinProbability = ruleLeadProb,
+                firstTeamKillProbability = estimate.firstTeamKillProb,
+                expectedGold = estimate.expectedGold.takeIf { estimate.outcomes.all { outcome -> outcome.goldEstimate != null } },
+                expectedRealTimeSec = estimate.expectedRealTimeSec,
+                rankingReason = estimate.selectionReason ?: evaluator.reason(estimate),
             ),
         ))
     }
@@ -339,53 +354,16 @@ internal class ModelGuidedBattleTeamSearcher(
         }
     }
 
-    /** Exact over the shortlisted pool. The small depth limit makes pairwise conflicts sufficient. */
     private fun packTeams(
-        evaluatedPool: Collection<EvaluatedTeam>,
-        maxTeams: Int,
-        teamPriority: Comparator<EvaluatedTeam>,
-    ): List<EvaluatedTeam> {
-        // Visit teams in opening order so the first selected team's utility breaks packing ties.
-        val topByUtility = evaluatedPool.sortedWith(teamPriority).take(PACK_POOL_LIMIT)
-        val topByDamage = evaluatedPool.sortedByDescending { it.value.damageMean }.take(PACK_POOL_LIMIT)
-        val pool = (topByUtility + topByDamage).distinctBy { it.unitIds }
-            .sortedWith(compareByDescending<EvaluatedTeam> { it.value.pWin }.thenByDescending { it.value.damageMean })
-        val conflicts = Array(pool.size) { index ->
-            BooleanArray(index) { prior -> pool[index].unitIds.any { it in pool[prior].unitIds } }
-        }
-        val chosen = IntArray(maxTeams)
-        val chosenValues = ArrayList<BattleValue>(maxTeams)
-        var best = emptyList<EvaluatedTeam>()
-        var bestProbability = Double.NEGATIVE_INFINITY
-        var bestDamage = Double.NEGATIVE_INFINITY
-        var bestLeadUtility = Double.NEGATIVE_INFINITY
-
-        fun search(start: Int, damage: Double) {
-            val size = chosenValues.size
-            if (size > 0) {
-                val probability = combinedMultiTeamPassProb(chosenValues)
-                val leadUtility = pool[chosen[0]].utility
-                if (probability > bestProbability ||
-                    (probability == bestProbability && (damage > bestDamage ||
-                        (damage == bestDamage && leadUtility > bestLeadUtility)))) {
-                    best = List(size) { pool[chosen[it]] }
-                    bestProbability = probability
-                    bestDamage = damage
-                    bestLeadUtility = leadUtility
-                }
-            }
-            if (size == maxTeams) return
-            for (index in start until pool.size) {
-                if ((0 until size).any { conflicts[index][chosen[it]] }) continue
-                val value = pool[index].value
-                chosen[size] = index
-                chosenValues += value
-                search(index + 1, damage + value.damageMean)
-                chosenValues.removeAt(size)
-            }
-        }
-        search(0, 0.0)
-        return best
+        evaluator: OrderedBattlePackEvaluator, maxTeams: Int, leads: Map<List<Int>, EvaluatedTeam>,
+        supplements: Map<List<Int>, EvaluatedTeam> = emptyMap(),
+    ): PassEstimate {
+        val byPass = compareByDescending<EvaluatedTeam> { it.value.pWin }.thenByDescending { it.utility }.then(battleTeamIdOrder)
+        val byDamage = compareByDescending<EvaluatedTeam> { it.value.damageMean }.then(byPass)
+        fun shortlist(pool: Collection<EvaluatedTeam>) =
+            pool.sortedWith(byPass).take(PACK_POOL_LIMIT) + pool.sortedWith(byDamage).take(PACK_POOL_LIMIT)
+        val pool = (shortlist(leads.values) + shortlist(supplements.values)).distinctBy { it.unitIds }
+        return requireNotNull(evaluator.select(pool, maxTeams, legalLeads = leads.keys))
     }
 
     private companion object {

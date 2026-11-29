@@ -88,3 +88,49 @@ private fun topologicalOrder(parents: Map<Long, List<Long>>): List<Long> {
         require(size == parents.size) { "Cyclic labyrinth map" }
     }
 }
+
+internal data class EligibleRoutes(val graph: RouteGraph?, val attainable: Int)
+
+/** Product states keep original map nodes for receipts and route witnesses. */
+internal fun RouteGraph.withOpeningRequirements(requiredTypes: Set<Int>, requiredEx: Int = 0): EligibleRoutes {
+    if (requiredTypes.isEmpty() && requiredEx == 0) return EligibleRoutes(this, 0)
+    val graph = this
+    data class Progress(val pending: Set<Int>, val ex: Int)
+    val states = mutableMapOf<Long, MutableMap<Progress, Long>>()
+    var nextId = 0L
+    fun stateId(block: Long, incoming: Progress): Long {
+        val type = graph.nodes.getValue(block).blockType
+        val ex = minOf(requiredEx, incoming.ex + if (type == Node.EX_BATTLE) 1 else 0)
+        return states.getOrPut(block) { mutableMapOf() }
+            .getOrPut(Progress(incoming.pending - type, ex)) { nextId++ }
+    }
+    val starts = graph.starts.map { stateId(it, Progress(requiredTypes, 0)) }
+    val originals = linkedMapOf<Long, LabyrinthMapNode>()
+    val children = mutableMapOf<Long, List<Long>>()
+    val areaEnds = mutableSetOf<Long>()
+    val clearEnds = mutableSetOf<Long>()
+    var attainable = -1
+    for (block in graph.order) {
+        for ((progress, id) in states.remove(block).orEmpty()) {
+            originals[id] = graph.nodes.getValue(block)
+            children[id] = graph.children.getValue(block).map { stateId(it, progress) }
+            if (block in graph.areaEnds) areaEnds += id
+            if (block in graph.clearEnds && progress.pending.isEmpty()) {
+                attainable = maxOf(attainable, progress.ex)
+                if (progress.ex == requiredEx) clearEnds += id
+            }
+        }
+    }
+    if (attainable < 0) return EligibleRoutes(null, -1)
+    if (attainable < requiredEx) return EligibleRoutes(null, attainable)
+    val viable = clearEnds.toMutableSet()
+    for (id in originals.keys.reversed()) {
+        children[id] = children.getValue(id).filter { it in viable }
+        if (children.getValue(id).isNotEmpty()) viable += id
+    }
+    val expanded = RouteGraph(
+        originals.filterKeys(viable::contains), children.filterKeys(viable::contains), starts.filter(viable::contains),
+        originals.keys.filter(viable::contains), areaEnds.intersect(viable), clearEnds,
+    )
+    return EligibleRoutes(expanded, attainable)
+}

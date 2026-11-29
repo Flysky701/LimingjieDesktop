@@ -2,6 +2,7 @@ package com.landosol.toolbox.labyrinth
 
 import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext
 import com.landosol.toolbox.labyrinth.kernel.planning.PlanningState
+import com.landosol.toolbox.labyrinth.kernel.planning.REVIVE_RELIC_ID
 import com.landosol.toolbox.labyrinth.kernel.planning.RoleChoiceEval
 import com.landosol.toolbox.labyrinth.kernel.planning.evaluateRoleChoices
 import com.landosol.toolbox.labyrinth.vision.EntryPixelRect
@@ -17,7 +18,10 @@ import kotlin.math.abs
 
 internal fun LabyrinthRunPlanningContext.planningState(acquiredIds: Set<String>) = PlanningState(
     difficulty, currentArea, acquiredIds, observedRelicIds, markStacks, remainingShops,
-    enhanceNode21, reviveAvailable, alphaRupee, targetScore = targetScore,
+    enhanceNode21, reviveAvailable, alphaRupee, targetScore = targetScore, enhanceNodeIds = enhanceNodeIds,
+    walletEvidence = walletEvidence, cursorBlockId = cursorBlockId, openShop = openShop,
+    confirmedPts = confirmedPts, scoreRemainder = scoreRemainder, guildId = guildId,
+    reviveUsed = maxOf(reviveUsed, if (!reviveAvailable && REVIVE_RELIC_ID in observedRelicIds) 1 else 0),
 )
 
 internal fun pathBSource(usedModel: Boolean) = if (usedModel) "PathB-NN" else "PathB-官方分"
@@ -80,6 +84,23 @@ class LabyrinthRoleRewardChoicePlanner(
     private val profiles: Map<String, LabyrinthRoleProfile>,
     private val roleChoicePolicy: LabyrinthRoleChoicePolicy,
 ) {
+    internal fun imprintChoicePool(label: String): Set<String> {
+        val roleClass = when (label.substringBefore("型")) {
+            "坦克" -> "掩护者"
+            "治疗" -> "治疗者"
+            "强化" -> "增幅者"
+            "增益" -> "增益者"
+            "减益" -> "减益者"
+            "干扰" -> "妨碍者"
+            "攻击" -> "攻击者"
+            "破防" -> "破防者"
+            else -> null
+        }
+        return profiles.values.filter {
+            (roleClass != null && roleClass == it.roleClass) || label == "全体选择印记"
+        }.mapTo(sortedSetOf()) { it.characterId }
+    }
+
     init {
         require(profiles.keys.all { it.isNotBlank() })
         require(profiles.all { (id, profile) -> id == profile.characterId })
@@ -171,6 +192,7 @@ class LabyrinthRoleRewardChoicePlanner(
         acquiredCharacterIds: Set<String>,
         context: LabyrinthRoleDecisionContext,
         planningContext: LabyrinthRunPlanningContext? = null,
+        preferredCharacterId: String? = null,
     ): LabyrinthRoleRewardChoiceDecision {
         val owned = acquiredCharacterIds.mapTo(hashSetOf(), ::canonicalLabyrinthRoleId)
         val trusted = candidates
@@ -196,8 +218,9 @@ class LabyrinthRoleRewardChoicePlanner(
         }.sortedWith(compareByDescending<RankedVisibleRole> { it.score }
             .thenBy { it.match.screenRect.top }.thenBy { it.match.screenRect.left })
         val scorable = ranked.filter { it.score != null }
-        val pathB = pathBChoice(planningContext, owned, ranked.map { it.profile.characterId })
-        val best = pathB?.let { result -> ranked.first { it.profile.characterId == result.characterId } }
+        val preferred = ranked.firstOrNull { it.profile.characterId == preferredCharacterId }
+        val pathB = if (preferred == null) pathBChoice(planningContext, owned, ranked.map { it.profile.characterId }) else null
+        val best = preferred ?: pathB?.let { result -> ranked.first { it.profile.characterId == result.characterId } }
             ?: scorable.firstOrNull()
         if (best == null) {
             return LabyrinthRoleRewardChoiceDecision.Wait("事件自由选角：当前可靠角色均缺少评分资料")
@@ -240,7 +263,7 @@ class LabyrinthRoleRewardChoicePlanner(
         if (ruleOrder.isEmpty()) return null
         val ruleRank = ruleOrder.withIndex().associate { it.value to it.index }
         val ranked = tryPathB {
-            evaluateRoleChoices(planning.planningState(owned), ruleOrder, planning.upcomingExams,
+            evaluateRoleChoices(planning.planningState(owned), ruleOrder, planning.selectedExams,
                 planning.passEstimator, planning.scoreSettings,
                 shelfModel = com.landosol.toolbox.labyrinth.kernel.planning.ShopShelfModel.forOwnedRelics(
                     planning.observedRelicIds,

@@ -8,6 +8,8 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemStatus
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopRefreshDialogKind
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopRefreshDialogText
+import com.landosol.toolbox.labyrinth.vision.LabyrinthShopViewport
+import com.landosol.toolbox.labyrinth.kernel.planning.ShopRefreshQuote
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -18,9 +20,9 @@ class LabyrinthShopRefreshTransactionTest {
     @Test fun `REQUESTED and confirmation are not commits and unchanged timeout cancels`() {
         for (confirm in listOf(false, true)) {
             val transaction = LabyrinthShopRefreshTransaction(timeoutMillis = 1_000)
-            assertTrue(transaction.begin(100, 10_000, 7, 300))
+            assertTrue(begin(transaction, 100, 10_000, 7, 300))
             assertEquals(LabyrinthShopRefreshPhase.REQUESTED, transaction.pending!!.phase)
-            assertFalse(transaction.begin(101, 10_000, 7, 600))
+            assertFalse(begin(transaction, 101, 10_000, 7, 600))
             if (confirm) assertTrue(transaction.confirmed(200))
             assertNull(transaction.lastSettled)
             assertEquals(LabyrinthShopRefreshOutcome.WAIT, transaction.observe(shop(10_000, 7), 500, 500))
@@ -29,17 +31,17 @@ class LabyrinthShopRefreshTransactionTest {
             assertEquals(LabyrinthShopRefreshOutcome.WAIT, transaction.observe(shop(9_700, 8), 1_400, 1_400))
         }
         val uncertain = LabyrinthShopRefreshTransaction(timeoutMillis = 1_000)
-        assertTrue(uncertain.begin(100, 10_000, 7, 300))
+        assertTrue(begin(uncertain, 100, 10_000, 7, 300))
         assertEquals(LabyrinthShopRefreshOutcome.WAIT, uncertain.observe(shop(9_700, 8, trusted = false), 500, 500))
         assertEquals(LabyrinthShopRefreshOutcome.UNRESOLVED, uncertain.observe(shop(9_700, 8, trusted = false), 1_200, 1_200))
-        assertFalse(uncertain.begin(1_201, 9_700, 8, 600))
+        assertFalse(begin(uncertain, 1_201, 9_700, 8, 600))
         assertEquals(LabyrinthShopRefreshPhase.UNRESOLVED, uncertain.pending!!.phase)
     }
 
     @Test fun `exact payment commits once with two distinct new frames and manual payment reconciles`() {
         for (confirm in listOf(false, true)) {
             val transaction = LabyrinthShopRefreshTransaction(timeoutMillis = 1_000)
-            assertTrue(transaction.begin(100, 10_000, 7, 300))
+            assertTrue(begin(transaction, 100, 10_000, 7, 300))
             if (confirm) assertTrue(transaction.confirmed(200))
             val paid = shop(9_700, 8)
             assertEquals(LabyrinthShopRefreshOutcome.WAIT, transaction.observe(paid, 250, 100))
@@ -48,15 +50,15 @@ class LabyrinthShopRefreshTransactionTest {
             assertEquals(LabyrinthShopRefreshOutcome.COMMITTED, transaction.observe(paid, 500, 500))
             assertNull(transaction.pending)
             assertEquals(LabyrinthShopRefreshOutcome.WAIT, transaction.observe(paid, 600, 600))
-            assertTrue(transaction.begin(700, 9_700, 8, 600))
+            assertTrue(begin(transaction, 700, 9_700, 8, 600))
             assertEquals(LabyrinthShopRefreshOutcome.WAIT, transaction.observe(shop(9_400, 9), 800, 800))
             assertEquals(LabyrinthShopRefreshOutcome.UNRESOLVED, transaction.observe(shop(9_400, 9), 1_800, 1_800))
-            assertFalse(transaction.begin(1_801, 9_400, 9, 600))
+            assertFalse(begin(transaction, 1_801, 9_400, 9, 600))
             assertEquals(LabyrinthShopRefreshOutcome.UNRESOLVED, transaction.observe(shop(9_100, 9), 1_900, 1_900))
             assertEquals(LabyrinthShopRefreshOutcome.COMMITTED, transaction.observe(shop(9_100, 9), 2_000, 2_000))
         }
         val scrolled = LabyrinthShopRefreshTransaction(timeoutMillis = 1_000)
-        assertTrue(scrolled.begin(100, 10_000, 7, 300))
+        assertTrue(begin(scrolled, 100, 10_000, 7, 300))
         assertTrue(scrolled.confirmed(200))
         assertEquals(LabyrinthShopRefreshOutcome.WAIT, scrolled.observe(shop(10_000, 8), 500, 500))
         assertEquals(LabyrinthShopRefreshOutcome.UNRESOLVED, scrolled.observe(shop(10_000, 8), 1_300, 1_300))
@@ -83,12 +85,46 @@ class LabyrinthShopRefreshTransactionTest {
         assertFalse(LabyrinthShopRefreshDialogText.parse("刷新商品，费用600金币", 2).authorizesRefresh(300))
         assertFalse(LabyrinthShopRefreshDialogText.parse("更新商品", 2).authorizesRefresh(300))
         assertFalse(LabyrinthShopRefreshDialogText.parse("更新商品，费用900金币", 2).authorizesRefresh(300))
+        assertFalse(LabyrinthShopRefreshDialogText.parse("刷新商品，费用1200金币", 2).authorizesRefresh(1200))
+        assertFalse(LabyrinthShopRefreshDialogText.parseRegions("刷新确认", 2, "1,200", 2).authorizesRefresh(1200))
+        assertFalse(LabyrinthShopRefreshDialogText.parseRegions("刷新商品，费用1200金币", 2, "300", 2).authorizesRefresh(300))
         assertFalse(LabyrinthShopRefreshDialogText.parse("更新商品，费用300金币或费用600金币", 2).authorizesRefresh(300))
         for (text in listOf("关闭商店", "离开商店，不再刷新，费用300金币", "离开这个商店，不再更新，费用300金币", "退出商店")) {
             val exit = LabyrinthShopRefreshDialogText.parse(text, 2)
             assertEquals(LabyrinthShopRefreshDialogKind.EXIT, exit.kind)
             assertFalse(exit.authorizesRefresh(300))
         }
+    }
+
+    @Test fun `quotes bind ordinal fee visit and generation and paid scrolls cannot settle`() {
+        val transaction = LabyrinthShopRefreshTransaction(visit = 5)
+        val before = shop(3000, 1).copy(viewport = LabyrinthShopViewport(true, false, 0))
+        val first = requireNotNull(transaction.quote())
+        assertFalse(transaction.begin(1, before, first.copy(expectedFee = 600)))
+        assertFalse(transaction.begin(1, before, first.copy(expectedFee = 1200)))
+        assertFalse(transaction.begin(1, before, first.copy(stock = first.stock.copy(visit = 4))))
+        assertTrue(transaction.begin(1, before, first))
+        val stale = before.copy(coinBalance = 2700)
+        for (at in 2L..3L) assertEquals(LabyrinthShopRefreshOutcome.WAIT, transaction.observe(stale, at, at))
+        val scrolled = shop(2700, 2).copy(viewport = LabyrinthShopViewport(false, true, 1000))
+        for (at in 4L..5L) assertEquals(LabyrinthShopRefreshOutcome.WAIT, transaction.observe(scrolled, at, at))
+        assertEquals(0, transaction.committedRefreshes)
+
+        val next = scrolled.copy(viewport = before.viewport)
+        assertEquals(LabyrinthShopRefreshOutcome.WAIT, transaction.observe(next, 6, 6))
+        assertEquals(LabyrinthShopRefreshOutcome.COMMITTED, transaction.observe(next, 7, 7))
+        val second = requireNotNull(transaction.quote())
+        assertEquals(600, second.expectedFee)
+        assertFalse(transaction.begin(8, next, first))
+        assertFalse(transaction.begin(8, next, second.copy(expectedFee = 300)))
+        assertTrue(transaction.begin(8, next, second))
+        val last = shop(2100, 3).copy(viewport = before.viewport)
+        assertEquals(LabyrinthShopRefreshOutcome.WAIT, transaction.observe(last, 9, 9))
+        assertEquals(LabyrinthShopRefreshOutcome.COMMITTED, transaction.observe(last, 10, 10))
+        assertEquals(2, transaction.committedRefreshes)
+        assertNull(transaction.quote())
+        assertFalse(transaction.begin(11, last, second))
+        assertFalse(transaction.begin(11, last, ShopRefreshQuote(transaction.stockVersion, 2, 1200)))
     }
 
     @Test fun `area four pending random imprint waits only above 8000 and area three five gates stay intact`() {
@@ -120,9 +156,14 @@ class LabyrinthShopRefreshTransactionTest {
         assertTrue(decide(policy, 5, listOf(imprint().copy(choiceRoleImprint = true)), 10_000, 2) is LabyrinthShopDecision.BuyRoleImprint)
     }
 
+    private fun begin(transaction: LabyrinthShopRefreshTransaction, at: Long, coins: Int, visual: Long, fee: Int) =
+        transaction.begin(at, shop(coins, visual),
+            ShopRefreshQuote(transaction.stockVersion, transaction.committedRefreshes, fee))
+
     private fun shop(coins: Int, visual: Long, trusted: Boolean = true) = LabyrinthShopObservation(
-        items = emptyList(), dialogState = LabyrinthShopDialogState.NONE,
-        coinBalance = coins, coinBalanceConfirmed = trusted, visualFingerprint = visual,
+        items = listOf(imprint().copy(roleImprintLabel = "offer-$visual")), dialogState = LabyrinthShopDialogState.NONE,
+        coinBalance = coins, coinBalanceConfirmed = trusted, visualFingerprint = visual, refreshButtonEnabledEvidence = 0.9,
+        viewport = LabyrinthShopViewport(true, true, 0),
     )
 
     private fun imprint(): LabyrinthShopItemMatch {

@@ -17,8 +17,13 @@ import com.landosol.toolbox.labyrinth.LabyrinthShopRefreshTransaction
 import com.landosol.toolbox.labyrinth.LabyrinthShopScanController
 import com.landosol.toolbox.labyrinth.LabyrinthShopScanController.Step
 import com.landosol.toolbox.labyrinth.LabyrinthShopWaitKind
+import com.landosol.toolbox.labyrinth.blocksWholeShelf
+import com.landosol.toolbox.labyrinth.shopPrice
 import com.landosol.toolbox.labyrinth.kernel.*
 import com.landosol.toolbox.labyrinth.kernel.KernelEventKinds as K
+import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext
+import com.landosol.toolbox.labyrinth.kernel.planning.ShopDiscountModel
+import com.landosol.toolbox.labyrinth.kernel.planning.ShopRefreshQuote
 import com.landosol.toolbox.labyrinth.labyrinthKeepsPlannedShopPurchaseAcrossPage
 import com.landosol.toolbox.labyrinth.labyrinthPageUiOwner
 import com.landosol.toolbox.labyrinth.vision.EntryAnchorId
@@ -29,6 +34,7 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState.*
 import com.landosol.toolbox.labyrinth.vision.LabyrinthRelicMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopDialogState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemVisibility
+import com.landosol.toolbox.labyrinth.vision.LabyrinthShopObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopRefreshDialog
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopRefreshDialogKind
 
@@ -63,6 +69,8 @@ internal data class ShopVisitProgress(
     val refreshStartedAt: Long, val refreshConfirmedAt: Long, val focus: LabyrinthRelicMark?,
     val closedFrames: Int, val closedAt: Long,
     val refreshTransaction: LabyrinthShopRefreshTransaction? = null,
+    val choicePool: Set<String> = emptySet(),
+    val preferredCharacterId: String? = null,
 )
 
 /** The run ledger and the planner share the very same purchase target during a suspended write. */
@@ -95,9 +103,9 @@ class ShopDomainModule internal constructor(
 
     internal var relicPurchasesThisCycle = 0
         private set
-    internal var refreshesUsedInVisit = 0
-        private set
-    private val refreshFee get() = if (refreshesUsedInVisit == 0) 300 else 600
+    internal val refreshesUsedInVisit get() = shopRefreshTransaction.committedRefreshes
+    private val refreshFee get() = shopRefreshTransaction.quote()?.expectedFee
+    private var visitSequence = 0L
     internal var plannedPurchaseRelicId by purchase::relicId
         private set
     internal var plannedPurchaseStartedAt by purchase::startedAt
@@ -105,6 +113,10 @@ class ShopDomainModule internal constructor(
     internal var plannedRoleImprintLabel: String? = null
         private set
     internal var choiceImprintRolePending = false
+        private set
+    internal var choiceImprintPool = emptySet<String>()
+        private set
+    internal var preferredImprintCharacterId: String? = null
         private set
     internal val plannedRefreshStartedAt get() = shopRefreshTransaction.pending?.requestedAt ?: Long.MIN_VALUE
     internal val plannedRefreshConfirmedAt get() = shopRefreshTransaction.pending?.confirmedAt ?: Long.MIN_VALUE
@@ -136,11 +148,16 @@ class ShopDomainModule internal constructor(
     private var shopCoinUnconfirmedSince = Long.MIN_VALUE
     internal var shopRefreshTransaction = LabyrinthShopRefreshTransaction()
         private set
-    private data class RefreshBaseline(val capturedAt: Long, val coins: Int, val visual: Long, val fee: Int)
+    private data class RefreshBaseline(
+        val timestamp: Long, val before: LabyrinthShopObservation, val quote: ShopRefreshQuote,
+    )
     private var preparedShopRefresh: RefreshBaseline? = null
     // Keep the dispatched baseline until its executor receipt, even if pause revokes planning evidence.
     private var dispatchedRefresh: RefreshBaseline? = null
     private var confirmationDialog: LabyrinthShopRefreshDialog? = null
+    internal fun refreshOwnsWallet() = synchronized(runtime) {
+        dispatchedRefresh != null || shopRefreshTransaction.pending != null
+    }
 
     private var nodeEntry: KernelEvent? = null
     private var lastDispatch: KernelEvent? = null
@@ -186,8 +203,9 @@ class ShopDomainModule internal constructor(
         timestampMillis: Long = 0L,
         cause: KernelEvent? = null,
         cancelRelicLedger: ((String?) -> Unit)? = null,
+        committedRefreshes: Int = 0,
     ): KernelEvent = synchronized(runtime) {
-        resetVisit("shop_node_entered", cause, cancelRelicLedger)
+        resetVisit("shop_node_entered", cause, cancelRelicLedger, committedRefreshes)
         val detail = buildMap {
             put("sessionId", sessionId)
             put("enteredAtMillis", timestampMillis.toString())
@@ -197,12 +215,14 @@ class ShopDomainModule internal constructor(
             cause, "shop_node_entered").also { nodeEntry = it }
     }
 
-    private fun resetVisit(reason: String, cause: KernelEvent? = null, cancelRelicLedger: ((String?) -> Unit)? = null) {
+    private fun resetVisit(
+        reason: String, cause: KernelEvent? = null, cancelRelicLedger: ((String?) -> Unit)? = null,
+        committedRefreshes: Int = 0,
+    ) {
         revoke(reason, cause)
         relicPurchasesThisCycle = 0
-        refreshesUsedInVisit = 0
         clearPlannedPurchase(cancelRelicLedger)
-        shopRefreshTransaction = LabyrinthShopRefreshTransaction()
+        shopRefreshTransaction = LabyrinthShopRefreshTransaction(visit = ++visitSequence, committedRefreshes = committedRefreshes)
         dispatchedRefresh = null
         resetShopScrollState()
         clearChoiceImprintRolePending()
@@ -224,16 +244,19 @@ class ShopDomainModule internal constructor(
         require(progress.refreshStartedAt == (progress.refreshTransaction?.pending?.requestedAt ?: Long.MIN_VALUE) &&
             progress.refreshConfirmedAt == (progress.refreshTransaction?.pending?.confirmedAt ?: Long.MIN_VALUE))
         revoke("visit_restored")
-        shopRefreshTransaction = progress.refreshTransaction ?: LabyrinthShopRefreshTransaction()
+        shopRefreshTransaction = progress.refreshTransaction ?: LabyrinthShopRefreshTransaction(
+            visit = ++visitSequence, committedRefreshes = progress.refreshes)
+        check(shopRefreshTransaction.committedRefreshes == progress.refreshes)
         dispatchedRefresh = null
         resetShopScrollState()
         relicPurchasesThisCycle = progress.purchases
-        refreshesUsedInVisit = progress.refreshes
         plannedPurchaseRelicId = progress.purchaseId
         plannedRoleImprintLabel = progress.imprint
         plannedPurchaseStartedAt = progress.purchaseStartedAt
         plannedPurchaseCounted = progress.purchaseCounted
         choiceImprintRolePending = progress.choiceImprintPending
+        choiceImprintPool = progress.choicePool
+        preferredImprintCharacterId = progress.preferredCharacterId
         focusMark = progress.focus
         shopConfirmClosedFrames = progress.closedFrames
         shopConfirmClosedAt = progress.closedAt
@@ -243,7 +266,7 @@ class ShopDomainModule internal constructor(
         ShopVisitProgress(relicPurchasesThisCycle, refreshesUsedInVisit, plannedPurchaseRelicId,
             plannedRoleImprintLabel, plannedPurchaseStartedAt, plannedPurchaseCounted, choiceImprintRolePending,
             plannedRefreshStartedAt, plannedRefreshConfirmedAt, focusMark, shopConfirmClosedFrames, shopConfirmClosedAt,
-            shopRefreshTransaction.takeIf { it.pending != null })
+            shopRefreshTransaction.takeIf { it.pending != null }, choiceImprintPool, preferredImprintCharacterId)
     }
 
     internal fun resetShopScrollState(capturedAfter: Long = Long.MIN_VALUE) = synchronized(runtime) {
@@ -252,6 +275,12 @@ class ShopDomainModule internal constructor(
         shopCoinUnconfirmedSince = Long.MIN_VALUE
         observedAlphaCoin = null
         scrollStage = null
+    }
+
+    internal fun onPurchaseCompacted(at: Long) = synchronized(runtime) {
+        revoke("shop_stock_compacted")
+        shopRefreshTransaction.stockCompacted()
+        shopScan.purchased(at)
     }
 
     internal fun authorize(
@@ -449,34 +478,43 @@ class ShopDomainModule internal constructor(
         observedAlphaCoin: Int? = null,
         scanComplete: Boolean = shopScan.complete,
         notifyObserver: Boolean = true,
+        inputs: Pair<LabyrinthRunPlanningContext?, Set<String>>? = policy.planningSnapshot(),
     ): LabyrinthShopDecision? = synchronized(runtime) {
         val shop = result.shopObservation ?: return@synchronized null
         if (shop.dialogState != LabyrinthShopDialogState.NONE) return@synchronized null
         shopRefreshTransaction.pending?.let { return@synchronized LabyrinthShopDecision.Wait(refreshWaitMessage(it.reason)) }
         val scannedArea = area == 3 || area == 4 || area == 5
-        val coins = shop.coinBalance?.takeIf { shop.coinBalanceConfirmed } ?: observedAlphaCoin
+        val global = scannedArea && inputs?.first?.enabled == true
+        val coins = shop.coinBalance?.takeIf { shop.coinBalanceConfirmed } ?: observedAlphaCoin.takeUnless { global }
+        if (global && policy.purchasesEnabled && coins == null) return@synchronized LabyrinthShopDecision.Wait(
+            "等待金币识别两次一致后重试", LabyrinthShopWaitKind.COINS)
         val refreshReady = anchorRect(result, EntryAnchorId.SHOP_REFRESH_BUTTON) != null
         val decision = policy.decide(
             currentArea = area,
-            items = shop.items.filter { it.visibility == LabyrinthShopItemVisibility.FULL },
+            items = if (global) shopScan.wholeShelfItems() else shop.items.filter { it.visibility == LabyrinthShopItemVisibility.FULL },
             acquired = acquired, calibratedStacks = stacks, lockedFocus = focusMark,
-            refreshAvailable = refreshReady && shop.refreshButtonEnabled, refreshAvailabilityKnown = refreshReady,
+            refreshAvailable = refreshReady && shop.refreshButtonEnabled && refreshFee != null, refreshAvailabilityKnown = refreshReady,
             relicPurchasesInCycle = relicPurchasesThisCycle, refreshesUsedInVisit = refreshesUsedInVisit,
             coinBalance = coins,
             stockScanComplete = !scannedArea || scanComplete,
             allowSecondaryPurchases = true, allowClearancePurchases = true,
             notifyObserver = notifyObserver,
+            planningContext = inputs?.first, acquiredCharacterIds = inputs?.second.orEmpty(),
+            stockVersion = shopRefreshTransaction.stockVersion,
         )
         if (decision is LabyrinthShopDecision.Close && decision.immediate ||
             decision is LabyrinthShopDecision.Wait && decision.kind == LabyrinthShopWaitKind.COINS) return@synchronized decision
-        if (scannedArea) shopScan.readingReason(shop)?.let {
+        if (scannedArea && !global) shopScan.readingReason(shop)?.let {
             return@synchronized LabyrinthShopDecision.Wait("本页读取未完成：$it", LabyrinthShopWaitKind.ITEMS)
         }
         if (decision is LabyrinthShopDecision.Refresh) {
             if (coins == null) return@synchronized LabyrinthShopDecision.Wait("等待刷新前金币确认")
-            if (coins < refreshFee || shop.visualFingerprint == 0L)
+            val fee = refreshFee ?: return@synchronized LabyrinthShopDecision.Close("本次商店刷新已用完")
+            val quote = requireNotNull(shopRefreshTransaction.quote())
+            if (coins < fee || !shopRefreshTransaction.accepts(quote, shop))
                 return@synchronized LabyrinthShopDecision.Wait("等待可信的刷新前余额和库存画面")
         }
+        if (notifyObserver && inputs?.first != null) policy.notifyDecision(decision)
         decision
     }
 
@@ -496,7 +534,13 @@ class ShopDomainModule internal constructor(
         if (shop == null || shop.dialogState != LabyrinthShopDialogState.NONE) {
             return wait("商店商品识别尚未生成", "shop_stock_unavailable")
         }
-        var decision = currentShopDecision(result, policy, area, acquired, stacks, observedAlphaCoin, notifyObserver = false)
+        val inputs = policy.planningSnapshot()
+        val planning = inputs?.first?.takeIf { it.enabled && area in 3..5 }
+        var decision = if (planning != null && policy.purchasesEnabled &&
+            shop.coinBalanceConfirmed && shop.coinBalance != null) {
+            LabyrinthShopDecision.Wait("等待整店商品稳定", LabyrinthShopWaitKind.SCAN)
+        } else currentShopDecision(result, policy, area, acquired, stacks, observedAlphaCoin,
+            notifyObserver = false, inputs = inputs)
             ?: return wait("商店商品识别尚未生成", "shop_stock_unavailable")
         if (decision is LabyrinthShopDecision.Wait && decision.kind == LabyrinthShopWaitKind.COINS) {
             if (shopCoinUnconfirmedSince == Long.MIN_VALUE) shopCoinUnconfirmedSince = now
@@ -506,23 +550,40 @@ class ShopDomainModule internal constructor(
         }
         if ((area == 3 || area == 4 || area == 5) && !(decision is LabyrinthShopDecision.Close && decision.immediate)) {
             val wasComplete = shopScan.complete
-            val step = shopScan.observe(shop, now, capturedAt, currentArea = area)
+            val step = shopScan.observe(shop, now, capturedAt, currentArea = area, aggregate = planning != null)
             if (step !is Step.Evaluate) return scan(step)
-            if (step.complete != wasComplete) {
+            if (planning != null || step.complete != wasComplete) {
                 decision = requireNotNull(currentShopDecision(
                     result, policy, area, acquired, stacks, observedAlphaCoin, step.complete, notifyObserver = false,
+                    inputs = inputs,
                 ))
             }
             if (decision is LabyrinthShopDecision.Wait) {
                 if (decision.kind == LabyrinthShopWaitKind.SCAN) return scan(shopScan.advance(shop, now))
-                if (decision.kind == LabyrinthShopWaitKind.OTHER && shopScan.readTimedOut(now))
+                if ((planning != null || decision.kind == LabyrinthShopWaitKind.OTHER) && shopScan.readTimedOut(now))
                     return stop("商店安全复核超时：${decision.reason}", "shop_read_timeout")
             }
         }
+        val plannedItem = when (decision) {
+            is LabyrinthShopDecision.BuyRelic -> decision.item
+            is LabyrinthShopDecision.BuyRoleImprint -> decision.item
+            else -> null
+        }
+        val currentItem = if (planning != null && plannedItem != null) {
+            val offerKey = requireNotNull(plannedItem.offerKey)
+            val fresh = shopScan.currentOffer(offerKey) ?: return scan(shopScan.seek(offerKey, shop))
+            val coins = shop.coinBalance?.takeIf { shop.coinBalanceConfirmed }
+            val discount = ShopDiscountModel(planning.enhanceNode21, 40003 in planning.observedRelicIds)
+            if (coins == null || !fresh.purchasable || fresh.blocksWholeShelf(coins) ||
+                fresh.shopPrice(discount)?.let { it <= coins } != true) {
+                return wait("等待目标商品价格与可购买状态复核", "shop_offer_unconfirmed")
+            }
+            fresh
+        } else plannedItem
         return when (decision) {
             is LabyrinthShopDecision.BuyRelic -> {
                 val relicDecision = decision.relicDecision
-                val relic = relicDecision.choice
+                val relic = requireNotNull(currentItem?.relicMatch)
                 val relicId = relic.relicId ?: return waitForRelicIdentity(now)
                 if (plannedPurchaseRelicId != relicId) {
                     if (!plannedPurchaseCounted) cancelRelicLedger(plannedPurchaseRelicId)
@@ -537,20 +598,28 @@ class ShopDomainModule internal constructor(
                 plannedPurchaseRelicId = relicId
                 plannedRoleImprintLabel = null
                 act(SHOP_BUY_RELIC, "购买遗物：${relic.displayName ?: relicId}；${relicDecision.reason}",
-                    decision.item.buyButtonRect, relicId)
+                    requireNotNull(currentItem).buyButtonRect, relicId)
             }
             is LabyrinthShopDecision.BuyRoleImprint -> {
                 if (!plannedPurchaseCounted) cancelRelicLedger(plannedPurchaseRelicId)
                 if (plannedRoleImprintLabel != decision.label) clearPlannedPurchase()
                 plannedRoleImprintLabel = decision.label
                 choiceImprintRolePending = decision.opensRolePicker
+                choiceImprintPool = decision.choicePool
+                preferredImprintCharacterId = decision.preferredCharacterId
                 val form = if (decision.opensRolePicker) "选择" else "随机"
                 act(SHOP_BUY_IMPRINT, "购买印记：${decision.label}（$form）；${decision.reason}",
-                    decision.item.buyButtonRect, decision.label)
+                    requireNotNull(currentItem).buyButtonRect, decision.label)
             }
             is LabyrinthShopDecision.Refresh -> {
                 clearPlannedPurchase(cancelRelicLedger)
-                val baseline = RefreshBaseline(capturedAt, requireNotNull(observedAlphaCoin), shop.visualFingerprint, refreshFee)
+                if (planning != null && shop.viewport?.atTop == false) return scan(shopScan.seekTop())
+                val quote = shopRefreshTransaction.quote() ?: return wait("本次商店刷新已用完", "refresh_limit_reached")
+                if (decision.quote != null && decision.quote != quote)
+                    return wait("刷新报价已过期", "refresh_quote_expired")
+                if (!shopRefreshTransaction.accepts(quote, shop))
+                    return wait("等待确认当前刷新按钮、金币和同一视口库存", "refresh_baseline_unconfirmed")
+                val baseline = RefreshBaseline(timestamp, shop, quote)
                 act(SHOP_REFRESH, "刷新商店：${decision.reason}", anchorRect(result, EntryAnchorId.SHOP_REFRESH_BUTTON),
                     missingRectReason = "策略允许刷新，但刷新按钮没有达到安全识别线").also {
                     if (it.permitToken != null) preparedShopRefresh = baseline
@@ -657,9 +726,8 @@ class ShopDomainModule internal constructor(
         val outcome = shopRefreshTransaction.observe(shop, nowMillis, capturedAt)
         val plan = when (outcome) {
             LabyrinthShopRefreshOutcome.COMMITTED -> {
-                refreshesUsedInVisit++
                 relicPurchasesThisCycle = 0
-                resetShopScrollState()
+                resetShopScrollState(capturedAt)
                 val reduced = runtime.emit(domain, K.STATE_REDUCED, StateReducedPayload(page.name,
                     detail = mapOf("refreshesUsedInVisit" to refreshesUsedInVisit.toString(), "relicPurchasesThisCycle" to "0",
                         "coinsBefore" to before.coinsBefore.toString(), "fee" to before.expectedFee.toString(),
@@ -708,8 +776,9 @@ class ShopDomainModule internal constructor(
         val key = actionKey ?: return@synchronized null
         if (actionKind !in SHOP_ACTIONS || !actionAllowed(actionKind, key, permitToken, timestampMillis) ||
             lastDispatch != null && lastReceipt == null) return@synchronized null
-        if (actionKind == SHOP_REFRESH && (preparedShopRefresh?.capturedAt != timestampMillis ||
-                shopRefreshTransaction.pending != null) ||
+        if (actionKind == SHOP_REFRESH && preparedShopRefresh?.let {
+                it.timestamp == timestampMillis && shopRefreshTransaction.accepts(it.quote, it.before)
+            } != true ||
             actionKind == SHOP_CONFIRM_REFRESH && !authorizesRefresh(dialog)) {
             revoke("refresh_evidence_invalid", cause)
             return@synchronized null
@@ -772,14 +841,14 @@ class ShopDomainModule internal constructor(
         when (actionKind) {
             SHOP_CLOSE_PURCHASE_COMPLETE -> {
                 countRelicPurchase()
-                shopScan.purchased(timestampMillis)
+                onPurchaseCompacted(timestampMillis)
                 clearPlannedPurchase()
             }
             SHOP_REFRESH -> {
                 val baseline = dispatchedRefresh
                 dispatchedRefresh = null
                 preparedShopRefresh = null
-                if (baseline == null || !shopRefreshTransaction.begin(timestampMillis, baseline.coins, baseline.visual, baseline.fee))
+                if (baseline == null || !shopRefreshTransaction.begin(timestampMillis, baseline.before, baseline.quote))
                     reason = "refresh_baseline_invalid"
                 clearPlannedPurchase(cancelRelicLedger)
             }
@@ -799,7 +868,11 @@ class ShopDomainModule internal constructor(
     }
 
     internal fun clearChoiceImprintRolePending() {
-        synchronized(runtime) { choiceImprintRolePending = false }
+        synchronized(runtime) {
+            choiceImprintRolePending = false
+            choiceImprintPool = emptySet()
+            preferredImprintCharacterId = null
+        }
     }
 
     internal fun ownsAction(kind: LabyrinthPostEntryActionKind) = kind in SHOP_ACTIONS

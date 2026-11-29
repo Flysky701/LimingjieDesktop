@@ -1,5 +1,7 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.labyrinth.kernel.planning.toPlanningRouteGraph
+
 import com.landosol.toolbox.labyrinth.kernel.planning.ScoreSettings
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes
 import java.util.concurrent.atomic.AtomicReference
@@ -105,7 +107,10 @@ object LabyrinthRoutePreviewBuilder {
                         isAreaLastPoint = next?.area != node.area,
                     )
                 }
-                scoreRouteOfficialDp(path, route.difficulty, settings)
+                if (path.map { it.area }.toSet() == (1..5).toSet()) {
+                    com.landosol.toolbox.labyrinth.kernel.planning.evaluateOfficialScoreRoute(path.toPlanningRouteGraph(),
+                        route.difficulty, settings, route.guildId, route.openingRelics?.enhanceNodeIds, targetScore = route.targetScore).dp
+                } else scoreRouteOfficialDp(path, route.difficulty, settings)
             } else null
         } else null
 

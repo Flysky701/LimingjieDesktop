@@ -10,17 +10,19 @@ import com.landosol.toolbox.labyrinth.canonicalLabyrinthRoleId
 import com.landosol.toolbox.labyrinth.hasEligibleVanguardAtActualFront
 import com.landosol.toolbox.labyrinth.isEligibleBattleVanguard
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleRosterUnit
-import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValue
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValueSource
 import com.landosol.toolbox.labyrinth.kernel.strategy.ContextualBattleValueEstimator
+import com.landosol.toolbox.labyrinth.kernel.strategy.EvaluatedTeam
+import com.landosol.toolbox.labyrinth.kernel.strategy.OrderedBattlePackEvaluator
+import com.landosol.toolbox.labyrinth.kernel.strategy.battleTeamIdOrder
 import com.landosol.toolbox.labyrinth.kernel.strategy.buildBattleValueContext
-import com.landosol.toolbox.labyrinth.kernel.strategy.combinedMultiTeamPassProb
 
 class ModelBattlePassEstimator(
     private val estimator: ContextualBattleValueEstimator,
     private val profiles: Map<String, LabyrinthRoleProfile>,
     private val optimizer: LabyrinthTeamOptimizer? = null,
     private val requireLeadVanguard: Boolean = true,
+    private val timing: BattleTimingModel = BattleTimingModel(),
 ) : SeedAwareBattlePassEstimator {
     override fun estimate(state: PlanningState, exam: BattleExam, seedTeams: List<List<Int>>): PassEstimate? {
         val owned = state.ownedCharacterIds.map(::canonicalLabyrinthRoleId).distinct().sorted()
@@ -41,19 +43,19 @@ class ModelBattlePassEstimator(
         val context = buildBattleValueContext(
             owned, profiles, exam.questId, exam.area, state.difficulty, rule,
             state.relicIds.sorted(), state.markStacks, state.alphaRupee, state.reviveAvailable,
+            isBossBattle = exam.isBoss, isExBattle = exam.isEx, isFinalBoss = exam.isFinalBoss,
+            origin = exam.origin, enhanceNodeIds = state.enhanceNodeIds,
         ) ?: return null
         val affinities = estimator.unitAffinities(context).orEmpty()
         var remaining = context.ownedUnits.sortedWith(
             compareByDescending<BattleRosterUnit> { affinities[it.unitId] ?: Double.NEGATIVE_INFINITY }
                 .thenBy { it.unitId },
         )
-        val teamCount = if (exam.isBoss) minOf(exam.maxTeams, owned.size / TEAM_SIZE, MAX_CANDIDATES) else 1
-        val evaluated = linkedMapOf<List<Int>, BattleValue>()
-        var miss = 1.0
-        var expectedTeams = 0.0
-        val probabilities = ArrayList<Double>(teamCount)
-        val selectedValues = ArrayList<BattleValue>(teamCount)
-        val selectedTeams = ArrayList<List<Int>>(teamCount)
+        val teamCount = if (exam.isBoss) minOf(exam.maxTeams, owned.size / TEAM_SIZE, 3) else 1
+        val evaluated = linkedMapOf<List<Int>, EvaluatedTeam>()
+        val byId = context.ownedUnits.associateBy { it.unitId }
+        val evaluator = OrderedBattlePackEvaluator(exam, EnhancementEffects(state.enhanceNodeIds, state.relicIds), timing)
+        // Reserve inference budget for disjoint continuations; the provisional lead only seeds the next round.
         for (index in 0 until teamCount) {
             val roundRule = rule.copy(frontlineSurvivalGateEnabled = index == 0 && requireLeadVanguard)
             val budget = (MAX_CANDIDATES - evaluated.size) / (teamCount - index)
@@ -63,25 +65,21 @@ class ModelBattlePassEstimator(
                 if (estimate.source != BattleValueSource.MODEL || estimate.values.size != teams.size ||
                     estimate.values.any { it.pWin !in 0.0..1.0 }
                 ) return null
-                teams.zip(estimate.values).forEach { (team, value) -> evaluated[team] = value }
+                teams.zip(estimate.values).forEach { (team, value) -> evaluated[team] = EvaluatedTeam(team, value) }
             }
             val available = remaining.mapTo(hashSetOf()) { it.unitId }
-            val best = evaluated.entries.asSequence().filter { (team, _) -> team.all { it in available } }.maxWithOrNull(
-                compareBy<Map.Entry<List<Int>, BattleValue>> { it.value.pWin }
-                    .thenBy { it.value.winRemTime }
-                    .thenBy { it.value.damageMean },
+            val best = evaluated.values.filter { team -> team.unitIds.all { it in available } }.minWithOrNull(
+                compareByDescending<EvaluatedTeam> { it.value.pWin }.thenByDescending { it.value.winRemTime }
+                    .thenByDescending { it.value.damageMean }.then(battleTeamIdOrder),
             ) ?: return null
-            val p = best.value.pWin
-            probabilities += p
-            selectedValues += best.value
-            selectedTeams += best.key
-            expectedTeams += miss
-            miss *= 1.0 - p
-            val selected = best.key.toSet()
+            val selected = best.unitIds.toSet()
             remaining = remaining.filterNot { it.unitId in selected }
         }
-        val pPass = if (exam.isBoss && selectedValues.size >= 2) combinedMultiTeamPassProb(selectedValues) else 1.0 - miss
-        return PassEstimate(pPass, expectedTeams, probabilities, selectedTeams)
+        val gate = optimizer?.scoringConfig?.vanguardGate(rule)
+        val legalLeads = if (requireLeadVanguard) evaluated.keys.filterTo(hashSetOf()) { ids ->
+            ids.map { byId.getValue(it).profile }.hasEligibleVanguardAtActualFront(rule, gate)
+        } else null
+        return evaluator.select(evaluated.values.toList(), teamCount, legalLeads, withinTier = false)
     }
 
     private fun candidates(

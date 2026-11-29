@@ -36,10 +36,12 @@ data class LabyrinthReplayInitialStateJson(
     val difficulty: Int,
     @SerialName("has_enhance_node_21") val hasEnhanceNode21: Boolean = false,
     @SerialName("guild_id") val guildId: Int? = null,
-    @SerialName("enhance_node_ids") val enhanceNodeIds: List<Int> = emptyList(),
+    @SerialName("enhance_node_ids") val enhanceNodeIds: List<Int>? = null,
     @SerialName("initial_character_ids") val initialCharacterIds: List<String> = emptyList(),
     @SerialName("initial_relic_ids") val initialRelicIds: List<Int> = emptyList(),
     @SerialName("initial_gold") val initialGold: Int? = null,
+    // Older exporters wrote [] both for an unavailable response and for a known empty list.
+    @SerialName("enhancement_list_known") val enhancementListKnown: Boolean = !enhanceNodeIds.isNullOrEmpty(),
 )
 
 @Serializable
@@ -117,10 +119,12 @@ object LabyrinthReplayExporter {
             initialState = LabyrinthReplayInitialStateJson(
                 difficulty = route.difficulty,
                 hasEnhanceNode21 = enhanceNode21, guildId = route.guildId,
-                enhanceNodeIds = route.openingRelics?.enhanceNodeIds.orEmpty().sorted(),
+                enhanceNodeIds = route.openingRelics?.enhanceNodeIds?.sorted(),
+                enhancementListKnown = route.openingRelics?.enhanceNodeIds != null,
                 initialCharacterIds = entries.filter { it.initial && it.kind == LedgerKind.UNIT }.mapNotNull { it.itemId },
                 initialRelicIds = entries.filter { it.initial && it.kind == LedgerKind.RELIC }.mapNotNull { it.itemId?.toIntOrNull() },
-                initialGold = entries.firstOrNull { it.kind == LedgerKind.OPENING }?.balanceAfter,
+                initialGold = entries.firstOrNull { it.kind == LedgerKind.OPENING }
+                    ?.takeUnless { it.uncertain || it.balanceUncertain }?.balanceAfter,
             ),
             battleSamples = battleSamples.toList(),
             ledgerEntries = entries,

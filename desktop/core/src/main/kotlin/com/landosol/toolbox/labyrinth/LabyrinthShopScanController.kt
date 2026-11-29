@@ -5,6 +5,10 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemStatus
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemKind
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemVisibility
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopCategoryState
+import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemMatch
+import com.landosol.toolbox.labyrinth.vision.stockIdentity
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /** A stable picture permits reading; only a completed visible read permits navigation. */
 internal class LabyrinthShopScanController {
@@ -44,13 +48,28 @@ internal class LabyrinthShopScanController {
     private val completedViews = linkedSetOf<ViewKey>()
     private var pendingSlots = listOf<String>()
     private var failure: String? = null
+    private data class Slot(val row: Int, val column: Int)
+    private data class Offer(val item: LabyrinthShopItemMatch, val position: Int?, val atTop: Boolean)
+    private val shelf = linkedMapOf<Slot, Offer>()
+    private var currentOffers = emptyMap<String, LabyrinthShopItemMatch>()
+    private var revision = 0L
+    private var topY: Int? = null
+    private var wholeShelf = false
 
     @Synchronized fun reset(capturedAfter: Long = Long.MIN_VALUE) {
         clearCoverage()
         invalidateView(capturedAfter)
     }
 
-    @Synchronized fun observe(shop: LabyrinthShopObservation, now: Long, capturedAt: Long, currentArea: Int? = null): Step {
+    @Synchronized fun observe(
+        shop: LabyrinthShopObservation, now: Long, capturedAt: Long, currentArea: Int? = null,
+        aggregate: Boolean = false,
+    ): Step {
+        if (wholeShelf != aggregate) {
+            clearCoverage()
+            invalidateView(requiredAfter)
+            wholeShelf = aggregate
+        }
         failure?.let { return Step.Stop(it) }
         val action = pending
         if (action != null && action.completedAt == null) {
@@ -63,6 +82,7 @@ internal class LabyrinthShopScanController {
             return Step.Wait("等待动作后的独立采集帧")
         }
         lastCapturedAt = capturedAt; lastFreshAt = now
+        currentOffers = emptyMap()
         if (readTimedOut(now) && unreadSlots(shop).isNotEmpty())
             return fail("本页商品读取预算已耗尽，未完成覆盖，不回顶、不刷新")
         if (stabilityStartedAt == Long.MIN_VALUE) stabilityStartedAt = now
@@ -99,6 +119,7 @@ internal class LabyrinthShopScanController {
         }
         // Returning passes already covered views; it still must read the recovered top before ending.
         if (phase == Phase.RETURN_TOP && !atTop(shop)) return swipe(false)
+        if (wholeShelf && phase == Phase.BROWSE && shelf.isEmpty() && !atTop(shop)) return swipe(false)
         if (missing.isNotEmpty()) {
             // Area 4 has three stock rows. A verified forward search can stop between rows;
             // partially exposed cards need another normal forward swipe, not repeated tiny nudges.
@@ -114,6 +135,12 @@ internal class LabyrinthShopScanController {
                 return Step.Reposition(up = if (currentArea == 4) !atBottom(shop) else shop.viewport?.atBottom != true)
             if (readTimedOut(now)) return fail("商店可见商品未完成识别：" + missing.joinToString("、"))
             return Step.Wait("等待本页可见商品识别完成：" + missing.joinToString("、"))
+        }
+        if (wholeShelf && !merge(shop, allowNew = phase == Phase.BROWSE)) {
+            if (readTimedOut(now)) return fail("商店货架位置或商品无法复核")
+            if (alignmentAttempts < MAX_ALIGNMENT_ATTEMPTS)
+                return Step.Reposition(up = !atBottom(shop))
+            return Step.Wait("等待可定位的整行商品")
         }
         lastReadView = key; lastReadSemantic = semantic
         lastWasTop = atTop(shop)
@@ -147,6 +174,7 @@ internal class LabyrinthShopScanController {
                 completedViews += key
                 if (atTop(shop)) topCovered = true
                 if (atBottom(shop)) {
+                    if (wholeShelf && !hasContinuousRows(shop)) return fail("整店货架存在未覆盖的商品行")
                     bottomCovered = true
                     phase = if (atTop(shop) && topCovered) Phase.COMPLETE else Phase.RETURN_TOP
                     directionalSteps = 0; viewStartedAt = now
@@ -180,10 +208,98 @@ internal class LabyrinthShopScanController {
 
     /** A successful purchase removes stock; it never forces a return swipe. */
     @Synchronized fun purchased(completedAt: Long) {
-        if (lastWasTop) topCovered = false
-        bottomCovered = false
-        completedViews.remove(lastReadView)
+        if (wholeShelf) clearCoverage() else {
+            if (lastWasTop) topCovered = false
+            bottomCovered = false
+            completedViews.remove(lastReadView)
+        }
         invalidateView(completedAt + SETTLE_MILLIS)
+    }
+
+    @Synchronized fun wholeShelfItems(shop: LabyrinthShopObservation? = null): List<LabyrinthShopItemMatch> {
+        if (!wholeShelf || !complete) return emptyList()
+        if (shop != null && (lastReadView != ViewKey(shop.visualFingerprint, shop.viewport?.position) ||
+                unreadSlots(shop).isNotEmpty() || lastReadSemantic != semanticKey(shop))) return emptyList()
+        return shelf.values.map(Offer::item)
+    }
+
+    @Synchronized fun currentOffer(key: String): LabyrinthShopItemMatch? = currentOffers[key]
+
+    @Synchronized fun seekTop(): Step = swipe(up = false)
+
+    @Synchronized fun seek(key: String, shop: LabyrinthShopObservation): Step {
+        val offer = shelf.values.firstOrNull { it.item.offerKey == key }
+            ?: return Step.Reacquire("商品位置已过期，重新扫描整店")
+        val position = shop.viewport?.position
+        val target = offer.position
+        if (target != null && position == target) return fail("已回到商品视口，但当前画面没有匹配的完整商品")
+        return if (position != null && target != null && abs(target - position) < 350) {
+            if (alignmentAttempts >= MAX_ALIGNMENT_ATTEMPTS) fail("未能对齐目标商品")
+            else Step.Reposition(up = target > position)
+        } else swipe(up = if (position != null && target != null) target > position else atTop(shop) || !offer.atTop)
+    }
+
+    private fun hasContinuousRows(shop: LabyrinthShopObservation): Boolean {
+        val rows = shelf.keys.groupBy(Slot::row)
+        if (rows.isEmpty() || rows.keys.sorted() != (0..rows.keys.max()).toList()) return false
+        if (shop.rowPitchPixels == null) return true
+        val lastFullY = shop.items.filter { it.visibility == LabyrinthShopItemVisibility.FULL }
+            .maxOf { it.buyButtonRect.top }
+        return rows.values.all { it.map(Slot::column).toSet() == setOf(0, 1, 2) } &&
+            shop.items.none { it.visibility == LabyrinthShopItemVisibility.PARTIAL && it.buyButtonRect.top > lastFullY }
+    }
+
+    private fun merge(shop: LabyrinthShopObservation, allowNew: Boolean): Boolean {
+        val rows = shop.items.filter { it.visibility == LabyrinthShopItemVisibility.FULL }
+            .groupBy { it.buyButtonRect.top }.toSortedMap().values
+            .map { row -> row.sortedBy { it.buyButtonRect.left } }
+        if (shop.rowPitchPixels != null && rows.any { it.size != 3 }) return false
+        val pitch = shop.rowPitchPixels ?: rows.zipWithNext().firstOrNull()?.let { (a, b) ->
+            b.first().buyButtonRect.top - a.first().buyButtonRect.top
+        }
+        val firstY = rows.first().first().buyButtonRect.top
+        if (atTop(shop) && shop.items.any {
+                it.visibility == LabyrinthShopItemVisibility.PARTIAL && it.buyButtonRect.top < firstY
+            }) return false
+        if (atTop(shop) && topY == null) topY = firstY
+        val relativeRows = rows.mapIndexed { index, row ->
+            if (pitch != null && pitch > 0) ((row.first().buyButtonRect.top - firstY) / pitch.toDouble()).roundToInt()
+            else index
+        }
+        fun candidate(first: Int) = rows.flatMapIndexed { index, row ->
+            row.mapIndexed { column, item -> Slot(first + relativeRows[index], column) to item }
+        }
+        fun matches(first: Int) = candidate(first).all { (slot, item) ->
+            slot.row >= 0 && (shelf[slot]?.let { it.item.stockIdentity() == item.stockIdentity() } ?: allowNew)
+        }
+        val geometric = if (pitch != null && pitch > 0 && shop.viewport?.scrollOffsetPixels != null && topY != null) {
+            val row = (firstY + shop.viewport.scrollOffsetPixels - requireNotNull(topY)) / pitch
+            row.roundToInt().takeIf { abs(it - row) <= 0.32 && matches(it) }
+        } else null
+        val first = (if (atTop(shop)) 0.takeIf(::matches) else geometric ?: run {
+            val onSamePosition = shelf.entries.filter { it.value.position != null &&
+                it.value.position == shop.viewport?.position }.map { it.key.row }.minOrNull()?.takeIf(::matches)
+            onSamePosition ?: (0..(shelf.keys.maxOfOrNull(Slot::row) ?: -1)).filter { start ->
+                matches(start) && candidate(start).count { (slot, item) ->
+                    val earlier = shelf[slot]
+                    val from = earlier?.position
+                    val to = shop.viewport?.position
+                    val movement = earlier?.item?.buyButtonRect?.top?.minus(item.buyButtonRect.top)
+                    item.stockIdentity().name != null && from != null && to != null && movement != null &&
+                        ((to > from && movement > 2) || (to < from && movement < -2))
+                } >= 2
+            }.singleOrNull()
+        }) ?: return false
+        val mapped = candidate(first)
+        // Geometric evidence may establish an adjacent row but cannot certify a skipped row.
+        if (allowNew && mapped.minOf { it.first.row } > (shelf.keys.maxOfOrNull(Slot::row) ?: -1) + 1) return false
+        currentOffers = mapped.associate { (slot, item) ->
+            val key = "$revision:${slot.row}:${slot.column}"
+            val identified = item.copy(offerKey = key)
+            if (allowNew) shelf.putIfAbsent(slot, Offer(identified, shop.viewport?.position, atTop(shop)))
+            key to identified
+        }
+        return true
     }
 
     @Synchronized fun diagnostics(): Map<String, String> = mapOf(
@@ -201,6 +317,8 @@ internal class LabyrinthShopScanController {
         val full = shop.items.filter { it.visibility == LabyrinthShopItemVisibility.FULL }
         if (full.isEmpty()) return listOf("没有已对齐的完整可见商品")
         return full.mapNotNull { item -> when {
+            wholeShelf && item.blocksWholeShelf(shop.coinBalance?.takeIf { shop.coinBalanceConfirmed }) -> item.slotId
+            wholeShelf -> null
             item.status == LabyrinthShopItemStatus.UNKNOWN -> item.slotId + "按钮待确认"
             item.status == LabyrinthShopItemStatus.DISABLED -> null
             item.categoryState == LabyrinthShopCategoryState.READING -> item.slotId + "类别待确认"
@@ -222,7 +340,10 @@ internal class LabyrinthShopScanController {
         noMotionUp = 0; noMotionDown = 0; directionalSteps = 0; alignmentAttempts = 0; failure = null
         clearStability()
     }
-    private fun clearCoverage() { topCovered = false; bottomCovered = false; completedViews.clear() }
+    private fun clearCoverage() {
+        topCovered = false; bottomCovered = false; completedViews.clear()
+        revision++; shelf.clear(); currentOffers = emptyMap(); topY = null
+    }
     private fun atTop(shop: LabyrinthShopObservation) = shop.viewport?.atTop == true || noMotionDown >= 2
     private fun atBottom(shop: LabyrinthShopObservation) = shop.viewport?.atBottom == true || noMotionUp >= 2
     private fun swipe(up: Boolean): Step = if (directionalSteps >= 6) fail("商店搜索达安全上限但未证实边界，保留诊断") else Step.Swipe(up)

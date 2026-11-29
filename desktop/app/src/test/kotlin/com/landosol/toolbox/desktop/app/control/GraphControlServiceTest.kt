@@ -25,6 +25,8 @@ import com.landosol.toolbox.gamedata.EventChoiceResource
 import com.landosol.toolbox.gamedata.EventResource
 import com.landosol.toolbox.labyrinth.*
 import com.landosol.toolbox.labyrinth.kernel.event.GameEventCatalogRegistry
+import com.landosol.toolbox.labyrinth.kernel.strategy.BattleConfidenceTier
+import com.landosol.toolbox.labyrinth.kernel.strategy.BattleModelAssessment
 import com.landosol.toolbox.labyrinth.node.NodeClassification
 import com.landosol.toolbox.labyrinth.node.NodeColumnKey
 import com.landosol.toolbox.labyrinth.node.NodeMatchResult
@@ -53,6 +55,17 @@ import java.util.zip.ZipFile
 /** Synthetic local data only. Device calls fail unless a test explicitly supplies a fake result. */
 class GraphControlServiceTest {
     @get:Rule val directory = TemporaryFolder()
+
+    @Test fun battleAssessmentRoundTripsAndDecodesOlderSnapshots() {
+        val old = BattleModelAssessment(BattleConfidenceTier.SAFE, .9, .6, .8, 12, adopted = true)
+        val legacy = Json.parseToJsonElement(
+            """{"_type":"BattleModelAssessment","tier":"SAFE","pWin":0.9,"winRemTime":0.6,"damageMean":0.8,"evaluatedCandidates":12,"adopted":true}"""
+        )
+        assertEquals(old, ControlModelCodec.decode<BattleModelAssessment>(legacy))
+        val current = old.copy(firstTeamKillProbability = .9, expectedGold = 2600.0, expectedRealTimeSec = 22.5,
+            rankingReason = "预计首队击杀率 90%")
+        assertEquals(current, ControlModelCodec.decode<BattleModelAssessment>(ControlModelCodec.encode(current)))
+    }
 
     @Test fun generatedSerializersMatchTheConstructorBasedWireFormat() {
         val legacyJson = Json { encodeDefaults = true }

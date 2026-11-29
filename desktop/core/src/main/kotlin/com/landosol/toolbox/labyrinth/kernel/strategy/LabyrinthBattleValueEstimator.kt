@@ -7,11 +7,22 @@ import com.landosol.toolbox.labyrinth.LabyrinthRoleDecisionContext
 import com.landosol.toolbox.labyrinth.LabyrinthRoleProfile
 import com.landosol.toolbox.labyrinth.LabyrinthTeamScorer
 import com.landosol.toolbox.labyrinth.canonicalLabyrinthRoleId
+import com.landosol.toolbox.labyrinth.formatBattleWinProbability
+import com.landosol.toolbox.labyrinth.kernel.planning.BattleEncounterOrigin
+import com.landosol.toolbox.labyrinth.kernel.planning.BattleExam
+import com.landosol.toolbox.labyrinth.kernel.planning.BattleIncomeRules
+import com.landosol.toolbox.labyrinth.kernel.planning.BattleOutcome
+import com.landosol.toolbox.labyrinth.kernel.planning.BattleOutcomeResult
+import com.landosol.toolbox.labyrinth.kernel.planning.BattleTimingModel
+import com.landosol.toolbox.labyrinth.kernel.planning.EnhancementEffects
+import com.landosol.toolbox.labyrinth.kernel.planning.PassEstimate
+import com.landosol.toolbox.labyrinth.kernel.planning.remainingGameSeconds
 import com.landosol.toolbox.labyrinth.withKnownRoleIdentities
 import kotlinx.serialization.Serializable
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /** Database unit_id is the catalog key. The existing scorer uses the supplied character profile. */
@@ -36,6 +47,11 @@ data class BattleValueContext(
     val enemyIds: List<Int>? = null,
     val strategyStyle: LabyrinthBattleModelStyle = LabyrinthBattleModelStyle.BALANCED,
     val isBossBattle: Boolean = false,
+    val isExBattle: Boolean = false,
+    val isFinalBoss: Boolean = false,
+    val origin: BattleEncounterOrigin = BattleEncounterOrigin.MAP,
+    val enhanceNodeIds: Set<Int>? = null,
+    val startingTeamIndex: Int = 1,
 ) {
     init {
         require(ownedUnits.all { it.unitId > 0 } && ownedUnits.distinctBy { it.unitId }.size == ownedUnits.size)
@@ -89,6 +105,138 @@ private fun normalCdf(z: Double): Double {
         (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t
     val tail = polynomial * exp(-x * x) / 2.0
     return if (z < 0.0) tail else 1.0 - tail
+}
+
+internal const val PASS_RATE_CLOSE_BAND = 0.02
+
+internal data class EvaluatedTeam(val unitIds: List<Int>, val value: BattleValue, val utility: Double = 0.0)
+
+/** IDs within a candidate are already sorted by both generators. */
+internal val battleTeamIdOrder = Comparator<EvaluatedTeam> { a, b ->
+    for (i in 0 until minOf(a.unitIds.size, b.unitIds.size)) {
+        val order = a.unitIds[i].compareTo(b.unitIds[i])
+        if (order != 0) return@Comparator order
+    }
+    a.unitIds.size.compareTo(b.unitIds.size)
+}
+
+internal class OrderedBattlePackEvaluator(
+    private val exam: BattleExam,
+    private val effects: EnhancementEffects,
+    private val timing: BattleTimingModel = BattleTimingModel(),
+    // The ONNX timer is conditional on a full-HP solo win. No continuation label is available.
+    private val continuationWinRemRatio: Double = 0.5,
+    private val startingTeamIndex: Int = 1,
+) {
+    private val coinPriority = exam.area == 3 && exam.isBoss && !exam.isFinalBoss
+
+    fun evaluate(teams: List<EvaluatedTeam>): PassEstimate {
+        val values = teams.map { it.value }
+        val outcomes = mutableListOf<BattleOutcome>()
+        var passed = 0.0
+        var expectedTeams = 0.0
+        var priorPlaySec = 0.0
+        for ((index, value) in values.withIndex()) {
+            val count = index + 1
+            expectedTeams += 1.0 - passed
+            val cumulative = maxOf(passed, combinedMultiTeamPassProb(values.subList(0, count)))
+            val teamIndex = startingTeamIndex + index
+            val ratio = (if (teamIndex == 1) value.winRemTime else continuationWinRemRatio).coerceIn(0.0, 1.0)
+            val seconds = remainingGameSeconds(ratio, exam.limitSeconds)
+            val gold = BattleIncomeRules.goldOnWin(exam.kind, teamIndex, seconds, exam.isFinalBoss, effects, exam.origin, exam.eventAward)
+            fun outcome(mass: Double, result: BattleOutcomeResult) {
+                val win = result == BattleOutcomeResult.WIN
+                if (mass > 0.0) outcomes += BattleOutcome(
+                    mass, result, count, teamIndex.takeIf { win }, ratio.takeIf { win }, seconds.takeIf { win },
+                    if (win) gold else 0, timing.realElapsedSec(result, count, exam.limitSeconds, seconds, priorPlaySec),
+                )
+            }
+            outcome(cumulative - passed, BattleOutcomeResult.WIN)
+            passed = cumulative
+            // Split residual failures using the timeout/wipe head conditional on a loss.
+            val loss = value.pTimeout + value.pWipe
+            val timeoutShare = if (loss > 0.0) (value.pTimeout / loss).coerceIn(0.0, 1.0) else 1.0
+            if (count == values.size) {
+                val failure = 1.0 - passed
+                outcome(failure * timeoutShare, BattleOutcomeResult.TIMEOUT)
+                outcome(failure * (1.0 - timeoutShare), BattleOutcomeResult.WIPE)
+            } else {
+                priorPlaySec += timeoutShare * timing.playSeconds(BattleOutcomeResult.TIMEOUT, exam.limitSeconds) +
+                    (1.0 - timeoutShare) * timing.playSeconds(BattleOutcomeResult.WIPE, exam.limitSeconds)
+            }
+        }
+        return PassEstimate(
+            passed, expectedTeams, values.map { it.pWin }, teams.map { it.unitIds }, source = BattleValueSource.MODEL,
+            firstTeamKillProb = if (startingTeamIndex == 1) values.first().pWin else 0.0,
+            predictedWinRemRatio = if (startingTeamIndex == 1) values.first().winRemTime.coerceIn(0.0, 1.0) else continuationWinRemRatio,
+            outcomes = outcomes,
+            expectedGold = outcomes.sumOf { it.probability * (it.goldEstimate ?: 0) },
+            expectedRealTimeSec = outcomes.sumOf { it.probability * it.realElapsedSec }, retryOverheadSec = timing.retrySec,
+        )
+    }
+
+    /** Enumerate legal orders over the caller's bounded shortlist. Find pBest before breaking ties. */
+    fun select(
+        pool: List<EvaluatedTeam>, maxTeams: Int, legalLeads: Set<List<Int>>? = null,
+        withinTier: Boolean = true,
+    ): PassEstimate? {
+        if (pool.isEmpty() || maxTeams < 1) return null
+        val ordered = pool.sortedWith(battleTeamIdOrder)
+        val conflicts = Array(if (maxTeams == 1) 0 else ordered.size) { i ->
+            BooleanArray(ordered.size) { j -> ordered[i].unitIds.any { it in ordered[j].unitIds } }
+        }
+        val chosen = IntArray(maxTeams)
+        val values = ArrayList<BattleValue>(maxTeams)
+        fun visit(previous: Double, consume: (Double) -> Unit) {
+            val depth = values.size
+            for ((index, candidate) in ordered.withIndex()) {
+                if (depth == 0 && legalLeads != null && candidate.unitIds !in legalLeads) continue
+                if ((0 until depth).any { conflicts[index][chosen[it]] }) continue
+                chosen[depth] = index
+                values += candidate.value
+                val passed = maxOf(previous, combinedMultiTeamPassProb(values))
+                consume(passed)
+                if (values.size < maxTeams) visit(passed, consume)
+                values.removeAt(depth)
+            }
+        }
+        var pBest = 0.0
+        visit(0.0) { pBest = maxOf(pBest, it) }
+        val bestTier = BattleConfidenceTier.classify(pBest)
+        var best: PassEstimate? = null
+        var bestDamage = 0.0
+        visit(0.0) { passed ->
+            if (passed < pBest - PASS_RATE_CLOSE_BAND || (withinTier && BattleConfidenceTier.classify(passed) != bestTier)) return@visit
+            val estimate = evaluate(List(values.size) { ordered[chosen[it]] })
+            val damage = values.sumOf { it.damageMean }
+            val incumbent = best
+            val preference = when {
+                incumbent == null -> 1
+                coinPriority -> compareValuesBy(estimate, incumbent, { it.firstTeamKillProb }, { it.expectedGold }, { -it.expectedRealTimeSec })
+                else -> compareValuesBy(estimate, incumbent, { it.predictedWinRemRatio }, { -it.expectedRealTimeSec })
+                    .takeIf { it != 0 } ?: damage.compareTo(bestDamage)
+            }
+            // Depth-first traversal is lexicographic, including shorter equal prefixes.
+            if (preference > 0) {
+                best = estimate
+                bestDamage = damage
+            }
+        }
+        return best?.let { it.copy(selectionReason = reason(it, pBest)) }
+    }
+
+    fun reason(estimate: PassEstimate, pBest: Double? = null): String = buildString {
+        append("通关率 ").append(formatBattleWinProbability(estimate.pPass))
+        if (pBest != null) {
+            append("（最高 ").append(formatBattleWinProbability(pBest)).append("，接近范围 2 个百分点）")
+            append(if (coinPriority) "，优先首队击杀与金币" else "，优先速杀与耗时")
+        }
+        append("，首队击杀 ").append(formatBattleWinProbability(estimate.firstTeamKillProb))
+        if (estimate.outcomes.all { it.goldEstimate != null }) {
+            append("，预计 ").append(estimate.expectedGold.roundToInt()).append(" 币")
+        } else append("，事件奖励待确认")
+        append("，现实耗时 ").append(estimate.expectedRealTimeSec.roundToInt()).append(" 秒")
+    }
 }
 
 fun interface LabyrinthBattleValueEstimator {
@@ -155,6 +303,10 @@ data class BattleModelAssessment(
     val autoDowngradedToMultiTeam: Boolean = false,
     val adoptionNote: String? = null,
     val ruleLeadWinProbability: Double? = null,
+    val firstTeamKillProbability: Double? = null,
+    val expectedGold: Double? = null,
+    val expectedRealTimeSec: Double? = null,
+    val rankingReason: String? = null,
 )
 
 data class BattleValueEstimate(
@@ -216,6 +368,10 @@ internal fun buildBattleValueContext(
     reviveAvailable: Boolean,
     strategyStyle: LabyrinthBattleModelStyle = LabyrinthBattleModelStyle.BALANCED,
     isBossBattle: Boolean = false,
+    isExBattle: Boolean = false,
+    isFinalBoss: Boolean = false,
+    origin: BattleEncounterOrigin = BattleEncounterOrigin.MAP,
+    enhanceNodeIds: Set<Int>? = null,
 ): BattleValueContext? {
     val canonicalIds = acquiredCharacterIds.map(::canonicalLabyrinthRoleId).distinct()
     val knownProfiles = profiles.withKnownRoleIdentities(canonicalIds)
@@ -237,6 +393,7 @@ internal fun buildBattleValueContext(
         relicIds = relicIds, markStacks = labyrinthMarkStacksForModel(markStacksByMark),
         alphaRupee = alphaRupee, reviveAvailable = reviveAvailable,
         strategyStyle = strategyStyle, isBossBattle = isBossBattle,
+        isExBattle = isExBattle, isFinalBoss = isFinalBoss, origin = origin, enhanceNodeIds = enhanceNodeIds,
     )
 }
 

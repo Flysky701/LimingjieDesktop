@@ -33,6 +33,7 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState.*
 import com.landosol.toolbox.labyrinth.vision.LabyrinthNodeMoveConfirmationObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthRelicMatch
+import com.landosol.toolbox.labyrinth.vision.LabyrinthShopCategoryState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopDialogState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemKind
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemMatch
@@ -163,7 +164,7 @@ class ShopDomainKernelTest {
         val confirmReceipt = f.perform(confirm, 8_500L)
         assertTrue(requestReceipt in f.runtime.log.causalChain(confirmReceipt.eventSeq))
         assertEquals(8_500L, f.module.plannedRefreshConfirmedAt)
-        val paid = shelf(coins = 19_700, visual = 87)
+        val paid = refreshedShelf(coins = 19_700, visual = 87)
         assertWait(f.refresh(paid, 8_600L), "第二个稳定新截图")
         assertWait(f.refresh(paid, 8_600L), "第二个稳定新截图")
         assertEquals(1, f.module.shopRefreshTransaction.pending?.stableFrames)
@@ -250,7 +251,7 @@ class ShopDomainKernelTest {
         // The backend can return Executed after pause revoked its planning permit.
         assertNotNull(f.module.recordActionExecuted(SHOP_REFRESH, 1_210L, cause = dispatched))
         f.module.resetShopScrollState(capturedAfter = 10_000L)
-        val paid = shelf(coins = 19_700)
+        val paid = refreshedShelf(coins = 19_700)
         val first = f.refresh(paid, 10_100L)
         assertEquals(LabyrinthShopRefreshOutcome.UNRESOLVED, first.refreshOutcome)
         assertWait(first, "未结算")
@@ -262,7 +263,7 @@ class ShopDomainKernelTest {
     @Test fun oneExpiredPaidFrameCannotHoldAnUnresolvedVisitOpen() {
         val f = Fixture(area = 5)
         f.perform(f.readyToRefresh(1_000L), 1_200L)
-        val paid = shelf(coins = 19_700)
+        val paid = refreshedShelf(coins = 19_700)
         assertWait(f.refresh(paid, 10_000L), "未结算")
         val stopped = f.module.handleRefreshConfirmation(paid, 13_001L, nowMillis = 13_001L, capturedAt = 10_000L)
         assertStopped(requireNotNull(stopped), "刷新结果无法核实")
@@ -334,6 +335,63 @@ class ShopDomainKernelTest {
         assertNull(align.permitToken)
         assertStopped(f.plan(unread, 24_000L), "未完成覆盖")
         assertFalse(f.module.shopScan.complete)
+    }
+
+    @Test fun globalShopMergesOverlappingRowsAndReacquiresAnOffScreenOfferBeforePermit() {
+        val context = com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext(
+            true, 5, 5, emptyList(), 1, false, false, emptySet(), emptyMap(), 1800,
+            passEstimator = null, cacheFingerprint = "viewport-test",
+        )
+        val f = Fixture(5, LabyrinthShopPolicy(refreshEnabled = false, planningInputs = { context to emptySet() }))
+        fun row(label: String, y: Int, target: Boolean = false) = (0..2).map { col ->
+            val rect = EntryPixelRect(300 + col * 200, y, 100, 50)
+            val item = if (target && col == 1) relicItem(relic("22001")).copy(observedPrice = 1800)
+            else imprintItem().copy(roleImprintLabel = "攻击型职能印记", choiceRoleImprint = false)
+            item.copy(slotId = "$label-$col", screenRect = rect, buyButtonRect = rect)
+        }
+        fun stock(items: List<LabyrinthShopItemMatch>, top: Boolean, visual: Long) =
+            shelf(*items.toTypedArray(), coins = 1800, visual = visual).let { frame ->
+                frame.copy(shopObservation = requireNotNull(frame.shopObservation).copy(rowPitchPixels = 100,
+                    viewport = LabyrinthShopViewport(top, !top, if (top) 0 else 1000, if (top) 0.0 else 100.0)))
+            }
+        val top = stock(row("top", 200) + row("overlap-as-bottom", 300), true, 101)
+        val bottom = stock(row("overlap-as-top", 200) + row("low", 300, target = true), false, 102)
+        val unread = bottom.copy(shopObservation = requireNotNull(bottom.shopObservation).let { shop ->
+            shop.copy(items = shop.items.map { it.copy(categoryState = LabyrinthShopCategoryState.READING) })
+        })
+        fun swipe(from: LabyrinthEntryFrameResult, outcome: ShopPlanOutcome, up: Boolean, at: Long) {
+            assertNull(outcome.permitToken)
+            assertEquals(LabyrinthShopScanController.Step.Swipe(up), outcome.scanStep)
+            val id = f.module.shopScan.submitSwipe(up, requireNotNull(from.shopObservation), at)
+            assertTrue(f.module.shopScan.swipeExecuted(id, at))
+        }
+        assertNull(f.plan(top, 1000).permitToken)
+        swipe(top, f.plan(top, 1100), true, 1100)
+        assertNull(f.plan(unread, 1900).permitToken)
+        assertNull(f.plan(unread, 2000).permitToken)
+        assertFalse(f.module.shopScan.complete)
+        assertTrue(f.module.shopScan.wholeShelfItems(requireNotNull(top.shopObservation)).isEmpty())
+        assertNull(f.plan(bottom, 2100).permitToken)
+        swipe(bottom, f.plan(bottom, 2200), false, 2200)
+        assertNull(f.plan(top, 3000).permitToken)
+        swipe(top, f.plan(top, 3100), true, 3100)
+        val keys = f.module.shopScan.wholeShelfItems().map { it.offerKey }.toSet()
+        assertEquals(9, keys.size)
+        assertEquals(9, f.module.shopScan.wholeShelfItems(requireNotNull(top.shopObservation)).size)
+        assertTrue(f.module.shopScan.wholeShelfItems(requireNotNull(bottom.shopObservation)).isEmpty())
+        assertEquals(8, f.module.shopScan.wholeShelfItems().count { it.roleImprintLabel == "攻击型职能印记" })
+        val reacquired = stock(row("new-top", 201) + row("new-bottom", 301, target = true), false, 103)
+        assertNull(f.plan(reacquired, 3900).permitToken)
+        val purchase = f.plan(reacquired, 4000).expectAction(SHOP_BUY_RELIC)
+        assertEquals(row("new-bottom", 301, target = true)[1].buyButtonRect, purchase.tapPlan?.rect)
+        f.module.shopScan.purchased(4100)
+        assertTrue(f.module.shopScan.wholeShelfItems().isEmpty())
+        assertNull(f.plan(reacquired, 4800).permitToken)
+        // A fresh layout has fresh logical identities even if a prior subset of goods recurs.
+        f.module.resetShopScrollState(4900)
+        assertNull(f.plan(top, 5000).permitToken)
+        assertNull(f.plan(top, 5100).permitToken)
+        assertTrue(f.module.shopScan.wholeShelfItems().none { it.offerKey in keys })
     }
 
     @Test fun manualPurchaseDialogsRevokePreviousShopPermits() {
@@ -435,7 +493,7 @@ class ShopDomainKernelTest {
         assertEquals(0, f.module.refreshesUsedInVisit)
         val confirm = f.refresh(refreshDialog(10_700L), 10_700L).expectAction(SHOP_CONFIRM_REFRESH)
         f.perform(confirm, 10_700L)
-        val paid = shelf(coins = 19_700)
+        val paid = refreshedShelf(coins = 19_700)
         f.refresh(paid, 11_400L)
         f.refresh(paid, 11_500L)
         assertEquals(1, f.module.refreshesUsedInVisit)
@@ -550,7 +608,7 @@ class ShopDomainKernelTest {
             assertTrue(session.setPaused(true))
             now += 9_000L
             assertTrue(session.setPaused(false))
-            val paid = shelf(coins = 19_700, visual = 90)
+            val paid = refreshedShelf(coins = 19_700, visual = 90)
             feed(paid, 100L)
             assertTrue(runtime.log.filter(reasonCode = "refresh_committed").isEmpty())
             feed(paid, 100L)
@@ -559,6 +617,39 @@ class ShopDomainKernelTest {
             assertEquals("1", (commit.payload as StateReducedPayload).detail["refreshesUsedInVisit"])
             assertEquals(4, inputs.size)
             assertEquals(4, session.state.value.actionCount)
+            assertEquals(19_700, session.state.value.alphaRupeeBalance)
+
+            repeat(6) { if (inputs.size == 4) feed(paid) }
+            assertEquals(session.state.value.message, 5, inputs.size)
+            assertEquals(SHOP_REFRESH.name,
+                (runtime.log.filter(KernelDomain.SHOP, K.ACTION_RECEIPT_OBSERVED).last().payload as ActionReceiptPayload).choiceId)
+            assertTrue(session.setPaused(true))
+            now += 9_000L
+            assertTrue(session.setPaused(false))
+            // A manually confirmed second payment must settle from the pending receipt.
+            val secondPayment = shelf(imprintItem().copy(status = LabyrinthShopItemStatus.DISABLED,
+                roleImprintLabel = "治疗型职能印记", choiceRoleImprint = false), coins = 19_100, visual = 91)
+            feed(secondPayment, 100L)
+            assertEquals(19_700, session.state.value.alphaRupeeBalance)
+            feed(secondPayment, 100L)
+            assertEquals(19_100, session.state.value.alphaRupeeBalance)
+            assertEquals(2, runtime.log.filter(KernelDomain.SHOP, K.STATE_REDUCED, reasonCode = "refresh_committed").size)
+            val ledger = session.javaClass.getDeclaredField("alphaRupeeLedger").apply { isAccessible = true }
+                .get(session) as com.landosol.toolbox.labyrinth.LabyrinthAlphaRupeeLedger
+            val debits = ledger.entries.filter {
+                it.kind == com.landosol.toolbox.labyrinth.LedgerKind.REFRESH
+            }
+            assertEquals(listOf(-300, -600), debits.map { it.goldDelta })
+            assertEquals(listOf(19_700, 19_100), debits.map { it.balanceAfter })
+            assertEquals(1, ledger.entries.count {
+                it.kind == com.landosol.toolbox.labyrinth.LedgerKind.BALANCE && it.balanceAfter == 19_100
+            })
+            repeat(6) { feed(secondPayment) }
+            assertEquals(2, runtime.log.filter(KernelDomain.SHOP, K.STATE_REDUCED, reasonCode = "refresh_committed").size)
+            assertEquals(2, runtime.log.filter(KernelDomain.SHOP, K.ACTION_RECEIPT_OBSERVED).count {
+                (it.payload as ActionReceiptPayload).choiceId == SHOP_REFRESH.name
+            })
+            assertEquals(19_100, session.state.value.alphaRupeeBalance)
         } finally { session.stop() }
     }
 
@@ -670,6 +761,9 @@ class ShopDomainKernelTest {
             return frame(SHOP, LabyrinthShopObservation(items.toList(),
                 refreshButtonEnabledEvidence = if (refreshScore == null) 0.0 else 0.9), matches)
         }
+
+        fun refreshedShelf(coins: Int, visual: Long = 87) =
+            shelf(imprintItem(), coins = coins, visual = visual)
 
         fun confirmation(relic: LabyrinthRelicMatch?, anchor: EntryAnchorMatch? = ANCHOR) =
             frame(SHOP_PURCHASE_CONFIRMATION,

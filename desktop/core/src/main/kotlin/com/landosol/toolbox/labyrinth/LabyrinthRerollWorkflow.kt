@@ -92,11 +92,23 @@ data class LabyrinthRouteJson(
     /** Account evidence captured for this enterId; absent in legacy route documents. */
     val openingRelics: LabyrinthOpeningRelicState? = null,
     val targetScore: Long = 0L,
+    val requiredBlockIds: Set<Long> = emptySet(),
+    val forbiddenBlockIds: Set<Long> = emptySet(),
+    val requiredBlockTypes: Set<Int> = emptySet(),
+    val forbiddenBlockTypes: Set<Int> = emptySet(),
 ) {
     val blockIds: List<Long> get() = nodes.map(LabyrinthNodeJson::blockId)
 
     internal val evaluationMode: LabyrinthRouteEvaluationMode?
         get() = LabyrinthRouteEvaluationMode.entries.firstOrNull { it.name == routeEvaluationMode }
+
+    internal fun remainingPolicy(visited: Set<Long>) = LabyrinthRoutePolicy(
+        requiredBlockIds = requiredBlockIds - visited, forbiddenBlockIds = forbiddenBlockIds,
+        requiredBlockTypes = requiredBlockTypes - nodes.filter { it.blockId in visited }.map { it.blockType }.toSet(),
+        forbiddenBlockTypes = forbiddenBlockTypes, perfectStart = perfectStart,
+        thirdBlockChoice = LabyrinthThirdBlockChoice.entries.firstOrNull { it.name == thirdBlockChoice } ?: LabyrinthThirdBlockChoice.EITHER,
+        area3BossIds = area3BossIds.toSet(), area5BossIds = area5BossIds.toSet(),
+    )
 
     fun toLabyrinthRoute(): LabyrinthRoute = LabyrinthRoute(
         enterId = enterId,
@@ -342,6 +354,8 @@ class RoomLabyrinthRouteStore(
             customNodePlan = config.routePolicy.customNodePlan,
             openingRelics = route.openingRelics,
             targetScore = config.routePolicy.targetScore,
+            requiredBlockIds = config.routePolicy.requiredBlockIds, forbiddenBlockIds = config.routePolicy.forbiddenBlockIds,
+            requiredBlockTypes = config.routePolicy.requiredBlockTypes, forbiddenBlockTypes = config.routePolicy.forbiddenBlockTypes,
         )
         val saved = database.writeTransaction {
             val merged = routeJson.withOpeningRelicsFrom(loadLatest(config.accountId))

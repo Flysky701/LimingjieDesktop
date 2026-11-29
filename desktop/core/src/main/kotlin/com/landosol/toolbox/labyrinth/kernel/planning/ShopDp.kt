@@ -29,9 +29,14 @@ data class ShopItem(
     /** Known role awarded by an observed imprint. itemId identifies the offer. */
     val characterId: String? = null,
     val collectionCount: Int = 1,
+    val markAward: RelicMarkAward? = null,
+    val choicePool: Set<String> = emptySet(),
+    /** Exact displayed price, when independently known. Simulated shelves use base prices. */
+    val observedPrice: Int? = null,
 ) {
     init {
-        require(basePrice >= 0 && extraBattlePts.isFinite() && collectionCount >= 0)
+        require(basePrice >= 0 && extraBattlePts.isFinite() && collectionCount >= 0 &&
+            (observedPrice == null || observedPrice >= 0))
     }
 
     internal val isRelic: Boolean
@@ -50,6 +55,7 @@ data class ShopShelfModel(
             ShopItem("RELIC_2STAR", ShopItemKind.RELIC_2STAR, 2800),
         ),
     ),
+    val feasibleShelves: List<List<ShopItem>> = shelves.filter { it.first > 0 }.map { it.second },
 ) {
     init {
         require(shelves.all { (p, _) -> p in 0.0..1.0 } && abs(shelves.sumOf { it.first } - 1.0) <= 1e-12)
@@ -67,6 +73,15 @@ data class ShopShelfModel(
         private val REMAINING_POOL_CACHE = ConcurrentHashMap<Triple<Int, Int, Int>, ShopShelfModel>()
 
         fun liveCalibrated(): ShopShelfModel = LIVE_CALIBRATED_SHELVES
+
+        /** Area 4 is outside the regular calibration. Repeat only its identified assortment. */
+        internal fun forArea4(identified: List<ShopItem>): ShopShelfModel = ShopShelfModel(
+            listOf(1.0 to identified.map { it.copy(relicId = null, characterId = null, markAward = null,
+                extraBattlePts = 0.0, observedPrice = null) }),
+        )
+
+        /** With no observed Area 4 assortment, model its identified random-imprint offer type. */
+        internal val unseenArea4 = forArea4(List(3) { ShopItem("area4-imprint-$it", ShopItemKind.ROLE_IMPRINT, 1200) })
 
         /**
          * Exact weighted without-replacement 3-slot relic shelf distribution over the remaining
@@ -154,13 +169,13 @@ data class ShopShelfModel(
             if (normalizedProbs.isNotEmpty() && abs(residual) > 0.0) {
                 normalizedProbs[0] = (normalizedProbs[0] + residual).coerceIn(0.0, 1.0)
             }
-            val shelves = filtered.mapIndexed { idx, (triple, _) ->
+            fun shelf(triple: Triple<Int, Int, Int>): List<ShopItem> {
                 val relicKinds = listOf(triple.first, triple.second, triple.third)
-                    .filter { it in 1..3 }
-                    .map { kinds[it - 1] }
-                normalizedProbs[idx] to calibratedShelf(*relicKinds.toTypedArray())
+                    .filter { it in 1..3 }.map { kinds[it - 1] }
+                return calibratedShelf(*relicKinds.toTypedArray())
             }
-            return ShopShelfModel(shelves)
+            val shelves = filtered.mapIndexed { idx, (triple, _) -> normalizedProbs[idx] to shelf(triple) }
+            return ShopShelfModel(shelves, grouped.keys.map(::shelf))
         }
     }
 }
@@ -258,7 +273,7 @@ private class ShopDp(
     private data class Future(val wallet: ShopWallet, val shops: Int)
 
     private val fees = settings.shopRefreshCosts
-    private val refreshLimit = minOf(fees.size, maxRefreshes)
+    private val refreshLimit = minOf(settings.maxShopRefreshes, maxRefreshes)
     private val shelves = shelfModel.shelves.filter { it.first > 0.0 }
     private val rate = settings.scoreRates.getValue(difficulty)
     private val unitTicks = settings.unitPts.toLong() * rate
@@ -385,6 +400,130 @@ private class ShopDp(
 
 private fun Map<Long, Double>.mean(): Double = entries.sumOf { (pts, p) -> pts * p }
 
+data class ShopStockVersion(val visit: Long, val generation: Long)
+
+data class ShopRefreshQuote(val stock: ShopStockVersion, val usedBefore: Int, val expectedFee: Int)
+
+sealed interface ShopFirstAction {
+    data class Buy(val offerKey: String, val characterId: String? = null) : ShopFirstAction
+    data class Refresh(val quote: ShopRefreshQuote) : ShopFirstAction
+    data object Exit : ShopFirstAction
+}
+
+internal data class ShopExitState(
+    val gold: Int,
+    val scoreTicks: Long,
+    val roles: Set<String>,
+    val relics: Set<Int>,
+    val marks: Map<com.landosol.toolbox.labyrinth.LabyrinthRelicMark, Int>,
+    val reviveAvailable: Boolean,
+    val concreteAssets: Boolean = true,
+)
+
+internal data class ShopContinuation(
+    val expectedScore: Double,
+    val hitProbability: Double,
+    val timeSeconds: Double,
+    val usedBattleModel: Boolean = false,
+)
+
+internal data class GlobalShopPlan(
+    val firstAction: ShopFirstAction,
+    val value: ShopContinuation,
+    /** Conditional exits under the selected policy, including future observed refresh outcomes. */
+    val exitStates: Lazy<Set<ShopExitState>>,
+)
+
+/** Live whole-shop policy. Cash matters through onExit even when the current shop can refresh. */
+internal fun planGlobalShopVisit(
+    offers: List<ShopItem>,
+    initial: ShopExitState,
+    settings: ScoreSettings,
+    difficulty: Int,
+    discountFor: (ShopExitState) -> ShopDiscountModel,
+    shelfModel: ShopShelfModel,
+    stock: ShopStockVersion,
+    used: Int,
+    isLastReachableShop: Boolean,
+    refreshAllowedHere: Boolean,
+    refreshButtonEnabled: Boolean,
+    targetScore: Long,
+    config: ScoreTargetGateConfig = ScoreTargetGateConfig(),
+    onExit: ((ShopExitState) -> ShopContinuation)? = null,
+): GlobalShopPlan {
+    require(used >= 0 && initial.gold >= 0 && offers.map { it.itemId }.distinct().size == offers.size)
+    require(isLastReachableShop || onExit != null)
+    val rate = settings.scoreRates.getValue(difficulty)
+    val exits = mutableMapOf<ShopExitState, ShopContinuation>()
+    data class Position(val assets: ShopExitState, val shelf: List<ShopItem>, val used: Int)
+    val plans = mutableMapOf<Position, GlobalShopPlan>()
+
+    fun objective(value: ShopContinuation) = if (targetScore > 0)
+        value.hitProbability - config.lambdaRate * value.timeSeconds else value.expectedScore
+
+    fun better(candidate: GlobalShopPlan, best: GlobalShopPlan): Boolean {
+        val difference = objective(candidate.value) - objective(best.value)
+        return difference > 1e-9 || (kotlin.math.abs(difference) <= 1e-9 &&
+            candidate.value.timeSeconds + 1e-9 < best.value.timeSeconds)
+    }
+
+    fun solve(position: Position): GlobalShopPlan = plans.getOrPut(position) {
+        val (state, shelf, count) = position
+        var best = GlobalShopPlan(ShopFirstAction.Exit, exits.getOrPut(state) {
+            onExit?.invoke(state) ?: (state.scoreTicks / 100).let {
+                ShopContinuation(it.toDouble(), if (it >= targetScore) 1.0 else 0.0, 0.0)
+            }
+        }, lazyOf(setOf(state)))
+        val discount = discountFor(state)
+        for ((index, item) in shelf.withIndex()) {
+            val price = item.observedPrice ?: discount.price(item.basePrice)
+            if (price > state.gold || item.relicId in state.relics) continue
+            val roles = if (item.choicePool.isEmpty()) listOf(item.characterId)
+                else (item.choicePool - state.roles).sorted()
+            val remaining = shelf.filterIndexed { slot, _ -> slot != index }
+            for (role in roles) {
+                if (role != null && role in state.roles) continue
+                val award = item.markAward
+                val after = state.copy(
+                    gold = state.gold - price,
+                    scoreTicks = state.scoreTicks + item.collectionCount.toLong() * rate *
+                        (if (item.isRelic) settings.relicPts else settings.unitPts),
+                    roles = role?.let { state.roles + it } ?: state.roles,
+                    relics = item.relicId?.let { state.relics + it } ?: state.relics,
+                    marks = award?.let { state.marks + (it.mark to (state.marks.getOrDefault(it.mark, 0) + it.count)) }
+                        ?: state.marks,
+                    reviveAvailable = state.reviveAvailable ||
+                        (item.relicId == REVIVE_RELIC_ID && REVIVE_RELIC_ID !in state.relics),
+                    concreteAssets = state.concreteAssets && (item.collectionCount == 0 || role != null || item.relicId != null),
+                )
+                val next = solve(Position(after, remaining, count))
+                val seconds = if (item.kind == ShopItemKind.ROLE_CHOICE_IMPRINT) 4.0 else 2.0
+                val buy = GlobalShopPlan(ShopFirstAction.Buy(item.itemId, role),
+                    next.value.copy(timeSeconds = next.value.timeSeconds + seconds), next.exitStates)
+                if (better(buy, best)) best = buy
+            }
+        }
+        val fee = settings.refreshFeeOrNull(count)
+        if (refreshAllowedHere && (count > used || refreshButtonEnabled) && fee != null && fee <= state.gold) {
+            val after = state.copy(gold = state.gold - fee)
+            val branches = shelfModel.shelves.filter { it.first > 0 }.map { (p, items) ->
+                p to solve(Position(after, items, count + 1))
+            }
+            val value = ShopContinuation(
+                branches.sumOf { (p, next) -> p * next.value.expectedScore },
+                branches.sumOf { (p, next) -> p * next.value.hitProbability },
+                1.0 + branches.sumOf { (p, next) -> p * next.value.timeSeconds },
+                branches.any { (_, next) -> next.value.usedBattleModel },
+            )
+            val refresh = GlobalShopPlan(ShopFirstAction.Refresh(ShopRefreshQuote(stock, count, fee)), value,
+                lazy { branches.flatMapTo(mutableSetOf()) { it.second.exitStates.value } })
+            if (better(refresh, best)) best = refresh
+        }
+        best
+    }
+    return solve(Position(initial, offers, used))
+}
+
 fun evaluateShopVisit(
     items: Iterable<ShopItem>,
     gold: Int,
@@ -393,7 +532,7 @@ fun evaluateShopVisit(
     discountModel: ShopDiscountModel = ShopDiscountModel(),
     shelfModel: ShopShelfModel = defaultShelves,
     refreshCount: Int = 0,
-    maxRefreshes: Int = settings.shopRefreshCosts.size,
+    maxRefreshes: Int = settings.maxShopRefreshes,
     refreshAvailable: Boolean = true,
     isFinalArea: Boolean = false,
     remainingShops: Int = 1,
@@ -424,7 +563,7 @@ fun planShopVisit(
     discountModel: ShopDiscountModel = ShopDiscountModel(),
     shelfModel: ShopShelfModel = defaultShelves,
     refreshCount: Int = 0,
-    maxRefreshes: Int = settings.shopRefreshCosts.size,
+    maxRefreshes: Int = settings.maxShopRefreshes,
     refreshAvailable: Boolean = true,
     isFinalArea: Boolean = false,
     remainingShops: Int = 1,

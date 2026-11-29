@@ -10,9 +10,9 @@ class LabyrinthOpeningRelicCatalog(relics: List<RelicResource>) {
     private val byId = relics.associateBy(RelicResource::id)
 
     fun grants(state: LabyrinthOpeningRelicState?, frameRect: EntryPixelRect): LabyrinthOpeningRelicGrant {
-        val pair = FIXED_RELICS[state?.guildId] ?: return LabyrinthOpeningRelicGrant(emptyList(), false)
+        if (state?.guildId !in FIXED_RELICS) return LabyrinthOpeningRelicGrant(emptyList(), false)
         val nodes = state?.enhanceNodeIds?.takeIf { ids -> ids.all { it > 0 } }
-        val ids = listOfNotNull(pair.first, pair.second.takeIf { nodes?.contains(ADDITIONAL_RELIC_NODE_ID) == true })
+        val ids = relicIds(requireNotNull(state).guildId, nodes).map(Int::toString)
         val matches = ids.mapNotNull { id ->
             val relic = byId[id] ?: return@mapNotNull null
             val mark = LabyrinthRelicMark.fromLabel(relic.mark) ?: return@mapNotNull null
@@ -30,6 +30,11 @@ class LabyrinthOpeningRelicCatalog(relics: List<RelicResource>) {
 
     companion object {
         const val ADDITIONAL_RELIC_NODE_ID = 31
+        fun relicIds(guildId: Int, enhanceNodeIds: Set<Int>?): Set<Int> {
+            val pair = FIXED_RELICS[guildId] ?: return emptySet()
+            return setOfNotNull(pair.first.toInt(), pair.second.toInt().takeIf { enhanceNodeIds?.contains(31) == true })
+        }
+
         private val FIXED_RELICS = mapOf(
             1 to ("40001" to "50001"),
             2 to ("40002" to "50002"),

@@ -6,7 +6,10 @@ import kotlin.math.roundToInt
 
 /** Scroll-thumb offset along its available travel, not a count of goods or OCR signatures. */
 @Serializable
-data class LabyrinthShopViewport(val atTop: Boolean, val atBottom: Boolean, val position: Int) {
+data class LabyrinthShopViewport(
+    val atTop: Boolean, val atBottom: Boolean, val position: Int,
+    val scrollOffsetPixels: Double? = null,
+) {
     init { require(position in 0..1000) }
 }
 
@@ -79,7 +82,10 @@ object LabyrinthShopViewportRecognition {
             atBottom -> 1000
             else -> (topGap * 1000.0 / travel).roundToInt().coerceIn(0, 1000)
         }
-        return LabyrinthShopViewport(atTop, atBottom, position)
+        val contentOffset = LabyrinthShopVisibleLayout.clip(frame)?.height?.let { height ->
+            height * (if (atTop) 0 else if (atBottom) travel else topGap) / thumbHeight.toDouble()
+        }
+        return LabyrinthShopViewport(atTop, atBottom, position, contentOffset)
     }
 
     /** 18x8 color cells, five samples each (720 pixels); excludes the rail and bottom wallet. */

@@ -739,7 +739,7 @@ class LabyrinthBattleTeamRecommendationPlanner(
                 score = evaluation.score,
                 vanguard = memberById.getValue(evaluation.vanguardCharacterId),
                 survivalAnchor = evaluation.survivalAnchorCharacterId?.let(memberById::get),
-                reasons = listOfNotNull(reason, downgradeReason, adoptionNote) + evaluation.reasons,
+                reasons = listOfNotNull(reason, downgradeReason, adoptionNote, assessment.rankingReason) + evaluation.reasons,
                 defenseMarkStacks = context.defenseMarkStacks,
                 targetCount = context.targetCount,
                 plannedBossTeamCount = teams.size,

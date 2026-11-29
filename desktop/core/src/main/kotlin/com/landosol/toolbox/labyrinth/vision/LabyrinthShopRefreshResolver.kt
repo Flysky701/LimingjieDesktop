@@ -32,11 +32,16 @@ class LabyrinthShopRefreshResolver(
             ?: return result.copy(shopRefreshDialog = LabyrinthShopRefreshDialog())
         val read = ocr.read(bitmap, "shop-refresh-dialog", rect, scale = 2, capturedAtMillis = capturedAtMillis)
         val feeRead = feeOcr.read(bitmap, "shop-refresh-required-fee", feeRect, scale = 2, capturedAtMillis = capturedAtMillis)
-        val dialog = LabyrinthShopRefreshDialogText.parseRegions(
+        val parsed = LabyrinthShopRefreshDialogText.parseRegions(
             read?.text, read?.confirmations ?: 0, feeRead?.text, feeRead?.confirmations ?: 0,
-        ).copy(
+        )
+        val observedAt = if (parsed.kind == LabyrinthShopRefreshDialogKind.REFRESH)
+            minOf(read?.capturedAtMillis ?: Long.MIN_VALUE, feeRead?.capturedAtMillis ?: Long.MIN_VALUE)
+        else read?.capturedAtMillis ?: Long.MIN_VALUE
+        val dialog = parsed.copy(
+            confirmed = parsed.confirmed && observedAt >= 0 && observedAt <= capturedAtMillis,
             evidenceId = feeRead?.id,
-            capturedAtMillis = minOf(read?.capturedAtMillis ?: Long.MIN_VALUE, feeRead?.capturedAtMillis ?: Long.MIN_VALUE),
+            capturedAtMillis = observedAt,
         )
         if (read != null || feeRead != null) AppLogger.d("LabyrinthShopRefresh",
             "kind=" + dialog.kind + " fee=" + dialog.fee + " ready=" + dialog.confirmed +

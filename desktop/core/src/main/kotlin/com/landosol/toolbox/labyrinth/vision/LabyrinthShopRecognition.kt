@@ -63,10 +63,30 @@ data class LabyrinthShopItemMatch(
     /** Defaults preserve existing mock observations; real recognition always supplies visibility. */
     val visibility: LabyrinthShopItemVisibility = LabyrinthShopItemVisibility.FULL,
     val titleRect: EntryPixelRect? = null,
+    /** Set only on an aggregated offer or a current frame matched to that offer. */
+    val offerKey: String? = null,
+    val observedPrice: Int? = null,
 ) {
     val purchasable: Boolean get() = visibility == LabyrinthShopItemVisibility.FULL &&
         status == LabyrinthShopItemStatus.AVAILABLE
 }
+
+/** Stable sale identity excludes viewport-local slot IDs and volatile OCR confidence. */
+internal data class LabyrinthShopOfferIdentity(
+    val kind: LabyrinthShopItemKind,
+    val status: LabyrinthShopItemStatus,
+    val name: String?,
+    val choiceImprint: Boolean,
+    val rarity: Int?,
+    val observedPrice: Int?,
+)
+
+internal fun LabyrinthShopItemMatch.stockIdentity(): LabyrinthShopOfferIdentity =
+    LabyrinthShopOfferIdentity(kind, status, when (kind) {
+        LabyrinthShopItemKind.RELIC -> relicMatch?.takeIf { it.recognized }?.relicId
+        LabyrinthShopItemKind.ROLE_IMPRINT -> roleImprintLabel
+        LabyrinthShopItemKind.UNKNOWN -> null
+    }, choiceRoleImprint, relicMatch?.rarity, observedPrice)
 
 /** An unrecognized purchase control is not proof of an empty or already-purchased slot. */
 internal fun LabyrinthShopItemMatch.skipOcrIfButtonUnknown(): LabyrinthShopItemMatch? =
@@ -167,6 +187,8 @@ data class LabyrinthShopObservation(
     val visualFingerprint: Long = 0,
     /** False is unresolved layout, never evidence of an empty shop. Defaults keep mocks compatible. */
     val layoutReady: Boolean = true,
+    /** Reference row pitch in the actual capture resolution. */
+    val rowPitchPixels: Int? = null,
 ) {
     val availableItemCount: Int get() = items.count(LabyrinthShopItemMatch::purchasable)
     val recognizedButtonCount: Int get() = items.count { it.buyButtonScore >= BUTTON_MIN_CONFIDENCE }
@@ -250,6 +272,7 @@ class LabyrinthShopRecognizer(
         return LabyrinthShopObservation(
             items = items,
             layoutReady = layout.ready,
+            rowPitchPixels = fixedSlots[3].buyButtonRect.top - fixedSlots[0].buyButtonRect.top,
             dialogState = dialogState,
             refreshButtonEnabledEvidence = buyButtonEnabledEvidence(frame, map(frame, REFRESH_BUTTON_RECT)),
             purchaseCandidate = purchaseCandidate,

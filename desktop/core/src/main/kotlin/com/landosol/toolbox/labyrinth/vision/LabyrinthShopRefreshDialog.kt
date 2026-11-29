@@ -13,12 +13,16 @@ data class LabyrinthShopRefreshDialog(
     val isErrorPrompt: Boolean = false,
 ) {
     fun authorizesRefresh(expectedFee: Int): Boolean = kind == LabyrinthShopRefreshDialogKind.REFRESH &&
-        confirmed && fee == expectedFee && expectedFee in setOf(300, 600)
+        !isErrorPrompt && confirmed && fee == expectedFee && expectedFee in setOf(300, 600)
 }
 
 /** Whole title + body text, deliberately excluding the blue generic button and wallet bar. */
 object LabyrinthShopRefreshDialogText {
     private val errorPromptText = Regex("错误提示|通信错误|重新连接|返回标题")
+    private val namedFee = Regex("(?:所需|消耗|花费|费用|需要|使用|支付|扣除|耗费)(?:为|是|:|：)?(?:阿尔法)?(?:金币)?([0-9][0-9,]*)")
+
+    private fun namedFees(value: String) = namedFee.findAll(value)
+        .mapNotNull { it.groupValues[1].replace(",", "").toIntOrNull() }.toList()
 
     fun parse(text: String?, confirmations: Int = 1): LabyrinthShopRefreshDialog {
         val value = normalize(text)
@@ -38,8 +42,7 @@ object LabyrinthShopRefreshDialogText {
 
         // A named fee is stronger than another amount (e.g. 持有余额) in the same modal. If there
         // is no fee label, accept only a single numeric amount; conflicting fees fail closed.
-        val namedFees = Regex("(?:消耗|花费|费用|需要|使用|支付|扣除|耗费)(?:为|是|:|：)?(?:阿尔法)?(?:金币)?([0-9][0-9,]*)")
-            .findAll(value).mapNotNull { it.groupValues[1].replace(",", "").toIntOrNull() }.toList()
+        val namedFees = namedFees(value)
         val amounts = if (namedFees.isNotEmpty()) namedFees else Regex("[0-9][0-9,]*")
             .findAll(value).mapNotNull { it.value.replace(",", "").toIntOrNull() }.toList()
         val fee = amounts.distinct().singleOrNull()?.takeIf { it == 300 || it == 600 }
@@ -57,6 +60,7 @@ object LabyrinthShopRefreshDialogText {
         val semantic = parse(text, confirmations)
         if (semantic.kind != LabyrinthShopRefreshDialogKind.REFRESH) return semantic
         val fee = normalize(feeText).takeIf { it == "300" || it == "600" }?.toIntOrNull()
+            ?.takeIf { quoted -> namedFees(normalize(text)).all { it == quoted } }
         return semantic.copy(fee = fee, confirmed = confirmations >= 2 && feeConfirmations >= 2 && fee != null)
     }
 

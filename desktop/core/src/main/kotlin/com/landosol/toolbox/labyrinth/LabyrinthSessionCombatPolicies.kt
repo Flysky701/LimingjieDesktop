@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.labyrinth.kernel.planning.BattleEncounterOrigin
 import com.landosol.toolbox.labyrinth.kernel.planning.ModelBattlePassEstimator
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleModelDecisionStatus
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleModelTrace
@@ -102,6 +103,9 @@ internal data class BattleModelInputs(
     val alphaRupee: Int? = null,
     val strategyStyle: LabyrinthBattleModelStyle = LabyrinthBattleModelStyle.BALANCED,
     val isBossBattle: Boolean = false,
+    val isExBattle: Boolean = false,
+    val origin: BattleEncounterOrigin = BattleEncounterOrigin.MAP,
+    val enhanceNodeIds: Set<Int>? = null,
 ) {
     fun valueContext(
         acquiredCharacterIds: List<String>,
@@ -123,6 +127,8 @@ internal data class BattleModelInputs(
             reviveAvailable = reviveAvailable,
             strategyStyle = strategyStyle,
             isBossBattle = isBossBattle,
+            isExBattle = isExBattle, isFinalBoss = isBossBattle && ruleContext.currentArea == 5,
+            origin = origin, enhanceNodeIds = enhanceNodeIds,
         )
     }
 

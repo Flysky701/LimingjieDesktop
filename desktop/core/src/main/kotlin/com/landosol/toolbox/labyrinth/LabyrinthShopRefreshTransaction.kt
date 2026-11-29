@@ -1,7 +1,15 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.labyrinth.kernel.planning.ScoreSettings
+import com.landosol.toolbox.labyrinth.kernel.planning.ShopRefreshQuote
+import com.landosol.toolbox.labyrinth.kernel.planning.ShopStockVersion
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopDialogState
+import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemStatus
+import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemVisibility
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopObservation
+import com.landosol.toolbox.labyrinth.vision.LabyrinthShopOfferIdentity
+import com.landosol.toolbox.labyrinth.vision.stockIdentity
+import kotlin.math.abs
 
 /** An event, not a counter: COMMITTED is emitted once, never by begin/confirmed. */
 enum class LabyrinthShopRefreshOutcome { WAIT, COMMITTED, CANCELLED, UNRESOLVED }
@@ -11,7 +19,7 @@ data class LabyrinthShopRefreshPending(
     val requestedAt: Long,
     val coinsBefore: Int,
     val visualBefore: Long,
-    val expectedFee: Int,
+    val quote: ShopRefreshQuote,
     val confirmedAt: Long? = null,
     val phase: LabyrinthShopRefreshPhase = LabyrinthShopRefreshPhase.REQUESTED,
     val lastCapturedAt: Long? = null,
@@ -19,7 +27,45 @@ data class LabyrinthShopRefreshPending(
     val observedVisual: Long? = null,
     val stableFrames: Int = 0,
     val reason: String = "等待刷新确认弹窗；尚未扣费",
-)
+) {
+    val expectedFee: Int get() = quote.expectedFee
+}
+
+private data class RefreshStock(
+    val position: Int?,
+    val visual: Long,
+    val slots: Map<Pair<Int, Int>, LabyrinthShopOfferIdentity>,
+) {
+    fun differsAtSameViewport(before: RefreshStock): Boolean {
+        if (position == null || position != before.position || visual == before.visual) return false
+        return slots.any { (rect, item) ->
+            before.slots.entries.singleOrNull { (prior, _) -> prior.first == rect.first &&
+                abs(prior.second - rect.second) <= 3 }?.value?.let { previous ->
+                    // A changed price/button after a debit is not itself new stock. A previously
+                    // disabled slot becoming available with less cash is evidence of restocking.
+                    item.name != null && (previous.status == LabyrinthShopItemStatus.DISABLED &&
+                        item.status == LabyrinthShopItemStatus.AVAILABLE || previous.name != null &&
+                        (item.kind != previous.kind || item.name != previous.name ||
+                            item.choiceImprint != previous.choiceImprint || item.rarity != previous.rarity))
+                } == true
+        }
+    }
+}
+
+private fun LabyrinthShopObservation.refreshStock(): RefreshStock? {
+    if (!layoutReady || visualFingerprint == 0L || dialogState != LabyrinthShopDialogState.NONE) return null
+    val slots = items.filter { it.visibility == LabyrinthShopItemVisibility.FULL }.mapNotNull { item ->
+        val identity = item.stockIdentity()
+        when {
+            item.status == LabyrinthShopItemStatus.DISABLED ->
+                (item.buyButtonRect.left to item.buyButtonRect.top) to identity
+            item.purchasable && !item.blocksWholeShelf(null) ->
+                (item.buyButtonRect.left to item.buyButtonRect.top) to identity
+            else -> null
+        }
+    }.toMap()
+    return slots.takeIf { it.isNotEmpty() }?.let { RefreshStock(viewport?.position, visualFingerprint, it) }
+}
 
 /**
  * Pure, single-flight refresh receipt. All times use the capture/session monotonic clock.
@@ -37,17 +83,46 @@ data class LabyrinthShopRefreshPending(
  * UNRESOLVED retains the receipt for Stop/reconcile. Only an actual settlement releases it;
  * repeated observations after COMMITTED/CANCELLED cannot emit the event a second time.
  */
-class LabyrinthShopRefreshTransaction(private val timeoutMillis: Long = 8_000L) {
-    init { require(timeoutMillis > 0) }
+class LabyrinthShopRefreshTransaction(
+    private val timeoutMillis: Long = 8_000L,
+    visit: Long = 0L,
+    committedRefreshes: Int = 0,
+) {
+    init { require(timeoutMillis > 0 && committedRefreshes >= 0) }
+
+    var committedRefreshes: Int = committedRefreshes
+        private set
+    var stockVersion = ShopStockVersion(visit, committedRefreshes.toLong())
+        private set
+    private val settings = ScoreSettings.currentOfficial()
+    private var baseline: RefreshStock? = null
+    private var latest: RefreshStock? = null
 
     var pending: LabyrinthShopRefreshPending? = null
         private set
     var lastSettled: LabyrinthShopRefreshPending? = null
         private set
 
-    fun begin(requestedAt: Long, coinsBefore: Int, visualBefore: Long, fee: Int): Boolean {
-        if (pending != null || requestedAt < 0 || fee !in setOf(300, 600) || coinsBefore < fee) return false
-        pending = LabyrinthShopRefreshPending(requestedAt, coinsBefore, visualBefore, fee)
+    fun quote(): ShopRefreshQuote? = settings.refreshFeeOrNull(committedRefreshes)?.let {
+        ShopRefreshQuote(stockVersion, committedRefreshes, it)
+    }
+
+    internal fun stockCompacted() {
+        if (pending == null) stockVersion = stockVersion.copy(generation = stockVersion.generation + 1)
+    }
+
+    fun accepts(quote: ShopRefreshQuote, before: LabyrinthShopObservation): Boolean =
+        pending == null && quote.expectedFee in setOf(300, 600) && quote == quote() &&
+            before.refreshButtonEnabled && before.coinBalanceConfirmed &&
+            before.coinBalance?.let { it >= quote.expectedFee } == true && before.refreshStock()?.position != null
+
+    fun begin(requestedAt: Long, before: LabyrinthShopObservation, quote: ShopRefreshQuote): Boolean {
+        if (requestedAt < 0 || !accepts(quote, before)) return false
+        val coins = requireNotNull(before.coinBalance)
+        val stock = requireNotNull(before.refreshStock())
+        baseline = stock
+        latest = null
+        pending = LabyrinthShopRefreshPending(requestedAt, coins, stock.visual, quote)
         return true
     }
 
@@ -75,8 +150,8 @@ class LabyrinthShopRefreshTransaction(private val timeoutMillis: Long = 8_000L) 
             else LabyrinthShopRefreshOutcome.WAIT
         }
 
-        if (shop == null || shop.dialogState != LabyrinthShopDialogState.NONE ||
-            !shop.coinBalanceConfirmed || shop.coinBalance == null
+        val stock = shop?.refreshStock()
+        if (shop == null || stock == null || !shop.coinBalanceConfirmed || shop.coinBalance == null
         ) {
             receipt = receipt.copy(lastCapturedAt = capturedAt, stableFrames = 0)
             pending = receipt
@@ -84,8 +159,8 @@ class LabyrinthShopRefreshTransaction(private val timeoutMillis: Long = 8_000L) 
             else LabyrinthShopRefreshOutcome.WAIT
         }
 
-        val sameEvidence = receipt.observedCoins == shop.coinBalance &&
-            receipt.observedVisual == shop.visualFingerprint
+        val sameEvidence = receipt.observedCoins == shop.coinBalance && latest == stock
+        latest = stock
         receipt = receipt.copy(
             lastCapturedAt = capturedAt,
             observedCoins = shop.coinBalance,
@@ -94,24 +169,30 @@ class LabyrinthShopRefreshTransaction(private val timeoutMillis: Long = 8_000L) 
         )
         pending = receipt
         val paid = shop.coinBalance == receipt.coinsBefore - receipt.expectedFee
-        if (paid && receipt.stableFrames >= 2) {
+        val fresh = stock.differsAtSameViewport(requireNotNull(baseline))
+        if (paid && fresh && receipt.stableFrames >= 2) {
             lastSettled = receipt.copy(reason = "可信余额扣除预期费用，两个新截图稳定，刷新提交一次")
             pending = null
+            committedRefreshes++
+            stockVersion = stockVersion.copy(generation = stockVersion.generation + 1)
             return LabyrinthShopRefreshOutcome.COMMITTED
         }
-        val unchanged = shop.coinBalance == receipt.coinsBefore && receipt.visualBefore != 0L &&
-            shop.visualFingerprint == receipt.visualBefore
+        val unchanged = shop.coinBalance == receipt.coinsBefore && stock == baseline
         if (timedOut && unchanged && receipt.stableFrames >= 2) {
             lastSettled = receipt.copy(reason = "超时后余额和库存原始画面稳定未变，刷新取消、不计次数")
             pending = null
             return LabyrinthShopRefreshOutcome.CANCELLED
         }
         if (timedOut) return unresolved(receipt, when {
-            paid -> "预期费用已扣除，但尚无两个稳定新截图；停止并核对"
+            paid -> "预期费用已扣除，但尚未核对同一视口的新库存；停止并核对"
             shop.coinBalance == receipt.coinsBefore -> "余额未扣费，但库存视觉变化或未稳定；不能把滚动当刷新"
             else -> "余额变化与预期刷新费用不符；停止并核对"
         })
-        pending = receipt.copy(reason = if (paid) "预期费用已扣除，等待第二个稳定新截图" else "等待刷新付款或取消回执")
+        pending = receipt.copy(reason = when {
+            paid && fresh -> "预期费用已扣除，等待第二个稳定新截图"
+            paid -> "预期费用已扣除，等待同一视口的稳定新库存"
+            else -> "等待刷新付款或取消回执"
+        })
         return LabyrinthShopRefreshOutcome.WAIT
     }
 

@@ -5,6 +5,10 @@ import com.landosol.toolbox.gamedata.EventResource
 import com.landosol.toolbox.labyrinth.kernel.planning.BattleExam
 import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext
 import com.landosol.toolbox.labyrinth.kernel.planning.ModelBattlePassEstimator
+import com.landosol.toolbox.labyrinth.kernel.planning.EventBranchSpec
+import com.landosol.toolbox.labyrinth.kernel.planning.ScoreSettings
+import com.landosol.toolbox.labyrinth.kernel.planning.applyEventBranch
+import com.landosol.toolbox.labyrinth.kernel.planning.toPlanningRouteGraph
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValue
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValueContext
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValueEstimate
@@ -19,6 +23,8 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthRelicMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemKind
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemStatus
+import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes as Node
+import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -114,7 +120,7 @@ class PathBPlannersWiringTest {
         assertEquals("规则", capstone.planningSource)
     }
 
-    @Test fun shopKeepsButtonAndAreaGatesAndUsesOfficialDpWithObservedGold() {
+    @Test fun shopKeepsLegacyGatesAndUsesWholeShelfWithObservedGold() {
         val policy = LabyrinthShopPolicy(finalArea = 3)
         val items = listOf(relic("41001", "加速", "3"), relic("41002", "强化", "1")).map { relic ->
             LabyrinthShopItemMatch(relic.slotId, rect, rect, 0.9, status = LabyrinthShopItemStatus.AVAILABLE,
@@ -122,17 +128,15 @@ class PathBPlannersWiringTest {
         }
         fun shop(area: Int, context: LabyrinthRunPlanningContext?, refreshes: Int = 0,
                  shelf: List<LabyrinthShopItemMatch> = items) = policy.decide(area, shelf, emptyList(),
-            refreshAvailable = true, refreshesUsedInVisit = refreshes,
-            coinBalance = context?.alphaRupee ?: 999999,
+            refreshAvailable = false, refreshesUsedInVisit = refreshes,
+            coinBalance = if (context == null) 5000 else context.alphaRupee,
             planningContext = context, acquiredCharacterIds = owned)
         val legacy = shop(3, null) as LabyrinthShopDecision.BuyRelic
         assertEquals(items.first(), legacy.item)
         assertEquals("规则", legacy.planningSource)
-        val ranked = shop(3, planning) as LabyrinthShopDecision.BuyRelic
-        assertEquals(items.last(), ranked.item)
-        assertEquals("PathB-NN", ranked.planningSource)
+        assertEquals(LabyrinthShopWaitKind.COINS, (shop(3, planning) as LabyrinthShopDecision.Wait).kind)
         val knownWallet = planning.copy(alphaRupee = 1800, passEstimator = null)
-        assertTrue(shop(4, knownWallet) is LabyrinthShopDecision.Close)
+        assertTrue(shop(4, knownWallet) is LabyrinthShopDecision.BuyRelic)
         val dp = shop(3, knownWallet, shelf = items.take(1)) as LabyrinthShopDecision.BuyRelic
         assertEquals("PathB-官方分", dp.planningSource)
         val depleted = List(3) { index -> items.first().copy(slotId = "sold$index", status = LabyrinthShopItemStatus.DISABLED) }
@@ -164,7 +168,8 @@ class PathBPlannersWiringTest {
             event = utility.event.copy(choices = listOf(challenge, utility.event.choices.last())),
             choices = listOf(LabyrinthEventChoiceVisual(challenge, rect, 0.9), utility.choices.last()),
         )
-        val withExam = planning.copy(upcomingExams = listOf(BattleExam(770220901, 3, isBoss = false)),
+        val withExam = planning.copy(eventExam = BattleExam(770220901, 3, isBoss = false, isEx = true,
+            origin = com.landosol.toolbox.labyrinth.kernel.planning.BattleEncounterOrigin.EVENT, eventInstance = "1900"),
             cacheFingerprint = "event-battle")
         assertEquals("19002", choose(eventBattle, null).choiceId)
         val battle = choose(eventBattle, withExam)
@@ -179,8 +184,33 @@ class PathBPlannersWiringTest {
         )
         val fixedDecision = choose(fixed, planning)
         assertEquals("11073", fixedDecision.choiceId)
-        assertNull(fixedDecision.planningSource)
-        assertEquals(choose(fixed, null), fixedDecision)
+        assertEquals("PathB-官方分", fixedDecision.planningSource)
+        assertEquals(choose(fixed, null).choiceId, fixedDecision.choiceId)
+
+        val graph = listOf(
+            LabyrinthMapNode(5, 1, 1, 1, Node.EVENT, 1107, listOf(2), false),
+            LabyrinthMapNode(5, 2, 1, 2, Node.SHOP, null, listOf(3), false),
+            LabyrinthMapNode(5, 3, 1, 3, Node.BOSS, 770350101, emptyList(), true),
+        ).toPlanningRouteGraph()
+        val wallet = WalletEvidence(null, null, 100, 200, mapOf(100 to .5, 200 to .5), 1, mapOf(0 to 100..200))
+        val uncertain = planning.copy(currentArea = 5, remainingGraph = graph, cursorBlockId = 1, passEstimator = null,
+            enhanceNodeIds = emptySet(), walletEvidence = wallet)
+        val projected = choose(fixed, uncertain)
+        val exact = listOf(100, 200).map { balance -> choose(fixed, uncertain.copy(alphaRupee = balance)) }
+        assertEquals("11073", projected.choiceId)
+        assertEquals(exact.map { it.utility }.average(), projected.utility, 1e-9)
+
+        val start = uncertain.planningState(owned)
+        for (prize in listOf(1500, 2000)) {
+            val branch = applyEventBranch(start, 0, EventBranchSpec(goldDelta = prize), ScoreSettings.currentOfficial())
+            assertNull(branch.alphaRupee)
+            assertEquals(wallet.copy(minBalance = 100 + prize, maxBalance = 200 + prize,
+                masses = mapOf(100 + prize to .5, 200 + prize to .5),
+                enhancementBalances = mapOf(0 to (100 + prize)..(200 + prize))), branch.walletEvidence)
+        }
+        val debit = applyEventBranch(start, 300, EventBranchSpec(), ScoreSettings.currentOfficial())
+        assertEquals(wallet.copy(minBalance = 0, maxBalance = 0, masses = mapOf(0 to 1.0),
+            enhancementBalances = mapOf(0 to 0..0)), debit.walletEvidence)
     }
 
     private fun relic(id: String, mark: String, bonus: String) = LabyrinthRelicMatch(

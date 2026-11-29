@@ -18,6 +18,33 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LabyrinthAlphaRupeeLedgerAndShadowSampleTest {
+    @Test fun replayExportsOnlyAnUnambiguousOpeningBalance() {
+        val route = LabyrinthRouteJson(42, 1, 5, 1, false, false, "", emptyList(), emptyList(), emptyList())
+        val known = LedgerEntry("opening", LedgerKind.OPENING, 1, balanceAfter = 1000, estimated = true)
+        fun replay(opening: LedgerEntry) = LabyrinthReplayExporter.toReplayEpisode(route, ledgerEntries = listOf(opening))
+        assertEquals(1000, replay(known).initialState.initialGold)
+        for (opening in listOf(known.copy(uncertain = true), known.copy(balanceUncertain = true))) {
+            val episode = replay(opening)
+            assertNull(episode.initialState.initialGold)
+            assertEquals(listOf(opening), episode.ledgerEntries)
+        }
+    }
+
+    @Test fun areaFourShelfPreservesTheThirdRowAndInvalidatesAfterRefresh() {
+        val ledger = LabyrinthAlphaRupeeLedger()
+        val stock = (1..9).map { slot ->
+            LedgerShelfItem("offer:$slot", "ROLE_IMPRINT", "AVAILABLE", null, "攻击型职能印记", false, null)
+        }
+        ledger.onShelfObserved(stock.take(6), 401, 0, 1)
+        assertNull(ledger.observedShelf(401, 0))
+        ledger.onShelfObserved(stock, 401, 0, 2, "full")
+        assertEquals(stock, ledger.entries.last().shelf)
+        assertEquals((0..8).map { "slot:$it" }, ledger.observedShelf(401, 0)?.map { it.itemId })
+        ledger.onShopRefreshCommitted(300, null, 3, blockId = 401)
+        assertNull(ledger.observedShelf(401, 0))
+        assertNull(ledger.observedShelf(401, 1))
+    }
+
     @Test fun ledgerReconcilesEstimatedAndUncertainTransactions() {
         val ledger = LabyrinthAlphaRupeeLedger()
         assertNull(ledger.currentBalance)
@@ -47,7 +74,7 @@ class LabyrinthAlphaRupeeLedgerAndShadowSampleTest {
         // Deterministic event choices update the balance.
         ledger.onEventChoiceCommitted("11011", timestampMillis = 600L)
         assertEquals(3100, ledger.currentBalance)
-        ledger.onEventChoiceCommitted("11071", timestampMillis = 700L)
+        ledger.onEventChoiceCommitted("11071", timestampMillis = 700L, confirmedDebit = 2000)
         assertEquals(1100, ledger.currentBalance)
 
         // The planner has no exact balance, but the reconciliation baseline and net payout range survive.

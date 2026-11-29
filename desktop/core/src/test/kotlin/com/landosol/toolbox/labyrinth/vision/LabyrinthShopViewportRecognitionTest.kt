@@ -2,7 +2,6 @@ package com.landosol.toolbox.labyrinth.vision
 
 import com.landosol.toolbox.vision.PixelImage
 import org.junit.Assert.*
-import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
 
@@ -13,12 +12,13 @@ class LabyrinthShopViewportRecognitionTest {
             Triple("shoplog-20261117-204428", false, true),
         )
         for ((captureDirectory, atTop, atBottom) in cases) {
-            val frame = shopFrame(captureDirectory)
+            val frame = shopFrame(captureDirectory) ?: frameWithThumb(atTop)
             val observed = LabyrinthShopRecognizer().recognize(frame)
             val viewport = requireNotNull(observed.viewport)
             assertEquals(captureDirectory, atTop, viewport.atTop)
             assertEquals(captureDirectory, atBottom, viewport.atBottom)
             assertEquals(captureDirectory, if (atTop) 0 else 1000, viewport.position)
+            assertTrue(if (atTop) viewport.scrollOffsetPixels == 0.0 else requireNotNull(viewport.scrollOffsetPixels) > 0.0)
             assertNotEquals(0L, observed.visualFingerprint)
             val withoutThumb = frame.copy(pixels = frame.pixels.copyOf())
             val rail = requireNotNull(ReferenceFitMapper.map(frame.width, frame.height,
@@ -33,7 +33,7 @@ class LabyrinthShopViewportRecognitionTest {
 
     @Test fun `unknown FULL button waits for recognition while non FULL controls never enter OCR`() {
         // No button template means no trusted button, regardless of the visible title/icon.
-        val unlocalized = LabyrinthShopRecognizer().recognize(shopFrame())
+        val unlocalized = LabyrinthShopRecognizer().recognize(blankShop())
         assertFalse(unlocalized.layoutReady)
         assertTrue(unlocalized.items.all { it.visibility == LabyrinthShopItemVisibility.UNRESOLVED })
         val unknown = unlocalized.items.first().copy(visibility = LabyrinthShopItemVisibility.FULL, categoryAttempt = 2)
@@ -66,15 +66,16 @@ class LabyrinthShopViewportRecognitionTest {
 
     @Test fun `real and shifted rows localize title and button together without stale cache authorization`() {
         val templateFile = File("src/main/resources/assets/resource-packs/cn-bilibili/vision/shop/shop_buy_button.png")
-        val recognizer = LabyrinthShopRecognizer(buyButtonTemplate = pixelImage(templateFile))
-        val top = shopFrame()
+        val template = pixelImage(templateFile)
+        val recognizer = LabyrinthShopRecognizer(buyButtonTemplate = template)
+        val top = shopFrame() ?: frameWithButtons(template, 570)
         val initial = recognizer.recognize(top)
         assertTrue(initial.layoutReady)
         val initialFull = initial.items.filter { it.visibility == LabyrinthShopItemVisibility.FULL }
         assertEquals(3, initialFull.size)
         assertTrue(initialFull.all { it.buyButtonScore >= 0.55 && it.titleRect != null })
 
-        val bottom = recognizer.recognize(shopFrame("shoplog-20261117-204428"))
+        val bottom = recognizer.recognize(shopFrame("shoplog-20261117-204428") ?: frameWithButtons(template, 400, 683))
         assertTrue(bottom.layoutReady)
         assertEquals(3, bottom.items.count { it.visibility == LabyrinthShopItemVisibility.FULL })
         val partial = bottom.items.filter { it.visibility == LabyrinthShopItemVisibility.PARTIAL }
@@ -120,12 +121,39 @@ class LabyrinthShopViewportRecognitionTest {
     }
 
     /** Finds existing real captures from either project/Android or workspace working directories. */
-    private fun shopFrame(captureDirectory: String = "shoplog2"): PixelImage {
+    private fun shopFrame(captureDirectory: String = "shoplog2"): PixelImage? {
         val file = generateSequence(File(".").canonicalFile, File::getParentFile)
             .flatMap { sequenceOf(File(it, "$captureDirectory/frame/latest.jpg"), File(it, "extracted/$captureDirectory/frame/latest.jpg")) }
             .firstOrNull { it.isFile }
-        assumeTrue("local shop capture is unavailable: $captureDirectory/frame/latest.jpg", file != null)
-        return pixelImage(requireNotNull(file))
+        return file?.let(::pixelImage)
+    }
+
+    private fun blankShop() = PixelImage(1920, 1080, IntArray(1920 * 1080) { -1 })
+
+    private fun frameWithThumb(atTop: Boolean): PixelImage {
+        val frame = blankShop()
+        val railTop = 226
+        val railHeight = 636
+        val thumbHeight = 380
+        val thumbTop = if (atTop) railTop else railTop + railHeight - thumbHeight
+        for (y in railTop until railTop + railHeight) {
+            val color = if (y in thumbTop until thumbTop + thumbHeight) 0xff437bd8 else 0xff8f9399
+            for (x in 1820 until 1840) frame.pixels[y * frame.width + x] = color.toInt()
+        }
+        return frame
+    }
+
+    private fun frameWithButtons(template: PixelImage, vararg rows: Int): PixelImage {
+        val frame = blankShop()
+        for (row in rows) {
+            for (left in listOf(350, 928, 1506)) {
+                for (y in 0 until 90) for (x in 0 until 290) {
+                    val color = template[x * template.width / 290, y * template.height / 90]
+                    frame.pixels[(row + y) * frame.width + left + x] = color
+                }
+            }
+        }
+        return frame
     }
 
     private fun pixelImage(file: File): PixelImage {
