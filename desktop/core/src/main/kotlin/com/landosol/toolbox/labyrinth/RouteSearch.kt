@@ -1,5 +1,7 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.labyrinth.kernel.planning.DEFAULT_MAX_DP_STATES
+import com.landosol.toolbox.labyrinth.kernel.planning.OfficialRouteSolverBudgetExceededException
 import com.landosol.toolbox.labyrinth.kernel.planning.RouteDpResult
 import com.landosol.toolbox.labyrinth.kernel.planning.withOpeningRequirements
 import com.landosol.toolbox.labyrinth.kernel.planning.RouteGraph
@@ -294,6 +296,8 @@ class LabyrinthOpeningRouteMatcher(
         currentBlockId: Long? = null,
         guildId: Int = 0,
         enhanceNodeIds: Set<Int>? = null,
+        checkCancelled: (() -> Unit)? = null,
+        maxOfficialStates: Int = DEFAULT_MAX_DP_STATES,
     ): RouteSearchResult {
         val initial = when (policy.evaluationMode) {
             LabyrinthRouteEvaluationMode.CUSTOM_NODES ->
@@ -301,7 +305,10 @@ class LabyrinthOpeningRouteMatcher(
             LabyrinthRouteEvaluationMode.VALUE_ROUTE ->
                 searchValueRoute(enterId, nodes, difficulty, policy, currentBlockId)
             LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP ->
-                return searchOfficialScoreRoute(enterId, nodes, difficulty, policy, currentBlockId, guildId, enhanceNodeIds)
+                return searchOfficialScoreRoute(
+                    enterId, nodes, difficulty, policy, currentBlockId, guildId, enhanceNodeIds,
+                    checkCancelled, maxOfficialStates,
+                )
             LabyrinthRouteEvaluationMode.LEGACY_TEMPLATE ->
                 searchLegacyTemplate(enterId, nodes, difficulty, policy, currentBlockId)
         }
@@ -317,6 +324,8 @@ class LabyrinthOpeningRouteMatcher(
             settings = settings,
             guildId = guildId,
             enhanceNodeIds = enhanceNodeIds,
+            maxStates = maxOfficialStates,
+            checkCancelled = checkCancelled,
         )
         return if (evaluation.shouldRetire) {
             RouteSearchResult.Rejected(evaluation.gate.reason, fatal = false)
@@ -344,6 +353,8 @@ class LabyrinthOpeningRouteMatcher(
         currentBlockId: Long?,
         guildId: Int,
         enhanceNodeIds: Set<Int>?,
+        checkCancelled: (() -> Unit)? = null,
+        maxOfficialStates: Int = DEFAULT_MAX_DP_STATES,
     ): RouteSearchResult {
         val settings = ScoreSettings.currentOfficial()
         if (difficulty !in settings.scoreRates) return RouteSearchResult.NoRoute
@@ -362,9 +373,18 @@ class LabyrinthOpeningRouteMatcher(
             ?: return if (screenSix) RouteSearchResult.Rejected("没有满足约束的通关路线，可随通关达成的地图 EX 为 0 个")
                 else RouteSearchResult.NoRoute
         val enforceTarget = policy.targetScore > 0L && currentBlockId == null
-        val result = scoreWithRequiredBlockTypes(graph, settings, difficulty, policy.requiredBlockTypes,
-            if (enforceTarget) policy.targetScore else 0L, guildId, enhanceNodeIds, if (screenSix) 6 else 0)
-            ?: return RouteSearchResult.NoRoute
+        val result = try {
+            scoreWithRequiredBlockTypes(
+                graph, settings, difficulty, policy.requiredBlockTypes,
+                if (enforceTarget) policy.targetScore else 0L, guildId, enhanceNodeIds,
+                if (screenSix) 6 else 0, checkCancelled, maxOfficialStates,
+            ) ?: return RouteSearchResult.NoRoute
+        } catch (_: OfficialRouteSolverBudgetExceededException) {
+            return RouteSearchResult.Rejected(
+                "路线规划状态数超过安全上限，已中止评估并保留当前开局待人工确认",
+                fatal = true,
+            )
+        }
         result.rejectedReason?.let { return RouteSearchResult.Rejected(it) }
         val best = result.route
         return RouteSearchResult.Found(LabyrinthRoute(enterId, best.map { byId.getValue(it.blockId) }))
@@ -457,6 +477,8 @@ class LabyrinthOpeningRouteMatcher(
         guildId: Int = 0,
         enhanceNodeIds: Set<Int>? = null,
         requiredEx: Int,
+        checkCancelled: (() -> Unit)? = null,
+        maxOfficialStates: Int = DEFAULT_MAX_DP_STATES,
     ): RequiredBlockScoreResult? {
         val eligible = graph.withOpeningRequirements(requiredTypes, requiredEx)
         val expanded = eligible.graph ?: return when {
@@ -473,6 +495,8 @@ class LabyrinthOpeningRouteMatcher(
                 settings = settings,
                 guildId = guildId,
                 enhanceNodeIds = enhanceNodeIds,
+                maxStates = maxOfficialStates,
+                checkCancelled = checkCancelled,
             )
             return if (evaluation.shouldRetire) {
                 RequiredBlockScoreResult(emptyList(), evaluation.gate.reason)
@@ -487,6 +511,9 @@ class LabyrinthOpeningRouteMatcher(
                 settings = settings,
                 guildId = guildId,
                 enhanceNodeIds = enhanceNodeIds,
+                maxStates = maxOfficialStates,
+                checkCancelled = checkCancelled,
+                includeDistribution = false,
             ).dp.bestRoute,
         )
     }

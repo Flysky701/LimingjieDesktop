@@ -11,7 +11,9 @@ import com.landosol.toolbox.protocol.labyrinth.LabyrinthOpeningRelicState
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthOperationResult
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthRoute
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthTop
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonArray
@@ -512,6 +514,7 @@ class ExistingLabyrinthRouteResolver(
                         LabyrinthFailureKind.PROTOCOL,
                     )
                 }
+                val ctx = currentCoroutineContext()
                 when (
                     val search = matcher.search(
                         enterId = enterId,
@@ -521,6 +524,7 @@ class ExistingLabyrinthRouteResolver(
                         currentBlockId = value.currentBlockId,
                         guildId = value.guildId ?: top.guildId ?: 0,
                         enhanceNodeIds = top.enhanceNodeIds?.toSet(),
+                        checkCancelled = { ctx.ensureActive() },
                     )
                 ) {
                     is RouteSearchResult.Found -> ExistingLabyrinthRouteResult.Found(
@@ -779,6 +783,7 @@ class LabyrinthRerollWorkflow(
                 verdict = LabyrinthRouteVerdict.PENDING_VERIFICATION,
                 message = "已取得地图，正在判断路线",
             )
+            val ctx = currentCoroutineContext()
             val search = matcher.search(
                 enterId = entered.enterId,
                 nodes = entered.map,
@@ -786,6 +791,7 @@ class LabyrinthRerollWorkflow(
                 policy = config.routePolicy,
                 guildId = config.guildId,
                 enhanceNodeIds = openingRelicState?.enhanceNodeIds?.toSet(),
+                checkCancelled = { ctx.ensureActive() },
             )
             if (search is RouteSearchResult.Found) {
                 saveCheckpoint(

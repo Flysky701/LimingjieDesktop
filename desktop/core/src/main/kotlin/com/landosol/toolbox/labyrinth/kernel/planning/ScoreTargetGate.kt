@@ -90,9 +90,12 @@ fun evaluateOpeningScoreTarget(
     guildId: Int = 0,
     enhanceNodeIds: Set<Int>? = null,
     config: ScoreTargetGateConfig = ScoreTargetGateConfig(),
+    maxStates: Int = DEFAULT_MAX_DP_STATES,
+    checkCancelled: (() -> Unit)? = null,
 ): ScoreTargetEvaluation {
     val evaluation = evaluateOfficialScoreRoute(graph, difficulty, settings, guildId, enhanceNodeIds,
-        config = config, targetScore = targetScore)
+        config = config, targetScore = targetScore, maxStates = maxStates, checkCancelled = checkCancelled,
+        allowCeilingShortCircuit = true, includeDistribution = false)
     return evaluation.targetEvaluation(ScoreTargetStage.OPENING, targetScore, config)
 }
 
@@ -148,7 +151,8 @@ fun evaluateMidRunScoreTarget(
     val graph = linearNodes.toPlanningRouteGraph()
     return evaluateOfficialScoreRoute(graph, difficulty, settings, planningState = planningState.copy(confirmedAreaIds = confirmedCounts.areaIds(settings)),
         passEstimator = passEstimator, config = config, confirmedPts = confirmedPts, scoreRemainder = scoreRemainder,
-        shelfModel = shelfModel, targetScore = targetScore).targetEvaluation(ScoreTargetStage.MID_RUN, targetScore, config)
+        shelfModel = shelfModel, targetScore = targetScore, allowCeilingShortCircuit = true, includeDistribution = false)
+        .targetEvaluation(ScoreTargetStage.MID_RUN, targetScore, config)
 }
 
 fun evaluateMidRunScoreTargetOnDag(
@@ -167,10 +171,15 @@ fun evaluateMidRunScoreTargetOnDag(
 ): ScoreTargetEvaluation? {
     val graph = buildForwardReachableGraph(allMapNodes, currentNodeId, area3BossIds, area5BossIds, planningState.remainingPolicy) ?: return null
     val (confirmedPts, scoreRemainder) = confirmedPointsAndRemainder(confirmedCounts, settings, difficulty)
-    return evaluateOfficialScoreRoute(graph, difficulty, settings, planningState = planningState.copy(confirmedAreaIds = confirmedCounts.areaIds(settings)),
-        passEstimator = passEstimator, config = config, confirmedPts = confirmedPts, scoreRemainder = scoreRemainder,
-        zeroRewardNodeIds = setOf(currentNodeId), shelfModel = shelfModel, targetScore = targetScore)
-        .targetEvaluation(ScoreTargetStage.MID_RUN, targetScore, config)
+    return try {
+        evaluateOfficialScoreRoute(graph, difficulty, settings, planningState = planningState.copy(confirmedAreaIds = confirmedCounts.areaIds(settings)),
+            passEstimator = passEstimator, config = config, confirmedPts = confirmedPts, scoreRemainder = scoreRemainder,
+            zeroRewardNodeIds = setOf(currentNodeId), shelfModel = shelfModel, targetScore = targetScore,
+            allowCeilingShortCircuit = true, includeDistribution = false)
+            .targetEvaluation(ScoreTargetStage.MID_RUN, targetScore, config)
+    } catch (_: OfficialRouteSolverBudgetExceededException) {
+        null
+    }
 }
 
 private fun confirmedPointsAndRemainder(
@@ -371,9 +380,16 @@ fun replanMidRunRouteFromCurrentNode(
 
     fun evaluate(graph: RouteGraph) = evaluateOfficialScoreRoute(graph, difficulty, settings, planningState = planningState,
         passEstimator = passEstimator, config = config, zeroRewardNodeIds = zeroSet, confirmedPts = confirmedPts,
-        scoreRemainder = scoreRemainder, shelfModel = resolvedShelfModel, targetScore = targetScore)
-    val candidate = evaluate(dag)
-    val incumbent = evaluate(incumbentGraph)
+        scoreRemainder = scoreRemainder, shelfModel = resolvedShelfModel, targetScore = targetScore,
+        includeDistribution = false)
+    val candidate: OfficialScoreRouteEval
+    val incumbent: OfficialScoreRouteEval
+    try {
+        candidate = evaluate(dag)
+        incumbent = evaluate(incumbentGraph)
+    } catch (_: OfficialRouteSolverBudgetExceededException) {
+        return null
+    }
     val candidateDp = candidate.dp
     val incumbentDp = incumbent.dp
     val usedModel = candidate.usedModel || incumbent.usedModel

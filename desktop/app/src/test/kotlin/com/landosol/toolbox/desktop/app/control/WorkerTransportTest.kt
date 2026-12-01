@@ -126,4 +126,40 @@ class WorkerTransportTest {
         assertTrue(runCatching { runWorkerTransport(port, "test-token", "profile", "run", domain) }.isFailure)
         assertTrue(revoked.get()); assertTrue(stopped.get())
     }
+
+    @Test fun `worker transport invokes onFatalError when worker coroutine throws OutOfMemoryError`() = runBlocking {
+        val fatalSeen = AtomicBoolean()
+        val revoked = AtomicBoolean()
+        val stopped = AtomicBoolean()
+        val domain = object : WorkerDomain {
+            override suspend fun snapshot(includePreview: Boolean) = JsonObject(emptyMap())
+            override suspend fun execute(op: String, args: JsonObject): JsonObject {
+                throw OutOfMemoryError("synthetic worker oom")
+            }
+            override fun revokeActions(reason: String) { revoked.set(true) }
+            override suspend fun shutdown() { stopped.set(true) }
+        }
+        ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { server ->
+            val worker = async(Dispatchers.IO) {
+                runWorkerTransport(server.localPort, "test-token", "profile", "run", domain, onFatalError = {
+                    if (it is OutOfMemoryError) fatalSeen.set(true)
+                })
+            }
+            val peer = withContext(Dispatchers.IO) { WorkerWire(server.accept().apply { soTimeout = 3_000 }) }
+            try {
+                withContext(Dispatchers.IO) {
+                    assertEquals("hello", peer.read().wireString("kind"))
+                    peer.write(wireMessage("hello.ok", "profile", "run"))
+                    peer.write(wireMessage("request", "profile", "run") {
+                        put("requestId", "oom-req")
+                        put("op", "trigger")
+                    })
+                }
+                withTimeout(5_000) { worker.await() }
+            } finally { peer.close() }
+            assertTrue(fatalSeen.get())
+            assertTrue(revoked.get())
+            assertTrue(stopped.get())
+        }
+    }
 }

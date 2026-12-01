@@ -421,6 +421,32 @@ class DesktopGraphIntegrationTest {
         } finally { withTimeout(15_000) { graph.shutdown() } }
     }
 
+    @Test fun rerollForBatchRethrowsOutOfMemoryErrorInsteadOfSwallowingIt() = runBlocking {
+        val fake = FixtureDevice(1920, 1080, IntArray(1920 * 1080))
+        val graph = DesktopAppGraph(directory.root.toPath().resolve("oom-rethrow"), suppliedDevice = fake, startupUpdates = false)
+        try {
+            val accountId = graph.database.accountDao().insert(AccountEntity(
+                alias = "oom-test", serverId = GameServer.CN_BILIBILI.storageId,
+                gameUid = null, credentialKey = "synthetic-oom", isSelected = true, createdAt = 1, updatedAt = 1,
+            ))
+            val ui = withTimeout(5_000) {
+                graph.labyrinthController.uiState.first { it.selectedAccount?.id == accountId && it.settingsReady }
+            }
+            graph.gameSessionRegistry.save(accountId, object : com.landosol.toolbox.protocol.bilibili.BilibiliGameSession {
+                override val profile = com.landosol.toolbox.protocol.bilibili.GameAccountProfile(1, "synthetic", 1, "synthetic")
+                override suspend fun request(path: String, fields: LinkedHashMap<String, Any?>): com.landosol.toolbox.protocol.bilibili.GameSessionResult {
+                    throw OutOfMemoryError("synthetic heap exhaustion")
+                }
+            })
+            val thrown = runCatching {
+                graph.labyrinthController.rerollForBatch(accountId, 3, ui.selectedDifficulty)
+            }.exceptionOrNull()
+            assertTrue("Expected OutOfMemoryError to propagate, got $thrown", thrown is OutOfMemoryError)
+        } finally {
+            withTimeout(15_000) { graph.shutdown() }
+        }
+    }
+
     @Test fun batchRejectsStaleServerCacheBeforeProcessQueryOrOpeningMutation() = runBlocking {
         val fake=FixtureDevice(1920,1080,IntArray(1920*1080)).apply {
             packageRunning=true

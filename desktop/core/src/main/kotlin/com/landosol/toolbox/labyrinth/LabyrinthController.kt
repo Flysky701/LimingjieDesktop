@@ -10,6 +10,7 @@ import kotlinx.coroutines.cancelAndJoin
 import com.landosol.toolbox.account.AccountListItem
 import com.landosol.toolbox.account.AccountRepository
 import com.landosol.toolbox.account.AccountCaptchaState
+import com.landosol.toolbox.core.logging.AppLogger
 import com.landosol.toolbox.data.local.AppDatabase
 import com.landosol.toolbox.protocol.bilibili.BilibiliGameSession
 import com.landosol.toolbox.protocol.bilibili.BilibiliNativeLoginCoordinator
@@ -589,7 +590,10 @@ class LabyrinthController(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (error: Throwable) {
+        } catch (fatal: Error) {
+            try { AppLogger.e("Labyrinth", "批量刷取开局发生严重错误", fatal) } catch (_: Throwable) {}
+            throw fatal
+        } catch (error: Exception) {
             return failure(error.message.orEmpty().ifBlank { "黎明界刷取失败" }.take(200))
         } finally {
             withContext(NonCancellable) { runCatching { refreshCheckpoint(account.id) } }
@@ -738,7 +742,10 @@ class LabyrinthController(
                 }
             } catch (cancelled: CancellationException) {
                 chrome.update { it.copy(message = cancellationMessage ?: "已停止；若服务端已生成开局，将保留当前状态") }
-            } catch (failure: Throwable) {
+            } catch (fatal: Error) {
+                try { AppLogger.e("Labyrinth", "黎明界任务发生严重错误", fatal) } catch (_: Throwable) {}
+                throw fatal
+            } catch (failure: Exception) {
                 chrome.update { it.copy(message = failure.message.orEmpty().ifBlank { "黎明界任务失败" }.take(200)) }
             } finally {
                 withContext(NonCancellable) { runCatching { refreshCheckpoint(account.id) } }
@@ -1036,7 +1043,10 @@ class LabyrinthController(
                         currentOpeningReadMessage = "读取已取消",
                     )
                 }
-            } catch (failure: Throwable) {
+            } catch (fatal: Error) {
+                try { AppLogger.e("Labyrinth", "读取黎明界状态发生严重错误", fatal) } catch (_: Throwable) {}
+                throw fatal
+            } catch (failure: Exception) {
                 val detail = failure.message.orEmpty().ifBlank { "读取黎明界状态失败" }.take(200)
                 chrome.update {
                     it.copy(
@@ -1131,7 +1141,10 @@ class LabyrinthController(
                     )
                 }
                 throw cancelled
-            } catch (failure: Throwable) {
+            } catch (fatal: Error) {
+                try { AppLogger.e("Labyrinth", "登录验证发生严重错误", fatal) } catch (_: Throwable) {}
+                throw fatal
+            } catch (failure: Exception) {
                 frozenStart = null
                 pendingLoginAction = null
                 val detail = failure.message.orEmpty().ifBlank { "登录验证失败" }.take(200)

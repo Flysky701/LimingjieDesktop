@@ -115,6 +115,7 @@ class DesktopAppGraph(
     val sharedData: SharedDataAccess? = null,
     val dataOnly: Boolean = false,
     private val suppliedGameGateway: ((GameServer) -> BilibiliGameGateway)? = null,
+    private val onFatalError: ((Throwable) -> Unit)? = null,
 ) : AutoCloseable {
     @Volatile private var activeTraceId: String? = null
     @Volatile private var latestTraceId: String? = null
@@ -131,9 +132,16 @@ class DesktopAppGraph(
     fun addNotice(message: String) { noticeState.update { it + message }; log.add(message, true) }
     fun dismissNotices() { noticeState.value = emptyList() }
     private val failures = CoroutineExceptionHandler { _, failure ->
-        AppLogger.e("DesktopTask", "后台任务异常", failure)
-        log.add("任务发生异常：${failure.message ?: failure.javaClass.simpleName}。请查看诊断日志。", true)
-        if (!closed) stopAll("后台任务异常，已停止当前任务")
+        if (failure is VirtualMachineError) {
+            onFatalError?.invoke(failure)
+        }
+        try {
+            AppLogger.e("DesktopTask", "后台任务异常", failure)
+            log.add("任务发生异常：${failure.message ?: failure.javaClass.simpleName}。请查看诊断日志。", true)
+            if (!closed) stopAll("后台任务异常，已停止当前任务")
+        } catch (ignored: Throwable) {
+            if (failure is VirtualMachineError) onFatalError?.invoke(ignored)
+        }
     }
     val context = AppContext(dataDirectory.toFile()) { addNotice("配置损坏，已使用默认值并保留备份：${it.absolutePath}") }
     private val filesDir get() = context.filesDir

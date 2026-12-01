@@ -581,4 +581,97 @@ class ScoreTargetGateTest {
         assertTrue(noSwitchSamePath != null)
         assertFalse(noSwitchSamePath!!.shouldSwitch)
     }
+
+    @Test
+    fun `ceiling short-circuit rejects impossible targetScore without expanding DP states`() {
+        val graph = fullStandardFiveAreaMap().toPlanningRouteGraph()
+        var checks = 0
+        // Budget of 0 would throw OfficialRouteSolverBudgetExceededException if DP expanded even 1 node.
+        val eval = evaluateOpeningScoreTarget(
+            graph = graph,
+            difficulty = 5,
+            targetScore = 90_000L,
+            settings = official,
+            guildId = 3,
+            enhanceNodeIds = null,
+            maxStates = 0,
+            checkCancelled = { checks++ },
+        )
+        assertTrue(eval.shouldRetire)
+        assertTrue(eval.hardUpperBound < 90_000L)
+        assertTrue(eval.gate.reason.contains("低于目标"))
+        assertTrue(checks > 0)
+    }
+
+    @Test
+    fun `branching five-area six-EX four-shop guild-3 opening completes within budget`() {
+        fun tile(area: Int, col: Int, row: Int, type: Int, vararg next: Long, questId: Int? = null) =
+            LabyrinthMapNode(
+                area = area,
+                column = col,
+                row = row,
+                blockId = area * 100L + col * 10L + row,
+                blockType = type,
+                questId = questId,
+                nextBlockIds = next.toList(),
+                isAreaLastPoint = next.isEmpty(),
+            )
+        // Branching 5-area, 6-EX, 4-shop + event map modeled on live guild-3 openings.
+        val nodes = listOf(
+            // Area 1 (shop at col 5)
+            tile(1, 1, 1, Node.START, 121L, 122L),
+            tile(1, 2, 1, Node.NORMAL_BATTLE, 131L), tile(1, 2, 2, Node.EVENT, 131L),
+            tile(1, 3, 1, Node.LINK, 141L, 142L),
+            tile(1, 4, 1, Node.NORMAL_BATTLE, 151L), tile(1, 4, 2, Node.RELIC, 151L),
+            tile(1, 5, 1, Node.SHOP, 161L),
+            tile(1, 6, 1, Node.RELIC),
+            // Area 2 (shop at col 6, 1 EX)
+            tile(2, 1, 1, Node.START, 221L, 222L),
+            tile(2, 2, 1, Node.LINK, 231L), tile(2, 2, 2, Node.NORMAL_BATTLE, 231L),
+            tile(2, 3, 1, Node.RELIC, 241L),
+            tile(2, 4, 1, Node.EX_BATTLE, 251L, questId = 77020401),
+            tile(2, 5, 1, Node.LINK, 261L),
+            tile(2, 6, 1, Node.SHOP, 271L),
+            tile(2, 7, 1, Node.RELIC),
+            // Area 3 (shop at col 6, 1 EX)
+            tile(3, 1, 1, Node.START, 321L),
+            tile(3, 2, 1, Node.NORMAL_BATTLE, 331L, 332L),
+            tile(3, 3, 1, Node.RELIC, 341L), tile(3, 3, 2, Node.EVENT, 341L),
+            tile(3, 4, 1, Node.LINK, 351L),
+            tile(3, 5, 1, Node.EX_BATTLE, 361L, questId = 77030501),
+            tile(3, 6, 1, Node.SHOP, 371L),
+            tile(3, 7, 1, Node.BOSS, questId = 770330401),
+            // Area 4 (shop at col 8, 2 EX, event)
+            tile(4, 1, 1, Node.START, 421L),
+            tile(4, 2, 1, Node.LINK, 431L, 432L),
+            tile(4, 3, 1, Node.EX_BATTLE, 441L, questId = 77040301), tile(4, 3, 2, Node.NORMAL_BATTLE, 441L),
+            tile(4, 4, 1, Node.EVENT, 451L),
+            tile(4, 5, 1, Node.EX_BATTLE, 461L, questId = 77040501),
+            tile(4, 6, 1, Node.NORMAL_BATTLE, 471L),
+            tile(4, 7, 1, Node.LINK, 481L),
+            tile(4, 8, 1, Node.SHOP),
+            // Area 5 (shop at col 7, 2 EX)
+            tile(5, 1, 1, Node.START, 521L),
+            tile(5, 2, 1, Node.NORMAL_BATTLE, 531L),
+            tile(5, 3, 1, Node.RELIC, 541L),
+            tile(5, 4, 1, Node.EX_BATTLE, 551L, questId = 77050401),
+            tile(5, 5, 1, Node.RELIC, 561L),
+            tile(5, 6, 1, Node.EX_BATTLE, 571L, questId = 77050601),
+            tile(5, 7, 1, Node.SHOP, 581L),
+            tile(5, 8, 1, Node.BOSS, questId = 770530301),
+        )
+        val graph = nodes.toPlanningRouteGraph()
+        val startNanos = System.nanoTime()
+        val eval = evaluateOpeningScoreTarget(
+            graph = graph,
+            difficulty = 5,
+            targetScore = 50_000L,
+            settings = official,
+            guildId = 3,
+            enhanceNodeIds = null,
+        )
+        val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000.0
+        println("branching 5-area 6-EX 4-shop guild-3 (unknown enhancements) = $elapsedMs ms, upper=${eval.hardUpperBound}, prob=${eval.probReachTarget}")
+        assertTrue("expected non-zero upper bound", eval.hardUpperBound > 0L)
+    }
 }

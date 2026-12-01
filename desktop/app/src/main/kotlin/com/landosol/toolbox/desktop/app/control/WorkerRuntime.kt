@@ -21,9 +21,9 @@ internal suspend fun runWorkerTransport(
     leaseMillis: Long = WorkerProtocol.LEASE_MILLIS,
     snapshotIntervalMillis: Long = 500,
     heartbeatMillis: Long = 2_000,
+    onFatalError: ((Throwable) -> Unit)? = null,
 ) = withContext(Dispatchers.IO) {
     val socket = Socket()
-    val work = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val finished = CompletableDeferred<Unit>()
     val closing = AtomicBoolean(false)
     val selected = AtomicBoolean(true)
@@ -36,6 +36,17 @@ internal suspend fun runWorkerTransport(
             finally { runCatching { socket.close() }; finished.complete(Unit) }
         }
     }
+    val workFailures = CoroutineExceptionHandler { _, failure ->
+        if (failure is VirtualMachineError) {
+            onFatalError?.invoke(failure)
+        }
+        try {
+            if (!closing.get()) AppLogger.e("Worker", "工作协程异常", failure)
+            stop("实例工作异常，任务已停止")
+        } catch (_: Throwable) {
+        }
+    }
+    val work = CoroutineScope(SupervisorJob() + Dispatchers.IO + workFailures)
     try {
         socket.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), port), 10_000)
         socket.tcpNoDelay = true
@@ -45,6 +56,12 @@ internal suspend fun runWorkerTransport(
         val ack = wire.read()
         check(ack.wireString("kind") == "hello.ok" && ack.wireString("profileId") == profileId && ack.wireString("runId") == runId) { "总控连接验证失败" }
         socket.soTimeout = 0
+        val fatalTriggered = AtomicBoolean(false)
+        fun reportFatal(fatal: Throwable) {
+            if (fatalTriggered.compareAndSet(false, true)) {
+                onFatalError?.invoke(fatal)
+            }
+        }
         work.launch {
             try {
                 while (isActive && !closing.get()) {
@@ -63,7 +80,7 @@ internal suspend fun runWorkerTransport(
                             val completion = CompletableDeferred<JsonObject>()
                             val existing = requests.putIfAbsent(requestId, completion)
                             if (existing != null) {
-                                launch { runCatching { wire.write(existing.await()) } }
+                                work.launch { runCatching { wire.write(existing.await()) } }
                                 continue
                             }
                             // Only completed entries are evicted; active operations stay deduplicated.
@@ -73,7 +90,7 @@ internal suspend fun runWorkerTransport(
                                 completion.complete(reply)
                                 wire.write(reply)
                                 stop("控制实例已关闭")
-                            } else launch {
+                            } else work.launch {
                                 val reply = try {
                                     check(!closing.get()) { "控制连接已结束" }
                                     val result = domain.execute(op, message.wireObject("args"))
@@ -81,6 +98,10 @@ internal suspend fun runWorkerTransport(
                                 } catch (cancelled: CancellationException) {
                                     completion.cancel(cancelled)
                                     throw cancelled
+                                } catch (fatal: VirtualMachineError) {
+                                    reportFatal(fatal)
+                                    stop("实例工作发生严重错误，任务已停止")
+                                    throw fatal
                                 } catch (failure: Exception) {
                                     wireMessage("reply", profileId, runId) { put("requestId", requestId); put("error", failure.message ?: "操作失败") }
                                 }
@@ -90,6 +111,10 @@ internal suspend fun runWorkerTransport(
                         }
                     }
                 }
+            } catch (fatal: VirtualMachineError) {
+                reportFatal(fatal)
+                stop("总控读取发生严重错误，任务已停止")
+                throw fatal
             } catch (failure: Exception) {
                 if (!closing.get()) AppLogger.e("Worker", "总控读取循环异常", failure)
                 stop("总控连接已断开，任务已停止")

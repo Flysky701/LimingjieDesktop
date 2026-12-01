@@ -1,6 +1,7 @@
 package com.landosol.toolbox.labyrinth
 
 import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext
+import com.landosol.toolbox.labyrinth.kernel.planning.OfficialRouteSolverBudgetExceededException
 import com.landosol.toolbox.labyrinth.kernel.planning.RelicMarkAward
 import com.landosol.toolbox.labyrinth.kernel.planning.ScoreTargetGateConfig
 import com.landosol.toolbox.labyrinth.kernel.planning.ShopContinuation
@@ -575,7 +576,7 @@ class LabyrinthShopPolicy(
             graph?.nodes?.values.orEmpty().none {
                 it.blockType == com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes.SHOP && it.blockId != block
             }
-        val continuation = officialShopContinuation(planning, state, config, ::refreshAllowedInArea)
+        val continuation = officialShopContinuation(planning, state, config, refreshAllowedInArea = ::refreshAllowedInArea)
             ?: if (last && planning.remainingGraph == null) {
                 // A final-boss-only preview can recover the fixed boss, block and clear score from its exam.
                 val boss = planning.upcomingExams.firstOrNull { it.isFinalBoss }
@@ -626,9 +627,13 @@ class LabyrinthShopPolicy(
         val refreshModel = if (area == 4) {
             if (identifiedOffers.isEmpty()) ShopShelfModel.unseenArea4 else ShopShelfModel.forArea4(identifiedOffers)
         } else planning.regularShopShelfModel ?: ShopShelfModel.forOwnedRelics(relicIds)
-        val plan = planGlobalShopVisit(offers, initial, visitSettings, planning.difficulty,
-            { ShopDiscountModel(state.discount.enhanceNode21, 40003 in it.relics) },
-            refreshModel, version, used, last, refreshAllowedInArea(area, used), buttonEnabled, planning.targetScore, config, continuation)
+        val plan = try {
+            planGlobalShopVisit(offers, initial, visitSettings, planning.difficulty,
+                { ShopDiscountModel(state.discount.enhanceNode21, 40003 in it.relics) },
+                refreshModel, version, used, last, refreshAllowedInArea(area, used), buttonEnabled, planning.targetScore, config, continuation)
+        } catch (_: OfficialRouteSolverBudgetExceededException) {
+            return LabyrinthShopDecision.Close("后续路线规划超出安全上限，结束当前商店")
+        }
         val source = pathBSource(plan.value.usedBattleModel)
         val reason = if (planning.targetScore > 0)
             "整店与后续路线：达标概率 ${"%.1f".format(plan.value.hitProbability * 100)}%，预计 ${"%.1f".format(plan.value.timeSeconds)} 秒"

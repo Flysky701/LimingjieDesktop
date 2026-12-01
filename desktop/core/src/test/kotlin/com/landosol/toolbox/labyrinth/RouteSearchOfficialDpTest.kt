@@ -249,6 +249,48 @@ class RouteSearchOfficialDpTest {
         }
     }
 
+    @Test
+    fun `official score route search converts state budget overflow into fatal rejection preserving opening`() {
+        val map = fiveAreaMap()
+        val result = LabyrinthOpeningRouteMatcher().search(
+            enterId = 7L,
+            nodes = map,
+            difficulty = 5,
+            policy = policy.copy(targetScore = 1L),
+            guildId = 3,
+            maxOfficialStates = 2,
+        )
+        assertTrue(result is RouteSearchResult.Rejected)
+        val rejected = result as RouteSearchResult.Rejected
+        assertTrue(rejected.fatal)
+        assertTrue(rejected.message, rejected.message.contains("上限"))
+    }
+
+    @Test
+    fun `official score route search aborts immediately when cancellation signal triggers`() {
+        val map = fiveAreaMap()
+        var cancelled = false
+        var calls = 0
+        val error = kotlin.runCatching {
+            LabyrinthOpeningRouteMatcher().search(
+                enterId = 7L,
+                nodes = map,
+                difficulty = 5,
+                policy = policy.copy(targetScore = 1L),
+                guildId = 3,
+                checkCancelled = {
+                    calls++
+                    if (calls >= 2) {
+                        cancelled = true
+                        throw kotlinx.coroutines.CancellationException("用户停止任务")
+                    }
+                },
+            )
+        }.exceptionOrNull()
+        assertTrue(cancelled)
+        assertTrue(error is kotlinx.coroutines.CancellationException)
+    }
+
     private fun search(nodes: List<LabyrinthMapNode>, policy: LabyrinthRoutePolicy = this.policy): RouteSearchResult =
         LabyrinthOpeningRouteMatcher().search(7, nodes, policy = policy)
 

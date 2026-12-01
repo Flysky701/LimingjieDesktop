@@ -7,6 +7,7 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthEventChoiceVisual
 import com.landosol.toolbox.labyrinth.vision.LabyrinthArenaEvent
 import com.landosol.toolbox.labyrinth.kernel.event.*
 import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext
+import com.landosol.toolbox.labyrinth.kernel.planning.OfficialRouteSolverBudgetExceededException
 import com.landosol.toolbox.labyrinth.kernel.planning.ShopDiscountModel
 import com.landosol.toolbox.labyrinth.kernel.planning.BattleEncounterOrigin
 import com.landosol.toolbox.labyrinth.kernel.planning.EventBranchSpec
@@ -524,14 +525,28 @@ class LabyrinthEventChoicePlanner(
         }
         val override = legal.firstOrNull { opt -> event.choices.any { it.id == opt.choiceId.toString() && it.name == overrideName } }
         val candidates = override?.let(::listOf) ?: legal
-        val best = evaluateEventOptions(state, candidates, eventTree = tree, settings = planning.scoreSettings,
-            shelfModel = com.landosol.toolbox.labyrinth.kernel.planning.ShopShelfModel.forOwnedRelics(planning.observedRelicIds),
-            lambdaRate = 1e-4, continuation = planning.remainingGraph?.takeIf { planning.cursorBlockId != null }?.let { graph ->
-                { after -> com.landosol.toolbox.labyrinth.kernel.planning.evaluateOfficialScoreRoute(graph, planning.difficulty,
-                    planning.scoreSettings, planningState = after.copy(pendingEventId = null, walletEvidence = if (after.alphaRupee == null) after.walletEvidence else null),
-                    passEstimator = planning.passEstimator, zeroRewardNodeIds = setOf(requireNotNull(planning.cursorBlockId)),
-                    confirmedPts = after.confirmedPts, scoreRemainder = after.scoreRemainder, targetScore = after.targetScore).dp }
-            }).firstOrNull()
+        val shelfModel = com.landosol.toolbox.labyrinth.kernel.planning.ShopShelfModel.forOwnedRelics(planning.observedRelicIds)
+        val continuation: ((com.landosol.toolbox.labyrinth.kernel.planning.PlanningState) -> com.landosol.toolbox.labyrinth.kernel.planning.RouteDpResult)? =
+            planning.remainingGraph?.takeIf { planning.cursorBlockId != null }?.let { graph ->
+                { after ->
+                    com.landosol.toolbox.labyrinth.kernel.planning.evaluateOfficialScoreRoute(
+                        graph, planning.difficulty,
+                        planning.scoreSettings,
+                        planningState = after.copy(pendingEventId = null, walletEvidence = if (after.alphaRupee == null) after.walletEvidence else null),
+                        passEstimator = planning.passEstimator,
+                        zeroRewardNodeIds = setOf(requireNotNull(planning.cursorBlockId)),
+                        confirmedPts = after.confirmedPts, scoreRemainder = after.scoreRemainder, targetScore = after.targetScore,
+                        includeDistribution = false,
+                    ).dp
+                }
+            }
+        val best = try {
+            evaluateEventOptions(state, candidates, eventTree = tree, settings = planning.scoreSettings,
+                shelfModel = shelfModel, lambdaRate = 1e-4, continuation = continuation).firstOrNull()
+        } catch (_: OfficialRouteSolverBudgetExceededException) {
+            evaluateEventOptions(state, candidates, eventTree = tree, settings = planning.scoreSettings,
+                shelfModel = shelfModel, lambdaRate = 1e-4, continuation = null).firstOrNull()
+        }
             ?: return LabyrinthEventChoiceDecision.Wait("没有满足余额及按钮条件的选项")
         val choice = event.choices.single { it.id == best.choiceId.toString() }
         val visual = requireNotNull(currentVisual(observation, choice))
