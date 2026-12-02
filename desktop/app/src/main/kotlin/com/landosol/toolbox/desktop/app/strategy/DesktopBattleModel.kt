@@ -53,6 +53,8 @@ internal data class BattleBundleLocation(val path: Path, val source: BattleBundl
 }
 
 internal const val BATTLE_DEFAULT_DATA_DIR_ENV = "LIMINGJIE_NN_DEFAULT_DATA_DIR"
+internal const val DEFAULT_BATTLE_BUNDLE_NAME = "r2b_cross_vpi_seed43"
+internal val LEGACY_BATTLE_BUNDLE_NAMES = listOf("s4_m2b_r1_seed43")
 
 internal fun resolveBattleBundleLocation(
     configuredPath: String,
@@ -73,14 +75,18 @@ internal fun resolveBattleBundleLocation(
     explicit(env["LIMINGJIE_NN_BUNDLE"], BattleBundleSource.ENV_VAR)?.let { return it }
     explicit(configuredPath, BattleBundleSource.SETTING_PATH)?.let { return it }
 
-    val relative = Path.of("models", "s4_m2b_r1_seed43")
     val inherited = defaultDataDirEnv?.trim()?.takeIf(String::isNotEmpty)?.let(Path::of)
     val appDirectory = appPath?.takeIf(String::isNotBlank)?.let { Path.of(it).toAbsolutePath().parent }
-    val candidates = listOfNotNull(dataDirectory, inherited, defaultResolvedDataDir)
-        .map { BattleBundleLocation(it.resolve(relative).toAbsolutePath().normalize(), BattleBundleSource.DEFAULT_DATA_DIR) } +
-        listOfNotNull(appDirectory?.let { BattleBundleLocation(it.resolve(relative).normalize(), BattleBundleSource.APP_DIR) })
+    val bundleNames = listOf(DEFAULT_BATTLE_BUNDLE_NAME) + LEGACY_BATTLE_BUNDLE_NAMES
+    val candidates = bundleNames.flatMap { name ->
+        val relative = Path.of("models", name)
+        listOfNotNull(dataDirectory, inherited, defaultResolvedDataDir)
+            .map { BattleBundleLocation(it.resolve(relative).toAbsolutePath().normalize(), BattleBundleSource.DEFAULT_DATA_DIR) } +
+            listOfNotNull(appDirectory?.let { BattleBundleLocation(it.resolve(relative).normalize(), BattleBundleSource.APP_DIR) })
+    }
+    val defaultRelative = Path.of("models", DEFAULT_BATTLE_BUNDLE_NAME)
     return candidates.firstOrNull { Files.isRegularFile(it.path.resolve("manifest.json")) }
-        ?: BattleBundleLocation((inherited ?: dataDirectory).resolve(relative).toAbsolutePath().normalize(), BattleBundleSource.UNRESOLVED)
+        ?: BattleBundleLocation((inherited ?: dataDirectory).resolve(defaultRelative).toAbsolutePath().normalize(), BattleBundleSource.UNRESOLVED)
 }
 
 /** Device-JVM owner of both native sessions. A session snapshots its rule scorer and setting. */
@@ -136,6 +142,12 @@ internal class DesktopBattleModel(
             override fun unitAffinities(context: BattleValueContext): Map<Int, Double>? =
                 synchronized(this@DesktopBattleModel) {
                     if (active != null && active === loaded?.bundle) infer { encode(context, active::encodeContext).unitAffinities }
+                    else null
+                }
+
+            override fun stateValue(context: BattleValueContext): Double? =
+                synchronized(this@DesktopBattleModel) {
+                    if (active != null && active === loaded?.bundle) infer { encode(context, active::encodeContext).stateValue }
                     else null
                 }
 
@@ -206,7 +218,7 @@ internal class DesktopBattleModel(
             }
             releaseBundle()
             val manifest = Json.parseToJsonElement(bytes.toString(Charsets.UTF_8)).jsonObject
-            require(manifest.string("format") == BATTLE_BUNDLE_FORMAT) { "Unsupported battle bundle format" }
+            require(manifest.string("format") in SUPPORTED_BATTLE_BUNDLE_FORMATS) { "Unsupported battle bundle format" }
             val id = manifest["bundle_id"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)
                 ?: path.fileName?.toString().orEmpty()
             next = next.copy(bundleId = id)

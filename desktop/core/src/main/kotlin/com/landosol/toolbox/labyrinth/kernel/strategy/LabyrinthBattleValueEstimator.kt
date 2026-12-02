@@ -318,6 +318,7 @@ data class BattleValueEstimate(
 interface ContextualBattleValueEstimator : LabyrinthBattleValueEstimator {
     fun estimateWithSource(context: BattleValueContext, candidates: List<List<Int>>): BattleValueEstimate
     fun unitAffinities(context: BattleValueContext): Map<Int, Double>? = null
+    fun stateValue(context: BattleValueContext): Double? = null
     fun questCatalogMeta(questId: Int): BattleQuestCatalogMeta? = null
     override fun estimate(context: BattleValueContext, candidates: List<List<Int>>): List<BattleValue> =
         estimateWithSource(context, candidates).values

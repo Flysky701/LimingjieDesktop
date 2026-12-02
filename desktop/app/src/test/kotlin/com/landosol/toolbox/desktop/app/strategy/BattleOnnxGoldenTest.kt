@@ -86,7 +86,8 @@ class BattleOnnxGoldenTest {
         val osDefault = root.resolve("default")
         val executable = root.resolve("app/Tool.exe")
         val setting = root.resolve("custom")
-        val relative = Path.of("models", "s4_m2b_r1_seed43")
+        val relative = Path.of("models", DEFAULT_BATTLE_BUNDLE_NAME)
+        val legacyRelative = Path.of("models", LEGACY_BATTLE_BUNDLE_NAMES.first())
         val dotted = root.resolve("dotted")
         val upper = root.resolve("upper")
         val jvm = root.resolve("jvm")
@@ -101,8 +102,8 @@ class BattleOnnxGoldenTest {
             assertEquals(source, actual.source)
             assertEquals(overridden, actual.overriddenByEnv)
         }
-        fun addManifest(base: Path) {
-            Files.writeString(Files.createDirectories(base.resolve(relative)).resolve("manifest.json"), "{}")
+        fun addManifest(base: Path, target: Path = relative) {
+            Files.writeString(Files.createDirectories(base.resolve(target)).resolve("manifest.json"), "{}")
         }
         expect(jvm, BattleBundleSource.SYSTEM_PROPERTY,
             resolve(setting.toString(), mapOf("limingjie.nn.bundle" to jvm.toString()), env), true)
@@ -111,6 +112,9 @@ class BattleOnnxGoldenTest {
         expect(setting, BattleBundleSource.SETTING_PATH, resolve("  $setting  "))
         expect(inherited.resolve(relative), BattleBundleSource.UNRESOLVED, resolve())
         expect(worker.resolve(relative), BattleBundleSource.UNRESOLVED, resolve(environment = emptyMap()))
+        // Legacy v1 bundle is used when no v2 bundle exists, but v2 in appDir takes precedence over legacy v1 in data dirs.
+        addManifest(worker, legacyRelative)
+        expect(worker.resolve(legacyRelative), BattleBundleSource.DEFAULT_DATA_DIR, resolve())
         addManifest(executable.parent)
         expect(executable.parent.resolve(relative), BattleBundleSource.APP_DIR, resolve())
         addManifest(osDefault)
@@ -121,9 +125,33 @@ class BattleOnnxGoldenTest {
         expect(worker.resolve(relative), BattleBundleSource.DEFAULT_DATA_DIR, resolve())
     }
 
+    @Test fun bucketCalibrationPreservesLossOddsAndFallsBackToGlobal() {
+        val calibration = BucketCalibration(
+            global = BucketCalibrationParams(temperature = 1.0, bias = -0.2),
+            buckets = mapOf("boss_5f_d5" to BucketCalibrationParams(temperature = 0.85, bias = 0.5)),
+        )
+        val raw = BattleValue(pWin = 0.6, pTimeout = 0.1, pWipe = 0.3, damageMean = 0.7, damageLogStd = -1.2, winRemTime = 0.4)
+        val boss = calibration.apply(raw, "boss_5f_d5")
+        assertEquals(1.0, boss.pWin + boss.pTimeout + boss.pWipe, 1e-12)
+        assertTrue(boss.pWin > raw.pWin)
+        assertEquals(0.25, boss.pTimeout / (boss.pTimeout + boss.pWipe), 1e-12)
+        assertEquals(raw.damageMean, boss.damageMean, 0.0)
+        assertEquals(raw.damageLogStd, boss.damageLogStd, 0.0)
+        assertEquals(raw.winRemTime, boss.winRemTime, 0.0)
+
+        val fallback = calibration.apply(raw, "unknown_bucket")
+        assertEquals(1.0, fallback.pWin + fallback.pTimeout + fallback.pWipe, 1e-12)
+        assertTrue(fallback.pWin < raw.pWin)
+        assertEquals(0.25, fallback.pTimeout / (fallback.pTimeout + fallback.pWipe), 1e-12)
+
+        val extreme = calibration.apply(BattleValue(1.0, 0.0, 0.0, 1.0, -2.0, 0.9), "boss_5f_d5")
+        assertTrue(extreme.numbers().all(Double::isFinite))
+        assertEquals(1.0, extreme.pWin + extreme.pTimeout + extreme.pWipe, 1e-12)
+    }
+
     @Test fun statusAndDecisionTraceRoundTripThroughControlCodec() {
         val trace = BattleModelTrace(BattleModelDecisionStatus.ADOPTED, 770220901, "NN胜率 84.2%")
-        val status = BattleModelStatus(true, BattleModelHealth.FALLBACK, "s4_m2b_r1_seed43", "test/models",
+        val status = BattleModelStatus(true, BattleModelHealth.FALLBACK, DEFAULT_BATTLE_BUNDLE_NAME, "test/models",
             BattleBundleSource.ENV_VAR, true, "推理回退", 3)
         assertEquals(status, ControlModelCodec.decode<BattleModelStatus>(ControlModelCodec.encode(status)))
         assertEquals(trace, ControlModelCodec.decode<BattleModelTrace>(ControlModelCodec.encode(trace)))
@@ -334,7 +362,7 @@ class BattleOnnxGoldenTest {
                 val row = features.row(context(sample, features.catalog), sample.ints("team_unit_ids"))
                 for (tower in listOf("tower_a", "tower_b")) {
                     val inputs = case.getValue(tower).jsonObject.getValue("inputs").jsonObject
-                    for ((name, expected) in inputs - setOf("roster_ctx", "context_summary")) {
+                    for ((name, expected) in inputs - bundle.towerAOutputs) {
                         val feature = row.getValue(name)
                         assertEquals(name, dimensions(expected), listOf(1) + feature.shape)
                         val actual = feature.values.map { if (feature.type == OnnxJavaType.FLOAT) it.toFloat().toDouble() else it }
@@ -350,9 +378,18 @@ class BattleOnnxGoldenTest {
                         val tensor = value as OnnxTensor
                         assertEquals(key, listOf(rows.size) + dimensions(expected.first().getValue(key)).drop(1),
                             tensor.info.shape.map(Long::toInt))
-                        val buffer = tensor.floatBuffer
-                        compare("$name/$key", expected.flatMap { numbers(it.getValue(key)) },
-                            List(buffer.remaining()) { buffer.get().toDouble() })
+                        val actual = when (tensor.info.type) {
+                            OnnxJavaType.FLOAT -> {
+                                val buffer = tensor.floatBuffer
+                                List(buffer.remaining()) { buffer.get().toDouble() }
+                            }
+                            OnnxJavaType.BOOL -> {
+                                val buffer = tensor.byteBuffer
+                                List(buffer.remaining()) { if (buffer.get().toInt() != 0) 1.0 else 0.0 }
+                            }
+                            else -> error("Unexpected output tensor type for $name/$key: ${tensor.info.type}")
+                        }
+                        compare("$name/$key", expected.flatMap { numbers(it.getValue(key)) }, actual)
                     }
                 }
                 compareTower("tower_a", a)
@@ -375,9 +412,12 @@ class BattleOnnxGoldenTest {
             val team = sample.ints("team_unit_ids")
             val ruleValue = BattleValue(1.0, 0.0, 0.0, 1.0, 0.0, 1.0)
             DesktopBattleModel({ directory }, {}).use { owner ->
-                val estimator = owner.select(true, LabyrinthBattleValueEstimator { _, teams -> teams.map { ruleValue } })
-                compare("desktop estimator", bundle.predict(listOf(rows.first())).single().numbers(),
+                val estimator = owner.select(true, LabyrinthBattleValueEstimator { _, teams -> teams.map { ruleValue } }) as ContextualBattleValueEstimator
+                compare("desktop estimator", bundle.calibrate(bundle.predict(listOf(rows.first())).single(), ctx.questId).numbers(),
                     estimator.estimate(ctx, listOf(team)).single().numbers())
+                cases.first().getValue("tower_a").jsonObject.getValue("outputs").jsonObject["state_value"]?.let { expectedSv ->
+                    compare("desktop state_value", numbers(expectedSv), listOf(requireNotNull(estimator.stateValue(ctx))))
+                }
                 // A stale wave cannot be interpreted using this frozen catalog.
                 assertEquals(listOf(ruleValue), estimator.estimate(ctx.copy(enemyIds = listOf(-1)), listOf(team)))
                 assertTrue(owner.fallbackReason.orEmpty().contains("wave"))
@@ -405,7 +445,10 @@ class BattleOnnxGoldenTest {
                 assertEquals(sortedTeam.map { if (it == 0) 0 else positions.getValue(it) },
                     teamRow.getValue("team_roster_pos").values.map(Double::toInt))
                 assertEquals(positions.keys, encoded.unitAffinities.keys)
-                compare(case.string("name"), bundle.predict(listOf(row)).single().numbers(),
+                case.getValue("tower_a").jsonObject.getValue("outputs").jsonObject["state_value"]?.let { expectedSv ->
+                    compare("${case.string("name")}/state_value", numbers(expectedSv), listOf(requireNotNull(encoded.stateValue)))
+                }
+                compare(case.string("name"), bundle.calibrate(bundle.predict(listOf(row)).single(), ctx.questId).numbers(),
                     bundle.scoreTeams(encoded, withoutMetadata, listOf(candidate)).single().numbers())
             }
 
@@ -460,7 +503,7 @@ class BattleOnnxGoldenTest {
         assertNull(features.teamRow(encoded.contextFeatures, overflowTeam))
         val candidates = listOf(ids.take(5), overflowTeam, ids.drop(1).take(5), ids.drop(2).take(5))
         val actual = bundle.scoreTeams(encoded, ctx, candidates, batchSize = 3)
-        val expected = bundle.predict(candidates.map { features.row(ctx, it) })
+        val expected = bundle.predict(candidates.map { features.row(ctx, it) }).map { bundle.calibrate(it, ctx.questId) }
         assertEquals(candidates.size, actual.size)
         for (index in candidates.indices) compare("batch team $index", expected[index].numbers(), actual[index].numbers())
         assertTrue(bundle.scoreTeams(encoded, ctx, emptyList()).isEmpty())

@@ -154,6 +154,8 @@ object DesktopSelfTest {
                     )
                     val team = sample.getValue("team_unit_ids").jsonArray.map { it.jsonPrimitive.int }
                     val pred = bundle.predict(listOf(bundle.features.row(context, team))).single()
+                    val encoded = bundle.encodeContext(context)
+                    val scored = bundle.scoreTeams(encoded, context, listOf(team)).single()
                     fun firstNumber(element: JsonElement): Double = when (element) {
                         is JsonArray -> firstNumber(element.first())
                         else -> element.jsonPrimitive.double
@@ -167,6 +169,15 @@ object DesktopSelfTest {
                         .all(Double::isFinite)) { "Non-finite battle prediction" }
                     check(abs(sum - 1.0) < 1e-4 && abs(pred.pWin - expectedWin) < 1e-3) {
                         "Golden prediction mismatch: pWin=${pred.pWin}, expected=$expectedWin, sum=$sum"
+                    }
+                    firstCase.getValue("tower_a").jsonObject.getValue("outputs").jsonObject["state_value"]?.let { expectedSv ->
+                        val actualSv = requireNotNull(encoded.stateValue) { "Missing state_value output" }
+                        val targetSv = firstNumber(expectedSv)
+                        check(abs(actualSv - targetSv) < 1e-3) { "Golden state_value mismatch: actual=$actualSv, expected=$targetSv" }
+                    }
+                    val expectedCalibrated = bundle.calibrate(pred, context.questId)
+                    check(abs(scored.pWin - expectedCalibrated.pWin) < 1e-4) {
+                        "Calibrated scoreTeams mismatch: scored=${scored.pWin}, expected=${expectedCalibrated.pWin}"
                     }
                     "Loaded ${location.path.fileName} (${location.source.name}); pWin=${"%.4f".format(pred.pWin)}"
                 }

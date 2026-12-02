@@ -87,7 +87,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $archive = Join-Path $env:RUNNER_TEMP 'battle-model.zip'
           $bundle = Join-Path $env:RUNNER_TEMP 'battle-model'
-          $modelCommit = '91286d179a1acbb088895258fb9a78ec069a4d3a'
+          $modelCommit = '6ee56aa1adaa5f121620dd22e010e6aafeb38045'
           $useDefaultBundle = -not $env:MODEL_URL
           $source = if ($useDefaultBundle) {
             "https://codeload.github.com/Flysky701/LimingjieNN/zip/$modelCommit"
@@ -97,7 +97,7 @@ jobs:
           Invoke-WebRequest -Uri $source -OutFile $archive
           Expand-Archive -LiteralPath $archive -DestinationPath $bundle
           if ($useDefaultBundle) {
-            $bundle = Join-Path $bundle "LimingjieNN-$modelCommit/models/s4_m2b_r1_seed43"
+            $bundle = Join-Path $bundle "LimingjieNN-$modelCommit/models/r2b_cross_vpi_seed43"
           }
           "bundle=$bundle" >> $env:GITHUB_OUTPUT
       - name: Run selected checks and build requested ZIP
@@ -109,7 +109,7 @@ jobs:
           $tasks = @('check')
           if ($env:FULL_CHECKS -eq 'true') { $tasks += @('-Pfull', '-PincludeOcrEval') }
           if ($env:BUILD_PACKAGE -eq 'true') {
-            $tasks += @(':app:packagePortableZip', "-PlimingjieNnBundleDir=$env:MODEL_BUNDLE")
+            $tasks += @(':app:packagePortableZip', "-PlimingjieNnBundleDir=$env:MODEL_BUNDLE", "-Dlimingjie.nn.bundle=$env:MODEL_BUNDLE")
             if ($env:FULL_CHECKS -eq 'true') { $tasks += '-PincludePackagedRuntime' }
           }
           & desktop/gradlew.bat -p desktop @tasks --build-cache --no-daemon --max-workers=2 --stacktrace --console=plain

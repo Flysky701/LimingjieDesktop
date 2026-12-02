@@ -62,7 +62,7 @@ class DesktopBattleModelLruTest {
         try {
             val workerDir = Files.createDirectories(temp.resolve("worker"))
             val appDir = Files.createDirectories(temp.resolve("app"))
-            val appModel = Files.createDirectories(appDir.resolve("models/s4_m2b_r1_seed43"))
+            val appModel = Files.createDirectories(appDir.resolve("models/$DEFAULT_BATTLE_BUNDLE_NAME"))
             Files.writeString(appModel.resolve("manifest.json"), "{}")
             val executable = appDir.resolve("LimingjieAssistant.exe")
 

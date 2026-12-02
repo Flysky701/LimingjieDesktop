@@ -12,13 +12,61 @@ import java.nio.file.Files
 import java.nio.file.Path
 import kotlinx.serialization.json.*
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.ln
 
-internal const val BATTLE_BUNDLE_FORMAT = "limingjie_twotower_onnx_v1"
+internal const val BATTLE_BUNDLE_FORMAT_V1 = "limingjie_twotower_onnx_v1"
+internal const val BATTLE_BUNDLE_FORMAT_V2 = "limingjie_twotower_onnx_v2"
+internal val SUPPORTED_BATTLE_BUNDLE_FORMATS = setOf(BATTLE_BUNDLE_FORMAT_V1, BATTLE_BUNDLE_FORMAT_V2)
 
 internal fun modelPath(key: String): String? =
     sequenceOf(System.getProperty(key), System.getenv(key), System.getenv(key.uppercase().replace('.', '_')))
         .firstOrNull { !it.isNullOrBlank() }
+
+internal data class BucketCalibrationParams(val temperature: Double, val bias: Double) {
+    init {
+        require(temperature.isFinite() && temperature > 0.0 && bias.isFinite()) { "Invalid bucket calibration parameters" }
+    }
+}
+
+internal data class BucketCalibration(
+    val global: BucketCalibrationParams,
+    val buckets: Map<String, BucketCalibrationParams>,
+) {
+    fun apply(value: BattleValue, bucket: String?): BattleValue {
+        val params = bucket?.let(buckets::get) ?: global
+        val tiny = java.lang.Float.MIN_NORMAL.toDouble()
+        val other = value.pTimeout + value.pWipe
+        val logOdds = ln(maxOf(value.pWin, tiny)) - ln(maxOf(other, tiny))
+        val z = logOdds / params.temperature + params.bias
+        val win = if (z >= 0.0) {
+            1.0 / (1.0 + exp(-z))
+        } else {
+            val ez = exp(z)
+            ez / (1.0 + ez)
+        }
+        val loss = 1.0 - win
+        val timeoutShare = if (other > 0.0) (value.pTimeout / other).coerceIn(0.0, 1.0) else 0.5
+        val timeout = loss * timeoutShare
+        val wipe = loss * (1.0 - timeoutShare)
+        return value.copy(pWin = win, pTimeout = timeout, pWipe = wipe)
+    }
+
+    companion object {
+        fun parse(node: JsonObject?): BucketCalibration? {
+            if (node == null) return null
+            fun parseParams(obj: JsonObject) = BucketCalibrationParams(
+                obj.getValue("temperature").jsonPrimitive.double,
+                obj.getValue("bias").jsonPrimitive.double,
+            )
+            val global = parseParams(node.getValue("global").jsonObject)
+            val buckets = node["buckets"]?.jsonObject?.entries?.associate { (key, value) ->
+                key to parseParams(value.jsonObject)
+            }.orEmpty()
+            return BucketCalibration(global, buckets)
+        }
+    }
+}
 
 internal data class EncodedBattleContext(
     val contextFeatures: ContextFeatures,
@@ -26,14 +74,23 @@ internal data class EncodedBattleContext(
     val contextSummary: FloatArray,
     val unitAffinities: Map<Int, Double>,
     val dModel: Int,
+    val envTokens: FloatArray? = null,
+    val envMask: ByteArray? = null,
+    val envSlots: Int = 0,
+    val stateValue: Double? = null,
 )
 
 internal class BattleOnnxBundle private constructor(
+    val format: String,
     val features: BattleFeaturizer,
     private val dModel: Int,
+    private val envSlots: Int,
+    private val bucketCalibration: BucketCalibration?,
     private val towerA: OrtSession,
     private val towerB: OrtSession,
 ) : AutoCloseable {
+    val towerAOutputs: Set<String> get() = towerA.outputNames
+
     companion object {
         private val environment get() = DesktopOrtEnvironment.instance
 
@@ -48,7 +105,8 @@ internal class BattleOnnxBundle private constructor(
             load(directory, catalogPath, directory.resolve("manifest.json").readObject())
 
         fun load(directory: Path, catalogPath: Path, manifest: JsonObject): BattleOnnxBundle {
-            require(manifest.string("format") == BATTLE_BUNDLE_FORMAT) { "Unsupported battle bundle format" }
+            val format = manifest.string("format")
+            require(format in SUPPORTED_BATTLE_BUNDLE_FORMATS) { "Unsupported battle bundle format: $format" }
             require(manifest.strings("outcome_names") == listOf("win", "timeout", "wipe")) { "Unexpected outcome classes" }
             val files = manifest.getValue("files").jsonObject
             fun verified(name: String): ByteArray = Files.readAllBytes(directory.resolve(name)).also {
@@ -66,6 +124,7 @@ internal class BattleOnnxBundle private constructor(
             val features = BattleFeaturizer(catalog, dims.int("roster_max_len"), dims.int("relic_max_len"))
             val dModel = dims.int("d_model")
             require(dModel > 0) { "Unexpected dimension d_model" }
+            val bucketCalibration = BucketCalibration.parse(manifest.getValue("tower_b").jsonObject["bucket_calibration"]?.jsonObject)
             fun openTower(key: String, options: OrtSession.SessionOptions): OrtSession {
                 val spec = manifest.getValue(key).jsonObject
                 val name = "$key.onnx"
@@ -85,9 +144,25 @@ internal class BattleOnnxBundle private constructor(
                 options.setIntraOpNumThreads(1)
                 options.setInterOpNumThreads(1)
                 val a = openTower("tower_a", options)
+                var b: OrtSession? = null
                 try {
-                    return BattleOnnxBundle(features, dModel, a, openTower("tower_b", options))
+                    b = openTower("tower_b", options)
+                    val hasEnvTokensA = "env_tokens" in a.outputNames
+                    val hasEnvMaskA = "env_mask" in a.outputNames
+                    val hasEnvTokensB = "env_tokens" in b.inputNames
+                    val hasEnvMaskB = "env_mask" in b.inputNames
+                    val usesCrossRerank = hasEnvTokensA || hasEnvMaskA || hasEnvTokensB || hasEnvMaskB
+                    val envSlots = if (usesCrossRerank) {
+                        require(format == BATTLE_BUNDLE_FORMAT_V2) { "Cross-rerank tensors require $BATTLE_BUNDLE_FORMAT_V2" }
+                        require(hasEnvTokensA && hasEnvMaskA && hasEnvTokensB && hasEnvMaskB) { "Incomplete cross-rerank signature" }
+                        dims.int("env_slots").also { require(it == 5 + features.relicLength) { "Unexpected dimension env_slots" } }
+                    } else 0
+                    if ("state_value" in a.outputNames) {
+                        require(format == BATTLE_BUNDLE_FORMAT_V2) { "state_value output requires $BATTLE_BUNDLE_FORMAT_V2" }
+                    }
+                    return BattleOnnxBundle(format, features, dModel, envSlots, bucketCalibration, a, b)
                 } catch (error: Throwable) {
+                    b?.close()
                     a.close()
                     throw error
                 }
@@ -98,7 +173,7 @@ internal class BattleOnnxBundle private constructor(
     /** Both native results and all inputs live through consume, including A's borrowed B inputs. */
     fun <T> run(rows: List<Map<String, BattleFeature>>, consume: (OrtSession.Result, OrtSession.Result) -> T): T {
         require(rows.isNotEmpty())
-        val names = towerA.inputNames + towerB.inputNames - setOf("roster_ctx", "context_summary")
+        val names = towerA.inputNames + towerB.inputNames - towerA.outputNames
         return withInputs(names, { name -> tensor(rows.map { it.getValue(name) }) }) { inputs ->
             towerA.run(towerA.inputNames.associateWith(inputs::getValue)).use { a ->
                 val feed = towerB.inputNames.associateWith { name -> inputs[name] ?: a.get(name).get() as OnnxTensor }
@@ -117,10 +192,24 @@ internal class BattleOnnxBundle private constructor(
                 val affinities = contextFeatures.rosterPosByUnitId.mapValues { (_, index) ->
                     affinity.get(index).toDouble().also { require(it.isFinite()) { "Invalid unit affinity" } }
                 }
-                EncodedBattleContext(contextFeatures, roster, summary, affinities, dModel)
+                val envTokens = if ("env_tokens" in towerA.outputNames) {
+                    result.floatOutput("env_tokens", 1, envSlots, dModel).copyValues()
+                } else null
+                val envMask = if ("env_mask" in towerA.outputNames) {
+                    result.boolOutput("env_mask", 1, envSlots).copyValues()
+                } else null
+                val stateValue = if ("state_value" in towerA.outputNames) {
+                    result.floatOutput("state_value", 1, 1).get().toDouble().also {
+                        require(it.isFinite() && it in 0.0..1.0) { "Invalid state_value" }
+                    }
+                } else null
+                EncodedBattleContext(contextFeatures, roster, summary, affinities, dModel, envTokens, envMask, envSlots, stateValue)
             }
         }
     }
+
+    fun calibrate(value: BattleValue, questId: Int): BattleValue =
+        bucketCalibration?.apply(value, questCatalogMeta(questId)?.bucket) ?: value
 
     fun scoreTeams(
         encoded: EncodedBattleContext,
@@ -133,7 +222,8 @@ internal class BattleOnnxBundle private constructor(
         val scores = if (fastRows.isEmpty()) emptyList() else scoreBatch(encoded, fastRows)
         val fastScores = scores.iterator()
         teams.mapIndexed { index, team ->
-            if (rows[index] != null) fastScores.next() else predict(listOf(features.row(context, team))).single()
+            val raw = if (rows[index] != null) fastScores.next() else predict(listOf(features.row(context, team))).single()
+            calibrate(raw, context.questId)
         }
     }
 
@@ -142,6 +232,8 @@ internal class BattleOnnxBundle private constructor(
             when (name) {
                 "roster_ctx" -> repeatTensor(encoded.rosterCtx, rows.size, features.rosterLength, encoded.dModel)
                 "context_summary" -> repeatTensor(encoded.contextSummary, rows.size, encoded.dModel)
+                "env_tokens" -> repeatTensor(requireNotNull(encoded.envTokens), rows.size, encoded.envSlots, encoded.dModel)
+                "env_mask" -> repeatBoolTensor(requireNotNull(encoded.envMask), rows.size, encoded.envSlots)
                 else -> tensor(rows.map { it.getValue(name) })
             }
         }) { inputs ->
@@ -167,6 +259,13 @@ internal class BattleOnnxBundle private constructor(
         repeat(batchSize) { buffer.put(values) }
         val shape = (listOf(batchSize) + rowShape.toList()).map(Int::toLong).toLongArray()
         return OnnxTensor.createTensor(environment, buffer.flip(), shape)
+    }
+
+    private fun repeatBoolTensor(values: ByteArray, batchSize: Int, vararg rowShape: Int): OnnxTensor {
+        val buffer = ByteBuffer.allocate(Math.multiplyExact(batchSize, values.size))
+        repeat(batchSize) { buffer.put(values) }
+        val shape = (listOf(batchSize) + rowShape.toList()).map(Int::toLong).toLongArray()
+        return OnnxTensor.createTensor(environment, buffer.flip(), shape, OnnxJavaType.BOOL)
     }
 
     private fun tensor(rows: List<BattleFeature>): OnnxTensor {
@@ -200,7 +299,15 @@ internal class BattleOnnxBundle private constructor(
         return tensor.floatBuffer
     }
 
+    private fun OrtSession.Result.boolOutput(name: String, vararg shape: Int): ByteBuffer {
+        val tensor = get(name).get() as OnnxTensor
+        require(tensor.info.type == OnnxJavaType.BOOL &&
+            tensor.info.shape.contentEquals(shape.map(Int::toLong).toLongArray())) { "Invalid $name output" }
+        return tensor.byteBuffer
+    }
+
     private fun FloatBuffer.copyValues(): FloatArray = FloatArray(remaining()).also { get(it) }
+    private fun ByteBuffer.copyValues(): ByteArray = ByteArray(remaining()).also { get(it) }
 
     fun predict(rows: List<Map<String, BattleFeature>>): List<BattleValue> =
         if (rows.isEmpty()) emptyList() else run(rows) { _, b -> readPredictions(b, rows.size) }
