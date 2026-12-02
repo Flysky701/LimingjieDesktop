@@ -17,8 +17,9 @@ import com.landosol.toolbox.labyrinth.LabyrinthShopRefreshTransaction
 import com.landosol.toolbox.labyrinth.LabyrinthShopScanController
 import com.landosol.toolbox.labyrinth.LabyrinthShopScanController.Step
 import com.landosol.toolbox.labyrinth.LabyrinthShopWaitKind
-import com.landosol.toolbox.labyrinth.blocksWholeShelf
+import com.landosol.toolbox.labyrinth.isIdentifiedOffer
 import com.landosol.toolbox.labyrinth.shopPrice
+import com.landosol.toolbox.labyrinth.skippedAfterReading
 import com.landosol.toolbox.labyrinth.kernel.*
 import com.landosol.toolbox.labyrinth.kernel.KernelEventKinds as K
 import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext
@@ -33,6 +34,7 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState.*
 import com.landosol.toolbox.labyrinth.vision.LabyrinthRelicMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopDialogState
+import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemVisibility
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopRefreshDialog
@@ -511,7 +513,12 @@ class ShopDomainModule internal constructor(
             if (coins == null) return@synchronized LabyrinthShopDecision.Wait("等待刷新前金币确认")
             val fee = refreshFee ?: return@synchronized LabyrinthShopDecision.Close("本次商店刷新已用完")
             val quote = requireNotNull(shopRefreshTransaction.quote())
-            if (coins < fee || !shopRefreshTransaction.accepts(quote, shop))
+            if (global && shopScan.complete && shop.viewport?.atTop == true &&
+                shop.items.filter { it.visibility == LabyrinthShopItemVisibility.FULL }
+                    .let { it.isNotEmpty() && it.all(LabyrinthShopItemMatch::skippedAfterReading) })
+                return@synchronized LabyrinthShopDecision.Close("顶部商品均未能确认身份，无法核对刷新结果", planningSource = decision.planningSource)
+            val returningToTop = global && shop.viewport?.atTop == false
+            if (coins < fee || (!returningToTop && !shopRefreshTransaction.accepts(quote, shop)))
                 return@synchronized LabyrinthShopDecision.Wait("等待可信的刷新前余额和库存画面")
         }
         if (notifyObserver && inputs?.first != null) policy.notifyDecision(decision)
@@ -574,7 +581,7 @@ class ShopDomainModule internal constructor(
             val fresh = shopScan.currentOffer(offerKey) ?: return scan(shopScan.seek(offerKey, shop))
             val coins = shop.coinBalance?.takeIf { shop.coinBalanceConfirmed }
             val discount = ShopDiscountModel(planning.enhanceNode21, 40003 in planning.observedRelicIds)
-            if (coins == null || !fresh.purchasable || fresh.blocksWholeShelf(coins) ||
+            if (coins == null || !fresh.isIdentifiedOffer() ||
                 fresh.shopPrice(discount)?.let { it <= coins } != true) {
                 return wait("等待目标商品价格与可购买状态复核", "shop_offer_unconfirmed")
             }

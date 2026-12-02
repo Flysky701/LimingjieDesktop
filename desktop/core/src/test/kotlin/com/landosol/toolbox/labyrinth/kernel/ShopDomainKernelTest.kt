@@ -19,6 +19,10 @@ import com.landosol.toolbox.labyrinth.LabyrinthShopRefreshOutcome
 import com.landosol.toolbox.labyrinth.LabyrinthShopRefreshPhase
 import com.landosol.toolbox.labyrinth.LabyrinthShopScanController
 import com.landosol.toolbox.labyrinth.kernel.KernelEventKinds as K
+import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext
+import com.landosol.toolbox.labyrinth.kernel.planning.ShopItem
+import com.landosol.toolbox.labyrinth.kernel.planning.ShopItemKind
+import com.landosol.toolbox.labyrinth.kernel.planning.ShopShelfModel
 import com.landosol.toolbox.labyrinth.kernel.shop.ShopDomainModule
 import com.landosol.toolbox.labyrinth.kernel.shop.ShopPlanOutcome
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes
@@ -40,12 +44,18 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemStatus
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemVisibility
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopObservation
+import com.landosol.toolbox.labyrinth.vision.LabyrinthShopRecognizer
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopRefreshDialog
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopRefreshDialogKind
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopViewport
+import com.landosol.toolbox.labyrinth.vision.PixelImageScaler
+import com.landosol.toolbox.vision.PixelImage
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.File
 import java.lang.reflect.InvocationTargetException
+import javax.imageio.ImageIO
+import kotlin.math.roundToInt
 import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.runCurrent
@@ -337,6 +347,22 @@ class ShopDomainKernelTest {
         assertFalse(f.module.shopScan.complete)
     }
 
+    @Test fun globalShopClosesWhenTheTopRowCannotProvideRefreshEvidence() {
+        val context = LabyrinthRunPlanningContext(true, 5, 3, emptyList(), 1, false, false, emptySet(),
+            emptyMap(), 9050, passEstimator = null, cacheFingerprint = "skipped-top",
+            regularShopShelfModel = ShopShelfModel(listOf(1.0 to listOf(ShopItem("new", ShopItemKind.RELIC_1STAR, 1800)))))
+        val policy = LabyrinthShopPolicy(finalArea = 3, planningInputs = { context to emptySet() })
+        val unknown = relicItem(relic("22002")).copy(kind = LabyrinthShopItemKind.UNKNOWN,
+            categoryState = LabyrinthShopCategoryState.EXHAUSTED)
+        val stock = shelf(unknown, coins = 9050)
+        assertTrue(policy.decide(3, listOf(unknown), emptyList(), refreshAvailable = true,
+            planningContext = context) is LabyrinthShopDecision.Refresh)
+        val f = Fixture(3, policy)
+        assertNull(f.plan(stock, 1000).permitToken)
+        assertNull(f.plan(stock, 1100).permitToken)
+        f.plan(stock, 1200).expectAction(SHOP_CLOSE)
+    }
+
     @Test fun globalShopMergesOverlappingRowsAndReacquiresAnOffScreenOfferBeforePermit() {
         val context = com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext(
             true, 5, 5, emptyList(), 1, false, false, emptySet(), emptyMap(), 1800,
@@ -354,7 +380,10 @@ class ShopDomainKernelTest {
                 frame.copy(shopObservation = requireNotNull(frame.shopObservation).copy(rowPitchPixels = 100,
                     viewport = LabyrinthShopViewport(top, !top, if (top) 0 else 1000, if (top) 0.0 else 100.0)))
             }
-        val top = stock(row("top", 200) + row("overlap-as-bottom", 300), true, 101)
+        val topRow = row("top", 200).toMutableList()
+        topRow[1] = topRow[1].copy(kind = LabyrinthShopItemKind.UNKNOWN, roleImprintLabel = null,
+            categoryState = LabyrinthShopCategoryState.EXHAUSTED, categoryAttempt = 3)
+        val top = stock(topRow + row("overlap-as-bottom", 300), true, 101)
         val bottom = stock(row("overlap-as-top", 200) + row("low", 300, target = true), false, 102)
         val unread = bottom.copy(shopObservation = requireNotNull(bottom.shopObservation).let { shop ->
             shop.copy(items = shop.items.map { it.copy(categoryState = LabyrinthShopCategoryState.READING) })
@@ -379,7 +408,7 @@ class ShopDomainKernelTest {
         assertEquals(9, keys.size)
         assertEquals(9, f.module.shopScan.wholeShelfItems(requireNotNull(top.shopObservation)).size)
         assertTrue(f.module.shopScan.wholeShelfItems(requireNotNull(bottom.shopObservation)).isEmpty())
-        assertEquals(8, f.module.shopScan.wholeShelfItems().count { it.roleImprintLabel == "攻击型职能印记" })
+        assertEquals(7, f.module.shopScan.wholeShelfItems().count { it.roleImprintLabel == "攻击型职能印记" })
         val reacquired = stock(row("new-top", 201) + row("new-bottom", 301, target = true), false, 103)
         assertNull(f.plan(reacquired, 3900).permitToken)
         val purchase = f.plan(reacquired, 4000).expectAction(SHOP_BUY_RELIC)
@@ -392,6 +421,103 @@ class ShopDomainKernelTest {
         assertNull(f.plan(top, 5000).permitToken)
         assertNull(f.plan(top, 5100).permitToken)
         assertTrue(f.module.shopScan.wholeShelfItems().none { it.offerKey in keys })
+    }
+
+    @Test fun twoRowShopMergesDisjointFullRowsAndReacquiresTheBottomImprint() {
+        for (height in listOf(1080, 720)) checkDisjointShelf(area = 3, height = height)
+    }
+
+    @Test fun threeRowShopRequiresTheMiddleRowBeforeReacquiringTheBottomImprint() {
+        checkDisjointShelf(area = 4, height = 1080)
+        checkDisjointShelf(area = 5, height = 1080, jumpToBottom = true)
+    }
+
+    private fun checkDisjointShelf(area: Int, height: Int, jumpToBottom: Boolean = false) {
+        fun pixels(path: String): PixelImage {
+            val image = ImageIO.read(File(path))
+            return PixelImage(image.width, image.height, image.getRGB(0, 0, image.width, image.height, null, 0, image.width))
+        }
+        val capture = pixels("src/test/resources/shop/live_shop_20260909.jpg")
+        val recognizer = LabyrinthShopRecognizer(pixels("src/main/resources/assets/resource-packs/cn-bilibili/vision/shop/shop_buy_button.png"))
+        val rowCount = if (area == 3) 2 else 3
+        val bottomOffset = 108 + (rowCount - 2) * 381
+        val width = height * 16 / 9
+
+        // Repeat the photographed card row at its measured spacing and move the thumb on its
+        // measured rail. Only the resolved merchandise identities, prices and wallet are supplied.
+        fun stock(scroll: Int, jitter: Int = 0): LabyrinthEntryFrameResult {
+            val frame = capture.copy(pixels = capture.pixels.copyOf())
+            for (y in 204 until 870) {
+                val sourceY = 204 + (y - 204 + scroll + jitter) % 381
+                val start = sourceY * WIDTH + 80
+                capture.pixels.copyInto(frame.pixels, y * WIDTH + 80, start, start + 1720)
+            }
+            val thumbHeight = (623 * 666.0 / (666 + bottomOffset)).roundToInt()
+            val thumbTop = 227 + (scroll * thumbHeight / 666.0).roundToInt()
+            for (y in 227..849) {
+                val color = if (y in thumbTop until thumbTop + thumbHeight) 0xff437bd8 else 0xff8f9399
+                frame.pixels.fill(color.toInt(), y * WIDTH + 1820, y * WIDTH + 1840)
+            }
+            val observed = recognizer.recognize(PixelImageScaler.scale(frame, width, height))
+            assertTrue(observed.layoutReady)
+            assertEquals(381 * height / 1080, observed.rowPitchPixels)
+            assertEquals(3, observed.availableItemCount)
+            val bottom = scroll == bottomOffset
+            assertEquals(bottom, observed.viewport?.atBottom)
+            if (bottom) {
+                assertTrue(observed.items.take(3).all { it.visibility == LabyrinthShopItemVisibility.PARTIAL })
+                assertTrue(observed.items.drop(3).all { it.visibility == LabyrinthShopItemVisibility.FULL })
+                assertEquals(bottomOffset * height / 1080.0, requireNotNull(observed.viewport?.scrollOffsetPixels), 4.0)
+            }
+            val items = observed.items.mapIndexed { index, item ->
+                when {
+                    !item.purchasable -> item
+                    bottom -> item.copy(kind = LabyrinthShopItemKind.ROLE_IMPRINT, categoryState = LabyrinthShopCategoryState.READY,
+                        roleImprintLabel = "攻击型职能印记", observedPrice = if (index == 4) 1200 else 2800)
+                    else -> item.copy(kind = LabyrinthShopItemKind.RELIC, categoryState = LabyrinthShopCategoryState.READY,
+                        relicMatch = relic(if (scroll == 0) "21005" else "22001"), observedPrice = 2800)
+                }
+            }
+            return shop().copy(frameWidth = width, frameHeight = height, shopObservation = observed.copy(
+                items = items, coinBalance = 1800, coinBalanceConfirmed = true))
+        }
+        val top = stock(0)
+        val bottom = stock(bottomOffset)
+        val context = LabyrinthRunPlanningContext(true, 5, area, emptyList(), 1, false, false,
+            emptySet(), emptyMap(), 1800, passEstimator = null, cacheFingerprint = "disjoint-shelf")
+        val f = Fixture(area, LabyrinthShopPolicy(refreshEnabled = false, planningInputs = { context to emptySet() }))
+        val scan = f.module.shopScan
+        var now = 1000L
+        fun stable(frame: LabyrinthEntryFrameResult): ShopPlanOutcome {
+            assertNull(f.plan(frame, now).permitToken)
+            now += 100
+            return f.plan(frame, now)
+        }
+        fun move(from: LabyrinthEntryFrameResult, plan: ShopPlanOutcome, up: Boolean, align: Boolean = false) {
+            assertNull(plan.permitToken)
+            val expected = if (align) LabyrinthShopScanController.Step.Reposition(up) else LabyrinthShopScanController.Step.Swipe(up)
+            assertEquals(plan.waitReason, expected, plan.scanStep)
+            val id = scan.submitSwipe(up, requireNotNull(from.shopObservation), now, alignment = align)
+            assertTrue(scan.swipeExecuted(id, now))
+            now += 800
+        }
+        move(top, stable(top), up = true)
+        if (rowCount == 3) {
+            if (jumpToBottom) move(bottom, stable(bottom), up = false, align = true)
+            val middle = stock(381)
+            move(middle, stable(middle), up = true)
+        }
+        assertNull(stable(bottom).permitToken)
+        assertEquals(LabyrinthShopScanController.Phase.RETURN_TOP, scan.phase)
+        move(bottom, f.plan(bottom, ++now), up = false)
+        move(top, stable(top), up = true)
+        assertEquals(LabyrinthShopScanController.Phase.COMPLETE, scan.phase)
+        assertEquals(rowCount * 3, scan.wholeShelfItems().map { it.offerKey }.distinct().size)
+        val reacquired = stock(bottomOffset, jitter = 3)
+        val buy = stable(reacquired).expectAction(SHOP_BUY_IMPRINT)
+        val target = requireNotNull(reacquired.shopObservation).items[4].buyButtonRect
+        assertNotEquals(requireNotNull(bottom.shopObservation).items[4].buyButtonRect, target)
+        assertEquals(target, buy.tapPlan?.rect)
     }
 
     @Test fun manualPurchaseDialogsRevokePreviousShopPermits() {
@@ -679,7 +805,7 @@ class ShopDomainKernelTest {
             now = at
             return module.planShopPage(result, result.observation.state, policy, area, emptyList(),
                 mapOf(ACCELERATION to 6), identity, { true }, { cancelled.add(it) },
-                WIDTH, HEIGHT, at, observedAlphaCoin = coins, scrollStage = scroll,
+                result.frameWidth, result.frameHeight, at, observedAlphaCoin = coins, scrollStage = scroll,
                 purchaseAlreadyObserved = purchaseAlreadyObserved)
         }
 

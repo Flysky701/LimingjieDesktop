@@ -227,6 +227,10 @@ class LabyrinthShopRecognizer(
         frame: PixelImage,
         dialogState: LabyrinthShopDialogState = LabyrinthShopDialogState.NONE,
     ): LabyrinthShopObservation {
+        if (lastDialogState != dialogState) {
+            relicMatchCache.clear()
+            lastDialogState = dialogState
+        }
         val fixedSlots = (TOP_ROW_SLOTS + BOTTOM_ROW_SLOTS).map { slot ->
             LabyrinthShopLayoutSlot(slot.id, map(frame, slot.cardRect), map(frame, slot.buyButtonRect),
                 map(frame, slot.iconRect), map(frame, requireNotNull(LabyrinthShopVisibleLayout.TITLE_RECTS[slot.id])))
@@ -269,10 +273,11 @@ class LabyrinthShopRecognizer(
         } else {
             null
         }
+        val scale = minOf(frame.width.toDouble() / STANDARD_REFERENCE.width, frame.height.toDouble() / STANDARD_REFERENCE.height)
         return LabyrinthShopObservation(
             items = items,
             layoutReady = layout.ready,
-            rowPitchPixels = fixedSlots[3].buyButtonRect.top - fixedSlots[0].buyButtonRect.top,
+            rowPitchPixels = (ROW_PITCH * scale).roundToInt(),
             dialogState = dialogState,
             refreshButtonEnabledEvidence = buyButtonEnabledEvidence(frame, map(frame, REFRESH_BUTTON_RECT)),
             purchaseCandidate = purchaseCandidate,
@@ -332,6 +337,16 @@ class LabyrinthShopRecognizer(
             (ENABLED_BUTTON_LUMA - DISABLED_BUTTON_LUMA)).coerceIn(0.0, 1.0)
     }
 
+    private data class RelicMatchCacheKey(
+        val slotId: String,
+        val screenRect: EntryPixelRect,
+        val iconRect: EntryPixelRect,
+        val hashA: Long,
+        val hashB: Long,
+    )
+    private var lastDialogState: LabyrinthShopDialogState? = null
+    private val relicMatchCache = LinkedHashMap<String, Pair<RelicMatchCacheKey, LabyrinthRelicMatch?>>()
+
     private fun matchRelic(
         frame: PixelImage,
         slotId: String,
@@ -339,6 +354,10 @@ class LabyrinthShopRecognizer(
         iconRect: EntryPixelRect,
     ): LabyrinthRelicMatch? {
         if (relicTemplates.isEmpty()) return null
+        val (hashA, hashB) = exactIconHash(frame, iconRect)
+        val key = RelicMatchCacheKey(slotId, screenRect, iconRect, hashA, hashB)
+        val cached = relicMatchCache[slotId]
+        if (cached != null && cached.first == key) return cached.second
         val ranked = relicMatcher.rank(frame, iconRect, relicTemplates)
         val best = ranked.firstOrNull()
         val secondScore = ranked.getOrNull(1)?.second ?: 0.0
@@ -347,7 +366,7 @@ class LabyrinthShopRecognizer(
             score >= minRelicConfidence &&
             score - secondScore >= minRelicMargin
         val template = best?.first?.takeIf { trusted }
-        return LabyrinthRelicMatch(
+        val result = LabyrinthRelicMatch(
             slotId = slotId,
             relicId = template?.relicId,
             displayName = template?.displayName,
@@ -364,6 +383,29 @@ class LabyrinthShopRecognizer(
             rivalConfidence = secondScore,
             rivalMargin = score - secondScore,
         )
+        if (relicMatchCache.size >= 32) relicMatchCache.clear()
+        relicMatchCache[slotId] = key to result
+        return result
+    }
+
+    private fun exactIconHash(frame: PixelImage, rect: EntryPixelRect): Pair<Long, Long> {
+        val left = rect.left.coerceIn(0, frame.width)
+        val top = rect.top.coerceIn(0, frame.height)
+        val right = (rect.left + rect.width).coerceIn(left, frame.width)
+        val bottom = (rect.top + rect.height).coerceIn(top, frame.height)
+        val pixels = frame.pixels
+        val stride = frame.width
+        var h1 = -3750763034362895579L xor (rect.width.toLong() shl 32) xor rect.height.toLong()
+        var h2 = 1125899906842597L + rect.width * 31L + rect.height
+        for (y in top until bottom) {
+            val rowOffset = y * stride
+            for (x in left until right) {
+                val p = pixels[rowOffset + x]
+                h1 = (h1 xor p.toLong()) * 1099511628211L
+                h2 = h2 * 31L + p
+            }
+        }
+        return h1 to h2
     }
 
     private data class Slot(
@@ -375,6 +417,8 @@ class LabyrinthShopRecognizer(
 
     private companion object {
         val STANDARD_REFERENCE = EntryReferenceSize(1920, 1080)
+        // Adjacent card tops in the same 1080p viewport are at y=221 and y=602.
+        const val ROW_PITCH = 381
         val TOP_ROW_SLOTS = listOf(
             Slot(
                 id = "shop_item_1",
@@ -395,8 +439,7 @@ class LabyrinthShopRecognizer(
                 iconRect = EntryReferenceRect(1254, 315, 155, 155),
             ),
         )
-        // Second (bottom) goods row. Same slot geometry as the top row, shifted down by 283.
-        // Kept separate from TOP_ROW_SLOTS so the top-row parameters are never touched.
+        // Search hints for the lower row when scrolled to the bottom.
         val BOTTOM_ROW_SLOTS = listOf(
             Slot(
                 id = "shop_item_4",

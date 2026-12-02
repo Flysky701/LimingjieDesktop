@@ -34,16 +34,26 @@ internal fun LabyrinthShopItemMatch.shopBasePrice(): Int? = when (kind) {
 internal fun LabyrinthShopItemMatch.shopPrice(discount: ShopDiscountModel): Int? =
     observedPrice ?: shopBasePrice()?.let(discount::price)
 
-internal fun LabyrinthShopItemMatch.blocksWholeShelf(coins: Int?): Boolean {
-    if (status == LabyrinthShopItemStatus.DISABLED || (coins != null && observedPrice?.let { it > coins } == true))
-        return false
-    return status == LabyrinthShopItemStatus.UNKNOWN || categoryState != LabyrinthShopCategoryState.READY ||
+internal fun LabyrinthShopItemMatch.isIdentifiedOffer(): Boolean =
+    purchasable && categoryState == LabyrinthShopCategoryState.READY && !imprintLabelPending &&
         when (kind) {
-            LabyrinthShopItemKind.RELIC -> relicMatch?.let { it.recognized && it.relicId?.toIntOrNull() != null &&
-                shopBasePrice() != null } != true
-            LabyrinthShopItemKind.ROLE_IMPRINT -> roleImprintLabel.isNullOrBlank() || imprintLabelPending
-            LabyrinthShopItemKind.UNKNOWN -> true
+            LabyrinthShopItemKind.RELIC -> relicMatch?.relicId?.toIntOrNull() != null && shopBasePrice() != null
+            LabyrinthShopItemKind.ROLE_IMPRINT -> !roleImprintLabel.isNullOrBlank()
+            LabyrinthShopItemKind.UNKNOWN -> false
         }
+
+internal fun LabyrinthShopItemMatch.skippedAfterReading(): Boolean =
+    purchasable && !imprintLabelPending && (categoryState == LabyrinthShopCategoryState.EXHAUSTED ||
+        (categoryState == LabyrinthShopCategoryState.READY && kind == LabyrinthShopItemKind.ROLE_IMPRINT &&
+            roleImprintLabel.isNullOrBlank()))
+
+internal fun LabyrinthShopItemMatch.blocksWholeShelf(coins: Int?): Boolean = when {
+    status == LabyrinthShopItemStatus.UNKNOWN -> true
+    status == LabyrinthShopItemStatus.DISABLED -> false
+    categoryState == LabyrinthShopCategoryState.READING || imprintLabelPending -> true
+    skippedAfterReading() -> false
+    coins != null && observedPrice?.let { it > coins } == true -> false
+    else -> !isIdentifiedOffer()
 }
 
 sealed interface LabyrinthShopDecision {
@@ -595,6 +605,7 @@ class LabyrinthShopPolicy(
         val current = buyable.associateBy { it.offerKey ?: it.slotId }
         if (current.size != buyable.size) return LabyrinthShopDecision.Wait("等待整店商品位置复核", LabyrinthShopWaitKind.ITEMS)
         val identifiedOffers = current.mapNotNull { (key, item) ->
+            if (!item.isIdentifiedOffer()) return@mapNotNull null
             val price = item.shopBasePrice() ?: return@mapNotNull null
             val relic = item.relicMatch?.takeIf { item.kind == LabyrinthShopItemKind.RELIC }
             val id = relic?.relicId?.toIntOrNull()

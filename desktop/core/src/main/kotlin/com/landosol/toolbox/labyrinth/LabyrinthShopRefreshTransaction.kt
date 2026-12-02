@@ -59,7 +59,7 @@ private fun LabyrinthShopObservation.refreshStock(): RefreshStock? {
         when {
             item.status == LabyrinthShopItemStatus.DISABLED ->
                 (item.buyButtonRect.left to item.buyButtonRect.top) to identity
-            item.purchasable && !item.blocksWholeShelf(null) ->
+            item.isIdentifiedOffer() ->
                 (item.buyButtonRect.left to item.buyButtonRect.top) to identity
             else -> null
         }

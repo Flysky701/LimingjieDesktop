@@ -269,14 +269,21 @@ internal class LabyrinthShopScanController {
         fun candidate(first: Int) = rows.flatMapIndexed { index, row ->
             row.mapIndexed { column, item -> Slot(first + relativeRows[index], column) to item }
         }
-        fun matches(first: Int) = candidate(first).all { (slot, item) ->
-            slot.row >= 0 && (shelf[slot]?.let { it.item.stockIdentity() == item.stockIdentity() } ?: allowNew)
+        fun matches(first: Int, located: Boolean = false) = candidate(first).all { (slot, item) ->
+            val prior = shelf[slot]?.item
+            slot.row >= 0 && when {
+                prior == null -> allowNew
+                prior.stockIdentity() == item.stockIdentity() -> true
+                // Only geometry can locate a card whose identification changed across reads.
+                else -> located && shop.rowPitchPixels != null && prior.purchasable && item.purchasable &&
+                    prior.observedPrice == item.observedPrice && (prior.skippedAfterReading() || item.skippedAfterReading())
+            }
         }
         val geometric = if (pitch != null && pitch > 0 && shop.viewport?.scrollOffsetPixels != null && topY != null) {
             val row = (firstY + shop.viewport.scrollOffsetPixels - requireNotNull(topY)) / pitch
-            row.roundToInt().takeIf { abs(it - row) <= 0.32 && matches(it) }
+            row.roundToInt().takeIf { abs(it - row) <= 0.32 && matches(it, located = true) }
         } else null
-        val first = (if (atTop(shop)) 0.takeIf(::matches) else geometric ?: run {
+        val first = (if (atTop(shop)) 0.takeIf { matches(it, located = true) } else geometric ?: run {
             val onSamePosition = shelf.entries.filter { it.value.position != null &&
                 it.value.position == shop.viewport?.position }.map { it.key.row }.minOrNull()?.takeIf(::matches)
             onSamePosition ?: (0..(shelf.keys.maxOfOrNull(Slot::row) ?: -1)).filter { start ->
@@ -285,7 +292,8 @@ internal class LabyrinthShopScanController {
                     val from = earlier?.position
                     val to = shop.viewport?.position
                     val movement = earlier?.item?.buyButtonRect?.top?.minus(item.buyButtonRect.top)
-                    item.stockIdentity().name != null && from != null && to != null && movement != null &&
+                    item.stockIdentity().name != null && !item.skippedAfterReading() && earlier?.item?.skippedAfterReading() == false &&
+                        from != null && to != null && movement != null &&
                         ((to > from && movement > 2) || (to < from && movement < -2))
                 } >= 2
             }.singleOrNull()
@@ -296,7 +304,9 @@ internal class LabyrinthShopScanController {
         currentOffers = mapped.associate { (slot, item) ->
             val key = "$revision:${slot.row}:${slot.column}"
             val identified = item.copy(offerKey = key)
-            if (allowNew) shelf.putIfAbsent(slot, Offer(identified, shop.viewport?.position, atTop(shop)))
+            val prior = shelf[slot]?.item
+            if (prior == null || prior.skippedAfterReading() != item.skippedAfterReading())
+                shelf[slot] = Offer(identified, shop.viewport?.position, atTop(shop))
             key to identified
         }
         return true

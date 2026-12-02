@@ -5,6 +5,7 @@ import com.landosol.toolbox.labyrinth.LabyrinthShopPolicy
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
+import com.landosol.toolbox.vision.NativeBitmap
 import com.landosol.toolbox.vision.PixelImage
 import kotlinx.serialization.json.*
 
@@ -169,6 +170,44 @@ class LabyrinthShopCategoryResolutionTest {
         // A new shop visit restarts the window.
         resolver.clear()
         assertTrue(resolver.labelGraceOpen("3", 20_000))
+    }
+
+    @Test fun `accepted OCR keeps an expired nameless imprint settled and retries a lost relic match`() {
+        val bitmap = NativeBitmap.create(100, 100)
+        var now = 1_000L
+        var title = "职能印记"
+        val reader = LabyrinthShopItemResolver(submitTextRead = { _, done -> done(title) }, clock = { now })
+        fun read(iconRecognized: Boolean = false): LabyrinthShopItemMatch {
+            val frame = LabyrinthEntryFrameResult(
+                LabyrinthEntryPageObservation(LabyrinthEntryPageState.SHOP, 1.0, emptyMap(), LabyrinthAnchorScores(emptyMap())),
+                matchedFeatures = emptyList(), elapsedMillis = 1L, shopObservation = LabyrinthShopObservation(
+                    listOf(item(recognized = iconRecognized).copy(titleRect = EntryPixelRect(10, 20, 64, 10)))))
+            return requireNotNull(reader.resolve(bitmap, frame).shopObservation).items.single()
+        }
+        try {
+            read()
+            assertTrue(read().imprintLabelPending)
+            repeat(4) { now += 500; read() } // Finish the remaining crop variants during grace.
+            now = 12_999
+            assertTrue(read().imprintLabelPending)
+            now = 13_000
+            repeat(3) {
+                val expired = read()
+                assertEquals(LabyrinthShopItemKind.ROLE_IMPRINT, expired.kind)
+                assertNull(expired.roleImprintLabel)
+                assertFalse(expired.imprintLabelPending)
+                now += 500
+            }
+            reader.clear()
+            title = "遗物"
+            read(iconRecognized = true)
+            assertEquals(LabyrinthShopItemKind.RELIC, read(iconRecognized = true).kind)
+            assertEquals(LabyrinthShopCategoryState.READING, read().categoryState)
+            repeat(5) { now += 500; read() }
+            assertEquals(LabyrinthShopCategoryState.EXHAUSTED, read().categoryState)
+        } finally {
+            bitmap.recycle()
+        }
     }
 
     @Test fun `remaining titles finish bounded reading after third relic purchase`() {

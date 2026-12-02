@@ -1,6 +1,7 @@
 package com.landosol.toolbox.labyrinth
 
 import com.landosol.toolbox.labyrinth.vision.EntryPixelRect
+import com.landosol.toolbox.labyrinth.vision.LabyrinthShopCategoryState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopDialogState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemKind
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemMatch
@@ -17,6 +18,22 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LabyrinthShopRefreshTransactionTest {
+    @Test fun exhaustedCardCannotProveRestockingButAnotherIdentifiedCardCan() {
+        val before = shop(9050, 1)
+        val skipped = imprint().copy(slotId = "second", buyButtonRect = EntryPixelRect(20, 0, 10, 10),
+            categoryState = LabyrinthShopCategoryState.EXHAUSTED)
+        val transaction = LabyrinthShopRefreshTransaction()
+        val quote = requireNotNull(transaction.quote())
+        assertFalse(transaction.accepts(quote, before.copy(items = listOf(skipped))))
+        assertTrue(transaction.begin(100, before.copy(items = before.items + skipped), quote))
+        val paid = before.copy(coinBalance = 8750, visualFingerprint = 2, items = before.items +
+            skipped.copy(categoryState = LabyrinthShopCategoryState.READY, roleImprintLabel = "治疗型职能印记"))
+        for (at in 200L..201L) assertEquals(LabyrinthShopRefreshOutcome.WAIT, transaction.observe(paid, at, at))
+        val restocked = paid.copy(items = listOf(imprint().copy(roleImprintLabel = "治疗型职能印记"), skipped))
+        assertEquals(LabyrinthShopRefreshOutcome.WAIT, transaction.observe(restocked, 300, 300))
+        assertEquals(LabyrinthShopRefreshOutcome.COMMITTED, transaction.observe(restocked, 301, 301))
+    }
+
     @Test fun `REQUESTED and confirmation are not commits and unchanged timeout cancels`() {
         for (confirm in listOf(false, true)) {
             val transaction = LabyrinthShopRefreshTransaction(timeoutMillis = 1_000)

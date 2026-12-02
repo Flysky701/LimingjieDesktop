@@ -18,7 +18,7 @@ class LabyrinthShopScanControllerTest {
         // More than three purchases: each new item is recognized in the same top viewport.
         repeat(4) { index ->
             val current = shop(top = true, position = 0, fingerprint = 10L + index)
-                .copy(items = listOf(oneStar("refill-" + index)))
+                .copy(items = listOf(relicItem("refill-" + index)))
             val step = driver.stable(current) as LabyrinthShopScanController.Step.Evaluate
             assertFalse(step.complete)
             assertTrue(decision(current, step) is LabyrinthShopDecision.BuyRelic)
@@ -55,7 +55,7 @@ class LabyrinthShopScanControllerTest {
     @Test fun areaThreeSkipsExhaustedRelicAndCompletesAfterReadyPurchases() {
         val driver = Driver()
         val policy = LabyrinthShopPolicy()
-        val relic = oneStar("bracelet").copy(titleText = "再生之手镯", roleImprintLabel = null)
+        val relic = relicItem("bracelet").copy(titleText = "再生之手镯", roleImprintLabel = null)
         val rect = relic.screenRect
         val exhausted = LabyrinthShopItemMatch(
             slotId = "shop_item_2", screenRect = rect, buyButtonRect = rect, buyButtonScore = 0.9,
@@ -97,13 +97,65 @@ class LabyrinthShopScanControllerTest {
     }
 
     @Test fun namelessImprintStopsBlockingScanWhenItsGraceWindowEnds() {
-        val driver = Driver()
         val nameless = item().copy(roleImprintLabel = null, imprintLabelPending = true)
-        val view = shop(bottom = true, position = 1000, fingerprint = 8).copy(items = listOf(nameless))
-        assertTrue(driver.stable(view) is LabyrinthShopScanController.Step.Wait)
+        val view = shop(top = true, bottom = true, position = 0, fingerprint = 8).copy(items = listOf(nameless))
+        for (aggregate in listOf(false, true)) {
+            val driver = Driver(aggregate)
+            assertTrue(driver.stable(view) is LabyrinthShopScanController.Step.Wait)
+            val expired = view.copy(items = listOf(nameless.copy(imprintLabelPending = false)))
+            assertTrue(driver.next(expired) is LabyrinthShopScanController.Step.Evaluate)
+        }
+    }
 
-        val expired = view.copy(items = listOf(nameless.copy(imprintLabelPending = false)))
-        assertTrue(driver.next(expired) is LabyrinthShopScanController.Step.Evaluate)
+    @Test fun wholeShelfRereadsAmbiguousTopCardBeforeSeekingBottomOffers() {
+        val ready = relicItem("22002", rarity = 2)
+        val exhausted = ready.copy(kind = LabyrinthShopItemKind.UNKNOWN, categoryState = LabyrinthShopCategoryState.EXHAUSTED,
+            categoryAttempt = 3, relicMatch = requireNotNull(ready.relicMatch).copy(relicId = null, rarity = 0,
+                suspectedRelicId = "22002", confidence = 0.82, rivalConfidence = 0.796, rivalMargin = 0.024))
+        fun row(top: Boolean, items: List<LabyrinthShopItemMatch>, shift: Int = 0) =
+            LabyrinthShopObservation(items.mapIndexed { column, item ->
+                val rect = EntryPixelRect(column * 500, 500 + shift, 200, 50)
+                item.copy(slotId = "shop_item_" + (column + 1), screenRect = rect, buyButtonRect = rect)
+            }, coinBalance = 9050, coinBalanceConfirmed = true, rowPitchPixels = 381,
+                visualFingerprint = if (top) 81L else 82L,
+                viewport = LabyrinthShopViewport(top, !top, if (top) 0 else 1000, if (top) 0.0 else 381.0))
+        fun top(middle: LabyrinthShopItemMatch, shift: Int = 0) =
+            row(true, listOf(relicItem("35005", rarity = 3), middle, relicItem("14002")), shift)
+        val reading = top(exhausted.copy(categoryState = LabyrinthShopCategoryState.READING, categoryAttempt = 2))
+        val bottom = row(false, List(3) { item() })
+        for ((first, reread) in listOf(exhausted to exhausted, exhausted to ready, ready to exhausted)) {
+            val driver = Driver(aggregate = true)
+            val scan = driver.controller
+            val initial = top(first)
+            val unknownButton = top(exhausted.copy(status = LabyrinthShopItemStatus.UNKNOWN))
+            assertTrue(driver.stable(unknownButton, 3) is LabyrinthShopScanController.Step.Wait)
+            assertTrue(scan.advance(unknownButton, driver.now) is LabyrinthShopScanController.Step.Wait)
+            assertTrue(driver.next(reading, 3) is LabyrinthShopScanController.Step.Wait)
+            assertTrue(scan.advance(reading, driver.now) is LabyrinthShopScanController.Step.Wait)
+            assertFalse((driver.next(initial, 3) as LabyrinthShopScanController.Step.Evaluate).complete)
+            assertSwipe(scan.advance(initial, driver.now), true)
+            assertFalse((driver.swipe(true, initial, bottom, 3) as LabyrinthShopScanController.Step.Evaluate).complete)
+            scan.advance(bottom, driver.now)
+            assertSwipe(driver.next(bottom, 3), false)
+            assertTrue(driver.swipe(false, bottom, reading, 3) is LabyrinthShopScanController.Step.Wait)
+            assertFalse(scan.complete)
+            if (first == ready) {
+                val conflicting = top(relicItem("22003", rarity = 2), shift = 1)
+                assertTrue(driver.next(conflicting, 3) is LabyrinthShopScanController.Step.Reposition)
+                assertTrue(scan.wholeShelfItems().isEmpty())
+            }
+            val returned = top(reread, shift = 1)
+            assertTrue((driver.next(returned, 3) as LabyrinthShopScanController.Step.Evaluate).complete)
+            val stock = scan.wholeShelfItems(returned)
+            assertEquals(6, stock.map { it.offerKey }.distinct().size)
+            assertEquals(reread.isIdentifiedOffer(), stock[1].isIdentifiedOffer())
+            assertEquals(if (reread == ready) 6 else 5, stock.count { it.isIdentifiedOffer() })
+            val bottomKey = requireNotNull(stock[4].offerKey)
+            assertNull(scan.currentOffer(bottomKey))
+            assertSwipe(scan.seek(bottomKey, returned), true)
+            assertTrue((driver.swipe(true, returned, bottom, 3) as LabyrinthShopScanController.Step.Evaluate).complete)
+            assertEquals(bottom.items[1].copy(offerKey = bottomKey), scan.currentOffer(bottomKey))
+        }
     }
 
     @Test fun noMotionRequiresSeparateExecutedInputsEvenWithAnInconclusiveScrollbar() {
@@ -302,12 +354,12 @@ class LabyrinthShopScanControllerTest {
         assertTrue("expected swipe up=" + up + ", actual=" + step, step is LabyrinthShopScanController.Step.Swipe)
         assertEquals(up, (step as LabyrinthShopScanController.Step.Swipe).up)
     }
-    private class Driver {
+    private class Driver(private val aggregate: Boolean = false) {
         val controller = LabyrinthShopScanController()
         var now = 1_000L
         fun next(shop: LabyrinthShopObservation, area: Int? = null): LabyrinthShopScanController.Step {
             now++
-            return controller.observe(shop, now, now, currentArea = area)
+            return controller.observe(shop, now, now, currentArea = area, aggregate = aggregate)
         }
         fun stable(shop: LabyrinthShopObservation, area: Int? = null): LabyrinthShopScanController.Step { next(shop, area); return next(shop, area) }
         fun swipe(up: Boolean, before: LabyrinthShopObservation, after: LabyrinthShopObservation, area: Int? = null): LabyrinthShopScanController.Step {
@@ -324,11 +376,11 @@ class LabyrinthShopScanControllerTest {
     private fun decision(shop: LabyrinthShopObservation, step: LabyrinthShopScanController.Step.Evaluate) =
         LabyrinthShopPolicy().decide(5, shop.items, emptyList(), refreshAvailable = true,
             coinBalance = 10_000, stockScanComplete = step.complete)
-    private fun oneStar(id: String): LabyrinthShopItemMatch {
+    private fun relicItem(id: String, rarity: Int = 1): LabyrinthShopItemMatch {
         val rect = EntryPixelRect(0, 0, 10, 10)
         return item().copy(kind = LabyrinthShopItemKind.RELIC,
             relicMatch = LabyrinthRelicMatch(slotId = "shop_item_1", relicId = id, displayName = id,
-                attribute = "会心", attributeBonus = "1", effect = null, rarity = 1, confidence = 0.9,
+                attribute = "会心", attributeBonus = "1", effect = null, rarity = rarity, confidence = 0.9,
                 screenRect = rect, iconRect = rect, suspectedRelicId = id, suspectedDisplayName = id,
                 suspectedAttribute = "会心", rivalMargin = 0.2))
     }

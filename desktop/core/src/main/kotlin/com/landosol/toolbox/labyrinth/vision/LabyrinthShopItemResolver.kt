@@ -5,7 +5,7 @@ import com.landosol.toolbox.vision.NativeBitmap
 
 /** Every visible title is classified before a relic match can authorize a purchase. */
 class LabyrinthShopItemResolver(
-    submitTextRead: (NativeBitmap, (String?) -> Unit) -> Unit = DesktopChineseRoleNameOcr::readAsync,
+    submitTextRead: (NativeBitmap, (String?) -> Unit) -> Unit = DesktopChineseRoleNameOcr::readSingleLineAsync,
     private val clock: () -> Long = MonotonicClock::elapsedRealtime,
 ) {
     constructor(submitTextRead: (NativeBitmap, (String?) -> Unit) -> Unit) :
@@ -48,11 +48,9 @@ class LabyrinthShopItemResolver(
             val fingerprint = relicRoiFingerprint(bitmap, titleRect)
             val acceptedRead = accepted[item.slotId]?.takeIf { it.first == fingerprint }?.second
             if (acceptedRead != null) {
+                // A nameless read enters this cache only after its label grace window expires.
                 val settled = categories.resolve(item, acceptedRead.text, acceptedRead.id, 0)
-                // A nameless imprint must not freeze its accepted read: the role name is what
-                // authorizes spending coins on it, so the remaining crop variants keep their
-                // chance instead of ending the visit with the good still on the shelf.
-                if (!categories.needsRoleName(settled)) return@map settled
+                if (settled.categoryState == LabyrinthShopCategoryState.READY) return@map settled
                 accepted.remove(item.slotId)
             }
             val now = clock()

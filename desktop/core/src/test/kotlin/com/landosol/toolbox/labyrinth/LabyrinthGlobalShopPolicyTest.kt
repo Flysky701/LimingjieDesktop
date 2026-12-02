@@ -9,7 +9,10 @@ import org.junit.Test
 
 class LabyrinthGlobalShopPolicyTest {
     @Test fun areaThree7205BuysRefreshesOrExitsAsTheTargetGapChanges() {
-        val stock = listOf(relic(), imprint("random-left"), imprint("random-right"))
+        val ambiguous = relic().copy(slotId = "shop_item_2", kind = LabyrinthShopItemKind.UNKNOWN,
+            categoryState = LabyrinthShopCategoryState.EXHAUSTED, categoryAttempt = 3,
+            relicMatch = requireNotNull(relic().relicMatch).copy(relicId = null, suspectedRelicId = "22002"))
+        val stock = listOf(relic(), ambiguous, imprint("random-left"), imprint("random-right"))
         val route = listOf(node(301, 3, Node.SHOP, 501), node(501, 5, Node.BOSS))
         val refresh = ShopShelfModel(listOf(1.0 to List(5) { ShopItem("fresh-$it", ShopItemKind.RELIC_2STAR, 1350) }))
         val context = context(3, 7205, route).copy(regularShopShelfModel = refresh, confirmedAreaIds = setOf(3))
@@ -27,6 +30,28 @@ class LabyrinthGlobalShopPolicyTest {
             emptyList(), refreshOnly, 0, enabled = true) is LabyrinthShopDecision.Close)
         assertTrue(decide(policy, stock, context.copy(targetScore = fixed), 0, enabled = true) is LabyrinthShopDecision.Close)
         assertTrue(decide(policy, stock, context, 0, complete = false) is LabyrinthShopDecision.Wait)
+    }
+
+    @Test fun wholeShelfWaitsForActiveReadsAndExcludesSettledUnidentifiedOffers() {
+        val policy = LabyrinthShopPolicy(choicePoolFor = { error("Unnamed imprint reached the choice pool") })
+        val route = listOf(node(301, 3, Node.SHOP, 501), node(501, 5, Node.BOSS))
+        val context = context(3, 9050, route)
+        val exhausted = relic().copy(categoryState = LabyrinthShopCategoryState.EXHAUSTED)
+        val nameless = imprint("choice", choice = true).copy(roleImprintLabel = null)
+        val unrecognized = relic().copy(relicMatch = requireNotNull(relic().relicMatch).copy(relicId = null))
+        val missingPrice = relic().copy(relicMatch = requireNotNull(relic().relicMatch).copy(rarity = 0))
+        for (pending in listOf(exhausted.copy(status = LabyrinthShopItemStatus.UNKNOWN, observedPrice = 9999),
+                relic().copy(categoryState = LabyrinthShopCategoryState.READING),
+                nameless.copy(imprintLabelPending = true), unrecognized, missingPrice)) {
+            val wait = decide(policy, listOf(pending), context, 0) as LabyrinthShopDecision.Wait
+            assertEquals(LabyrinthShopWaitKind.ITEMS, wait.kind)
+            assertFalse(pending.isIdentifiedOffer())
+        }
+        for (skipped in listOf(exhausted, exhausted.copy(kind = LabyrinthShopItemKind.UNKNOWN),
+                nameless, nameless.copy(choiceRoleImprint = false, roleImprintLabel = " "))) {
+            assertFalse(skipped.isIdentifiedOffer())
+            assertTrue(decide(policy, listOf(skipped), context, 0) is LabyrinthShopDecision.Close)
+        }
     }
 
     @Test fun wholeShelfUsesTheConfiguredRefreshBudgetAtTheNextShop() {
