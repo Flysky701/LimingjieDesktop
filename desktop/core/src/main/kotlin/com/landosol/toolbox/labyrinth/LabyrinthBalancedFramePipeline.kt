@@ -61,6 +61,7 @@ internal class LabyrinthBalancedFramePipeline<F : Any>(
 ) {
     private val mailbox = LabyrinthBalancedMailbox<F>()
     private val observationScheduled = AtomicBoolean(false)
+    private val forceNextDetail = AtomicBoolean(false)
     private val fastReplacements = AtomicLong()
     val fastReplacementCount get() = fastReplacements.get()
     @Volatile private var closed = false
@@ -151,11 +152,17 @@ internal class LabyrinthBalancedFramePipeline<F : Any>(
         changed()
     }
 
+    /** Allows the next freshly captured frame to bypass intervalMillis once new OCR evidence lands. */
+    fun requestImmediateDetailOnNextFrame() {
+        if (!closed) forceNextDetail.set(true)
+    }
+
     private fun pump() {
         if (closed || !admitted() || !foregroundReady() || active != null || actorBusy) return
         val input = pending ?: return
         pending = null
-        if (lastDetailAt != Long.MIN_VALUE && timestampMillis(input.value) - lastDetailAt < intervalMillis()) {
+        val forced = forceNextDetail.compareAndSet(true, false)
+        if (!forced && lastDetailAt != Long.MIN_VALUE && timestampMillis(input.value) - lastDetailAt < intervalMillis()) {
             input.close(); return
         }
         lastDetailAt = timestampMillis(input.value)

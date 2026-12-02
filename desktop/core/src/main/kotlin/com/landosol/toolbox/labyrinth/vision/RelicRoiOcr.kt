@@ -35,7 +35,7 @@ internal class RelicRoiOcr(
             input = crop
             if (scale > 1) {
                 input = NativeBitmap.createScaled(crop, crop.width * scale, crop.height * scale, false)
-                if (input !== crop) crop.recycle()
+                if (input !== crop && crop !== bitmap) crop.recycle()
             }
             val owned = requireNotNull(input)
             readText(owned) { text ->
@@ -43,13 +43,13 @@ internal class RelicRoiOcr(
                     scheduler.complete(ticket, text)
                 } finally {
                     RelicRoiOcrTelemetry.completed(diagnosticId, MonotonicClock.elapsedRealtime(), text?.length)
-                    if (!owned.isRecycled) owned.recycle()
+                    if (owned !== bitmap && !owned.isRecycled) owned.recycle()
                 }
             }
         } catch (failure: Exception) {
             scheduler.complete(ticket, null)
             RelicRoiOcrTelemetry.completed(diagnosticId, MonotonicClock.elapsedRealtime(), null)
-            input?.let { if (!it.isRecycled) it.recycle() }
+            input?.let { if (it !== bitmap && !it.isRecycled) it.recycle() }
         }
         return cached
     }

@@ -294,7 +294,24 @@ class DesktopAppGraph(
     private val previewLock = Any()
     @Volatile private var previewRequested = true
     @Volatile private var lastCapturedFrameMillis = 0L
+    @Volatile private var lastObservedPageState: com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState? = null
     val preview = previewState.asStateFlow()
+
+    private fun isFastCaptureActive(): Boolean {
+        val ready = (device.state.value as? DeviceConnectionState.Ready)?.device ?: return false
+        if (ready.selectedMode == CaptureMode.MuMu) return true
+        val p95 = ready.timing.firstOrNull { it.mode == ready.selectedMode }?.p95Millis ?: return false
+        return p95 in 1L..60L
+    }
+
+    private fun adaptiveCaptureIntervalMillis(): Long {
+        if (com.landosol.toolbox.automation.capture.CaptureFrameBus.currentOwner() == null) return 350L
+        if (lastObservedPageState == com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState.BATTLE_IN_PROGRESS) {
+            return 350L
+        }
+        return if (isFastCaptureActive()) 100L else 250L
+    }
+
     val captureService = DesktopCaptureService(
         source = { device.capture().let {
             lastCapturedFrameMillis = it.timestampMillis
@@ -314,6 +331,7 @@ class DesktopAppGraph(
                 )
         },
         dispatchSuspended = { automationOverlayCoordinator.state.value?.paused == true },
+        targetIntervalMillis = ::adaptiveCaptureIntervalMillis,
     )
     fun setPreviewRequested(requested: Boolean) = synchronized(previewLock) {
         previewRequested = requested
@@ -355,7 +373,13 @@ class DesktopAppGraph(
     private var rerollHostJob: Job? = null
     @Volatile private var closed = false
     private val shutdownLock = Mutex()
-    private val installedServices = DesktopServices(OcrPort(ocr::submit), WindowsSecretProtector(), identityStore, captchaHost, AppLogger::snapshot)
+    private val ocrPort = object : OcrPort {
+        override fun submit(width: Int, height: Int, pixels: IntArray, onResult: (String?) -> Unit) =
+            ocr.submit(width, height, pixels, OcrMode.AUTO_DETECT, onResult)
+        override fun submitDirectLine(width: Int, height: Int, pixels: IntArray, onResult: (String?) -> Unit) =
+            ocr.submit(width, height, pixels, OcrMode.SINGLE_LINE_DIRECT, onResult)
+    }
+    private val installedServices = DesktopServices(ocrPort, WindowsSecretProtector(), identityStore, captchaHost, AppLogger::snapshot)
     init {
         AppLogger.initialize(dataDirectory.resolve("logs"))
         DesktopBindings.install(installedServices)
@@ -663,6 +687,11 @@ class DesktopAppGraph(
                             ?: snapshot?.allowInitial1088GeometryRefinement
                             ?: labyrinthEntryRecognitionSession.allowInitial1088GeometryRefinement()
                     },
+                    allowUnknownDifficultyExOcr = { labyrinthEntryRecognitionSession.isActiveCombatContextEx() },
+                    allowMapMoveDialogOcr = {
+                        automationSessionManager.currentSnapshot()?.mode ==
+                            com.landosol.toolbox.automation.AutomationMode.SESSION_RESET
+                    },
                 )::processDesktopFrame
             },
             fastProcessorFactory = {
@@ -670,7 +699,10 @@ class DesktopAppGraph(
                     context, com.landosol.toolbox.automation.capture.CaptureStateRegistry::captureSize,
                 )::process
             },
-            fastFramePublisher = diagnosticsRecorder::publishFastFrame,
+            fastFramePublisher = { fast, state ->
+                lastObservedPageState = fast.observation.state
+                diagnosticsRecorder.publishFastFrame(fast, state)
+            },
             captureStop = { captureService.stop() },
             overlayCoordinator = automationOverlayCoordinator,
             actionExecutor = automationActionExecutor,
@@ -684,6 +716,7 @@ class DesktopAppGraph(
                     LabyrinthEntryActionPlannerConfig(
                         manualCharacterSelection = false,
                         requireConfiguredOpeningRoster = true,
+                        midRunNodeSelectionMinElapsedMillis = 1_500L,
                     ),
                 )
             },
@@ -736,6 +769,7 @@ class DesktopAppGraph(
                     runBlocking(Dispatchers.IO) { actionDevice.launch(target) }
                 }
             },
+            fastCaptureActive = ::isFastCaptureActive,
         ).also { diagnosticsRecorder.attachKernelEventSource(it.kernelRuntime.log) }
     }
 

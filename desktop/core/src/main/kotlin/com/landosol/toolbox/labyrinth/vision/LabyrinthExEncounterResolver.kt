@@ -14,6 +14,8 @@ import com.landosol.toolbox.labyrinth.LabyrinthExEncounterCatalog
  */
 class LabyrinthExEncounterResolver(
     submitTextRead: (NativeBitmap, (String?) -> Unit) -> Unit = DesktopChineseRoleNameOcr::readAsync,
+    private val allowUnknownDifficultyExOcr: () -> Boolean = { true },
+    private val submitDetailRead: (NativeBitmap, (String?) -> Unit) -> Unit = submitTextRead,
 ) {
     private val ocr = RelicRoiOcr(submitTextRead)
 
@@ -33,7 +35,7 @@ class LabyrinthExEncounterResolver(
         ) {
             val nameRect = map(bitmap, DETAIL_NAME_RECT) ?: return result
             val closeRect = map(bitmap, DETAIL_CLOSE_RECT) ?: return result
-            val read = ocr.read(bitmap, DETAIL_OCR_SLOT, tightenToInk(bitmap, nameRect), scale = 2)
+            val read = ocr.read(bitmap, DETAIL_OCR_SLOT, tightenToInk(bitmap, nameRect), scale = 1, readText = submitDetailRead)
             val text = read?.text
             val matched = LabyrinthExEncounterCatalog.matchObservedName(text)
             val trustedStrategy = matched.takeIf { confirmed(read) }
@@ -61,10 +63,13 @@ class LabyrinthExEncounterResolver(
             )
 
             // Multi-monster and special dual-target EX identities are intentionally resolved by
-            // opening one stable monster-detail panel.  Only an unstructured challenge page is
-            // eligible for direct single-target name OCR.
-            val singleTargetCandidate = structural?.multiMonsterLikely != true &&
-                structural?.specialDualLikely != true
+            // opening one stable monster-detail panel.  Only an unstructured EX challenge page is
+            // eligible for direct single-target name OCR; normal and non-EX boss battles skip it.
+            val singleTargetCandidate =
+                (difficulty == LabyrinthChallengeDifficulty.EXTREME ||
+                    (difficulty == LabyrinthChallengeDifficulty.UNKNOWN && allowUnknownDifficultyExOcr())) &&
+                    structural?.multiMonsterLikely != true &&
+                    structural?.specialDualLikely != true
             val nameRead = if (singleTargetCandidate) {
                 map(bitmap, SINGLE_TARGET_NAME_RECT)?.let { rect ->
                     ocr.read(bitmap, SINGLE_TARGET_NAME_OCR_SLOT, rect, scale = 3)

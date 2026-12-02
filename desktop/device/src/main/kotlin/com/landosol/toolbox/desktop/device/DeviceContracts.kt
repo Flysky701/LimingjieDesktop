@@ -32,7 +32,7 @@ data class AdbLocation(val path: String, val source: String, val version: String
 data class DeviceDescriptor(val serial: String, val label: String, val state: String, val aliases: Set<String> = setOf(serial), val bootId: String? = null)
 data class DeviceFrame(val width: Int, val height: Int, val pixels: IntArray, val timestampMillis: Long)
 @Serializable
-enum class CaptureMode { Raw, Png }
+enum class CaptureMode { Raw, Png, MuMu }
 enum class TouchMode { MaaTouch, Compatibility }
 @Serializable
 data class CaptureTiming(val mode: CaptureMode, val p50Millis: Long, val p95Millis: Long)

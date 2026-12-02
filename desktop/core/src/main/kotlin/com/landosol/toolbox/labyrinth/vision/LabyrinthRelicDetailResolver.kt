@@ -54,13 +54,34 @@ class LabyrinthRelicDetailResolver private constructor(
         ReferenceFitMapper.map(bitmap.width, bitmap.height, EntryReferenceSize(1920, 1080), rect)
 
     private fun looksLikeSeriesPanel(bitmap: NativeBitmap): Boolean {
-        // Sample both white sides outside the list. The blue scrollbar at x=1400 is inside the right edge.
-        return listOf(EntryReferenceRect(500, 160, 8, 8), EntryReferenceRect(1420, 160, 8, 8),
+        // Sample both white sides outside the list, the blue modal header bar, and a dimmed outer
+        // backdrop so unrelated bright/white transitions cannot trigger series-title OCR and hold UNKNOWN.
+        val whiteBody = listOf(EntryReferenceRect(500, 160, 8, 8), EntryReferenceRect(1420, 160, 8, 8),
             EntryReferenceRect(520, 880, 8, 8), EntryReferenceRect(1395, 880, 8, 8)).all { reference ->
             val rect = map(bitmap, reference) ?: return@all false
             val color = bitmap.getPixel(rect.left, rect.top)
-            val channels = listOf(color ushr 16 and 255, color ushr 8 and 255, color and 255)
-            channels.min() >= 205 && channels.max() - channels.min() < 35
+            val r = color ushr 16 and 255
+            val g = color ushr 8 and 255
+            val b = color and 255
+            minOf(r, g, b) >= 205 && maxOf(r, g, b) - minOf(r, g, b) < 35
+        }
+        if (!whiteBody) return false
+        val blueHeader = listOf(EntryReferenceRect(560, 75, 8, 8), EntryReferenceRect(1360, 75, 8, 8)).all { reference ->
+            val rect = map(bitmap, reference) ?: return@all false
+            val color = bitmap.getPixel(rect.left, rect.top)
+            val r = color ushr 16 and 255
+            val g = color ushr 8 and 255
+            val b = color and 255
+            b >= 145 && b - r >= 40 && b - g >= 20
+        }
+        if (!blueHeader) return false
+        return listOf(EntryReferenceRect(120, 540, 8, 8), EntryReferenceRect(1800, 540, 8, 8)).all { reference ->
+            val rect = map(bitmap, reference) ?: return@all false
+            val color = bitmap.getPixel(rect.left, rect.top)
+            val r = color ushr 16 and 255
+            val g = color ushr 8 and 255
+            val b = color and 255
+            minOf(r, g, b) < 200
         }
     }
 }

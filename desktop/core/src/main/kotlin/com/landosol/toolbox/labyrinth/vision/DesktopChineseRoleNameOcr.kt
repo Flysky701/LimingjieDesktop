@@ -11,6 +11,9 @@ import kotlinx.coroutines.launch
 
 internal object DesktopChineseRoleNameOcr {
     private val callbacks = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    @Volatile
+    internal var onOcrCompleted: (() -> Unit)? = null
+
     fun readSeriesAsync(bitmap: NativeBitmap, callback: (String?) -> Unit) {
         val image = bitmap.copyToPixelImage()
         val ocr = DesktopBindings.services.ocr
@@ -24,6 +27,7 @@ internal object DesktopChineseRoleNameOcr {
                 // Complete the scheduler ticket with an unconfirmed read.
             } finally {
                 callback(result)
+                onOcrCompleted?.invoke()
             }
         }
     }
@@ -31,6 +35,22 @@ internal object DesktopChineseRoleNameOcr {
     fun readAsync(bitmap: NativeBitmap, callback: (String?) -> Unit) {
         val pixels = IntArray(bitmap.width * bitmap.height)
         bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-        DesktopBindings.services.ocr.submit(bitmap.width, bitmap.height, pixels) { result -> callbacks.launch { callback(result?.trim()) } }
+        DesktopBindings.services.ocr.submit(bitmap.width, bitmap.height, pixels) { result ->
+            callbacks.launch {
+                callback(result?.trim())
+                onOcrCompleted?.invoke()
+            }
+        }
+    }
+
+    fun readSingleLineAsync(bitmap: NativeBitmap, callback: (String?) -> Unit) {
+        val pixels = IntArray(bitmap.width * bitmap.height)
+        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+        DesktopBindings.services.ocr.submitDirectLine(bitmap.width, bitmap.height, pixels) { result ->
+            callbacks.launch {
+                callback(result?.trim())
+                onOcrCompleted?.invoke()
+            }
+        }
     }
 }

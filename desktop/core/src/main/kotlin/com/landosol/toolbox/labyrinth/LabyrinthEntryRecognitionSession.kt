@@ -277,6 +277,7 @@ class LabyrinthEntryRecognitionSession(
     private val scoreRetireRerollRequester: (suspend (Long, String) -> Boolean)? = null,
     private val externalRunScoreProvider: ((runId: String?, sessionId: AutomationSessionId) -> Long?)? = null,
     private val onKernelTraceStopped: ((String) -> Unit)? = null,
+    private val fastCaptureActive: () -> Boolean = { false },
 ) {
     @Volatile var battleValueEstimator: LabyrinthBattleValueEstimator? = null
         private set
@@ -1235,9 +1236,13 @@ class LabyrinthEntryRecognitionSession(
     @Volatile
     private var postEntryStableFrames = 0
     @Volatile
+    private var postEntryStableSince = Long.MIN_VALUE
+    @Volatile
     private var postEntryAttempts = 0
     @Volatile
     private var lastPostEntryActionAt = Long.MIN_VALUE
+    @Volatile
+    private var lastPostEntryActionPage: LabyrinthEntryPageState? = null
     /** Wall-clock time the last post-entry tap was reported executed; see [labyrinthPostEntryCooldownRemaining]. */
     @Volatile
     private var lastPostEntryActionLandedAt = Long.MIN_VALUE
@@ -1491,6 +1496,8 @@ class LabyrinthEntryRecognitionSession(
         val pipeline = fastProcessor?.let { createBalancedPipeline(session.id, processor, it) }
         balancedPipeline?.close()
         balancedPipeline = pipeline
+        com.landosol.toolbox.labyrinth.vision.DesktopChineseRoleNameOcr.onOcrCompleted =
+            pipeline?.let { activePipeline -> { activePipeline.requestImmediateDetailOnNextFrame() } }
         val registration = CaptureFrameBus.register(OWNER, wantsArgbSnapshot = balancedMode) { frame ->
             if (pipeline != null) pipeline.offer(frame) else enqueueLatestFrame(session.id, processor, frame)
         }
@@ -1754,6 +1761,7 @@ class LabyrinthEntryRecognitionSession(
             alphaRupeeLedger.commit(LedgerEntry("end:$end:${clock()}", LedgerKind.END, clock(), outcome = end, settledScore = score))
         }
         stopKernelSession(reason)
+        com.landosol.toolbox.labyrinth.vision.DesktopChineseRoleNameOcr.onOcrCompleted = null
         balancedPipeline?.close()
         diagnosticLane.clear()
         invalidateBalancedPlanning()
@@ -1860,8 +1868,24 @@ class LabyrinthEntryRecognitionSession(
             allowInitial1088GeometryRefinement = refinementContext.allowed,
             initial1088RefinementContext = refinementContext,
             lifecycleEpoch = lifecycleEpoch.get(), sceneEpoch = balancedSceneEpoch,
+            fastObservation = latestFastObservation?.takeIf { fast ->
+                fast.anchorScores != null &&
+                    fast.frameSequence == frame.frameSequence &&
+                    fast.timestampMillis == frame.timestampMillis &&
+                    fast.width == frame.bitmap.width &&
+                    fast.height == frame.bitmap.height
+            },
         )
     }
+
+    private fun effectiveDetailIntervalMillis(): Long =
+        if (responseIntervalMillis <= RESPONSE_INTERVAL_FAST && fastCaptureActive()) {
+            FAST_CAPTURE_DETAIL_INTERVAL_MILLIS
+        } else {
+            responseIntervalMillis
+        }
+
+    fun isActiveCombatContextEx(): Boolean = _state.value.combatContext?.kind == LabyrinthCombatKind.EX
 
     private fun balancedRequestCurrent(request: LabyrinthBalancedVisionContext.RequestSnapshot): Boolean =
         request.lifecycleEpoch == lifecycleEpoch.get() && request.sceneEpoch == balancedSceneEpoch &&
@@ -1907,12 +1931,15 @@ class LabyrinthEntryRecognitionSession(
                         queueWaitMillis = frame.enqueuedAtElapsedRealtimeMillis?.let { (completed.workerStartedMillis - it).coerceAtLeast(0) },
                         visionMillis = completed.visionMillis,
                         sessionHandlingMillis = (System.nanoTime() - handlingStarted) / 1_000_000,
-                        responseIntervalMillis = responseIntervalMillis, queue = frameQueueMetrics.snapshot(),
+                        responseIntervalMillis = effectiveDetailIntervalMillis(), queue = frameQueueMetrics.snapshot(),
                         nodeScanHoldReason = lastNodeScanHoldReason,
                         nodeScanQueryTimestampMillis = lastNodeScanQueryTimestampMillis,
                         roleRound = roleRewardRound.snapshot(),
                         bossTabAction = pendingBattleTeamAction?.switchReceipt?.snapshot() ?: lastBossTabDiagnostic,
                         discardedRoleDecisionResults = discardedRoleDecisions.get() + rolePlanning.discarded,
+                        fastVisionMillis = request.fastObservation?.elapsedMillis,
+                        fastReusedInDetail = request.fastObservation != null,
+                        stageMillis = enrichedResult.stageMillis,
                     ))
                     val publisher = debugFramePublisher
                     if (publisher != null) {
@@ -1934,7 +1961,7 @@ class LabyrinthEntryRecognitionSession(
         },
         failure = { error -> handleFrameFailure(sessionId, error) },
         changed = ::publishBalancedDiagnostics,
-        intervalMillis = { responseIntervalMillis }, recycle = ::recycle,
+        intervalMillis = ::effectiveDetailIntervalMillis, recycle = ::recycle,
         timestampMillis = { frame -> frame.timestampMillis }, workerClock = MonotonicClock::elapsedRealtime,
         foregroundReady = { _state.value.dryRun || actionTargetReady() },
         onNotForeground = { publishWaitingForGameForeground(sessionId) },
@@ -1968,7 +1995,7 @@ class LabyrinthEntryRecognitionSession(
                 balancedPendingPositiveSequence = fast.frameSequence
             }
             (fast.frameSequence != balancedPendingPositiveSequence || fast.frameSequence == 0L) &&
-                fast.timestampMillis - balancedPendingPositiveAt >= 300L -> {
+                fast.timestampMillis - balancedPendingPositiveAt >= 180L -> {
                 balancedPositivePage = page
                 balancedPendingPositivePage = null
                 positiveChanged = true
@@ -2029,7 +2056,7 @@ class LabyrinthEntryRecognitionSession(
             recycle(frame)
             return
         }
-        if (lastProcessedAt != Long.MIN_VALUE && frame.timestampMillis - lastProcessedAt < responseIntervalMillis) {
+        if (lastProcessedAt != Long.MIN_VALUE && frame.timestampMillis - lastProcessedAt < effectiveDetailIntervalMillis()) {
             frameQueueMetrics.intervalDropped()
             recycle(frame)
             return
@@ -2799,8 +2826,10 @@ class LabyrinthEntryRecognitionSession(
         nodeErrorStreak = 0
         lastPostEntryState = null
         postEntryStableFrames = 0
+        postEntryStableSince = Long.MIN_VALUE
         postEntryAttempts = 0
         lastPostEntryActionAt = Long.MIN_VALUE
+        lastPostEntryActionPage = null
         lastPostEntryActionLandedAt = Long.MIN_VALUE
         postEntryUnknownSince = Long.MIN_VALUE
         actionInFlightSince = Long.MIN_VALUE
@@ -6106,6 +6135,7 @@ class LabyrinthEntryRecognitionSession(
         if (lastPostEntryState != pageState) {
             lastPostEntryState = pageState
             postEntryStableFrames = 0
+            postEntryStableSince = timestampMillis
             postEntryAttempts = 0
             resetPostEntryStall()
             resetEventChoiceCommit()
@@ -6130,6 +6160,7 @@ class LabyrinthEntryRecognitionSession(
             postEntryStableFrames = 0
             postEntryAttempts = 0
         }
+        if (postEntryStableFrames == 0) postEntryStableSince = timestampMillis
         postEntryStableFrames++
 
         if (exEncounter.handleFrame(sessionId, result, timestampMillis)) return
@@ -6270,7 +6301,10 @@ class LabyrinthEntryRecognitionSession(
             }
         }
 
-        if (postEntryStableFrames < POST_ENTRY_STABLE_FRAMES && !roleRewardPage &&
+        val highFpsStabilityUnmet = effectiveDetailIntervalMillis() < 250L &&
+            postEntryStableSince != Long.MIN_VALUE &&
+            timestampMillis - postEntryStableSince < POST_ENTRY_STABLE_MIN_SPAN_MILLIS
+        if ((postEntryStableFrames < POST_ENTRY_STABLE_FRAMES || highFpsStabilityUnmet) && !roleRewardPage &&
             !(pageState == LabyrinthEntryPageState.CHARACTER_JOINED && skipRoleRewardJoinedRecognition)
         ) {
             traceReject("stable-frames:$postEntryStableFrames/$POST_ENTRY_STABLE_FRAMES")
@@ -6419,10 +6453,13 @@ class LabyrinthEntryRecognitionSession(
             )
             return
         }
-        val postEntryActionInterval = if (characterAcquisitionActive) {
-            CHARACTER_ACQUISITION_ACTION_INTERVAL_MILLIS
-        } else {
-            POST_ENTRY_ACTION_INTERVAL_MILLIS
+        val pageChangedSinceLastAction = lastPostEntryActionPage != null &&
+            lastPostEntryActionPage != pageState &&
+            pageState != LabyrinthEntryPageState.UNKNOWN
+        val postEntryActionInterval = when {
+            characterAcquisitionActive -> CHARACTER_ACQUISITION_ACTION_INTERVAL_MILLIS
+            pageChangedSinceLastAction -> POST_ENTRY_CROSS_PAGE_ACTION_INTERVAL_MILLIS
+            else -> POST_ENTRY_ACTION_INTERVAL_MILLIS
         }
         val cooldownRemaining = labyrinthPostEntryCooldownRemaining(
             frameTimestampMillis = timestampMillis,
@@ -8438,6 +8475,7 @@ class LabyrinthEntryRecognitionSession(
         resetPostEntryStall()
         postEntryAttempts++
         lastPostEntryActionAt = timestampMillis
+        lastPostEntryActionPage = lastPostEntryState
         if (kind == LabyrinthPostEntryActionKind.SELECT_EVENT || kind == LabyrinthPostEntryActionKind.ADVANCE_EVENT_ANIMATION) {
             eventActionAttempts++
         }
@@ -8816,8 +8854,10 @@ class LabyrinthEntryRecognitionSession(
         routeNodeCount = 0
         lastPostEntryState = null
         postEntryStableFrames = 0
+        postEntryStableSince = Long.MIN_VALUE
         postEntryAttempts = 0
         lastPostEntryActionAt = Long.MIN_VALUE
+        lastPostEntryActionPage = null
         lastPostEntryActionLandedAt = Long.MIN_VALUE
         postEntryUnknownSince = Long.MIN_VALUE
         actionInFlightSince = Long.MIN_VALUE
@@ -11031,6 +11071,8 @@ class LabyrinthEntryRecognitionSession(
         // 600 - pinning the recognition cadence at 600 ms while capture kept producing a 300 ms
         // frame that was thrown away. 300 keeps every frame capture already paid to convert.
         const val FRAME_INTERVAL_MILLIS = 300L
+        /** Unlocked fast-mode recognition cadence when low-latency capture (e.g. MuMu renderer IPC) is active. */
+        const val FAST_CAPTURE_DETAIL_INTERVAL_MILLIS = 100L
         const val FIRST_FRAME_TIMEOUT_MILLIS = 5_000L
         const val NODE_CLICK_STABLE_FRAMES = 3
         /** How long a strong FULL_COLUMN target rect outranks weaker re-bindings without a gesture. */
@@ -11056,7 +11098,9 @@ class LabyrinthEntryRecognitionSession(
         const val MAX_NODE_ERROR_STREAK = 20
 
         const val POST_ENTRY_STABLE_FRAMES = 2
+        const val POST_ENTRY_STABLE_MIN_SPAN_MILLIS = 150L
         const val POST_ENTRY_ACTION_INTERVAL_MILLIS = 1_500L
+        const val POST_ENTRY_CROSS_PAGE_ACTION_INTERVAL_MILLIS = 450L
         const val MAX_EVENT_CHOICE_COMMIT_ATTEMPTS = 3
         /** Lost-tap retries allowed on a single-pick choice page before the run stops. */
         const val MAX_SELECTION_COMMIT_ATTEMPTS = 3

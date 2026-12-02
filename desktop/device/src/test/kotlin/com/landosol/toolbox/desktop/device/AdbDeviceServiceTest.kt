@@ -187,7 +187,7 @@ class AdbDeviceServiceTest {
         service(adb, touch, events, lost).use { device ->
             device.connect("fixture")
             val primary = (device.state.value as DeviceConnectionState.Ready).device.selectedMode
-            val alternate = CaptureMode.entries.single { it != primary }
+            val alternate = (device.state.value as DeviceConnectionState.Ready).device.timing.map { it.mode }.single { it != primary }
             val pending = CompletableDeferred<Unit>()
             val release = CompletableDeferred<Unit>()
             adb.calls.clear()

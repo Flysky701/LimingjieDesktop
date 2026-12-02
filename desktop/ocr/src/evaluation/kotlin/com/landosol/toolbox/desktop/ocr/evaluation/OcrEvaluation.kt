@@ -72,8 +72,14 @@ fun main(args: Array<String>) = runBlocking {
             if (sample["tightenInk"]?.jsonPrimitive?.booleanOrNull == true) crop = tighten(crop)
             val scale = sample["scale"]?.jsonPrimitive?.intOrNull ?: 1
             if (scale > 1) crop = scaleNearest(crop, scale)
-            val (text, elapsed) = recognize(engine, crop, seriesColumn = sample.getValue("matcher").jsonPrimitive.content == "series-visible")
-            val parsed = if (text == null) null else when (sample.getValue("matcher").jsonPrimitive.content) {
+            val matcherName = sample.getValue("matcher").jsonPrimitive.content
+            val (text, elapsed) = recognize(
+                engine,
+                crop,
+                seriesColumn = matcherName == "series-visible",
+                directLine = matcherName in setOf("shop-imprint", "ex"),
+            )
+            val parsed = if (text == null) null else when (matcherName) {
                 "shop-imprint" -> LabyrinthShopItemText.roleImprintLabel(text)
                 "series-title" -> internalDetail("isSeriesTitle", text).toString()
                 "series-visible" -> (internalDetail("parseVisibleSeries", text) as Map<*, *>).entries.map { "${it.key}:${it.value}" }.sorted().joinToString(";")
@@ -156,14 +162,27 @@ fun main(args: Array<String>) = runBlocking {
     check(selfTestPassed) { "Packaged real-image OCR self-test did not match its source transcription" }
 }
 
-private suspend fun recognize(engine: OnnxOcrEngine, image: BufferedImage, seriesColumn: Boolean = false): Pair<String?, Double> {
+private suspend fun recognize(
+    engine: OnnxOcrEngine,
+    image: BufferedImage,
+    seriesColumn: Boolean = false,
+    directLine: Boolean = false,
+): Pair<String?, Double> {
     val start = System.nanoTime()
     val pixels = image.getRGB(0, 0, image.width, image.height, null, 0, image.width)
     val text = if (seriesColumn) {
-        withTimeout(30_000) { readSeriesColumn(PixelImage(image.width, image.height, pixels), OcrPort(engine::submit)) }
+        val port = object : OcrPort {
+            override fun submit(width: Int, height: Int, pixels: IntArray, onResult: (String?) -> Unit) =
+                engine.submit(width, height, pixels, com.landosol.toolbox.desktop.ocr.OcrMode.AUTO_DETECT, onResult)
+            override fun submitDirectLine(width: Int, height: Int, pixels: IntArray, onResult: (String?) -> Unit) =
+                engine.submit(width, height, pixels, com.landosol.toolbox.desktop.ocr.OcrMode.SINGLE_LINE_DIRECT, onResult)
+        }
+        withTimeout(30_000) { readSeriesColumn(PixelImage(image.width, image.height, pixels), port) }
     } else {
         val pending = CompletableFuture<String?>()
-        engine.submit(image.width, image.height, pixels) { pending.complete(it) }
+        val mode = if (directLine) com.landosol.toolbox.desktop.ocr.OcrMode.SINGLE_LINE_DIRECT
+        else com.landosol.toolbox.desktop.ocr.OcrMode.AUTO_DETECT
+        engine.submit(image.width, image.height, pixels, mode) { pending.complete(it) }
         pending.get(30, TimeUnit.SECONDS)
     }
     return text to (System.nanoTime() - start) / 1_000_000.0

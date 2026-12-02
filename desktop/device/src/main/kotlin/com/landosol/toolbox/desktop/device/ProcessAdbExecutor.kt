@@ -22,6 +22,8 @@ class ProcessAdbExecutor(
 ) : AdbExecutor {
     private val ordinary = Semaphore(4)
     private val screenshots = Semaphore(1)
+    /** Confined to the single screenshots permit; recycled immediately after decode(). */
+    private val rawPagePool = ArrayDeque<ByteArray>()
     private val active = ConcurrentHashMap.newKeySet<Process>()
     private val closed = AtomicBoolean()
     private val serverStartLock = Mutex()
@@ -32,7 +34,11 @@ class ProcessAdbExecutor(
         var payload: RawCapturePayload? = null
         val result = executeCommand(listOf("exec-out", "screencap"), serial, 10_000, true) { payload = it }.requireSuccess()
         val timestamp = System.currentTimeMillis()
-        return payload?.decode(timestamp) ?: ScreenCapturer.decodeRaw(result.stdout, timestamp)
+        val raw = payload
+        if (raw != null) {
+            return try { raw.decode(timestamp) } finally { raw.releasePages() }
+        }
+        return ScreenCapturer.decodeRaw(result.stdout, timestamp)
     }
 
     override suspend fun execute(arguments: List<String>, serial: String?, timeoutMillis: Long, screenshot: Boolean): AdbResult =
@@ -80,7 +86,8 @@ class ProcessAdbExecutor(
     private suspend fun executeOnce(arguments: List<String>, serial: String?, timeoutMillis: Long, screenshot: Boolean,
         acceptRaw: ((RawCapturePayload) -> Unit)? = null): AdbResult =
         if (closed.get()) AdbResult.Failure(AdbFailureKind.LaunchFailed, "ADB 执行器已关闭")
-        else server?.execute(arguments, serial, timeoutMillis, acceptRaw) ?: executeProcess(arguments, serial, timeoutMillis, screenshot)
+        else server?.execute(arguments, serial, timeoutMillis, acceptRaw, if (acceptRaw != null) rawPagePool else null)
+            ?: executeProcess(arguments, serial, timeoutMillis, screenshot)
 
     private suspend fun executeProcess(arguments: List<String>, serial: String?, timeoutMillis: Long, screenshot: Boolean): AdbResult = withContext(Dispatchers.IO) {
         if (closed.get()) return@withContext AdbResult.Failure(AdbFailureKind.LaunchFailed, "ADB 执行器已关闭")

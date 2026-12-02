@@ -43,6 +43,8 @@ data class LabyrinthEntryActionPlannerConfig(
     val selectionReadyMinScore: Double = 0.45,
     /** A stable map seen without any opening roster page is treated as a mid-run handoff. */
     val midRunNodeSelectionStableFrames: Int = 6,
+    /** Minimum wall-clock duration a map must remain stable before mid-run handoff (guards high-FPS capture). */
+    val midRunNodeSelectionMinElapsedMillis: Long = 0L,
     val totalTimeoutMillis: Long = 120_000L,
     /** Per-stage ceiling for positively recognized loading pages (comic / pre-home data sync). */
     val preAnnouncementLoadingTimeoutMillis: Long =
@@ -227,12 +229,14 @@ class LabyrinthEntryActionPlanner(
             return LabyrinthEntryActionDecision.Stop("入口流程超过总超时")
         }
         val previousState = lastState
-        observe(state)
+        observe(state, nowMillis)
         if (
             state == LabyrinthEntryPageState.NODE_SELECTION &&
             !openingRosterStarted &&
             !resumedExistingRun &&
-            stableFrameCount >= config.midRunNodeSelectionStableFrames
+            stableFrameCount >= config.midRunNodeSelectionStableFrames &&
+            (config.midRunNodeSelectionMinElapsedMillis <= 0L ||
+                nowMillis - stableStateSinceMillis >= config.midRunNodeSelectionMinElapsedMillis)
         ) {
             // A fresh run exposes a short node-map glimpse before initial role selection. A map
             // that remains stable beyond that window is a user-started mid-run session instead.
@@ -760,13 +764,15 @@ class LabyrinthEntryActionPlanner(
     )
 
     private var lastNonUnknownState: LabyrinthEntryPageState? = null
+    private var stableStateSinceMillis: Long = Long.MIN_VALUE
 
-    private fun observe(state: LabyrinthEntryPageState) {
+    private fun observe(state: LabyrinthEntryPageState, nowMillis: Long) {
         if (lastState == state) {
             stableFrameCount++
         } else {
             lastState = state
             stableFrameCount = 1
+            stableStateSinceMillis = nowMillis
             // Transient single UNKNOWN frames must not clear per-state attempt budgets.
             if (state != LabyrinthEntryPageState.UNKNOWN) {
                 if (lastNonUnknownState != state) {

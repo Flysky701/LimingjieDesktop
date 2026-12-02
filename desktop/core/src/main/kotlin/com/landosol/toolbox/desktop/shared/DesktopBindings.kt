@@ -3,7 +3,11 @@ package com.landosol.toolbox.desktop.shared
 import com.landosol.toolbox.protocol.bilibili.CaptchaChallenge
 import kotlinx.serialization.Serializable
 
-fun interface OcrPort { fun submit(width: Int, height: Int, pixels: IntArray, onResult: (String?) -> Unit) }
+fun interface OcrPort {
+    fun submit(width: Int, height: Int, pixels: IntArray, onResult: (String?) -> Unit)
+    fun submitDirectLine(width: Int, height: Int, pixels: IntArray, onResult: (String?) -> Unit) =
+        submit(width, height, pixels, onResult)
+}
 interface SecretProtector {
     fun protect(plaintext: ByteArray, entropy: ByteArray): ByteArray
     fun unprotect(blob: ByteArray, entropy: ByteArray): ByteArray

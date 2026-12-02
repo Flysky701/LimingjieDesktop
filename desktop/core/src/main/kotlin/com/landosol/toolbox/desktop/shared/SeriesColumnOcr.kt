@@ -8,8 +8,9 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 
 /** The confirmed series panel has a heading over each coloured icon, with outlined count text at its lower right. */
 suspend fun readSeriesColumn(image: PixelImage, ocr: OcrPort): String? {
-    suspend fun read(region: PixelImage): String? = suspendCancellableCoroutine { next ->
-        ocr.submit(region.width, region.height, region.pixels) { next.resume(it) }
+    suspend fun read(region: PixelImage, directLine: Boolean = false): String? = suspendCancellableCoroutine { next ->
+        if (directLine) ocr.submitDirectLine(region.width, region.height, region.pixels) { next.resume(it) }
+        else ocr.submit(region.width, region.height, region.pixels) { next.resume(it) }
     }
 
     val layout = SeriesColumn(image)
@@ -17,7 +18,7 @@ suspend fun readSeriesColumn(image: PixelImage, ocr: OcrPort): String? {
     for (icon in layout.icons) {
         val heading = layout.heading(icon) ?: continue
         // A null callback means the engine rejected or failed the request. Discard the partial snapshot.
-        val name = (read(heading.crop(image)) ?: return null).filterNot(Char::isWhitespace)
+        val name = (read(heading.crop(image), directLine = true) ?: return null).filterNot(Char::isWhitespace)
         val mark = LabyrinthRelicMark.fromLabel(name) ?: continue
         val badge = layout.badge(icon)
         val count = badge?.let { candidate ->
@@ -25,7 +26,7 @@ suspend fun readSeriesColumn(image: PixelImage, ocr: OcrPort): String? {
             val number = text.toIntOrNull() ?: return@let null
             if (text.length != candidate.glyphCount || number !in 0..30 || number.toString() != text) return@let null
             // Patterned icon backgrounds can turn a 3 or 6 into a 0. Require agreement with isolated ink.
-            val isolated = read(candidate.isolated) ?: return null
+            val isolated = read(candidate.isolated, directLine = true) ?: return null
             number.takeIf { isolated.trim() == text }
         }
         rows += Reading(mark, name, count)

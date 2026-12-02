@@ -255,6 +255,7 @@ class LabyrinthNodeClassifier(
     private var previousTemplates: NodeTemplateSet? = null
     private var previousNodes: List<NodeClassification> = emptyList()
     private var trackedFrames = 0
+    private var trackedStartedAtMillis = Long.MIN_VALUE
     private data class ScanMemo(
         val signature: ViewportSignature,
         val mode: NodeSearchMode,
@@ -288,6 +289,7 @@ class LabyrinthNodeClassifier(
         previousTemplates = null
         previousNodes = emptyList()
         trackedFrames = 0
+        trackedStartedAtMillis = Long.MIN_VALUE
         hintedTargetBlockId = null
         directedMissFrames = 0
         typedMissFrames = 0
@@ -644,9 +646,12 @@ class LabyrinthNodeClassifier(
         }
         val previous = previousFrame
         val trackedNodesStillCoverHint = searchHint == null || targetConfirmed
+        val trackedWithinBudget = trackedFrames < 5 ||
+            (trackedStartedAtMillis != Long.MIN_VALUE &&
+                com.landosol.toolbox.core.MonotonicClock.elapsedRealtime() - trackedStartedAtMillis < 1_500L)
         if (previous != null && previousTemplates === templates && previousNodes.isNotEmpty() &&
             trackedNodesStillCoverHint &&
-            trackedFrames < 5 && isStableViewport(previous, frame)
+            trackedWithinBudget && isStableViewport(previous, frame)
         ) {
             val borrowedForTrack = sharedFrameFeatures?.takeIf { it.hasPreparedFrame(frame) }
             val refreshed = try {
@@ -665,6 +670,7 @@ class LabyrinthNodeClassifier(
                 }) {
                 lastSearchMode = "tracked"
                 lastEvidenceSource = NodeFrameEvidenceSource.TRACKED
+                if (trackedFrames == 0) trackedStartedAtMillis = com.landosol.toolbox.core.MonotonicClock.elapsedRealtime()
                 trackedFrames++
                 previousNodes = refreshed
                 return refreshed
@@ -704,6 +710,7 @@ class LabyrinthNodeClassifier(
         scanMemoFrames = 0
         lastSearchMode = searchMode.label
         trackedFrames = 0
+        trackedStartedAtMillis = Long.MIN_VALUE
         var scoredWindows = 0
         // Reuse the frame features the entry frame processor already prepared for this frame
         // instead of paying for a second identical full-frame pass.

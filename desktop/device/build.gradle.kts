@@ -4,7 +4,7 @@ plugins { alias(libs.plugins.kotlin.jvm); alias(libs.plugins.kotlin.serializatio
 kotlin { jvmToolchain(21) }
 dependencies {
     implementation(project(":platform"))
-    implementation(libs.coroutines.core); implementation(libs.serialization.json); implementation(libs.apksig)
+    implementation(libs.coroutines.core); implementation(libs.serialization.json); implementation(libs.apksig); implementation(libs.jna)
     testImplementation(libs.junit); testImplementation(libs.coroutines.test)
 }
 val verifyMaaTouch by tasks.registering {

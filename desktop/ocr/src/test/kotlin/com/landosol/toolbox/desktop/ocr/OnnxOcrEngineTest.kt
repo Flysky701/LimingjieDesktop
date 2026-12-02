@@ -226,6 +226,58 @@ class OnnxOcrEngineTest {
         assertEquals(1, backend.closed.get())
     }
 
+    @Test fun `single line direct mode reads real 1x shop coin, title, and EX detail crops`() {
+        val shopResources = File("../core/src/test/resources/shop")
+        val exResources = File("../core/src/test/resources/ex")
+        val liveShop = ImageIO.read(File(shopResources, "live_shop_20260909.jpg"))
+        val imprints = ImageIO.read(File(shopResources, "imprints-20260914.jpg"))
+        val exDetail = ImageIO.read(File(exResources, "ex_special_detail_explosion_20260910.jpg"))
+        fun tightenInk(image: BufferedImage): BufferedImage {
+            var top = image.height; var bottom = -1; var left = image.width; var right = -1
+            fun isInk(c: Int): Boolean {
+                val r = c ushr 16 and 255; val g = c ushr 8 and 255; val b = c and 255
+                return (r * 299 + g * 587 + b * 114 + 500) / 1000 <= 150 && b - r <= 24
+            }
+            for (y in 0 until image.height) {
+                var ink = 0
+                for (x in 0 until image.width) if (isInk(image.getRGB(x, y))) ink++
+                if (ink >= 2) { if (y < top) top = y; if (y > bottom) bottom = y }
+            }
+            if (top > bottom) return image
+            for (x in 0 until image.width) {
+                var ink = 0
+                for (y in top..bottom) if (isInk(image.getRGB(x, y))) ink++
+                if (ink >= 2) { if (x < left) left = x; if (x > right) right = x }
+            }
+            if (left > right) return image
+            val l = (left - 6).coerceAtLeast(0); val t = (top - 6).coerceAtLeast(0)
+            val r = (right + 6).coerceAtMost(image.width - 1); val b = (bottom + 6).coerceAtMost(image.height - 1)
+            return image.getSubimage(l, t, r - l + 1, b - t + 1)
+        }
+        fun readDirect(engine: OnnxOcrEngine, source: BufferedImage, x: Int, y: Int, w: Int, h: Int, tighten: Boolean = false): String? {
+            val raw = source.getSubimage(x, y, w, h)
+            val crop = if (tighten) tightenInk(raw) else raw
+            val future = CompletableFuture<String?>()
+            engine.submit(
+                crop.width,
+                crop.height,
+                crop.getRGB(0, 0, crop.width, crop.height, null, 0, crop.width),
+                OcrMode.SINGLE_LINE_DIRECT,
+            ) { future.complete(it) }
+            return future.get(45, TimeUnit.SECONDS)
+        }
+        OnnxOcrEngine().use { engine ->
+            assertEquals("5800", readDirect(engine, liveShop, 1215, 942, 210, 72, tighten = true)?.replace(",", "")?.replace("，", ""))
+            assertEquals("4890", readDirect(engine, imprints, 1215, 942, 210, 72, tighten = true)?.replace(",", "")?.replace("，", ""))
+            assertEquals("攻击型职能的随机印记", readDirect(engine, imprints, 125, 230, 390, 55))
+            val exName = readDirect(engine, exDetail, 585, 140, 500, 70, tighten = true)
+            assertTrue("exDetail=$exName", exName != null && exName.contains("爆炸") && exName.contains("遗物"))
+            val blank = CompletableFuture<String?>()
+            engine.submit(210, 72, IntArray(210 * 72) { -1 }, OcrMode.SINGLE_LINE_DIRECT) { blank.complete(it) }
+            assertEquals("", blank.get(10, TimeUnit.SECONDS))
+        }
+    }
+
     private fun result(engine: OcrEngine): String? {
         val future = CompletableFuture<String?>()
         engine.submit(1, 1, intArrayOf(-1)) { future.complete(it) }

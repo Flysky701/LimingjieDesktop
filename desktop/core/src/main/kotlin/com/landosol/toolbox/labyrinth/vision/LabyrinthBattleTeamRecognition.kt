@@ -194,11 +194,22 @@ class LabyrinthBattleTeamRecognizer(
      * caches below are also gated by an exact, owned snapshot of the frame pixels: portrait
      * samples and scrollbar buckets alone cannot establish that the card borders did not move.
      */
-    private var cachedLayoutFrame: PixelImage? = null
+    private var cachedLayoutWidth: Int = 0
+    private var cachedLayoutHeight: Int = 0
+    private var cachedLayoutHashA: Long = 0L
+    private var cachedLayoutHashB: Long = 0L
     private var cachedGridProfile: RosterLayoutProfile? = null
     private var cachedGridHintsKey: Int = 0
     private var cachedGridSlots: List<LabyrinthDetectedGridSlot> = emptyList()
     private var cachedGridReuseFrames: Int = 0
+    private data class SelectedSlotCacheKey(
+        val slotId: String,
+        val rect: EntryPixelRect,
+        val hashA: Long,
+        val hashB: Long,
+        val roster: Set<String>?,
+    )
+    private val selectedSlotCache = mutableMapOf<String, Pair<SelectedSlotCacheKey, LabyrinthBattleCharacterMatch?>>()
 
     /**
      * Second visible row anchor, reused across frames.
@@ -230,10 +241,14 @@ class LabyrinthBattleTeamRecognizer(
         openingPendingStableFrames = 0
         openingStableObservation = null
         openingViewportRevision = 0L
-        cachedLayoutFrame = null
+        cachedLayoutWidth = 0
+        cachedLayoutHeight = 0
+        cachedLayoutHashA = 0L
+        cachedLayoutHashB = 0L
         cachedGridProfile = null
         cachedGridSlots = emptyList()
         cachedGridReuseFrames = 0
+        selectedSlotCache.clear()
         cachedSecondaryRowTopProfile = null
         cachedSecondaryRowTopBucket = 0
         cachedSecondaryRowTopValue = null
@@ -399,16 +414,10 @@ class LabyrinthBattleTeamRecognizer(
                 },
                 // The bottom current-member strip is the authoritative team state. Unlike the
                 // roster geometry it changes after every selection, so it must be re-read even
-                // while the available-card viewport itself remains unchanged.
+                // while the available-card viewport itself remains unchanged. Per-slot exact pixel
+                // hashing avoids re-running 800-template icon matching on unchanged member slots.
                 selectedCharacters = layout.selectedSlots.mapNotNull { slot ->
-                    observeSlot(
-                        frame = frame,
-                        slot = slot,
-                        selected = true,
-                        topRow = false,
-                        openingCard = false,
-                        viewport = layout.viewport,
-                    )
+                    observeSelectedSlotCached(frame, slot, layout.viewport)
                 },
                 scrollbar = layout.scrollbar,
                 recognitionState = LabyrinthBattleTeamRecognitionState.STABLE,
@@ -621,10 +630,14 @@ class LabyrinthBattleTeamRecognizer(
         // a safe hint layout. The detector below still snaps every output box to the frame; these
         // hints become the full fallback only when the card grid cannot be measured.
         val primaryTop = primarySlots.firstOrNull()?.referenceRect?.y ?: DEFAULT_PRIMARY_ROW_TOP
-        val secondaryTop = findSecondaryRowTopCached(frame, profile, scrollbar)
-            ?.plus(profile.secondaryRowTopAdjustment)
         val fixedLayout = profile.fixedLayouts.firstOrNull { layout ->
             scrollbar.canScroll && scrollbar.position >= layout.minimumScrollbarPosition
+        }
+        val secondaryTop = if (fixedLayout != null) {
+            null
+        } else {
+            findSecondaryRowTopCached(frame, profile, scrollbar)
+                ?.plus(profile.secondaryRowTopAdjustment)
         }
         val fallbackVisibleSlots = when {
             fixedLayout != null ->
@@ -857,13 +870,64 @@ class LabyrinthBattleTeamRecognizer(
      * cache needs independent geometry evidence; the identity fingerprint is not such evidence.
      */
     private fun invalidateGeometryForChangedFrame(frame: PixelImage) {
-        val previous = cachedLayoutFrame
-        if (previous != null && previous.width == frame.width && previous.height == frame.height &&
-            previous.pixels.contentEquals(frame.pixels)
+        val region = ReferenceFitMapper.map(
+            frameWidth = frame.width,
+            frameHeight = frame.height,
+            referenceSize = STANDARD_REFERENCE,
+            referenceRect = GEOMETRY_HASH_BAND,
+        ) ?: EntryPixelRect(0, 0, frame.width, frame.height)
+        val (hashA, hashB) = exactRegionHash(frame, region)
+        if (cachedLayoutWidth == frame.width && cachedLayoutHeight == frame.height &&
+            cachedLayoutHashA == hashA && cachedLayoutHashB == hashB
         ) return
         cachedGridSlots = emptyList()
         cachedSecondaryRowTopProfile = null
-        cachedLayoutFrame = PixelImage(frame.width, frame.height, frame.pixels.copyOf())
+        cachedLayoutWidth = frame.width
+        cachedLayoutHeight = frame.height
+        cachedLayoutHashA = hashA
+        cachedLayoutHashB = hashB
+    }
+
+    private fun observeSelectedSlotCached(
+        frame: PixelImage,
+        slot: Slot,
+        viewport: EntryReferenceRect,
+    ): LabyrinthBattleCharacterMatch? {
+        val screenRect = mapSlotRect(frame, slot) ?: return null
+        val (hashA, hashB) = exactRegionHash(frame, screenRect)
+        val key = SelectedSlotCacheKey(slot.id, screenRect, hashA, hashB, roster)
+        val existing = selectedSlotCache[slot.id]
+        if (existing != null && existing.first == key) return existing.second
+        val observed = observeSlot(
+            frame = frame,
+            slot = slot,
+            selected = true,
+            topRow = false,
+            openingCard = false,
+            viewport = viewport,
+        )
+        selectedSlotCache[slot.id] = key to observed
+        return observed
+    }
+
+    private fun exactRegionHash(frame: PixelImage, rect: EntryPixelRect): Pair<Long, Long> {
+        val left = rect.left.coerceIn(0, frame.width)
+        val top = rect.top.coerceIn(0, frame.height)
+        val right = (rect.left + rect.width).coerceIn(left, frame.width)
+        val bottom = (rect.top + rect.height).coerceIn(top, frame.height)
+        val pixels = frame.pixels
+        val stride = frame.width
+        var h1 = -3750763034362895579L xor (rect.width.toLong() shl 32) xor rect.height.toLong()
+        var h2 = 1125899906842597L + rect.width * 31L + rect.height
+        for (y in top until bottom) {
+            val rowOffset = y * stride
+            for (x in left until right) {
+                val p = pixels[rowOffset + x]
+                h1 = (h1 xor p.toLong()) * 1099511628211L
+                h2 = h2 * 31L + p
+            }
+        }
+        return h1 to h2
     }
 
     /** Reuse is already gated by identical frame pixels; also retain profile, hint and age checks. */
@@ -1709,6 +1773,8 @@ class LabyrinthBattleTeamRecognizer(
     private companion object {
         const val ROSTER_OVERSIZE_RATIO = 1.25
         val STANDARD_REFERENCE = EntryReferenceSize(1920, 1080)
+        // Covers opening/battle/boss viewports, scrollbar tracks, and primary/secondary row scans.
+        val GEOMETRY_HASH_BAND = EntryReferenceRect(40, 175, 1840, 725)
         val FILTERS = listOf(
             FilterDefinition(LabyrinthBattleElementFilter.ALL, EntryReferenceRect(70, 140, 150, 80)),
             FilterDefinition(LabyrinthBattleElementFilter.FIRE, EntryReferenceRect(220, 140, 146, 80)),

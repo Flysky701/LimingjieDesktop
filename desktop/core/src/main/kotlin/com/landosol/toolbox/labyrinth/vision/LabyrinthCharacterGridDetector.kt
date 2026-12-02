@@ -179,11 +179,6 @@ internal class LabyrinthCharacterGridDetector {
         )
         if (columns.size < MIN_GRID_COLUMNS) return emptyList()
 
-        val hintedRows = rowTopHints
-            .distinct()
-            .sorted()
-            .map { top -> Band(top, top + cardSize) }
-            .filter { row -> rowHasCard(frame, viewport, columns, row, cardSize) }
         val detectedRows = regularizeRows(
             frame = frame,
             viewport = viewport,
@@ -200,9 +195,14 @@ internal class LabyrinthCharacterGridDetector {
         // Hints describe known multi-row end stops; they are not observations. With an attribute
         // filter a single real card row can overlap two hinted squares, which used to duplicate the
         // row and stretch recognition into blank space. Prefer pixel-measured rows whenever any are
-        // available. Hints remain the last-resort path for frames whose clipped artwork is too weak
-        // for the row projection.
-        val rows = detectedRows.ifEmpty { hintedRows }
+        // available; evaluate hints lazily only when pixel row projection finds nothing.
+        val rows = detectedRows.ifEmpty {
+            rowTopHints
+                .distinct()
+                .sorted()
+                .map { top -> Band(top, top + cardSize) }
+                .filter { row -> rowHasCard(frame, viewport, columns, row, cardSize) }
+        }
         if (rows.isEmpty()) return emptyList()
 
         val snappedColumns = columns.map { band ->

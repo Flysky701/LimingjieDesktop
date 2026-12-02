@@ -534,17 +534,19 @@ class LabyrinthEntryFrameProcessor(
         frame: PixelImage,
         deferRoleRewardPortraits: Boolean = false,
         skipJoinedCharacters: Boolean = false,
+        precomputedFast: LabyrinthFastFrameObservation? = null,
     ): LabyrinthEntryFrameResult {
         if (frame.width <= frame.height) return unsupportedOrientation(frame)
+        val reusableFast = precomputedFast?.takeIf {
+            it.anchorScores != null && it.width == frame.width && it.height == frame.height
+        }
         // The frame-wide luminance/gradient maps cost one pass over the frame and are then read by
-        // every anchor score below and by the map-node scan. Without them the matcher recomputes
-        // five luminance() calls per sample point, and the page anchors alone sample on the order
-        // of a million points per frame. The maps must not outlive this call: a frame that fails
-        // half-way would otherwise pin ~6 MB of a dead frame, and every later score() guards on
-        // frame identity anyway.
+        // every anchor score below and by the map-node/relic scans. When T2 already measured the
+        // exact same physical frame's page anchors and modals, defer prepareFrame() lazily so
+        // non-node/non-relic pages pay zero full-frame gradient work on T3.
         try {
-            matcher.prepareFrame(frame)
-            return processPrepared(frame, deferRoleRewardPortraits, skipJoinedCharacters)
+            if (reusableFast == null) matcher.prepareFrame(frame)
+            return processPrepared(frame, deferRoleRewardPortraits, skipJoinedCharacters, reusableFast)
         } finally {
             matcher.clearPreparedFrame()
         }
@@ -554,7 +556,11 @@ class LabyrinthEntryFrameProcessor(
         frame: PixelImage,
         deferRoleRewardPortraits: Boolean,
         skipJoinedCharacters: Boolean,
+        reusableFast: LabyrinthFastFrameObservation?,
     ): LabyrinthEntryFrameResult {
+        fun ensurePreparedFrame() {
+            if (!matcher.hasPreparedFrame(frame)) matcher.prepareFrame(frame)
+        }
         lateinit var observation: LabyrinthEntryPageObservation
         var matchedFeatures = emptyList<String>()
         var anchorMatches = emptyMap<String, EntryAnchorMatch>()
@@ -584,42 +590,56 @@ class LabyrinthEntryFrameProcessor(
         var nodeViewportPixels: com.landosol.toolbox.labyrinth.node.NodeViewportPixels? = null
         var battleHudDigest: Long? = null
         val elapsedNanos = measureNanoTime {
-            val measurements = measureLabyrinthEntryAnchors(frame, templates, matcher, preScaledTemplates)
-            val scores = measurements.mapValues { (_, measurement) -> measurement?.score ?: 0.0 }
-            anchorMatches = measurements.mapNotNull { (id, measurement) ->
-                measurement?.let { id to it }
-            }.toMap()
-            val anchorScores = LabyrinthAnchorScores(scores)
-            val classified = classifier.classify(anchorScores)
-            val resolvedFailure = resolveLabyrinthBattleFailureAndEndConfirmation(
-                frame = frame,
-                classified = classified,
-                anchorScores = anchorScores,
-                battleFailureDetector = battleFailureDetector,
-                battleEndConfirmationDetector = battleEndConfirmationDetector,
-            )
-            battleFailure = resolvedFailure.first
-            battleEndConfirmation = resolvedFailure.second
-            observation = battleFailure?.let { failure ->
-                classified.copy(
-                    state = LabyrinthEntryPageState.BATTLE_FAILED,
-                    confidence = failure.confidence,
-                    stateScores = classified.stateScores +
-                        (LabyrinthEntryPageState.BATTLE_FAILED to failure.confidence),
-                    reason = null,
+            val anchorScores: LabyrinthAnchorScores
+            val scores: Map<String, Double>
+            if (reusableFast != null) {
+                anchorScores = requireNotNull(reusableFast.anchorScores)
+                scores = anchorScores.values
+                anchorMatches = reusableFast.anchorMatches
+                observation = reusableFast.observation
+                battleFailure = reusableFast.battleFailure
+                battleEndConfirmation = reusableFast.battleEndConfirmation
+                specialEquipment = reusableFast.specialEquipment
+                exChallenge = reusableFast.exChallenge
+                nodeMoveConfirmation = reusableFast.nodeMoveConfirmation
+            } else {
+                val measurements = measureLabyrinthEntryAnchors(frame, templates, matcher, preScaledTemplates)
+                scores = measurements.mapValues { (_, measurement) -> measurement?.score ?: 0.0 }
+                anchorMatches = measurements.mapNotNull { (id, measurement) ->
+                    measurement?.let { id to it }
+                }.toMap()
+                anchorScores = LabyrinthAnchorScores(scores)
+                val classified = classifier.classify(anchorScores)
+                val resolvedFailure = resolveLabyrinthBattleFailureAndEndConfirmation(
+                    frame = frame,
+                    classified = classified,
+                    anchorScores = anchorScores,
+                    battleFailureDetector = battleFailureDetector,
+                    battleEndConfirmationDetector = battleEndConfirmationDetector,
                 )
-            } ?: classified
-            // 「特别装备」：先判弹窗2、再判弹窗1（弹窗2 打开时弹窗1 的按钮仍在屏幕上但被压暗，
-            // 含弹窗2 的帧不得当作「弹窗1 + 装备确定」解读）。编组页上即使入口按钮没被认出也会
-            // 返回观测，好让上层拿到「找不到入口按钮」这一可诊断结论而不是「没有观测」。
-            specialEquipment = specialEquipmentRecognizer.recognize(
-                frame = frame,
-                anchorScores = anchorScores,
-                onBattleTeamSelectionPage =
-                    observation.state == LabyrinthEntryPageState.BATTLE_TEAM_SELECTION,
-            )
-            exChallenge = exChallengeDetector.detect(frame, observation.state)
-            nodeMoveConfirmation = nodeMoveConfirmationDetector.detect(frame)
+                battleFailure = resolvedFailure.first
+                battleEndConfirmation = resolvedFailure.second
+                observation = battleFailure?.let { failure ->
+                    classified.copy(
+                        state = LabyrinthEntryPageState.BATTLE_FAILED,
+                        confidence = failure.confidence,
+                        stateScores = classified.stateScores +
+                            (LabyrinthEntryPageState.BATTLE_FAILED to failure.confidence),
+                        reason = null,
+                    )
+                } ?: classified
+                // 「特别装备」：先判弹窗2、再判弹窗1（弹窗2 打开时弹窗1 的按钮仍在屏幕上但被压暗，
+                // 含弹窗2 的帧不得当作「弹窗1 + 装备确定」解读）。编组页上即使入口按钮没被认出也会
+                // 返回观测，好让上层拿到「找不到入口按钮」这一可诊断结论而不是「没有观测」。
+                specialEquipment = specialEquipmentRecognizer.recognize(
+                    frame = frame,
+                    anchorScores = anchorScores,
+                    onBattleTeamSelectionPage =
+                        observation.state == LabyrinthEntryPageState.BATTLE_TEAM_SELECTION,
+                )
+                exChallenge = exChallengeDetector.detect(frame, observation.state)
+                nodeMoveConfirmation = nodeMoveConfirmationDetector.detect(frame)
+            }
             if (
                 observation.state == LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION &&
                     labyrinthRoleRewardOwnsInitialSelection(
@@ -694,6 +714,7 @@ class LabyrinthEntryFrameProcessor(
                         }
                         nodeEvidenceSource = com.landosol.toolbox.labyrinth.node.NodeFrameEvidenceSource.FINAL_BOSS_PLATFORM
                     } else {
+                        ensurePreparedFrame()
                         nodesNanos = measureNanoTime {
                             nodeClassifications = nodeClassifier.classifyMapNodes(
                                 frame = frame,
@@ -727,7 +748,8 @@ class LabyrinthEntryFrameProcessor(
                 linkChoiceSelection = linkChoiceRecognizer.recognize(frame)
             }
             if (observation.state == LabyrinthEntryPageState.RELIC_CHOICE) {
-                relicChoiceSelection = relicChoiceRecognizer.recognize(frame)
+                ensurePreparedFrame()
+                relicChoiceSelection = relicChoiceRecognizer.recognize(frame, sharedFrameFeatures = matcher)
             }
             if (
                 observation.state == LabyrinthEntryPageState.SHOP ||

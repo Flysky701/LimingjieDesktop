@@ -29,6 +29,8 @@ internal class OnnxBackend : OcrBackend {
     private val detection: OrtSession
     private val recognition: OrtSession
     private val dictionary: List<String>
+    private val noShrinkOptions: OrtSession.RunOptions
+    private val shrinkOptions: OrtSession.RunOptions
 
     init {
         val options = OrtSession.SessionOptions().apply {
@@ -51,6 +53,15 @@ internal class OnnxBackend : OcrBackend {
             check(recognition.metadata.customMetadata["desktop_ctc_classes"]?.toIntOrNull() == dictionary.size) {
                 "OCR 模型字符数与字典不一致"
             }
+            noShrinkOptions = OrtSession.RunOptions()
+            shrinkOptions = try {
+                OrtSession.RunOptions().apply {
+                    addRunConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0")
+                }
+            } catch (error: Exception) {
+                noShrinkOptions.close()
+                throw error
+            }
         } catch (error: Exception) {
             recognition.close(); detection.close(); throw error
         }
@@ -60,49 +71,74 @@ internal class OnnxBackend : OcrBackend {
 
     override fun warmUp() {
         val blank = OcrImage(64, 48, IntArray(64 * 48) { -1 })
-        detect(blank)
-        recognizeLine(blank)
+        detect(blank, shrinkAfter = false)
+        recognizeLine(blank, shrinkAfter = true)
     }
 
-    override fun recognize(image: OcrImage): String {
-        val recognized = recognizeBoxes(image)
-        // FB-14: isolated, outlined counters and single-line banners can produce an all-zero
-        // detector map. Allow direct recognizer + border-padded detection fallback on compact crops
-        // and wide single-line crops (coin balances, role names, shop/refresh labels), while keeping
-        // large multi-line crops on detection only and solid images empty.
+    override fun recognize(image: OcrImage): String = recognize(image, OcrMode.AUTO_DETECT, shrinkAfter = true)
+
+    override fun recognize(image: OcrImage, mode: OcrMode, shrinkAfter: Boolean): String {
+        val nonSolid = image.pixels.any { (it and 0xffffff) != (image.pixels[0] and 0xffffff) }
+        if (!nonSolid) return ""
         val compactCrop = image.width in 32..256 && image.height in 32..256 &&
             image.width * 2 >= image.height && image.height * 2 >= image.width
         val singleLineWideCrop = image.height in 32..256 && image.width in 32..960 &&
             image.width * 2 >= image.height && image.height * 8 >= image.width
-        if (recognized.isEmpty() && (compactCrop || singleLineWideCrop) &&
-            image.pixels.any { (it and 0xffffff) != (image.pixels[0] and 0xffffff) }) {
+
+        if (mode == OcrMode.SINGLE_LINE_DIRECT) {
+            val direct = recognizeLine(image, shrinkAfter = shrinkAfter).first
+            if (direct.isNotBlank()) return direct
+            if (compactCrop || singleLineWideCrop) {
+                val detected = recognizeBoxes(image, shrinkAfter = shrinkAfter)
+                if (detected.isNotEmpty()) return OcrPostprocessing.join(detected)
+                return recognizeBorderPadded(image, shrinkAfter = shrinkAfter)
+            }
+            return ""
+        }
+
+        val recognized = recognizeBoxes(image, shrinkAfter = shrinkAfter)
+        // FB-14: isolated, outlined counters and single-line banners can produce an all-zero
+        // detector map. Allow direct recognizer + border-padded detection fallback on compact crops
+        // and wide single-line crops (coin balances, role names, shop/refresh labels), while keeping
+        // large multi-line crops on detection only and solid images empty.
+        if (recognized.isEmpty() && (compactCrop || singleLineWideCrop)) {
             Logger.getLogger(OnnxOcrEngine::class.java.name).fine("OCR 单行区域整图识别：${image.width}×${image.height}")
-            val direct = recognizeLine(image).first
+            val direct = recognizeLine(image, shrinkAfter = shrinkAfter).first
             if (direct.isNotBlank()) return direct
             // FB-14: contextual pixels at an ROI edge can suppress the detector. Only after
             // both original attempts fail, give it one black border, without changing pixels
             // inside the crop or relaxing either confidence threshold. Do not recurse.
-            val margin = min(image.width, image.height) / 4
-            val width = image.width + 2 * margin
-            val height = image.height + 2 * margin
-            val pixels = IntArray(width * height) { -0x1000000 }
-            repeat(image.height) { y ->
-                image.pixels.copyInto(pixels, (y + margin) * width + margin, y * image.width, (y + 1) * image.width)
-            }
-            Logger.getLogger(OnnxOcrEngine::class.java.name).fine("OCR 单行区域补边检测：${image.width}×${image.height}，边距 $margin")
-            return OcrPostprocessing.join(recognizeBoxes(OcrImage(width, height, pixels)))
+            return recognizeBorderPadded(image, shrinkAfter = shrinkAfter)
         }
         return OcrPostprocessing.join(recognized)
     }
 
-    private fun recognizeBoxes(image: OcrImage): List<RecognizedText> = detect(image).mapNotNull { box ->
-        val (text, score) = recognizeLine(image.crop(box))
-        if (text.isBlank()) null else RecognizedText(box, text, score)
+    private fun recognizeBorderPadded(image: OcrImage, shrinkAfter: Boolean): String {
+        val margin = min(image.width, image.height) / 4
+        val width = image.width + 2 * margin
+        val height = image.height + 2 * margin
+        val pixels = IntArray(width * height) { -0x1000000 }
+        repeat(image.height) { y ->
+            image.pixels.copyInto(pixels, (y + margin) * width + margin, y * image.width, (y + 1) * image.width)
+        }
+        Logger.getLogger(OnnxOcrEngine::class.java.name).fine("OCR 单行区域补边检测：${image.width}×${image.height}，边距 $margin")
+        return OcrPostprocessing.join(recognizeBoxes(OcrImage(width, height, pixels), shrinkAfter = shrinkAfter))
     }
 
-    private fun detect(image: OcrImage): List<TextBox> {
+    private fun recognizeBoxes(image: OcrImage, shrinkAfter: Boolean): List<RecognizedText> {
+        val boxes = detect(image, shrinkAfter = false)
+        if (boxes.isEmpty()) return emptyList()
+        return boxes.mapIndexedNotNull { index, box ->
+            val lastBox = index == boxes.lastIndex
+            val (text, score) = recognizeLine(image.crop(box), shrinkAfter = shrinkAfter && lastBox)
+            if (text.isBlank()) null else RecognizedText(box, text, score)
+        }
+    }
+
+    private fun detect(image: OcrImage, shrinkAfter: Boolean): List<TextBox> {
         val input = OcrPreprocessing.detection(image)
-        return run(detection, input) { result ->
+        val oversized = input.width.toLong() * input.height > OVERSIZED_DET_AREA
+        return run(detection, input, shrink = shrinkAfter || oversized) { result ->
             val output = result[0] as OnnxTensor
             val shape = output.info.shape
             check(shape.size == 4 && shape[0] == 1L && shape[1] == 1L) { "检测模型输出维度不兼容" }
@@ -110,25 +146,38 @@ internal class OnnxBackend : OcrBackend {
         }
     }
 
-    private fun recognizeLine(image: OcrImage): Pair<String, Float> = run(recognition, OcrPreprocessing.recognition(image)) { result ->
-        val indices = result.get("ctc_indices").orElseThrow() as OnnxTensor
-        val confidence = result.get("ctc_confidence").orElseThrow() as OnnxTensor
-        val shape = indices.info.shape
-        check(shape.size == 2 && shape[0] == 1L && shape.contentEquals(confidence.info.shape)) { "识别模型输出维度不兼容" }
-        val values = indices.longBuffer
-        OcrPostprocessing.ctc(IntArray(values.remaining()) { Math.toIntExact(values.get()) }, confidence.floatBuffer.toFloatArray(), dictionary)
+    private fun recognizeLine(image: OcrImage, shrinkAfter: Boolean): Pair<String, Float> {
+        val input = OcrPreprocessing.recognition(image)
+        val oversized = input.width > OVERSIZED_REC_WIDTH
+        return run(recognition, input, shrink = shrinkAfter || oversized) { result ->
+            val indices = result.get("ctc_indices").orElseThrow() as OnnxTensor
+            val confidence = result.get("ctc_confidence").orElseThrow() as OnnxTensor
+            val shape = indices.info.shape
+            check(shape.size == 2 && shape[0] == 1L && shape.contentEquals(confidence.info.shape)) { "识别模型输出维度不兼容" }
+            val values = indices.longBuffer
+            OcrPostprocessing.ctc(IntArray(values.remaining()) { Math.toIntExact(values.get()) }, confidence.floatBuffer.toFloatArray(), dictionary)
+        }
     }
 
-    private fun <T> run(session: OrtSession, input: TensorImage, block: (OrtSession.Result) -> T): T {
+    private fun <T> run(session: OrtSession, input: TensorImage, shrink: Boolean, block: (OrtSession.Result) -> T): T {
         OnnxTensor.createTensor(environment, FloatBuffer.wrap(input.values), longArrayOf(1, 3, input.height.toLong(), input.width.toLong())).use { tensor ->
-            OrtSession.RunOptions().use { options ->
-                options.addRunConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0")
-                session.run(mapOf(session.inputNames.single() to tensor), options).use { result -> return block(result) }
+            val options = if (shrink) shrinkOptions else noShrinkOptions
+            session.run(mapOf(session.inputNames.single() to tensor), options).use { result -> return block(result) }
+        }
+    }
+
+    override fun close() {
+        try { shrinkOptions.close() } finally {
+            try { noShrinkOptions.close() } finally {
+                try { recognition.close() } finally { detection.close() }
             }
         }
     }
 
-    override fun close() { try { recognition.close() } finally { detection.close() } }
+    private companion object {
+        const val OVERSIZED_DET_AREA = 384L * 384L
+        const val OVERSIZED_REC_WIDTH = 320
+    }
 }
 
 /** ORT returns an owned heap copy; reuse its array instead of copying the full output again. */

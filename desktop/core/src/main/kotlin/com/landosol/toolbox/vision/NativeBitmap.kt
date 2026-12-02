@@ -40,6 +40,9 @@ class NativeBitmap private constructor(val width: Int, val height: Int, private 
     }
     fun copyToPixelImage(): PixelImage = PixelImage(width, height, data().copyOf())
 
+    /** Synchronous read-only pixel view for callers already holding the bitmap's frame lease. */
+    internal fun borrowPixelImage(): PixelImage = PixelImage(width, height, data())
+
     private fun checkRect(x: Int, y: Int, w: Int, h: Int) {
         require(x >= 0 && y >= 0 && w >= 0 && h >= 0 && x.toLong() + w <= width && y.toLong() + h <= height)
     }

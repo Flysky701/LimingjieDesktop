@@ -45,14 +45,17 @@ class OnnxOcrEngine internal constructor(
         }
     }
 
-    override fun submit(width: Int, height: Int, pixels: IntArray, onResult: (String?) -> Unit) {
+    override fun submit(width: Int, height: Int, pixels: IntArray, onResult: (String?) -> Unit) =
+        submit(width, height, pixels, OcrMode.AUTO_DETECT, onResult)
+
+    override fun submit(width: Int, height: Int, pixels: IntArray, mode: OcrMode, onResult: (String?) -> Unit) {
         submittedCount.incrementAndGet()
         if (width <= 0 || height <= 0 || width.toLong() * height != pixels.size.toLong()) {
             nullFailureCount.incrementAndGet()
             complete(onResult, null)
             return
         }
-        val request = Request(OcrImage(width, height, pixels), onResult)
+        val request = Request(OcrImage(width, height, pixels), mode, onResult)
         val accepted = synchronized(lifecycle) {
             if (closed || state.value is OcrEngineStatus.Failed) false
             else {
@@ -98,7 +101,7 @@ class OnnxOcrEngine internal constructor(
                 if (closed) request.finish(null)
                 else {
                     try {
-                        val result = backend.recognize(request.image).trim()
+                        val result = backend.recognize(request.image, request.mode, shrinkAfter = queue.isEmpty()).trim()
                         consecutiveFailureCount.set(0)
                         request.finish(if (closed) null else result)
                     } catch (error: InterruptedException) {
@@ -163,7 +166,7 @@ class OnnxOcrEngine internal constructor(
         try { callback(value) } catch (error: Exception) { warn("OCR 结果回调失败", error) }
     }
 
-    private inner class Request(val image: OcrImage, val callback: (String?) -> Unit) {
+    private inner class Request(val image: OcrImage, val mode: OcrMode, val callback: (String?) -> Unit) {
         private val completed = AtomicBoolean()
         val pixelBytes = image.pixels.size.toLong() * Int.SIZE_BYTES
         var reserved = false // protected by lifecycle, including completion on the worker
@@ -182,5 +185,6 @@ class OnnxOcrEngine internal constructor(
 
 internal interface OcrBackend : AutoCloseable {
     fun recognize(image: OcrImage): String
+    fun recognize(image: OcrImage, mode: OcrMode, shrinkAfter: Boolean): String = recognize(image)
     fun warmUp()
 }

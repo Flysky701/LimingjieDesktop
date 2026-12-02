@@ -91,32 +91,41 @@ class LabyrinthRelicRecognizer(
         require(templates.all { it.relicId.isNotBlank() && it.attribute.isNotBlank() })
     }
 
-    fun recognize(frame: PixelImage): LabyrinthRelicChoiceObservation =
-        SLOT_LAYOUTS.map { slot ->
-            val screenRect = ReferenceFitMapper.map(
-                frameWidth = frame.width,
-                frameHeight = frame.height,
-                referenceSize = STANDARD_REFERENCE,
-                referenceRect = slot.cardRect,
-            )
-            val iconRect = ReferenceFitMapper.map(
-                frameWidth = frame.width,
-                frameHeight = frame.height,
-                referenceSize = STANDARD_REFERENCE,
-                referenceRect = slot.iconRect,
-            )
-            val selectionButtonRect = ReferenceFitMapper.map(
-                frameWidth = frame.width,
-                frameHeight = frame.height,
-                referenceSize = STANDARD_REFERENCE,
-                referenceRect = slot.selectionButtonRect,
-            )
-            if (screenRect == null || iconRect == null || selectionButtonRect == null) {
-                unknown(slot, screenRect, selectionButtonRect, iconRect)
-            } else {
-                recognizeSlot(frame, slot, screenRect, selectionButtonRect, iconRect)
-            }
-        }.let(::LabyrinthRelicChoiceObservation)
+    fun recognize(
+        frame: PixelImage,
+        sharedFrameFeatures: GradientTemplateMatcher? = null,
+    ): LabyrinthRelicChoiceObservation {
+        if (sharedFrameFeatures != null) matcher.sharePreparedFrame(sharedFrameFeatures)
+        return try {
+            SLOT_LAYOUTS.map { slot ->
+                val screenRect = ReferenceFitMapper.map(
+                    frameWidth = frame.width,
+                    frameHeight = frame.height,
+                    referenceSize = STANDARD_REFERENCE,
+                    referenceRect = slot.cardRect,
+                )
+                val iconRect = ReferenceFitMapper.map(
+                    frameWidth = frame.width,
+                    frameHeight = frame.height,
+                    referenceSize = STANDARD_REFERENCE,
+                    referenceRect = slot.iconRect,
+                )
+                val selectionButtonRect = ReferenceFitMapper.map(
+                    frameWidth = frame.width,
+                    frameHeight = frame.height,
+                    referenceSize = STANDARD_REFERENCE,
+                    referenceRect = slot.selectionButtonRect,
+                )
+                if (screenRect == null || iconRect == null || selectionButtonRect == null) {
+                    unknown(slot, screenRect, selectionButtonRect, iconRect)
+                } else {
+                    recognizeSlot(frame, slot, screenRect, selectionButtonRect, iconRect)
+                }
+            }.let(::LabyrinthRelicChoiceObservation)
+        } finally {
+            if (sharedFrameFeatures != null) matcher.clearPreparedFrame()
+        }
+    }
 
     private fun recognizeSlot(
         frame: PixelImage,

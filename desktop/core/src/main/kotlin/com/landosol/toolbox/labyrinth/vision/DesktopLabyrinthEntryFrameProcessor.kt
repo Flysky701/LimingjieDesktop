@@ -264,10 +264,19 @@ class DesktopLabyrinthEntryFrameProcessor private constructor(
             lastShopEvidenceVersion = shopVersion
         }
         val pixels = capturePixels ?: capturedFramePixelImage(frame)
+        val fastObservation = com.landosol.toolbox.labyrinth.LabyrinthBalancedVisionContext.current()
+            ?.fastObservation
+            ?.takeIf {
+                it.frameSequence == frame.frameSequence &&
+                    it.timestampMillis == frame.timestampMillis &&
+                    it.width == pixels.width &&
+                    it.height == pixels.height
+            }
         val result = processor.process(
             pixels,
             deferRoleRewardPortraits = true,
             skipJoinedCharacters = skipJoinedCharacters(),
+            precomputedFast = fastObservation,
         )
         val resolvedStarted = System.nanoTime()
         val exResolved = exEncounterResolver.resolve(frame.bitmap, result)
@@ -331,6 +340,8 @@ class DesktopLabyrinthEntryFrameProcessor private constructor(
             eventCatalogSource: ((List<com.landosol.toolbox.gamedata.EventResource>) -> com.landosol.toolbox.labyrinth.kernel.event.GameEventCatalogRegistry)? = null,
             readUnknownOptionText: () -> Boolean = { false },
             shopEvidenceVersion: () -> Long = { 0 },
+            allowUnknownDifficultyExOcr: () -> Boolean = { true },
+            allowMapMoveDialogOcr: () -> Boolean = { true },
         ): DesktopLabyrinthEntryFrameProcessor {
             val entryTemplates = LabyrinthEntryTemplateLoader(context).load()
             val preScaledTemplates = captureFrameSize()?.let { (width, height) ->
@@ -361,7 +372,10 @@ class DesktopLabyrinthEntryFrameProcessor private constructor(
                     ),
                     preScaledTemplates = preScaledTemplates,
                 ),
-                exEncounterResolver = LabyrinthExEncounterResolver(),
+                exEncounterResolver = LabyrinthExEncounterResolver(
+                    allowUnknownDifficultyExOcr = allowUnknownDifficultyExOcr,
+                    submitDetailRead = DesktopChineseRoleNameOcr::readSingleLineAsync,
+                ),
                 eventChoiceResolver = runCatching { LabyrinthEventRecognitionDataLoader(context).load() }.getOrNull()?.let { data ->
                     LabyrinthEventChoiceResolver(
                         data,
@@ -373,11 +387,14 @@ class DesktopLabyrinthEntryFrameProcessor private constructor(
                 },
                 shopItemResolver = LabyrinthShopItemResolver(),
                 shopCoinResolver = LabyrinthShopCoinResolver(),
-                shopRefreshResolver = LabyrinthShopRefreshResolver(),
+                shopRefreshResolver = LabyrinthShopRefreshResolver(
+                    allowMapMoveDialogOcr = allowMapMoveDialogOcr,
+                    submitFeeRead = DesktopChineseRoleNameOcr::readSingleLineAsync,
+                ),
                 roleRewardNameResolver = LabyrinthRoleRewardNameResolver(
                     names = characterIconMatcher.characterNames(),
                     recognizePortrait = { bitmap, slotId ->
-                        characterRecognizer.recognizeRoleRewardSlot(bitmap.copyToPixelImage(), slotId)
+                        characterRecognizer.recognizeRoleRewardSlot(bitmap.borrowPixelImage(), slotId)
                     },
                 ),
                 relicStackResolver = LabyrinthRelicStackResolver(),

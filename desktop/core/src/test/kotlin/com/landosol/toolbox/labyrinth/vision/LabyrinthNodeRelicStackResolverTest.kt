@@ -1,8 +1,12 @@
 package com.landosol.toolbox.labyrinth.vision
 
 import com.landosol.toolbox.vision.DigitMatchResult
+import com.landosol.toolbox.vision.NativeBitmap
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LabyrinthNodeRelicStackResolverTest {
@@ -48,6 +52,104 @@ class LabyrinthNodeRelicStackResolverTest {
         assertEquals(4, resolver.resolveStackValue(ocr = 4, template = 1))
         assertEquals(12, resolver.resolveStackValue(ocr = 12, template = 1))
         assertNull(resolver.resolveStackValue(ocr = null, template = null))
+    }
+
+    @Test
+    fun `template and OCR share one strictly monotonic evidence sequence across frame advances`() {
+        val fresh = LabyrinthNodeRelicStackResolver(submitTextRead = { _, callback -> callback("") })
+        assertNull(fresh.nextTemplateEvidenceIdForTest("slot1", Long.MIN_VALUE))
+        val t1 = fresh.nextTemplateEvidenceIdForTest("slot1", 1_000L)
+        assertEquals(1L, t1)
+        // Same or older frame timestamp never double-votes.
+        assertEquals(1L, fresh.nextTemplateEvidenceIdForTest("slot1", 1_000L))
+        assertEquals(1L, fresh.nextTemplateEvidenceIdForTest("slot1", 900L))
+        val t2 = fresh.nextTemplateEvidenceIdForTest("slot1", 1_200L)
+        assertEquals(2L, t2)
+        // Switching to OCR on the same slot (e.g. stacks 3 -> 4) stays strictly > prior template id.
+        val o1 = fresh.nextOcrEvidenceIdForTest("slot1", 1L)
+        assertTrue("OCR evidence id ($o1) must exceed prior template id ($t2)", o1 > t2!!)
+        assertEquals(o1, fresh.nextOcrEvidenceIdForTest("slot1", 1L))
+        val o2 = fresh.nextOcrEvidenceIdForTest("slot1", 2L)
+        assertTrue(o2 > o1)
+    }
+
+    @Test
+    fun `full frame ROI at scale 1 never recycles caller bitmap`() {
+        val bitmap = NativeBitmap.create(32, 16)
+        try {
+            val ocr = RelicRoiOcr(submit = { _, done -> done("123") }, clock = { 1_000L })
+            ocr.read(bitmap, "full", EntryPixelRect(0, 0, 32, 16), scale = 1)
+            assertFalse("Caller bitmap must not be recycled by RelicRoiOcr", bitmap.isRecycled)
+            assertEquals(0, bitmap.getPixel(0, 0))
+        } finally {
+            if (!bitmap.isRecycled) bitmap.recycle()
+        }
+    }
+
+    @Test
+    fun `map move dialog skips OCR unless session reset or error hints are present and fee OCR only runs for refresh`() {
+        val bitmap = NativeBitmap.create(1920, 1080)
+        try {
+            var titleCalls = 0
+            var feeCalls = 0
+            var allowMapMove = false
+            var titleReply = "返回标题"
+            val refreshResolver = LabyrinthShopRefreshResolver(
+                submitTextRead = { _, cb -> titleCalls++; cb(titleReply) },
+                allowMapMoveDialogOcr = { allowMapMove },
+                submitFeeRead = { _, cb -> feeCalls++; cb("300") },
+            )
+            val modal = LabyrinthNodeMoveConfirmationObservation(
+                confidence = 0.9,
+                confirmButtonRect = EntryPixelRect(1000, 700, 180, 70),
+                cancelButtonRect = EntryPixelRect(700, 700, 180, 70),
+            )
+            val normalMapFrame = LabyrinthEntryFrameResult(
+                observation = LabyrinthEntryPageObservation(
+                    LabyrinthEntryPageState.NODE_SELECTION, 0.95, emptyMap(), LabyrinthAnchorScores(emptyMap()),
+                ),
+                matchedFeatures = emptyList(),
+                elapsedMillis = 1L,
+                nodeMoveConfirmation = modal,
+            )
+            // Normal map move modal skips OCR completely.
+            val skipped = refreshResolver.resolve(bitmap, normalMapFrame, 1_000L)
+            assertNull(skipped.shopRefreshDialog)
+            assertEquals(0, titleCalls)
+            assertEquals(0, feeCalls)
+
+            // Error anchor hint (FIX-01) still runs title OCR, and skips fee OCR because it is not a refresh modal.
+            val errorHintFrame = normalMapFrame.copy(
+                observation = normalMapFrame.observation.copy(
+                    anchorScores = LabyrinthAnchorScores(mapOf(EntryAnchorId.SESSION_ERROR_TITLE to 0.55)),
+                ),
+            )
+            refreshResolver.resolve(bitmap, errorHintFrame, 1_100L)
+            val afterError = refreshResolver.resolve(bitmap, errorHintFrame, 1_600L)
+            assertTrue(titleCalls >= 1)
+            assertEquals(0, feeCalls)
+            assertNotNull(afterError.shopRefreshDialog)
+
+            // Explicit SESSION_RESET override also allows map modal OCR.
+            allowMapMove = true
+            val beforeResetCalls = titleCalls
+            refreshResolver.clear()
+            refreshResolver.resolve(bitmap, normalMapFrame, 2_000L)
+            assertTrue(titleCalls > beforeResetCalls)
+            assertEquals(0, feeCalls)
+
+            // Refresh dialog text enables fee OCR.
+            refreshResolver.clear()
+            titleReply = "重置商店商品确认 是否消耗阿尔法金币刷新阵容"
+            val shopModalFrame = normalMapFrame.copy(
+                observation = normalMapFrame.observation.copy(state = LabyrinthEntryPageState.SHOP),
+            )
+            refreshResolver.resolve(bitmap, shopModalFrame, 3_000L)
+            refreshResolver.resolve(bitmap, shopModalFrame, 3_500L)
+            assertTrue("Expected fee OCR to run for refresh dialog", feeCalls >= 1)
+        } finally {
+            bitmap.recycle()
+        }
     }
 
     private fun match(digit: Int, score: Double, margin: Double) = DigitMatchResult(

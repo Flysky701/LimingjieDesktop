@@ -79,7 +79,8 @@ internal class RunScoreSidecar(
             val title = crop(bitmap, EntryReferenceRect(245, 447, 165, 51)) ?: return
             val total = crop(bitmap, EntryReferenceRect(730, 195, 460, 105)) ?: return
             current.frames.addLast(Frame(timestamp, title, total))
-            while (current.frames.size > 2) current.frames.removeFirst()
+            // Keep a bounded window so high-FPS capture still retains an earlier frame >= 250 ms back.
+            while (current.frames.size > MAX_BUFFERED_FRAMES) current.frames.removeFirst()
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (failure: Exception) {
             pending = null
@@ -97,8 +98,17 @@ internal class RunScoreSidecar(
     private fun seal() {
         val candidate = pending ?: return
         pending = null
+        if (candidate.frames.size < 2) return
+        val latest = candidate.frames.last()
+        val spacedPrevious = candidate.frames.dropLast(1)
+            .lastOrNull { latest.timestamp - it.timestamp >= MIN_FRAME_SPAN_MILLIS }
+            ?: candidate.frames[candidate.frames.size - 2]
+        val pair = Pending(candidate.recordId).apply {
+            frames.addLast(spacedPrevious)
+            frames.addLast(latest)
+        }
         // An OCR backlog never delays capture/actions. Keep memory bounded even if OCR stalls.
-        if (candidate.frames.size == 2 && !queue.trySend(candidate).isSuccess)
+        if (!queue.trySend(pair).isSuccess)
             notice("分数识别队列繁忙，本次保持未识别")
     }
 
@@ -144,6 +154,11 @@ internal class RunScoreSidecar(
             scope.cancel()
             withContext(NonCancellable) { worker.join() }
         }
+    }
+
+    private companion object {
+        const val MAX_BUFFERED_FRAMES = 6
+        const val MIN_FRAME_SPAN_MILLIS = 250L
     }
 }
 

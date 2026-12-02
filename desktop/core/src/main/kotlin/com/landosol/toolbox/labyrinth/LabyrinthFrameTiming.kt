@@ -19,4 +19,7 @@ data class LabyrinthFrameTiming(
     val roleRound: LabyrinthRoleRoundDiagnostic? = null,
     val bossTabAction: LabyrinthBossTabDiagnostic? = null,
     val discardedRoleDecisionResults: Long = 0L,
+    val fastVisionMillis: Long? = null,
+    val fastReusedInDetail: Boolean = false,
+    val stageMillis: Map<String, Long> = emptyMap(),
 )

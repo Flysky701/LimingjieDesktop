@@ -42,7 +42,10 @@ class AutomationSessionManager(
 ) {
     private val mutex = Mutex()
     private val sequence = AtomicLong(0)
+    @Volatile
     private var active: AutomationSession? = null
+
+    fun currentSnapshot(): AutomationSession? = active
 
     suspend fun start(mode: AutomationMode, dryRun: Boolean): AutomationSessionStartResult {
         mutex.lock()

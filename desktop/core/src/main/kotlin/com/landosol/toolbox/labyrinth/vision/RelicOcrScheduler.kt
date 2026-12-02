@@ -36,6 +36,7 @@ internal class RelicOcrScheduler(
     private var sequence = 0L
     private var pending: Ticket? = null
     private var pendingIssuedAt = Long.MIN_VALUE
+    private var lastStart = Long.MIN_VALUE
     private var nextStart = Long.MIN_VALUE
     private var lastCompletionAt = Long.MIN_VALUE
 
@@ -77,7 +78,12 @@ internal class RelicOcrScheduler(
             pending = null
             pendingIssuedAt = Long.MIN_VALUE
         }
-        if (pending != null || state.attempts >= maximumAttempts || now < nextStart) return null
+        if (pending != null || state.attempts >= maximumAttempts) return null
+        // Enforce repeat spacing only when re-reading the same slot; distinct unread slots
+        // (e.g. 6 shop items or 3 relic cards) dispatch back-to-back across frames without 350 ms
+        // dead air, while still preventing multiple synchronous dispatches within the same timestamp.
+        if (state.attempts > 0 && now < nextStart) return null
+        if (state.attempts == 0 && lastStart != Long.MIN_VALUE && now <= lastStart) return null
         // A slot that has never been read goes first, so one crop cannot verify itself twice while
         // another waits for its only look. That priority lasts only while the other slot is still
         // being asked for. A caller that stops asking used to hold it forever: the EX challenge
@@ -93,6 +99,7 @@ internal class RelicOcrScheduler(
             }
         ) return null
         state.attempts++
+        lastStart = now
         nextStart = now + spacingMillis
         return Ticket(slot, fingerprint, epoch, ++sequence, capturedAtMillis).also {
             pending = it

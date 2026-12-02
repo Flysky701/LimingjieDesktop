@@ -1,0 +1,308 @@
+package com.landosol.toolbox.desktop.device
+
+import com.landosol.toolbox.desktop.platform.UserResourceLeases
+import com.sun.jna.Pointer
+import com.sun.jna.WString
+import com.sun.jna.ptr.IntByReference
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.*
+import org.junit.Test
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+
+class MuMuRendererCaptureTest {
+
+    @Test
+    fun `parses vendor instance bindings for single and multi instance MuMu JSON`() {
+        val manager = Path.of("C:/MuMu/nx_main/MuMuManager.exe")
+        val multiJson = """
+            {
+              "0": {"index": 0, "adb_host_ip": "127.0.0.1", "adb_port": 16384, "is_android_started": true, "is_process_started": true, "error_code": 0},
+              "1": {"adb_host_ip": "localhost", "adb_port": 16416, "is_android_started": true, "is_process_started": true, "error_code": 0},
+              "2": {"index": 2, "adb_host_ip": "127.0.0.1", "adb_port": 16448, "is_android_started": false, "is_process_started": true, "error_code": 0},
+              "3": {"index": 3, "adb_host_ip": "192.168.1.5", "adb_port": 16480, "is_android_started": true, "is_process_started": true, "error_code": 0},
+              "bad": {"adb_host_ip": "127.0.0.1", "adb_port": 16512, "is_android_started": true, "is_process_started": true, "error_code": 0}
+            }
+        """.trimIndent()
+        val bindings = MuMuDeviceDiscovery.instanceBindings(multiJson, manager)
+        assertEquals(
+            listOf(
+                MuMuInstanceBinding("127.0.0.1:16384", 0, manager),
+                MuMuInstanceBinding("127.0.0.1:16416", 1, manager),
+            ),
+            bindings,
+        )
+
+        val singleJson = """{"index": 4, "adb_host_ip": "127.0.0.1", "adb_port": 16512, "is_android_started": true, "is_process_started": true, "error_code": 0}"""
+        assertEquals(
+            listOf(MuMuInstanceBinding("127.0.0.1:16512", 4, manager)),
+            MuMuDeviceDiscovery.instanceBindings(singleJson, manager),
+        )
+        assertEquals("127.0.0.1:16384", MuMuDeviceDiscovery.normalizeSerialEndpoint("localhost:16384"))
+    }
+
+    @Test
+    fun `resolves install root and DLL candidates across MuMu v4 and v5 layouts`() {
+        val tempRoot = Files.createTempDirectory("mumu-layout-test")
+        try {
+            val v5Android15 = tempRoot.resolve("nx_device/15.0/shell/sdk")
+            Files.createDirectories(v5Android15)
+            val v4Manager = tempRoot.resolve("shell/MuMuManager.exe")
+            val v5Manager = tempRoot.resolve("nx_main/MuMuManager.exe")
+            assertEquals(tempRoot.toAbsolutePath().normalize(), MuMuRendererCapture.resolveInstallRoot(v4Manager))
+            assertEquals(tempRoot.toAbsolutePath().normalize(), MuMuRendererCapture.resolveInstallRoot(v5Manager))
+
+            val candidates = MuMuRendererCapture.candidateDllPaths(tempRoot)
+            assertTrue(candidates.any { it.endsWith(Path.of("shell/sdk/external_renderer_ipc.dll")) })
+            assertTrue(candidates.any { it.endsWith(Path.of("nx_device/12.0/shell/sdk/external_renderer_ipc.dll")) })
+            assertTrue(candidates.any { it.endsWith(Path.of("nx_device/15.0/shell/sdk/external_renderer_ipc.dll")) })
+            assertTrue(candidates.any { it.endsWith(Path.of("nx_main/external_renderer_ipc.dll")) })
+
+            val dll15 = v5Android15.resolve("external_renderer_ipc.dll")
+            val folders = MuMuRendererCapture.connectFolderCandidates(tempRoot, dll15)
+            assertEquals(tempRoot.toAbsolutePath().normalize(), folders.first())
+            assertEquals(tempRoot.resolve("nx_device/15.0").toAbsolutePath().normalize(), folders[1])
+        } finally {
+            tempRoot.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `decodes bottom-up RGBA into opaque top-down ARGB and rejects invalid buffers`() {
+        // 2x2 image: bottom row (y=1 in top-down) is stored first in OpenGL RGBA.
+        val rgba = byteArrayOf(
+            0x10, 0x20, 0x30, 0x00, // bottom-left -> top-down (0, 1)
+            0x40, 0x50, 0x60, 0x7f, // bottom-right -> top-down (1, 1)
+            0x11, 0x22, 0x33, 0x44, // top-left -> top-down (0, 0)
+            0x77, 0x66, 0x55, 0x00, // top-right -> top-down (1, 0)
+        )
+        val frame = MuMuRendererCapture.decodeBottomUpRgba(rgba, 2, 2, 1234L)
+        assertEquals(2, frame.width)
+        assertEquals(2, frame.height)
+        assertEquals(1234L, frame.timestampMillis)
+        assertArrayEquals(
+            intArrayOf(
+                0xff112233.toInt(),
+                0xff776655.toInt(),
+                0xff102030.toInt(),
+                0xff405060.toInt(),
+            ),
+            frame.pixels,
+        )
+        assertThrows(DeviceOperationException::class.java) {
+            MuMuRendererCapture.decodeBottomUpRgba(ByteArray(4), 2, 2, 0L)
+        }
+    }
+
+    @Test
+    fun `cross-validation accepts matching frames and rejects wrong size, upside-down, or different screens`() {
+        val w = 64
+        val h = 36
+        val refPixels = IntArray(w * h) { index ->
+            val y = index / w
+            val x = index % w
+            if (y < h / 2) (0xff000000.toInt() or (220 shl 16) or (x * 3 shl 8) or 30)
+            else (0xff000000.toInt() or (20 shl 16) or (40 shl 8) or 210)
+        }
+        val ref = DeviceFrame(w, h, refPixels, 1L)
+        assertTrue(MuMuRendererCapture.framesVisuallyCompatible(ref, DeviceFrame(w, h, refPixels.copyOf(), 2L)))
+
+        val upsideDown = IntArray(w * h) { index ->
+            val y = index / w
+            val x = index % w
+            refPixels[(h - 1 - y) * w + x]
+        }
+        assertFalse(MuMuRendererCapture.framesVisuallyCompatible(ref, DeviceFrame(w, h, upsideDown, 2L)))
+        assertFalse(MuMuRendererCapture.framesVisuallyCompatible(ref, DeviceFrame(h, w, refPixels.copyOf(), 2L)))
+        val inverted = IntArray(w * h) { index -> refPixels[index] xor 0x00ffffff }
+        assertFalse(MuMuRendererCapture.framesVisuallyCompatible(ref, DeviceFrame(w, h, inverted, 2L)))
+    }
+
+    @Test
+    fun `openWithLibrary connects, captures, handles resize re-probe, and disconnects cleanly`() {
+        val events = mutableListOf<String>()
+        val disconnected = AtomicInteger(0)
+        var currentWidth = 2
+        var currentHeight = 1
+        var topLeftRgba = byteArrayOf(0x11, 0x22, 0x33, 0xff.toByte(), 0x55, 0x66, 0x77, 0xff.toByte())
+
+        val fakeLib = object : NemuIpcLibrary {
+            override fun nemu_connect(path: WString, index: Int): Int = if (index == 0) 42 else 0
+            override fun nemu_disconnect(handle: Int) {
+                assertEquals(42, handle)
+                disconnected.incrementAndGet()
+            }
+            override fun nemu_capture_display(
+                handle: Int,
+                displayId: Int,
+                bufferSize: Int,
+                width: IntByReference,
+                height: IntByReference,
+                pixels: Pointer?,
+            ): Int {
+                assertEquals(42, handle)
+                assertEquals(0, displayId)
+                width.value = currentWidth
+                height.value = currentHeight
+                if (bufferSize == 0 || pixels == null) return 0
+                val needed = currentWidth * currentHeight * 4
+                if (bufferSize < needed) return 1
+                pixels.write(0L, topLeftRgba, 0, needed)
+                return 0
+            }
+        }
+
+        val root = Path.of("C:/MuMu")
+        val dll = root.resolve("shell/sdk/external_renderer_ipc.dll")
+        val backend = MuMuRendererCapture.openWithLibrary(root, dll, 0, 2 to 1, { fakeLib }, events::add)
+        assertNotNull(backend)
+        backend!!.use { fast ->
+            val first = fast.capture()
+            assertEquals(2, first.width)
+            assertEquals(1, first.height)
+            assertEquals(0xff112233.toInt(), first.pixels[0])
+
+            // Simulate resolution growth triggering automatic re-probe + buffer realloc.
+            currentWidth = 2
+            currentHeight = 2
+            topLeftRgba = byteArrayOf(
+                0x01, 0x02, 0x03, 0xff.toByte(), 0x04, 0x05, 0x06, 0xff.toByte(),
+                0x11, 0x22, 0x33, 0xff.toByte(), 0x44, 0x55, 0x66, 0xff.toByte(),
+            )
+            val resized = fast.capture()
+            assertEquals(2, resized.width)
+            assertEquals(2, resized.height)
+            assertEquals(0xff112233.toInt(), resized.pixels[0])
+            assertEquals(0xff010203.toInt(), resized.pixels[2])
+        }
+        // Double-close must be idempotent.
+        backend.close()
+        assertEquals(1, disconnected.get())
+
+        // Non-matching size cleanly disconnects and falls back to null.
+        assertNull(MuMuRendererCapture.openWithLibrary(root, dll, 0, 1920 to 1080, { fakeLib }, events::add))
+        assertEquals(2, disconnected.get())
+    }
+
+    @Test
+    fun `ScreenCapturer selects validated MuMu backend and falls back when cross-check disagrees`() = runBlocking {
+        val fake = FakeAdb()
+        val adbFrame = ScreenCapturer.decodeRaw(FakeAdb.raw())
+        val goodBackend = object : FastCaptureBackend {
+            override val mode = CaptureMode.MuMu
+            var closed = false
+            override fun capture() = DeviceFrame(adbFrame.width, adbFrame.height, adbFrame.pixels.copyOf(), 100L)
+            override fun close() { closed = true }
+        }
+        val (timings, selected) = ScreenCapturer(fake, "fixture", goodBackend).use { it.benchmark() }
+        assertEquals(CaptureMode.MuMu, selected)
+        assertTrue(timings.any { it.mode == CaptureMode.MuMu })
+        assertTrue(goodBackend.closed)
+
+        val badBackend = object : FastCaptureBackend {
+            override val mode = CaptureMode.MuMu
+            var closed = false
+            override fun capture() = DeviceFrame(adbFrame.width, adbFrame.height, IntArray(adbFrame.pixels.size) { 0xffffffff.toInt() }, 100L)
+            override fun close() { closed = true }
+        }
+        val events = mutableListOf<String>()
+        val (fallbackTimings, fallbackSelected) = ScreenCapturer(fake, "fixture", badBackend).use { it.benchmark(events::add) }
+        assertNotEquals(CaptureMode.MuMu, fallbackSelected)
+        assertFalse(fallbackTimings.any { it.mode == CaptureMode.MuMu })
+        assertTrue(badBackend.closed)
+        assertTrue(events.any { "自动回退" in it })
+    }
+
+    @Test
+    fun `AdbDeviceService falls back from MuMu capture to Raw ADB on runtime failure`() = runBlocking {
+        val adb = FakeAdb()
+        val adbFrame = ScreenCapturer.decodeRaw(FakeAdb.raw())
+        var failMuMu = false
+        val events = CopyOnWriteArrayList<String>()
+        val lost = CopyOnWriteArrayList<String>()
+        val dir = Files.createTempDirectory("mumu-fallback-service")
+        try {
+            AdbDeviceService(
+                adb = adb,
+                dataDirectory = dir,
+                gamePackages = setOf(FakeAdb.GAME),
+                onEvent = { events += it },
+                onLost = { lost += it },
+                touchFactory = TouchConnectionFactory { _, _, _ ->
+                    object : TouchConnection {
+                        override val header = MaaTouchHeader(10, 1920, 1080, 255, 123)
+                        override val alive = true
+                        override suspend fun send(commands: String, durationMillis: Long) {}
+                        override fun close() {}
+                    }
+                },
+                leases = UserResourceLeases(dir.resolve("leases")),
+                expectedBootId = null,
+                verifiedPackageCache = dir.resolve("verified-packages"),
+                backgroundDispatcher = Dispatchers.IO,
+                clockNanos = System::nanoTime,
+                fastCaptureFactory = { _, _, _, _ ->
+                    object : FastCaptureBackend {
+                        override val mode = CaptureMode.MuMu
+                        override fun capture(): DeviceFrame {
+                            if (failMuMu) throw DeviceOperationException("synthetic mumu renderer disconnect")
+                            return DeviceFrame(adbFrame.width, adbFrame.height, adbFrame.pixels.copyOf(), 200L)
+                        }
+                        override fun close() {}
+                    }
+                },
+            ).use { service ->
+                service.connect("127.0.0.1:16384")
+                val ready = service.state.value as DeviceConnectionState.Ready
+                assertEquals(CaptureMode.MuMu, ready.device.selectedMode)
+
+                failMuMu = true
+                val recovered = service.capture()
+                assertEquals(adbFrame.width, recovered.width)
+                val updated = service.state.value as DeviceConnectionState.Ready
+                assertEquals(CaptureMode.Raw, updated.device.selectedMode)
+                assertTrue(lost.isEmpty())
+            }
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `parseCombinedActionGuard validates boot_id strictly and extracts live foreground package`() {
+        val boot = "11111111-2222-3333-4444-555555555555"
+        val expectedBoot = UserResourceLeases.canonicalBootId(boot)
+        val okOutput = "$boot\n${AdbDeviceService.COMBINED_GUARD_MARKER}\n  mCurrentFocus=Window{abc u0 com.bilibili.priconne/com.bilibili.priconne.MainActivity}\n"
+        assertEquals(true to "com.bilibili.priconne", AdbDeviceService.parseCombinedActionGuard(okOutput, expectedBoot))
+
+        val wrongBoot = "99999999-2222-3333-4444-555555555555\n${AdbDeviceService.COMBINED_GUARD_MARKER}\n  mCurrentFocus=Window{abc u0 com.bilibili.priconne/.Main}\n"
+        assertNull(AdbDeviceService.parseCombinedActionGuard(wrongBoot, expectedBoot))
+        assertNull(AdbDeviceService.parseCombinedActionGuard("invalid-boot\n${AdbDeviceService.COMBINED_GUARD_MARKER}\n", expectedBoot))
+        assertNull(AdbDeviceService.parseCombinedActionGuard(boot, expectedBoot))
+    }
+
+    @Test
+    fun `RawCapturePayload reuses pooled pages and decodes multi-format buffers accurately`() {
+        val pool = ArrayDeque<ByteArray>()
+        for (format in listOf(1, 2, 5)) {
+            val raw = FakeAdb.raw(16, format)
+            val payload = RawCapturePayload(pool)
+            var pos = 0
+            while (pos < raw.size) {
+                val chunk = minOf(7, raw.size - pos)
+                payload.readPacket(chunk) { dst, off, len ->
+                    System.arraycopy(raw, pos, dst, off, len)
+                    pos += len
+                }
+            }
+            val frame = payload.decode(99L)
+            payload.releasePages()
+            assertEquals(1, pool.size)
+            val expected = ScreenCapturer.decodeRaw(raw, 99L)
+            assertArrayEquals("format=$format", expected.pixels, frame.pixels)
+        }
+    }
+}

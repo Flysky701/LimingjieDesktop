@@ -1,0 +1,369 @@
+package com.landosol.toolbox.desktop.device
+
+import com.sun.jna.Library
+import com.sun.jna.Memory
+import com.sun.jna.Native
+import com.sun.jna.Pointer
+import com.sun.jna.WString
+import com.sun.jna.ptr.IntByReference
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+
+/** Optional low-latency lossless capture backend (e.g. MuMu 12 external_renderer_ipc.dll). */
+internal interface FastCaptureBackend : AutoCloseable {
+    val mode: CaptureMode
+    fun capture(): DeviceFrame
+}
+
+/** JNA binding for MuMu 12's `external_renderer_ipc.dll` (Windows x64). */
+internal interface NemuIpcLibrary : Library {
+    fun nemu_connect(path: WString, index: Int): Int
+    fun nemu_disconnect(handle: Int)
+    fun nemu_capture_display(
+        handle: Int,
+        displayId: Int,
+        bufferSize: Int,
+        width: IntByReference,
+        height: IntByReference,
+        pixels: Pointer?,
+    ): Int
+}
+
+/**
+ * Worker-JVM-isolated MuMu 12 lossless framebuffer capture via `external_renderer_ipc.dll`.
+ *
+ * Security & correctness invariants:
+ * - Never guesses instance index: binds only to the exact index reported by `MuMuManager.exe info -v all`
+ *   for the connected ADB `serial`.
+ * - Never reads game memory or injects into Android; consumes only MuMu's official host renderer IPC.
+ * - Cross-validated against a live ADB frame during `benchmark()`; any mismatch or native error
+ *   cleanly disconnects and falls back to standard Raw/PNG ADB capture.
+ */
+internal object MuMuRendererCapture {
+    private const val DLL_NAME = "external_renderer_ipc.dll"
+    private const val DISPLAY_ID = 0
+    private const val MAX_PIXELS = 8192L * 8192L
+    private const val CROSS_CHECK_GRID_X = 32
+    private const val CROSS_CHECK_GRID_Y = 18
+    private const val CROSS_CHECK_MAX_MAD = 55.0
+
+    internal fun isSupportedHost(): Boolean {
+        val os = System.getProperty("os.name").orEmpty()
+        val arch = System.getProperty("os.arch").orEmpty()
+        return os.startsWith("Windows", ignoreCase = true) && ("64" in arch)
+    }
+
+    /** Derives MuMu's installation root from `MuMuManager.exe` (v4 `shell/` or v5 `nx_main/`). */
+    internal fun resolveInstallRoot(managerPath: Path): Path {
+        val normalized = managerPath.toAbsolutePath().normalize()
+        val parent = normalized.parent ?: return normalized
+        val parentName = parent.fileName?.toString().orEmpty()
+        return if (parentName.equals("shell", ignoreCase = true) ||
+            parentName.equals("nx_main", ignoreCase = true)
+        ) {
+            parent.parent ?: parent
+        } else {
+            parent
+        }
+    }
+
+    /** Candidate locations of `external_renderer_ipc.dll` across MuMu 12 v4, v5 (Android 12/15), and direct layouts. */
+    internal fun candidateDllPaths(installRoot: Path): List<Path> {
+        val root = installRoot.toAbsolutePath().normalize()
+        val result = linkedSetOf<Path>()
+        // MuMu 12 v4 standard path
+        result.add(root.resolve("shell").resolve("sdk").resolve(DLL_NAME))
+        // MuMu 12 v5 Android 12 standard path
+        result.add(root.resolve("nx_device").resolve("12.0").resolve("shell").resolve("sdk").resolve(DLL_NAME))
+        // MuMu 12 v5 other device versions (e.g. Android 15: nx_device/15.0/shell/sdk/...)
+        val nxDevice = root.resolve("nx_device")
+        if (Files.isDirectory(nxDevice)) {
+            runCatching {
+                Files.list(nxDevice).use { children ->
+                    children.filter(Files::isDirectory).sorted().forEach { versionDir ->
+                        result.add(versionDir.resolve("shell").resolve("sdk").resolve(DLL_NAME))
+                    }
+                }
+            }
+        }
+        // MuMu 12 v5 alternate nx_main placement
+        result.add(root.resolve("nx_main").resolve(DLL_NAME))
+        // Root fallback
+        result.add(root.resolve(DLL_NAME))
+        return result.toList()
+    }
+
+    /** Folder paths to pass to `nemu_connect`; always prefers install root first (required by MuMu v4 & v5). */
+    internal fun connectFolderCandidates(installRoot: Path, dllPath: Path): List<Path> {
+        val root = installRoot.toAbsolutePath().normalize()
+        val candidates = linkedSetOf(root)
+        // Fallback for builds expecting the `nx_device/<ver>` directory containing `shell/sdk`.
+        val sdkDir = dllPath.toAbsolutePath().normalize().parent
+        val shellDir = sdkDir?.parent
+        val deviceRoot = shellDir?.parent
+        if (sdkDir?.fileName?.toString().equals("sdk", ignoreCase = true) &&
+            shellDir?.fileName?.toString().equals("shell", ignoreCase = true) &&
+            deviceRoot != null
+        ) {
+            candidates.add(deviceRoot)
+        }
+        return candidates.toList()
+    }
+
+    /**
+     * Converts OpenGL bottom-up RGBA bytes (`width * height * 4`) to top-down opaque ARGB `IntArray`.
+     * Forces opaque alpha (`0xFF`) to match Android `screencap` output regardless of MuMu renderer backend.
+     */
+    internal fun decodeBottomUpRgba(
+        rgba: ByteArray,
+        width: Int,
+        height: Int,
+        timestampMillis: Long = System.currentTimeMillis(),
+    ): DeviceFrame {
+        val pixelCount = width.toLong() * height
+        if (width <= 0 || height <= 0 || pixelCount > Int.MAX_VALUE / 4) {
+            throw DeviceOperationException("MuMu 截图尺寸无效：${width}×${height}")
+        }
+        val expectedBytes = (pixelCount * 4).toInt()
+        if (rgba.size < expectedBytes) {
+            throw DeviceOperationException("MuMu 截图缓冲区不足：${rgba.size} < $expectedBytes")
+        }
+        val pixels = IntArray(pixelCount.toInt())
+        val rowBytes = width * 4
+        for (dstRow in 0 until height) {
+            val srcRow = height - 1 - dstRow
+            var srcIndex = srcRow * rowBytes
+            var dstIndex = dstRow * width
+            val dstEnd = dstIndex + width
+            while (dstIndex < dstEnd) {
+                val r = rgba[srcIndex].toInt() and 0xff
+                val g = rgba[srcIndex + 1].toInt() and 0xff
+                val b = rgba[srcIndex + 2].toInt() and 0xff
+                pixels[dstIndex++] = -0x1000000 or (r shl 16) or (g shl 8) or b
+                srcIndex += 4
+            }
+        }
+        return DeviceFrame(width, height, pixels, timestampMillis)
+    }
+
+    /**
+     * Cross-validates a MuMu renderer frame against an ADB reference frame at connect time.
+     * Proves identical dimensions, matching instance identity, and correct vertical/channel orientation.
+     */
+    internal fun framesVisuallyCompatible(reference: DeviceFrame, candidate: DeviceFrame): Boolean {
+        if (reference.width != candidate.width || reference.height != candidate.height) return false
+        val w = reference.width
+        val h = reference.height
+        if (w <= 0 || h <= 0) return false
+        val stepX = maxOf(1, w / CROSS_CHECK_GRID_X)
+        val stepY = maxOf(1, h / CROSS_CHECK_GRID_Y)
+        var diffSum = 0L
+        var flippedDiffSum = 0L
+        var samples = 0L
+        var y = stepY / 2
+        while (y < h) {
+            val refRowOffset = y * w
+            val flippedRowOffset = (h - 1 - y) * w
+            var x = stepX / 2
+            while (x < w) {
+                val refPx = reference.pixels[refRowOffset + x]
+                val candPx = candidate.pixels[refRowOffset + x]
+                val flippedPx = candidate.pixels[flippedRowOffset + x]
+                diffSum += channelDiff(refPx, candPx)
+                flippedDiffSum += channelDiff(refPx, flippedPx)
+                samples++
+                x += stepX
+            }
+            y += stepY
+        }
+        if (samples == 0L) return false
+        val mad = diffSum.toDouble() / (samples * 3.0)
+        val flippedMad = flippedDiffSum.toDouble() / (samples * 3.0)
+        // Reject when the frame diverges strongly from ADB or clearly matches upside-down better.
+        if (mad > CROSS_CHECK_MAX_MAD) return false
+        if (flippedMad + 15.0 < mad) return false
+        return true
+    }
+
+    private fun channelDiff(a: Int, b: Int): Long {
+        val dr = abs(((a ushr 16) and 0xff) - ((b ushr 16) and 0xff))
+        val dg = abs(((a ushr 8) and 0xff) - ((b ushr 8) and 0xff))
+        val db = abs((a and 0xff) - (b and 0xff))
+        return (dr + dg + db).toLong()
+    }
+
+    internal suspend fun tryOpen(
+        serial: String,
+        adbExecutable: String,
+        expectedSize: Pair<Int, Int>,
+        onEvent: (String) -> Unit,
+    ): FastCaptureBackend? = withContext(Dispatchers.IO) {
+        if (!isSupportedHost()) return@withContext null
+        val binding = MuMuDeviceDiscovery.resolveInstance(serial, adbExecutable) ?: return@withContext null
+        val installRoot = resolveInstallRoot(binding.managerPath)
+        val dllPath = candidateDllPaths(installRoot).firstOrNull(Files::isRegularFile)
+        if (dllPath == null) {
+            onEvent("未找到 MuMu 渲染截图库（$DLL_NAME），继续使用 ADB 截图")
+            return@withContext null
+        }
+        openWithLibrary(
+            installRoot = installRoot,
+            dllPath = dllPath,
+            instanceIndex = binding.instanceIndex,
+            expectedSize = expectedSize,
+            loadLibrary = { path -> Native.load(path.toAbsolutePath().toString(), NemuIpcLibrary::class.java) },
+            onEvent = onEvent,
+        )
+    }
+
+    internal fun openWithLibrary(
+        installRoot: Path,
+        dllPath: Path,
+        instanceIndex: Int,
+        expectedSize: Pair<Int, Int>,
+        loadLibrary: (Path) -> NemuIpcLibrary,
+        onEvent: (String) -> Unit,
+    ): FastCaptureBackend? {
+        val library = try {
+            loadLibrary(dllPath)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            onEvent("加载 MuMu 渲染截图库失败，回退 ADB 截图：${error.message ?: error.javaClass.simpleName}")
+            return null
+        }
+        var handle = 0
+        for (folder in connectFolderCandidates(installRoot, dllPath)) {
+            val candidate = try {
+                library.nemu_connect(WString(folder.toString()), instanceIndex)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                onEvent("连接 MuMu 渲染通道异常，回退 ADB 截图：${error.message ?: error.javaClass.simpleName}")
+                return null
+            }
+            if (candidate > 0) {
+                handle = candidate
+                break
+            }
+        }
+        if (handle <= 0) {
+            onEvent("MuMu 渲染通道连接失败（实例 #$instanceIndex），回退 ADB 截图")
+            return null
+        }
+        val session = Session(library, handle, instanceIndex)
+        return try {
+            val probed = session.probeDimensions()
+            val matchesArea = maxOf(probed.first, probed.second) == maxOf(expectedSize.first, expectedSize.second) &&
+                minOf(probed.first, probed.second) == minOf(expectedSize.first, expectedSize.second)
+            if (!matchesArea) {
+                session.close()
+                onEvent("MuMu 渲染通道尺寸（${probed.first}×${probed.second}）与设备尺寸（${expectedSize.first}×${expectedSize.second}）不一致，回退 ADB 截图")
+                null
+            } else {
+                onEvent("已启用 MuMu 渲染高速截图通道（实例 #$instanceIndex）")
+                session
+            }
+        } catch (cancelled: CancellationException) {
+            session.close()
+            throw cancelled
+        } catch (error: Throwable) {
+            session.close()
+            onEvent("MuMu 渲染通道探针失败，回退 ADB 截图：${error.message ?: error.javaClass.simpleName}")
+            null
+        }
+    }
+
+    internal class Session(
+        private val library: NemuIpcLibrary,
+        private val handle: Int,
+        private val instanceIndex: Int,
+        private val clockMillis: () -> Long = System::currentTimeMillis,
+    ) : FastCaptureBackend {
+        override val mode: CaptureMode = CaptureMode.MuMu
+        private val closed = AtomicBoolean(false)
+        private var nativeBuffer: Memory? = null
+        private var scratchBytes: ByteArray = ByteArray(0)
+        private var allocatedByteSize: Int = 0
+        private var cachedWidth: Int = 0
+        private var cachedHeight: Int = 0
+
+        @Synchronized
+        internal fun probeDimensions(): Pair<Int, Int> {
+            check(!closed.get()) { "MuMu 截图通道已关闭" }
+            val widthRef = IntByReference(0)
+            val heightRef = IntByReference(0)
+            val code = library.nemu_capture_display(handle, DISPLAY_ID, 0, widthRef, heightRef, null)
+            if (code != 0) throw DeviceOperationException("MuMu 渲染通道查询分辨率失败（code=$code）")
+            val width = widthRef.value
+            val height = heightRef.value
+            val pixelCount = width.toLong() * height
+            if (width <= 0 || height <= 0 || pixelCount > MAX_PIXELS) {
+                throw DeviceOperationException("MuMu 渲染通道返回无效分辨率：${width}×${height}")
+            }
+            cachedWidth = width
+            cachedHeight = height
+            return width to height
+        }
+
+        private fun ensureBuffer(byteSize: Int): Memory {
+            val existing = nativeBuffer
+            if (existing != null && allocatedByteSize == byteSize) return existing
+            val next = Memory(byteSize.toLong())
+            nativeBuffer = next
+            scratchBytes = ByteArray(byteSize)
+            allocatedByteSize = byteSize
+            return next
+        }
+
+        @Synchronized
+        override fun capture(): DeviceFrame {
+            if (closed.get()) throw DeviceOperationException("MuMu 渲染截图通道已关闭")
+            if (allocatedByteSize == 0) {
+                val (w, h) = probeDimensions()
+                ensureBuffer(Math.multiplyExact(Math.multiplyExact(w, h), 4))
+            }
+            val widthRef = IntByReference(cachedWidth)
+            val heightRef = IntByReference(cachedHeight)
+            var buffer = ensureBuffer(allocatedByteSize)
+            var code = library.nemu_capture_display(handle, DISPLAY_ID, allocatedByteSize, widthRef, heightRef, buffer)
+            if (code != 0) {
+                // Resolution may have grown (or surface rotated); re-probe dimensions and retry once.
+                val (w, h) = probeDimensions()
+                val nextBytes = Math.multiplyExact(Math.multiplyExact(w, h), 4)
+                buffer = ensureBuffer(nextBytes)
+                widthRef.value = w
+                heightRef.value = h
+                code = library.nemu_capture_display(handle, DISPLAY_ID, allocatedByteSize, widthRef, heightRef, buffer)
+                if (code != 0) {
+                    throw DeviceOperationException("MuMu 渲染截图失败（实例 #$instanceIndex，code=$code）")
+                }
+            }
+            val width = widthRef.value
+            val height = heightRef.value
+            val pixelCount = width.toLong() * height
+            if (width <= 0 || height <= 0 || pixelCount * 4 > allocatedByteSize) {
+                throw DeviceOperationException("MuMu 渲染截图尺寸异常：${width}×${height}")
+            }
+            cachedWidth = width
+            cachedHeight = height
+            val byteCount = (pixelCount * 4).toInt()
+            buffer.read(0L, scratchBytes, 0, byteCount)
+            return decodeBottomUpRgba(scratchBytes, width, height, clockMillis())
+        }
+
+        @Synchronized
+        override fun close() {
+            if (!closed.compareAndSet(false, true)) return
+            nativeBuffer = null
+            scratchBytes = ByteArray(0)
+            allocatedByteSize = 0
+            runCatching { library.nemu_disconnect(handle) }
+        }
+    }
+}

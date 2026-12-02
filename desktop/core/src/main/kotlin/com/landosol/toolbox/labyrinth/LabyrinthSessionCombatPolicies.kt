@@ -273,7 +273,7 @@ internal fun labyrinthBattleKindLabel(kind: LabyrinthCombatKind): String = when 
  * 取值 600 ms：识别节拍是 300 ms，600 ms 正好是一帧，不必再空等两帧；同时仍能把「弹窗关闭动画还没收完
  * 就点下一处」这类插队挡在间隔之外。真正的兜底是动作被吞之后的回收重试，间隔只负责降低吞点击的概率。
  */
-internal const val BATTLE_TEAM_ACTION_INTERVAL_MILLIS = 600L
+internal const val BATTLE_TEAM_ACTION_INTERVAL_MILLIS = 300L
 
 /**
  * Whether the completed "有效效果" roster sweep of the node being left is still the answer for the

@@ -1,6 +1,7 @@
 package com.landosol.toolbox.desktop.device
 
 import kotlinx.coroutines.*
+import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.IOException
@@ -26,7 +27,7 @@ class AdbServerClient(private val address: InetSocketAddress = defaultAddress())
         execute(arguments, serial, timeoutMillis, null)
 
     internal suspend fun execute(arguments: List<String>, serial: String?, timeoutMillis: Long,
-        acceptRaw: ((RawCapturePayload) -> Unit)?): AdbResult? {
+        acceptRaw: ((RawCapturePayload) -> Unit)?, rawPagePool: ArrayDeque<ByteArray>? = null): AdbResult? {
         val request = when {
             arguments == listOf("devices", "-l") -> "host:devices-l"
             arguments == listOf("get-state") && serial != null -> "host-serial:$serial:get-state"
@@ -54,7 +55,7 @@ class AdbServerClient(private val address: InetSocketAddress = defaultAddress())
                         if (!request.startsWith("host")) wire.request("host:transport:$serial")
                         wire.request(request)
                         when {
-                            request.startsWith("shell,") -> wire.shellResult(acceptRaw)
+                            request.startsWith("shell,") -> wire.shellResult(acceptRaw, rawPagePool)
                             else -> {
                                 val text = wire.message()
                                 classifyAdbFailure(0, "", if (arguments[0] == "connect") text else "")
@@ -81,12 +82,17 @@ class AdbServerClient(private val address: InetSocketAddress = defaultAddress())
 
     private class ProtocolFailure(message: String) : IOException(message)
     private class Wire(private val socket: Socket, private val deadline: Long) {
-        private val input get() = socket.getInputStream()
-        private val output get() = socket.getOutputStream()
+        private val input by lazy { BufferedInputStream(socket.getInputStream(), 65536) }
+        private val output by lazy { socket.getOutputStream() }
+        private var lastTimeoutMillis = 0L
         private fun remaining() {
             val millis = (deadline - System.nanoTime()) / 1_000_000
             if (millis <= 0) throw SocketTimeoutException()
-            socket.soTimeout = millis.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            val clamped = millis.coerceAtMost(Int.MAX_VALUE.toLong())
+            if (lastTimeoutMillis == 0L || kotlin.math.abs(clamped - lastTimeoutMillis) >= 50L || clamped < 100L) {
+                socket.soTimeout = clamped.toInt()
+                lastTimeoutMillis = clamped
+            }
         }
         private fun readFully(data: ByteArray, offset: Int, count: Int) {
             var position = offset
@@ -126,37 +132,45 @@ class AdbServerClient(private val address: InetSocketAddress = defaultAddress())
             if (size().toLong() + data.size > MAX_OUTPUT) throw IOException("ADB 输出超过上限")
             write(data)
         }
-        fun shellResult(acceptRaw: ((RawCapturePayload) -> Unit)?): AdbResult {
+        fun shellResult(acceptRaw: ((RawCapturePayload) -> Unit)?, rawPagePool: ArrayDeque<ByteArray>? = null): AdbResult {
             // Our commands never consume stdin. Send shell-v2 CLOSE_STDIN, not a socket half-close.
             output.write(byteArrayOf(4, 0, 0, 0, 0)); output.flush()
             val stdout = ByteArrayOutputStream(); val stderr = ByteArrayOutputStream()
-            val raw = acceptRaw?.let { RawCapturePayload() }
+            val raw = acceptRaw?.let { RawCapturePayload(rawPagePool) }
             val header = ByteArray(5)
             val packet = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
             val readPayload = ::readFully
-            while (true) {
-                readFully(header, 0, header.size)
-                val length = packet.getInt(1)
-                if (length !in 0..MAX_PACKET) throw IOException("ADB 数据帧长度无效")
-                if (raw != null && header[0].toInt() == 1) {
-                    if (raw.size.toLong() + length > MAX_OUTPUT) throw IOException("ADB 输出超过上限")
-                    raw.readPacket(length, readPayload)
-                    continue
-                }
-                val payload = bytes(length)
-                when (header[0].toInt()) {
-                    1 -> stdout.append(payload)
-                    2 -> stderr.append(payload)
-                    3 -> {
-                        if (payload.size != 1) throw IOException("ADB 退出状态无效")
-                        val exit = payload[0].toInt() and 255
-                        val errors = stderr.toString(Charsets.UTF_8).replace("\r\n", "\n")
-                        classifyAdbFailure(exit, errors)?.let { return it }
-                        if (raw != null) acceptRaw?.invoke(raw)
-                        return AdbResult.Success(exit, stdout.toByteArray(), errors)
+            var deliveredRaw = false
+            try {
+                while (true) {
+                    readFully(header, 0, header.size)
+                    val length = packet.getInt(1)
+                    if (length !in 0..MAX_PACKET) throw IOException("ADB 数据帧长度无效")
+                    if (raw != null && header[0].toInt() == 1) {
+                        if (raw.size.toLong() + length > MAX_OUTPUT) throw IOException("ADB 输出超过上限")
+                        raw.readPacket(length, readPayload)
+                        continue
                     }
-                    else -> throw IOException("ADB shell 数据帧类型无效")
+                    val payload = bytes(length)
+                    when (header[0].toInt()) {
+                        1 -> stdout.append(payload)
+                        2 -> stderr.append(payload)
+                        3 -> {
+                            if (payload.size != 1) throw IOException("ADB 退出状态无效")
+                            val exit = payload[0].toInt() and 255
+                            val errors = stderr.toString(Charsets.UTF_8).replace("\r\n", "\n")
+                            classifyAdbFailure(exit, errors)?.let { return it }
+                            if (raw != null) {
+                                acceptRaw?.invoke(raw)
+                                deliveredRaw = true
+                            }
+                            return AdbResult.Success(exit, stdout.toByteArray(), errors)
+                        }
+                        else -> throw IOException("ADB shell 数据帧类型无效")
+                    }
                 }
+            } finally {
+                if (raw != null && !deliveredRaw) raw.releasePages()
             }
         }
     }

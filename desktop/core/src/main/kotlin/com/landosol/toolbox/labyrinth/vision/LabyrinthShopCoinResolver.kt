@@ -12,7 +12,7 @@ import com.landosol.toolbox.vision.NativeBitmap
  * reads agree. Until then the policy waits instead of clicking.
  */
 class LabyrinthShopCoinResolver(
-    submitTextRead: (NativeBitmap, (String?) -> Unit) -> Unit = DesktopChineseRoleNameOcr::readAsync,
+    submitTextRead: (NativeBitmap, (String?) -> Unit) -> Unit = DesktopChineseRoleNameOcr::readSingleLineAsync,
     clock: () -> Long = MonotonicClock::elapsedRealtime,
 ) {
     private val ocr = RelicRoiOcr(submitTextRead, maximumAttempts = 2, clock = clock)
@@ -32,17 +32,18 @@ class LabyrinthShopCoinResolver(
             clear()
             return result
         }
-        val rect = ReferenceFitMapper.map(
+        val rawRect = ReferenceFitMapper.map(
             frameWidth = bitmap.width,
             frameHeight = bitmap.height,
             referenceSize = STANDARD_REFERENCE,
             referenceRect = COIN_ROI,
         ) ?: return result
+        val rect = tightenToInk(bitmap, rawRect)
         // Dual preprocessing redundancy: compare distinct scale/padding variants rather than
         // repeating the exact same deterministic CPU ORT crop twice.
-        val read1 = ocr.read(bitmap, "shop-coin-s2", rect, scale = 2)
+        val read1 = ocr.read(bitmap, "shop-coin-s2", rect, scale = 1)
         val val1 = parseCoinBalance(read1?.text)
-        val read2 = if (read1 != null) ocr.read(bitmap, "shop-coin-s3", rect, scale = 3) else null
+        val read2 = if (read1 != null) ocr.read(bitmap, "shop-coin-s3", rect, scale = 2) else null
         val val2 = parseCoinBalance(read2?.text)
         if (val1 != null && val2 == val1) {
             return result.copy(
@@ -55,7 +56,7 @@ class LabyrinthShopCoinResolver(
             val padRight = (rect.left + rect.width + 4).coerceAtMost(bitmap.width)
             val padBottom = (rect.top + rect.height + 4).coerceAtMost(bitmap.height)
             val padded = EntryPixelRect(padLeft, padTop, padRight - padLeft, padBottom - padTop)
-            ocr.read(bitmap, "shop-coin-s4", padded, scale = 4)
+            ocr.read(bitmap, "shop-coin-s4", padded, scale = 2)
         } else null
         val val3 = parseCoinBalance(read3?.text)
         val agreed = listOfNotNull(val1, val2, val3)
@@ -68,6 +69,13 @@ class LabyrinthShopCoinResolver(
                 coinBalanceConfirmed = agreed != null,
             ),
         )
+    }
+
+    private fun tightenToInk(bitmap: NativeBitmap, rect: EntryPixelRect): EntryPixelRect {
+        val pixels = IntArray(rect.width * rect.height)
+        bitmap.getPixels(pixels, 0, rect.width, rect.left, rect.top, rect.width, rect.height)
+        val ink = labyrinthOcrInkBounds(com.landosol.toolbox.vision.PixelImage(rect.width, rect.height, pixels)) ?: return rect
+        return EntryPixelRect(rect.left + ink.left, rect.top + ink.top, ink.width, ink.height)
     }
 
     private companion object {

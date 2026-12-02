@@ -3,6 +3,7 @@ package com.landosol.toolbox.labyrinth
 import com.landosol.toolbox.labyrinth.node.NodeSearchHint
 import com.landosol.toolbox.labyrinth.concurrent.LabyrinthFourThreadRuntime
 import com.landosol.toolbox.labyrinth.concurrent.WorkToken
+import com.landosol.toolbox.labyrinth.vision.LabyrinthFastFrameObservation
 import kotlinx.serialization.Serializable
 
 /** Immutable T2 request, borrowed only for the lifetime of a synchronous vision root. */
@@ -21,6 +22,7 @@ object LabyrinthBalancedVisionContext {
         val sceneEpoch: Long = 0,
         val shopEvidenceVersion: Long = 0,
         val initial1088RefinementContext: LabyrinthInitial1088RefinementContext? = null,
+        val fastObservation: LabyrinthFastFrameObservation? = null,
     )
     private val local = ThreadLocal<RequestSnapshot?>()
     private val query = ThreadLocal<Boolean?>()

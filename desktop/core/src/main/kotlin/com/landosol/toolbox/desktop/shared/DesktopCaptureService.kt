@@ -46,6 +46,7 @@ class DesktopCaptureService(
     private val previewEnabled: () -> Boolean = { true },
     private val captureSuspended: () -> Boolean = { false },
     private val dispatchSuspended: () -> Boolean = { false },
+    private val targetIntervalMillis: () -> Long = { 300L },
 ) : AutoCloseable {
     private val dispatcher = Executors.newSingleThreadExecutor { Thread(it, "desktop-capture").apply { isDaemon = true } }.asCoroutineDispatcher()
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -115,8 +116,9 @@ class DesktopCaptureService(
                             warnedBlack = true; onWarning("截图持续全黑：模拟器窗口可能被最小化，或渲染模式不兼容")
                         }
                     } else { blackSince = null; warnedBlack = false }
+                    val targetInterval = targetIntervalMillis().coerceIn(50L, 1_000L)
                     val elapsed = (System.nanoTime() - started) / 1_000_000
-                    if (elapsed < 300) delay(300 - elapsed)
+                    if (elapsed < targetInterval) delay(targetInterval - elapsed)
                 }
             } catch (cancelled: CancellationException) {
                 ready.cancel(cancelled)

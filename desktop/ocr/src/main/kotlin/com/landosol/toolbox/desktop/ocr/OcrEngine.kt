@@ -26,9 +26,16 @@ data class OcrEngineTelemetry(
     val consecutiveFailures: Int = 0,
 )
 
+enum class OcrMode {
+    AUTO_DETECT,
+    SINGLE_LINE_DIRECT,
+}
+
 interface OcrEngine : AutoCloseable {
     /** ARGB, non-premultiplied, owned by the request; every submission completes once. */
     fun submit(width: Int, height: Int, pixels: IntArray, onResult: (String?) -> Unit)
+    fun submit(width: Int, height: Int, pixels: IntArray, mode: OcrMode, onResult: (String?) -> Unit) =
+        submit(width, height, pixels, onResult)
     val status: StateFlow<OcrEngineStatus>
     fun telemetry(): OcrEngineTelemetry = OcrEngineTelemetry()
     fun warmUp()
