@@ -180,6 +180,7 @@ class DesktopAppGraph(
     private val scoreSidecar = if (dataOnly) null else RunScoreSidecar(
         save = { id, score -> if (runHistory.supplementScore(id, score)) log.add("本局分数已补记：$score", kind = UserLogKind.KEY) },
         notice = { log.add(it) },
+        minFrameSpanMillis = 250L,
     )
 
     private val sharedIdentity = MutableStateFlow<Pair<String, String>?>(null)
@@ -305,7 +306,14 @@ class DesktopAppGraph(
     }
 
     private fun adaptiveCaptureIntervalMillis(): Long {
-        if (com.landosol.toolbox.automation.capture.CaptureFrameBus.currentOwner() == null) return 350L
+        if (com.landosol.toolbox.automation.capture.CaptureFrameBus.currentOwner() == null) {
+            lastObservedPageState = null
+            return 350L
+        }
+        val activeMode = automationSessionManager.currentSnapshot()?.mode
+        if (activeMode != null && activeMode != com.landosol.toolbox.automation.AutomationMode.LABYRINTH) {
+            lastObservedPageState = null
+        }
         if (lastObservedPageState == com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState.BATTLE_IN_PROGRESS) {
             return 350L
         }

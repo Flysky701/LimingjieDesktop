@@ -8,9 +8,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
+import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class MuMuRendererCaptureTest {
@@ -303,6 +306,128 @@ class MuMuRendererCaptureTest {
             assertEquals(1, pool.size)
             val expected = ScreenCapturer.decodeRaw(raw, 99L)
             assertArrayEquals("format=$format", expected.pixels, frame.pixels)
+        }
+    }
+
+    @Test
+    fun `MuMu capture rejects remote ADB servers and fails closed without ADB reference`() = runBlocking {
+        assertTrue(AdbServerClient.isLoopbackSocketAddress(InetSocketAddress("127.0.0.1", 5037)))
+        assertTrue(AdbServerClient.isLoopbackSocketAddress(InetSocketAddress("localhost", 5037)))
+        assertFalse(AdbServerClient.isLoopbackSocketAddress(InetSocketAddress("192.168.1.10", 5037)))
+        assertTrue(MuMuDeviceDiscovery.isLoopbackEndpoint("127.0.0.1:16384"))
+        assertFalse(MuMuDeviceDiscovery.isLoopbackEndpoint("192.168.1.10:16384"))
+
+        // When both Raw and PNG fail, MuMu MUST NOT be selected without visual cross-validation.
+        val brokenAdb = FakeAdb()
+        brokenAdb.handler = { call ->
+            if (call.screenshot) AdbResult.Failure(AdbFailureKind.NonZeroExit, "screencap unavailable")
+            else brokenAdb.default(call)
+        }
+        val mumuBackend = object : FastCaptureBackend {
+            override val mode = CaptureMode.MuMu
+            var closed = false
+            override fun capture() = DeviceFrame(2, 1, intArrayOf(0xff112233.toInt(), 0xff445566.toInt()), 1L)
+            override fun close() { closed = true }
+        }
+        val events = mutableListOf<String>()
+        var threw = false
+        try {
+            ScreenCapturer(brokenAdb, "fixture", mumuBackend).use { it.benchmark(events::add) }
+        } catch (_: DeviceOperationException) {
+            threw = true
+        }
+        assertTrue("Benchmark must fail closed when no ADB reference frame exists", threw)
+        assertTrue("Unvalidated MuMu backend must be closed", mumuBackend.closed)
+    }
+
+    @Test
+    fun `stalled native capture does not block close and disconnects once unwound`() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val disconnected = AtomicInteger(0)
+        val stalledLib = object : NemuIpcLibrary {
+            override fun nemu_connect(path: WString, index: Int) = 7
+            override fun nemu_disconnect(handle: Int) { disconnected.incrementAndGet() }
+            override fun nemu_capture_display(
+                handle: Int, displayId: Int, bufferSize: Int,
+                width: IntByReference, height: IntByReference, pixels: Pointer?,
+            ): Int {
+                width.value = 2; height.value = 1
+                if (bufferSize == 0 || pixels == null) return 0
+                entered.countDown()
+                release.await(5, TimeUnit.SECONDS)
+                return 1
+            }
+        }
+        val session = MuMuRendererCapture.Session(stalledLib, 7, 0)
+        val captureThread = Thread { runCatching { session.capture() } }.apply { start() }
+        assertTrue(entered.await(3, TimeUnit.SECONDS))
+        val closeStart = System.nanoTime()
+        session.close()
+        val closeMillis = (System.nanoTime() - closeStart) / 1_000_000
+        assertTrue("close() must not block indefinitely on a hung DLL call (took ${closeMillis}ms)", closeMillis < 1_500L)
+        release.countDown()
+        captureThread.join(3_000)
+        assertEquals(1, disconnected.get())
+    }
+
+    @Test
+    fun `three-mode recovery falls through MuMu and failing Raw to healthy Png`() = runBlocking {
+        val adb = FakeAdb()
+        val adbFrame = ScreenCapturer.decodeRaw(FakeAdb.raw())
+        var failMuMu = false
+        var failRaw = false
+        adb.handler = { call ->
+            if (failRaw && call.screenshot && "-p" !in call.arguments) {
+                AdbResult.Failure(AdbFailureKind.Timeout, "raw stalled")
+            } else {
+                adb.default(call)
+            }
+        }
+        val lost = CopyOnWriteArrayList<String>()
+        val dir = Files.createTempDirectory("mumu-three-mode")
+        try {
+            AdbDeviceService(
+                adb = adb,
+                dataDirectory = dir,
+                gamePackages = setOf(FakeAdb.GAME),
+                onEvent = {},
+                onLost = { lost += it },
+                touchFactory = TouchConnectionFactory { _, _, _ ->
+                    object : TouchConnection {
+                        override val header = MaaTouchHeader(10, 1920, 1080, 255, 123)
+                        override val alive = true
+                        override suspend fun send(commands: String, durationMillis: Long) {}
+                        override fun close() {}
+                    }
+                },
+                leases = UserResourceLeases(dir.resolve("leases")),
+                expectedBootId = null,
+                verifiedPackageCache = dir.resolve("verified-packages"),
+                backgroundDispatcher = Dispatchers.IO,
+                clockNanos = System::nanoTime,
+                fastCaptureFactory = { _, _, _, _ ->
+                    object : FastCaptureBackend {
+                        override val mode = CaptureMode.MuMu
+                        override fun capture(): DeviceFrame {
+                            if (failMuMu) throw DeviceOperationException("mumu failed")
+                            return DeviceFrame(adbFrame.width, adbFrame.height, adbFrame.pixels.copyOf(), 200L)
+                        }
+                        override fun close() {}
+                    }
+                },
+            ).use { service ->
+                service.connect("127.0.0.1:16384")
+                assertEquals(CaptureMode.MuMu, (service.state.value as DeviceConnectionState.Ready).device.selectedMode)
+                failMuMu = true
+                failRaw = true
+                val recovered = service.capture()
+                assertEquals(adbFrame.width, recovered.width)
+                assertEquals(CaptureMode.Png, (service.state.value as DeviceConnectionState.Ready).device.selectedMode)
+                assertTrue(lost.isEmpty())
+            }
+        } finally {
+            dir.toFile().deleteRecursively()
         }
     }
 }

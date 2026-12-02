@@ -8,10 +8,14 @@ import com.sun.jna.WString
 import com.sun.jna.ptr.IntByReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
 import kotlin.math.abs
 
 /** Optional low-latency lossless capture backend (e.g. MuMu 12 external_renderer_ipc.dll). */
@@ -211,14 +215,20 @@ internal object MuMuRendererCapture {
             onEvent("未找到 MuMu 渲染截图库（$DLL_NAME），继续使用 ADB 截图")
             return@withContext null
         }
-        openWithLibrary(
+        val opened = openWithLibrary(
             installRoot = installRoot,
             dllPath = dllPath,
             instanceIndex = binding.instanceIndex,
             expectedSize = expectedSize,
             loadLibrary = { path -> Native.load(path.toAbsolutePath().toString(), NemuIpcLibrary::class.java) },
             onEvent = onEvent,
-        )
+        ) ?: return@withContext null
+        // Close the native handle immediately if the caller was cancelled while opening.
+        if (!currentCoroutineContext().isActive) {
+            opened.close()
+            throw CancellationException("MuMu 渲染通道打开期间已取消")
+        }
+        opened
     }
 
     internal fun openWithLibrary(
@@ -287,14 +297,25 @@ internal object MuMuRendererCapture {
     ) : FastCaptureBackend {
         override val mode: CaptureMode = CaptureMode.MuMu
         private val closed = AtomicBoolean(false)
+        private val disconnected = AtomicBoolean(false)
+        private val nativeLock = ReentrantLock()
         private var nativeBuffer: Memory? = null
         private var scratchBytes: ByteArray = ByteArray(0)
         private var allocatedByteSize: Int = 0
         private var cachedWidth: Int = 0
         private var cachedHeight: Int = 0
 
-        @Synchronized
         internal fun probeDimensions(): Pair<Int, Int> {
+            nativeLock.lock()
+            try {
+                return probeDimensionsLocked()
+            } finally {
+                if (closed.get()) releaseNativeResourcesLocked()
+                nativeLock.unlock()
+            }
+        }
+
+        private fun probeDimensionsLocked(): Pair<Int, Int> {
             check(!closed.get()) { "MuMu 截图通道已关闭" }
             val widthRef = IntByReference(0)
             val heightRef = IntByReference(0)
@@ -311,9 +332,10 @@ internal object MuMuRendererCapture {
             return width to height
         }
 
-        private fun ensureBuffer(byteSize: Int): Memory {
+        private fun ensureBufferLocked(byteSize: Int): Memory {
             val existing = nativeBuffer
             if (existing != null && allocatedByteSize == byteSize) return existing
+            existing?.let { runCatching { it.close() } }
             val next = Memory(byteSize.toLong())
             nativeBuffer = next
             scratchBytes = ByteArray(byteSize)
@@ -321,49 +343,80 @@ internal object MuMuRendererCapture {
             return next
         }
 
-        @Synchronized
         override fun capture(): DeviceFrame {
             if (closed.get()) throw DeviceOperationException("MuMu 渲染截图通道已关闭")
-            if (allocatedByteSize == 0) {
-                val (w, h) = probeDimensions()
-                ensureBuffer(Math.multiplyExact(Math.multiplyExact(w, h), 4))
-            }
-            val widthRef = IntByReference(cachedWidth)
-            val heightRef = IntByReference(cachedHeight)
-            var buffer = ensureBuffer(allocatedByteSize)
-            var code = library.nemu_capture_display(handle, DISPLAY_ID, allocatedByteSize, widthRef, heightRef, buffer)
-            if (code != 0) {
-                // Resolution may have grown (or surface rotated); re-probe dimensions and retry once.
-                val (w, h) = probeDimensions()
-                val nextBytes = Math.multiplyExact(Math.multiplyExact(w, h), 4)
-                buffer = ensureBuffer(nextBytes)
-                widthRef.value = w
-                heightRef.value = h
-                code = library.nemu_capture_display(handle, DISPLAY_ID, allocatedByteSize, widthRef, heightRef, buffer)
-                if (code != 0) {
-                    throw DeviceOperationException("MuMu 渲染截图失败（实例 #$instanceIndex，code=$code）")
+            nativeLock.lock()
+            try {
+                if (closed.get()) throw DeviceOperationException("MuMu 渲染截图通道已关闭")
+                if (allocatedByteSize == 0) {
+                    val (w, h) = probeDimensionsLocked()
+                    ensureBufferLocked(Math.multiplyExact(Math.multiplyExact(w, h), 4))
                 }
+                val widthRef = IntByReference(cachedWidth)
+                val heightRef = IntByReference(cachedHeight)
+                var buffer = ensureBufferLocked(allocatedByteSize)
+                var code = library.nemu_capture_display(handle, DISPLAY_ID, allocatedByteSize, widthRef, heightRef, buffer)
+                if (code != 0) {
+                    // Resolution may have grown (or surface rotated); re-probe dimensions and retry once.
+                    val (w, h) = probeDimensionsLocked()
+                    val nextBytes = Math.multiplyExact(Math.multiplyExact(w, h), 4)
+                    buffer = ensureBufferLocked(nextBytes)
+                    widthRef.value = w
+                    heightRef.value = h
+                    code = library.nemu_capture_display(handle, DISPLAY_ID, allocatedByteSize, widthRef, heightRef, buffer)
+                    if (code != 0) {
+                        throw DeviceOperationException("MuMu 渲染截图失败（实例 #$instanceIndex，code=$code）")
+                    }
+                }
+                val width = widthRef.value
+                val height = heightRef.value
+                val pixelCount = width.toLong() * height
+                if (width <= 0 || height <= 0 || pixelCount > allocatedByteSize.toLong() / 4L) {
+                    throw DeviceOperationException("MuMu 渲染截图尺寸异常：${width}×${height}")
+                }
+                cachedWidth = width
+                cachedHeight = height
+                val byteCount = (pixelCount * 4L).toInt()
+                buffer.read(0L, scratchBytes, 0, byteCount)
+                return decodeBottomUpRgba(scratchBytes, width, height, clockMillis())
+            } finally {
+                if (closed.get()) releaseNativeResourcesLocked()
+                nativeLock.unlock()
             }
-            val width = widthRef.value
-            val height = heightRef.value
-            val pixelCount = width.toLong() * height
-            if (width <= 0 || height <= 0 || pixelCount * 4 > allocatedByteSize) {
-                throw DeviceOperationException("MuMu 渲染截图尺寸异常：${width}×${height}")
-            }
-            cachedWidth = width
-            cachedHeight = height
-            val byteCount = (pixelCount * 4).toInt()
-            buffer.read(0L, scratchBytes, 0, byteCount)
-            return decodeBottomUpRgba(scratchBytes, width, height, clockMillis())
         }
 
-        @Synchronized
-        override fun close() {
-            if (!closed.compareAndSet(false, true)) return
+        private fun releaseNativeResourcesLocked() {
+            val existing = nativeBuffer
             nativeBuffer = null
             scratchBytes = ByteArray(0)
             allocatedByteSize = 0
-            runCatching { library.nemu_disconnect(handle) }
+            existing?.let { runCatching { it.close() } }
+            if (disconnected.compareAndSet(false, true)) {
+                runCatching { library.nemu_disconnect(handle) }
+            }
+        }
+
+        override fun close() {
+            closed.set(true)
+            // Bounded wait prevents a hung native DLL call from blocking session teardown or lease release.
+            // If busy, capture()'s finally block releases the native resources upon return.
+            val acquired = try {
+                nativeLock.tryLock(CLOSE_LOCK_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                false
+            }
+            if (acquired) {
+                try {
+                    releaseNativeResourcesLocked()
+                } finally {
+                    nativeLock.unlock()
+                }
+            }
+        }
+
+        private companion object {
+            const val CLOSE_LOCK_TIMEOUT_MILLIS = 250L
         }
     }
 }

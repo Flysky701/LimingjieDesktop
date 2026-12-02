@@ -79,8 +79,18 @@ object MuMuDeviceDiscovery {
             .filter(Files::isRegularFile)
     }
 
+    internal fun isLoopbackEndpoint(endpoint: String): Boolean {
+        val port = when {
+            endpoint.startsWith("127.0.0.1:") -> endpoint.removePrefix("127.0.0.1:").toIntOrNull()
+            endpoint.startsWith("[::1]:") -> endpoint.removePrefix("[::1]:").toIntOrNull()
+            else -> null
+        }
+        return port != null && port in 1..65535
+    }
+
     internal suspend fun resolveInstance(serial: String, adbExecutable: String?): MuMuInstanceBinding? {
         val target = normalizeSerialEndpoint(serial)
+        if (!isLoopbackEndpoint(target)) return null
         val adbPath = adbExecutable?.takeIf { it.isNotBlank() }?.let { runCatching { Path.of(it) }.getOrNull() }
         val managers = candidateManagers(adbPath)
         if (managers.isEmpty()) return null

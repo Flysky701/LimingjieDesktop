@@ -1773,8 +1773,8 @@ class LabyrinthBattleTeamRecognizer(
     private companion object {
         const val ROSTER_OVERSIZE_RATIO = 1.25
         val STANDARD_REFERENCE = EntryReferenceSize(1920, 1080)
-        // Covers opening/battle/boss viewports, scrollbar tracks, and primary/secondary row scans.
-        val GEOMETRY_HASH_BAND = EntryReferenceRect(40, 175, 1840, 725)
+        // Covers opening/battle/boss viewports, scrollbar tracks, and full secondary-row scan (up to y=924).
+        val GEOMETRY_HASH_BAND = EntryReferenceRect(40, 175, 1840, 760)
         val FILTERS = listOf(
             FilterDefinition(LabyrinthBattleElementFilter.ALL, EntryReferenceRect(70, 140, 150, 80)),
             FilterDefinition(LabyrinthBattleElementFilter.FIRE, EntryReferenceRect(220, 140, 146, 80)),

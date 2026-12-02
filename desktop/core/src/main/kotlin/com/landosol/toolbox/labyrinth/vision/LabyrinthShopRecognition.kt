@@ -339,6 +339,8 @@ class LabyrinthShopRecognizer(
 
     private data class RelicMatchCacheKey(
         val slotId: String,
+        val frameWidth: Int,
+        val frameHeight: Int,
         val screenRect: EntryPixelRect,
         val iconRect: EntryPixelRect,
         val hashA: Long,
@@ -355,7 +357,7 @@ class LabyrinthShopRecognizer(
     ): LabyrinthRelicMatch? {
         if (relicTemplates.isEmpty()) return null
         val (hashA, hashB) = exactIconHash(frame, iconRect)
-        val key = RelicMatchCacheKey(slotId, screenRect, iconRect, hashA, hashB)
+        val key = RelicMatchCacheKey(slotId, frame.width, frame.height, screenRect, iconRect, hashA, hashB)
         val cached = relicMatchCache[slotId]
         if (cached != null && cached.first == key) return cached.second
         val ranked = relicMatcher.rank(frame, iconRect, relicTemplates)
@@ -389,10 +391,13 @@ class LabyrinthShopRecognizer(
     }
 
     private fun exactIconHash(frame: PixelImage, rect: EntryPixelRect): Pair<Long, Long> {
-        val left = rect.left.coerceIn(0, frame.width)
-        val top = rect.top.coerceIn(0, frame.height)
-        val right = (rect.left + rect.width).coerceIn(left, frame.width)
-        val bottom = (rect.top + rect.height).coerceIn(top, frame.height)
+        // Include AlignedRgbRelicMatcher's full alignment search margin so border pixels can never alias.
+        val radiusX = max(2, (rect.width * 0.04).roundToInt())
+        val radiusY = max(2, (rect.height * 0.04).roundToInt())
+        val left = (rect.left - radiusX).coerceIn(0, frame.width)
+        val top = (rect.top - radiusY).coerceIn(0, frame.height)
+        val right = (rect.left + rect.width + radiusX).coerceIn(left, frame.width)
+        val bottom = (rect.top + rect.height + radiusY).coerceIn(top, frame.height)
         val pixels = frame.pixels
         val stride = frame.width
         var h1 = -3750763034362895579L xor (rect.width.toLong() shl 32) xor rect.height.toLong()

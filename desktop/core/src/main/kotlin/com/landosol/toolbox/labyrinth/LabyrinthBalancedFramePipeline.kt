@@ -35,6 +35,7 @@ internal data class LabyrinthBalancedVisionResult(
     val visionMillis: Long,
     val workerStartedMillis: Long,
     val queryUsed: Boolean,
+    val forcedByOcr: Boolean = false,
 )
 
 /**
@@ -62,12 +63,19 @@ internal class LabyrinthBalancedFramePipeline<F : Any>(
     private val mailbox = LabyrinthBalancedMailbox<F>()
     private val observationScheduled = AtomicBoolean(false)
     private val forceNextDetail = AtomicBoolean(false)
+    private val offeredSequence = AtomicLong(0L)
+    private val forceAfterSequence = AtomicLong(Long.MIN_VALUE)
     private val fastReplacements = AtomicLong()
     val fastReplacementCount get() = fastReplacements.get()
     @Volatile private var closed = false
     private var latestFastFrame: RefCountedFrameLease<F>? = null
     private var pending: RefCountedFrameLease<F>? = null
-    private class Flight<F : Any>(val lease: RefCountedFrameLease<F>, val snapshot: LabyrinthBalancedVisionContext.RequestSnapshot) {
+    private var pendingSequence = 0L
+    private class Flight<F : Any>(
+        val lease: RefCountedFrameLease<F>,
+        val snapshot: LabyrinthBalancedVisionContext.RequestSnapshot,
+        val forcedByOcr: Boolean,
+    ) {
         var handle: WorkHandle<LabyrinthBalancedVisionResult>? = null
         var result: Result<LabyrinthBalancedVisionResult>? = null
         var quiesced = false
@@ -114,6 +122,7 @@ internal class LabyrinthBalancedFramePipeline<F : Any>(
                                 if (pending != null) replacements++
                                 pending?.close()
                                 pending = input.retain()
+                                pendingSequence = offeredSequence.incrementAndGet()
                                 pump()
                                 changed()
                             }
@@ -152,16 +161,20 @@ internal class LabyrinthBalancedFramePipeline<F : Any>(
         changed()
     }
 
-    /** Allows the next freshly captured frame to bypass intervalMillis once new OCR evidence lands. */
+    /** Allows the next newly observed frame after this call to bypass intervalMillis once new OCR evidence lands. */
     fun requestImmediateDetailOnNextFrame() {
-        if (!closed) forceNextDetail.set(true)
+        if (!closed) {
+            forceAfterSequence.set(offeredSequence.get())
+            forceNextDetail.set(true)
+        }
     }
 
     private fun pump() {
         if (closed || !admitted() || !foregroundReady() || active != null || actorBusy) return
         val input = pending ?: return
+        val seq = pendingSequence
         pending = null
-        val forced = forceNextDetail.compareAndSet(true, false)
+        val forced = forceNextDetail.get() && seq > forceAfterSequence.get() && forceNextDetail.compareAndSet(true, false)
         if (!forced && lastDetailAt != Long.MIN_VALUE && timestampMillis(input.value) - lastDetailAt < intervalMillis()) {
             input.close(); return
         }
@@ -169,7 +182,7 @@ internal class LabyrinthBalancedFramePipeline<F : Any>(
         val requestSnapshot = try { snapshot(input.value) } catch (error: Throwable) {
             input.close(); failure(error); return
         }
-        val flight = Flight(input, requestSnapshot)
+        val flight = Flight(input, requestSnapshot, forced)
         active = flight
         try {
             flight.handle = LabyrinthFourThreadRuntime.submitWork(
@@ -187,7 +200,7 @@ internal class LabyrinthBalancedFramePipeline<F : Any>(
                     val started = System.nanoTime()
                     val result = detailProcessor(flight.lease.value)
                     LabyrinthBalancedVisionResult(result, (System.nanoTime() - started) / 1_000_000,
-                        workerStarted, LabyrinthBalancedVisionContext.nodeScanQueryUsed())
+                        workerStarted, LabyrinthBalancedVisionContext.nodeScanQueryUsed(), flight.forcedByOcr)
                 }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {

@@ -82,15 +82,16 @@ internal class OnnxBackend : OcrBackend {
         if (!nonSolid) return ""
         val compactCrop = image.width in 32..256 && image.height in 32..256 &&
             image.width * 2 >= image.height && image.height * 2 >= image.width
-        val singleLineWideCrop = image.height in 32..256 && image.width in 32..960 &&
+        val singleLineWideCrop = image.height in 32..256 && image.width in 32..1400 &&
             image.width * 2 >= image.height && image.height * 8 >= image.width
 
         if (mode == OcrMode.SINGLE_LINE_DIRECT) {
             val direct = recognizeLine(image, shrinkAfter = shrinkAfter).first
             if (direct.isNotBlank()) return direct
+            // Never lose detector recovery on wide 3x retries (e.g. 1170x165 shop titles).
+            val detected = recognizeBoxes(image, shrinkAfter = shrinkAfter)
+            if (detected.isNotEmpty()) return OcrPostprocessing.join(detected)
             if (compactCrop || singleLineWideCrop) {
-                val detected = recognizeBoxes(image, shrinkAfter = shrinkAfter)
-                if (detected.isNotEmpty()) return OcrPostprocessing.join(detected)
                 return recognizeBorderPadded(image, shrinkAfter = shrinkAfter)
             }
             return ""
@@ -126,7 +127,7 @@ internal class OnnxBackend : OcrBackend {
     }
 
     private fun recognizeBoxes(image: OcrImage, shrinkAfter: Boolean): List<RecognizedText> {
-        val boxes = detect(image, shrinkAfter = false)
+        val boxes = detect(image, shrinkAfter = shrinkAfter)
         if (boxes.isEmpty()) return emptyList()
         return boxes.mapIndexedNotNull { index, box ->
             val lastBox = index == boxes.lastIndex

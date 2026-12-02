@@ -30,6 +30,10 @@ class ProcessAdbExecutor(
     @Volatile private var canAutoStartServer = true
     @Volatile private var serverStartEpoch = 0L
 
+    /** True only when ADB commands target the local host's ADB daemon (never a remote ADB server). */
+    internal val isLocalAdbServer: Boolean
+        get() = server?.isLoopbackAddress() ?: AdbServerClient.isDefaultAddressLoopback()
+
     internal suspend fun captureRaw(serial: String): DeviceFrame {
         var payload: RawCapturePayload? = null
         val result = executeCommand(listOf("exec-out", "screencap"), serial, 10_000, true) { payload = it }.requireSuccess()

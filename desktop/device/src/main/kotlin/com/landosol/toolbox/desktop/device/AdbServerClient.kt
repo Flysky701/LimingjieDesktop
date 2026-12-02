@@ -22,6 +22,8 @@ class AdbServerClient(private val address: InetSocketAddress = defaultAddress())
     private val sockets = ConcurrentHashMap.newKeySet<Socket>()
     private val closed = AtomicBoolean()
 
+    internal fun isLoopbackAddress(): Boolean = isLoopbackSocketAddress(address)
+
     /** Null means a command not implemented here (version, push, pull, persistent MaaTouch). */
     suspend fun execute(arguments: List<String>, serial: String?, timeoutMillis: Long): AdbResult? =
         execute(arguments, serial, timeoutMillis, null)
@@ -178,6 +180,17 @@ class AdbServerClient(private val address: InetSocketAddress = defaultAddress())
     companion object {
         private const val MAX_PACKET = 16 * 1024 * 1024
         private const val MAX_OUTPUT = 128 * 1024 * 1024
+
+        internal fun isDefaultAddressLoopback(): Boolean =
+            runCatching { isLoopbackSocketAddress(defaultAddress()) }.getOrDefault(false)
+
+        internal fun isLoopbackSocketAddress(socketAddress: InetSocketAddress): Boolean {
+            val resolved = socketAddress.address
+            if (resolved != null) return resolved.isLoopbackAddress
+            val host = socketAddress.hostString.trim().removeSurrounding("[", "]")
+            return host.equals("localhost", ignoreCase = true) || host == "127.0.0.1" || host == "::1"
+        }
+
         private fun defaultAddress(): InetSocketAddress {
             val socket = System.getenv("ADB_SERVER_SOCKET")?.takeIf { it.isNotBlank() }
             if (socket != null) {

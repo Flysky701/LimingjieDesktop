@@ -123,7 +123,10 @@ class ScreenCapturer internal constructor(
         referenceMode: CaptureMode?,
         onEvent: (String) -> Unit,
     ): Boolean {
-        val refMode = referenceMode ?: return true
+        val refMode = referenceMode ?: run {
+            onEvent("无可用 ADB 基准截图，跳过 MuMu 渲染高速截图核验")
+            return false
+        }
         return try {
             // Capture back-to-back with ADB (retrying once in case of a frame transition) to prove
             // same instance, exact dimensions, and matching vertical/channel orientation.
