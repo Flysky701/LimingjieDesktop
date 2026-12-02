@@ -10,7 +10,7 @@
 desktop\gradlew.bat -p desktop :ocr:evaluate
 ```
 
-评估结果输出至 `desktop/ocr/build/reports/ocr-eval.json` 与 `ocr-eval-diff.tsv`。评估任务位于独立 source set，将 OCR 输出送入 `shared` 中的上游匹配器验证；`check -Pfull` 包含该任务。
+评估结果输出至 `desktop/ocr/build/reports/ocr-eval.json` 与 `ocr-eval-diff.tsv`。评估任务位于独立 source set，将 OCR 输出送入 `:core` 中的匹配器验证；可通过 `check -PincludeOcrEval` 将该任务纳入跨模块检查。
 
 ## 当前样本覆盖
 

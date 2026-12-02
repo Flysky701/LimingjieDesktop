@@ -1,6 +1,6 @@
 # OCR 模型与运行方式
 
-桌面 OCR 引擎为 `com.landosol.toolbox.desktop.ocr.OnnxOcrEngine`，运行时从 classpath `/ocr/` 加载模型。`ocr` 模块仅依赖 ONNX Runtime 与 Coroutines，不依赖 `shared`。
+桌面 OCR 引擎为 `com.landosol.toolbox.desktop.ocr.OnnxOcrEngine`，运行时从 classpath `/ocr/` 加载模型。`:ocr` 模块仅依赖 ONNX Runtime 与 Coroutines，不依赖 `:core`。
 
 ## 模型文件与校验
 
@@ -30,6 +30,6 @@
 ## 线程、内存与评估
 
 - `warmUp()` 在单工作线程加载并预热检测与识别模型；请求队列容量为 64，待处理像素上限为 64 MiB，超限或关闭时回调 `null`。
-- `shared` 适配器在提交前复制 Bitmap，并在回调时切回 Swing Main 线程。
+- `:core` 适配器在提交前复制 Bitmap，并在回调时切回 Swing Main 线程。
 - 原生推理在每次调用后收缩 CPU arena 未用区域，工作线程不自旋；每个设备 worker JVM 独立持有模型实例。
 - 真实样本评估结果与前处理诊断见 [evaluation/README.md](evaluation/README.md)。
