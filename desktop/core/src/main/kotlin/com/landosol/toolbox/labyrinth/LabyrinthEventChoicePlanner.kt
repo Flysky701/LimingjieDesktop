@@ -156,7 +156,7 @@ class LabyrinthEventChoicePlanner(
                 it.id !in rejectedChoiceIds && (currentVisual(observation, it)?.enabledConfidence ?: 0.0) >= MINIMUM_ENABLED_BUTTON_CONFIDENCE &&
                     extensionPack.unknownEventPolicy.allows(it)
             } ?: return LabyrinthEventChoiceDecision.Wait("未收录事件，等待可确认的选项：" + extensionPack.unknownEventPolicy)
-            return policyChoice(extensionPack.unknownEventPolicy.name, choice, observation, acquiredCharacterIds, rejectedChoiceIds)
+            return policyChoice(extensionPack.unknownEventPolicy.name, choice, observation, acquiredCharacterIds, rejectedChoiceIds, planningContext, balance)
         }
         val rule = evaluation.rule
         val externalRule = rule?.takeUnless { it.id.startsWith("builtin/") }
@@ -296,7 +296,7 @@ class LabyrinthEventChoicePlanner(
                     actionSafe = false,
                     utilityEstimated = false,
                     ruleProvenance = provenanceFor(rule?.id),
-                ), observation, acquiredCharacterIds, rejectedChoiceIds,
+                ), observation, acquiredCharacterIds, rejectedChoiceIds, planningContext, balance,
             )
         }
         val fixedCookingChoice = fixedCookingStageChoiceFor(event.id)
@@ -319,7 +319,7 @@ class LabyrinthEventChoicePlanner(
                     actionSafe = false,
                     utilityEstimated = false,
                     ruleProvenance = provenanceFor(externalRule?.id),
-                ), observation, acquiredCharacterIds, rejectedChoiceIds,
+                ), observation, acquiredCharacterIds, rejectedChoiceIds, planningContext, balance,
             )
         }
         // Cooking round one has exactly one branch. There is nothing to compare, so do not
@@ -340,7 +340,7 @@ class LabyrinthEventChoicePlanner(
                     actionSafe = false,
                     utilityEstimated = false,
                     ruleProvenance = provenanceFor(externalRule?.id),
-                ), observation, acquiredCharacterIds, rejectedChoiceIds,
+                ), observation, acquiredCharacterIds, rejectedChoiceIds, planningContext, balance,
             )
         }
         val canonicalAcquired = acquiredCharacterIds.map(::canonicalLabyrinthRoleId).toSet()
@@ -397,7 +397,7 @@ class LabyrinthEventChoicePlanner(
                 policyRuleId = externalRule?.id,
                 ruleProvenance = provenanceFor(externalRule?.id),
                 planningSource = best.planningSource,
-            ), observation, acquiredCharacterIds, rejectedChoiceIds,
+            ), observation, acquiredCharacterIds, rejectedChoiceIds, planningContext, balance,
         )
     }
 
@@ -440,7 +440,8 @@ class LabyrinthEventChoicePlanner(
             "33161" -> 4000
             else -> 0
         }
-        val affordable = event.id != choice.id.dropLast(1) || cost <= 0 || (balance ?: 0) >= cost
+        val affordable = event.id != choice.id.dropLast(1) || cost <= 0 ||
+            (if (official) (balance ?: 0) >= cost else balance == null || balance >= cost)
         if (official && screenSlot(event.id.toInt(), choice.id.toInt()) != choice.slot)
             return LabyrinthEventChoiceDecision.Wait("当前选项位置与目录不一致")
         if (!official && decision.policyRuleId == null && event.id == "1107" && (event.name != "发现了不可思议的石板！要怎么办？" ||

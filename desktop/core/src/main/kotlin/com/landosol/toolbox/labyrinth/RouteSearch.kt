@@ -317,16 +317,20 @@ class LabyrinthOpeningRouteMatcher(
         }
         val settings = ScoreSettings.currentOfficial()
         if (difficulty !in settings.scoreRates) return initial
-        val evaluation = evaluateOpeningScoreTarget(
-            graph = linearScoreTargetGraph(initial.route.nodes),
-            difficulty = difficulty,
-            targetScore = policy.targetScore,
-            settings = settings,
-            guildId = guildId,
-            enhanceNodeIds = enhanceNodeIds,
-            maxStates = maxOfficialStates,
-            checkCancelled = checkCancelled,
-        )
+        val evaluation = try {
+            evaluateOpeningScoreTarget(
+                graph = linearScoreTargetGraph(initial.route.nodes),
+                difficulty = difficulty,
+                targetScore = policy.targetScore,
+                settings = settings,
+                guildId = guildId,
+                enhanceNodeIds = enhanceNodeIds,
+                maxStates = maxOfficialStates,
+                checkCancelled = checkCancelled,
+            )
+        } catch (_: OfficialRouteSolverBudgetExceededException) {
+            return RouteSearchResult.Rejected("刷分路线评估超出状态预算，保留当前开局", fatal = true)
+        }
         return if (evaluation.shouldRetire) {
             RouteSearchResult.Rejected(evaluation.gate.reason, fatal = false)
         } else {

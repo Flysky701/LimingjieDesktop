@@ -291,6 +291,30 @@ class LabyrinthBattleTeamRecognitionTest {
     }
 
     @Test
+    fun `fallback portraits invalidate both editors and newly visible slots survive a cache hit`() {
+        for (opening in listOf(false, true)) {
+            val frame = openingFrameWithThumb(0, 0)
+            val recognizer = LabyrinthBattleTeamRecognizer(requiredStableFrames = 1)
+            // These narrow strips clear the presence threshold but cannot form a measured column.
+            fillRect(frame, 122 + 35, 375, 36, 150, 0xffa05090.toInt())
+            val first = observeEditor(recognizer, frame, opening)
+            assertEquals("available_1", first.visibleCharacters.single().slotId)
+
+            fillRect(frame, 122 + 35, 375, 36, 150, 0xff18c87a.toInt())
+            val changed = observeEditor(recognizer, frame, opening)
+            assertTrue(changed.viewportRevision > first.viewportRevision)
+
+            // Slot 2 gains enough artwork to be visible, entirely left of the portrait samples.
+            fillRect(frame, 334 + 8, 375, 32, 150, 0xffa05090.toInt())
+            val added = observeEditor(recognizer, frame, opening)
+            assertEquals(changed.viewportRevision, added.viewportRevision)
+            assertEquals(listOf("available_1", "available_2"), added.visibleCharacters.map { it.slotId })
+            fillRect(frame, 334 + 8, 375, 32, 150, 0xfff4f4f4.toInt())
+            assertEquals(listOf("available_1"), observeEditor(recognizer, frame, opening).visibleCharacters.map { it.slotId })
+        }
+    }
+
+    @Test
     fun `battle portrait content invalidates cached viewport even when geometry is unchanged`() {
         val recognizer = LabyrinthBattleTeamRecognizer(requiredStableFrames = 1)
         val frame = openingFrameWithThumb(
@@ -529,6 +553,19 @@ class LabyrinthBattleTeamRecognitionTest {
             assertTrue("$match", match.trusted)
             assertEquals(expected, match.characterId)
         }
+
+        // A different, already-selected character now occupies the same coordinates.
+        val left = columns.first()
+        val top = rowTops.first()
+        repeat(CARD_SIZE) { y ->
+            val source = (rowTops[1] + y) * frame.width + left
+            frame.pixels.copyInto(frame.pixels, (top + y) * frame.width + left, source, source + CARD_SIZE)
+        }
+        fillCircle(frame, left + 162, top + 39, 35, 0xfff2f2f2.toInt())
+        fillRect(frame, left + 158, top + 24, 8, 31, 0xff668ac0.toInt())
+        val selected = recognizer.recognizeOpening(frame).visibleCharacters.single { it.slotId == observed.first().slotId }
+        assertTrue("$selected", selected.selected && selected.trusted)
+        assertEquals("role1", selected.characterId)
     }
 
     @Test

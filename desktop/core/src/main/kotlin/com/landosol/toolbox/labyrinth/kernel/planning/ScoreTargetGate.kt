@@ -168,6 +168,7 @@ fun evaluateMidRunScoreTargetOnDag(
     settings: ScoreSettings = ScoreSettings.currentOfficial(),
     config: ScoreTargetGateConfig = ScoreTargetGateConfig(),
     shelfModel: ShopShelfModel? = null,
+    maxStates: Int = DEFAULT_MAX_DP_STATES,
 ): ScoreTargetEvaluation? {
     val graph = buildForwardReachableGraph(allMapNodes, currentNodeId, area3BossIds, area5BossIds, planningState.remainingPolicy) ?: return null
     val (confirmedPts, scoreRemainder) = confirmedPointsAndRemainder(confirmedCounts, settings, difficulty)
@@ -175,10 +176,22 @@ fun evaluateMidRunScoreTargetOnDag(
         evaluateOfficialScoreRoute(graph, difficulty, settings, planningState = planningState.copy(confirmedAreaIds = confirmedCounts.areaIds(settings)),
             passEstimator = passEstimator, config = config, confirmedPts = confirmedPts, scoreRemainder = scoreRemainder,
             zeroRewardNodeIds = setOf(currentNodeId), shelfModel = shelfModel, targetScore = targetScore,
-            allowCeilingShortCircuit = true, includeDistribution = false)
+            maxStates = maxStates, allowCeilingShortCircuit = true, includeDistribution = false)
             .targetEvaluation(ScoreTargetStage.MID_RUN, targetScore, config)
-    } catch (_: OfficialRouteSolverBudgetExceededException) {
-        null
+    } catch (e: OfficialRouteSolverBudgetExceededException) {
+        // No policy forecast completed. Keep confirmed points and any completed full-graph ceiling.
+        ScoreTargetEvaluation(
+            stage = ScoreTargetStage.MID_RUN,
+            targetScore = targetScore,
+            confirmedPts = confirmedPts,
+            expectedScore = confirmedPts.toDouble(),
+            hardUpperBound = e.hardUpperBound ?: Long.MAX_VALUE,
+            probReachTarget = 0.0,
+            expectedTimeSec = 0.0,
+            gate = EarlyStopDecision(PlanningDecision.ACCEPT, "全图刷分评估超出状态预算，保留当前局"),
+            bestRoute = emptyList(),
+            usedModel = false,
+        )
     }
 }
 

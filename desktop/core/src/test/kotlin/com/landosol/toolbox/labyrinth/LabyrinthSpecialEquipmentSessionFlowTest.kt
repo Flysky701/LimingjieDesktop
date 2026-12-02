@@ -447,6 +447,45 @@ class LabyrinthSpecialEquipmentSessionFlowTest {
     }
 
     @Test
+    fun `last dispatch accepts only its acknowledgement within the bounded grace period`() {
+        val main = mainDialogObservation(enabled = true)
+        val auto = autoDialogObservation()
+        fun decide(stage: LabyrinthSpecialEquipmentFlowStage, observed: LabyrinthSpecialEquipmentObservation?,
+                   since: Long = 100L, elapsed: Long = 6_100L) = labyrinthSpecialEquipmentDecision(
+            stage, observed, MAX_SPECIAL_EQUIPMENT_STEP_ATTEMPTS, elapsed, true, since,
+        )
+        val second = LabyrinthSpecialEquipmentFlowStage.AWAIT_SECOND_MAIN_DIALOG
+        val waiting = decide(second, auto)
+        assertEquals(second, waiting.stage)
+        assertNull(waiting.tap)
+        assertFalse(waiting.finished)
+        assertEquals(LabyrinthSpecialEquipmentTap.EQUIP_CONFIRM, decide(second, main).tap)
+        assertEquals(LabyrinthSpecialEquipmentTap.AUTO_CONFIRM, decide(LabyrinthSpecialEquipmentFlowStage.AWAIT_AUTO_DIALOG, auto).tap)
+        assertEquals(LabyrinthSpecialEquipmentTap.AUTO_BUTTON, decide(LabyrinthSpecialEquipmentFlowStage.AWAIT_MAIN_DIALOG, main).tap)
+        for (stage in listOf(LabyrinthSpecialEquipmentFlowStage.AWAIT_ACK_CANCEL, LabyrinthSpecialEquipmentFlowStage.AWAIT_ACK_EQUIP)) {
+            val closed = decide(stage, teamPageObservation())
+            assertTrue(closed.finished)
+            assertFalse(closed.abandoned)
+            assertNull(closed.tap)
+        }
+        assertTrue(decide(second, main, since = SPECIAL_EQUIPMENT_LAST_ATTEMPT_GRACE_MILLIS).abandoned)
+        assertTrue(decide(second, main, elapsed = SPECIAL_EQUIPMENT_STEP_TIMEOUT_MILLIS).abandoned)
+    }
+
+    @Test
+    fun `cancel and auto confirm retries wait three seconds on the same dialog`() {
+        val cases = listOf(
+            Triple(LabyrinthSpecialEquipmentFlowStage.AWAIT_ACK_CANCEL, mainDialogObservation(false), LabyrinthSpecialEquipmentTap.CANCEL),
+            Triple(LabyrinthSpecialEquipmentFlowStage.AWAIT_SECOND_MAIN_DIALOG, autoDialogObservation(), LabyrinthSpecialEquipmentTap.AUTO_CONFIRM),
+        )
+        for ((stage, observed, expectedTap) in cases) {
+            fun retry(since: Long) = labyrinthSpecialEquipmentDecision(stage, observed, 1, since, false, since)
+            assertNull(retry(SPECIAL_EQUIPMENT_STEP_RETRY_INTERVAL_MILLIS - 1).tap)
+            assertEquals(expectedTap, retry(SPECIAL_EQUIPMENT_STEP_RETRY_INTERVAL_MILLIS).tap)
+        }
+    }
+
+    @Test
     fun `an over-limit escape cancels the popup that is actually open`() {
         // 弹窗1 上超限：逃生点弹窗1 的左下白色「取消」退回编组页。
         val mainObservation = mainDialogObservation(enabled = true)

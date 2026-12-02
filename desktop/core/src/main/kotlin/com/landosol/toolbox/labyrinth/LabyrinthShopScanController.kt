@@ -355,7 +355,12 @@ internal class LabyrinthShopScanController {
         revision++; shelf.clear(); currentOffers = emptyMap(); topY = null
     }
     private fun atTop(shop: LabyrinthShopObservation) = shop.viewport?.atTop == true || noMotionDown >= 2
-    private fun atBottom(shop: LabyrinthShopObservation) = shop.viewport?.atBottom == true || noMotionUp >= 2
+    private fun atBottom(shop: LabyrinthShopObservation): Boolean {
+        val viewport = shop.viewport
+        if (viewport?.atBottom == true) return true
+        // A measured thumb offset is stronger evidence than unchanged coarse goods pixels.
+        return viewport?.scrollOffsetPixels == null && noMotionUp >= 2
+    }
     private fun swipe(up: Boolean): Step = if (directionalSteps >= 6) fail("商店搜索达安全上限但未证实边界，保留诊断") else Step.Swipe(up)
     private fun fail(reason: String): Step.Stop { failure = reason; return Step.Stop(reason) }
     private fun clearStability() { stable = null; stableFrames = 0; stabilityStartedAt = Long.MIN_VALUE; viewStartedAt = Long.MIN_VALUE }

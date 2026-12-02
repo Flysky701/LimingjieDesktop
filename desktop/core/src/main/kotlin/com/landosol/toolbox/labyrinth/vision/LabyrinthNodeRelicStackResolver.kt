@@ -15,10 +15,11 @@ import kotlin.math.roundToInt
  * ML Kit, at most once per captured frame, and stable counters are cached. This gives us a second
  * in-game calibration source that remains visible on ordinary node-selection pages.
  */
-class LabyrinthNodeRelicStackResolver(
-    submitTextRead: (NativeBitmap, (String?) -> Unit) -> Unit = DesktopChineseRoleNameOcr::readAsync,
-) {
-    private val ocr = RelicRoiOcr(submitTextRead, maximumAttempts = 3)
+class LabyrinthNodeRelicStackResolver internal constructor(private val ocr: RelicRoiOcr) {
+    constructor(
+        submitTextRead: (NativeBitmap, (String?) -> Unit) -> Unit = DesktopChineseRoleNameOcr::readAsync,
+    ) : this(RelicRoiOcr(submitTextRead, maximumAttempts = 3))
+
     private val templateCache = mutableMapOf<String, Pair<Long, DigitMatchResult?>>()
     private var evidenceVersion = Long.MIN_VALUE
     private val slotMarks = mutableMapOf<String, String>()
@@ -98,8 +99,8 @@ class LabyrinthNodeRelicStackResolver(
                 attribute = mark.label,
                 stacks = resolvedStack,
                 iconConfidence = mark.confidence,
-                evidenceId = read?.id,
-                capturedAtMillis = read?.capturedAtMillis ?: Long.MIN_VALUE,
+                evidenceId = read?.id?.takeIf { parsedOcr != null },
+                capturedAtMillis = if (parsedOcr != null) read?.capturedAtMillis ?: Long.MIN_VALUE else Long.MIN_VALUE,
                 evidenceText = when {
                     parsedOcr != null && templateStack != null && resolvedStack == null ->
                         "数字冲突：OCR=$parsedOcr，模板=$templateStack"

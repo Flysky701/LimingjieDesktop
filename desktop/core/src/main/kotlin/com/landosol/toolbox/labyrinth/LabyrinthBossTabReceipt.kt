@@ -22,7 +22,6 @@ internal class LabyrinthBossTabReceipt(
     private var lastFrameAt = Long.MIN_VALUE
     private var firstAckAt = Long.MIN_VALUE
     private var ackFrames = 0
-    private var finalRecheckUsed = false
     init { require(sourceIndex in 1..3 && expectedIndex in 1..3 && sourceIndex != expectedIndex) }
 
     @Synchronized fun markDispatched(at: Long) { dispatchedAt = at }
@@ -40,8 +39,7 @@ internal class LabyrinthBossTabReceipt(
         val after = feedbackAfter ?: return LabyrinthBossTabAck.WAIT
         if (capturedAt <= after || capturedAt <= lastFrameAt) return LabyrinthBossTabAck.WAIT
         lastFrameAt = capturedAt
-        // Keep the original 4s deadline. The existing one-frame final recheck has only
-        // two capture intervals of scheduling tolerance, never an unbounded late ACK.
+        // A streak that began by the deadline has a bounded window to reach 300 ms.
         if (capturedAt - after > timeoutMillis + 600L) {
             phase = "TIMED_OUT"; return LabyrinthBossTabAck.TIMED_OUT
         }
@@ -54,10 +52,8 @@ internal class LabyrinthBossTabReceipt(
             phase = "ACKED"; return LabyrinthBossTabAck.ACKNOWLEDGED
         }
         if (capturedAt - after >= timeoutMillis) {
-            // A target that first appears at the deadline gets only one fresh-frame recheck.
-            // The original deadline is never reset, and no second tap is dispatched while rechecking.
-            if (valid && ackFrames == 1 && !finalRecheckUsed) {
-                finalRecheckUsed = true; phase = "RECHECK_AFTER_TIMEOUT"
+            if (valid && firstAckAt - after <= timeoutMillis) {
+                phase = "RECHECK_AFTER_TIMEOUT"
                 return LabyrinthBossTabAck.WAIT
             }
             phase = "TIMED_OUT"; return LabyrinthBossTabAck.TIMED_OUT

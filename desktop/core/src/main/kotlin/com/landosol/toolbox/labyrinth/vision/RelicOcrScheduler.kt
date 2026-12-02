@@ -107,21 +107,24 @@ internal class RelicOcrScheduler(
         }
     }
 
-    @Synchronized fun complete(ticket: Ticket, text: String?) {
+    /** True when this completion supplies fresh text or finishes the slot's retry budget. */
+    @Synchronized fun complete(ticket: Ticket, text: String?): Boolean {
         // Recorded before any early return: the callback firing at all proves the engine is alive,
         // even when this particular result is stale and gets dropped below.
         lastCompletionAt = clock()
-        if (pending != ticket) return
+        if (pending != ticket) return false
         pending = null
         pendingIssuedAt = Long.MIN_VALUE
-        if (ticket.epoch != epoch) return
-        val state = slots[ticket.slot]?.takeIf { it.fingerprint == ticket.fingerprint } ?: return
+        if (ticket.epoch != epoch) return false
+        val state = slots[ticket.slot]?.takeIf { it.fingerprint == ticket.fingerprint } ?: return false
+        // A -> B -> A creates a fresh slot for A while its original physical request is pending.
+        if (state.attempts == 0) return false
         // Transient OCR errors / dropped requests must never poison the cache with Read(null).
-        val trimmed = text?.trim() ?: return
+        val trimmed = text?.trim() ?: return state.attempts >= maximumAttempts
         val previous = state.read
         if (previous != null && previous.text == trimmed) {
             state.read = Read(trimmed, ticket.id, previous.confirmations + 1, ticket.capturedAtMillis)
-            return
+            return trimmed.isNotEmpty() || state.attempts >= maximumAttempts
         }
         state.read = Read(trimmed, ticket.id, capturedAtMillis = ticket.capturedAtMillis)
         // Two looks at the same pixels disagreed, so neither is confirmed and the budget is spent.
@@ -131,6 +134,7 @@ internal class RelicOcrScheduler(
             state.rearmed = true
             state.attempts = maximumAttempts - 1
         }
+        return trimmed.isNotEmpty() || state.attempts >= maximumAttempts
     }
 
     private companion object {

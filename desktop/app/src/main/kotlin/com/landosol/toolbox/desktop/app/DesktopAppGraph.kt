@@ -132,16 +132,15 @@ class DesktopAppGraph(
     fun addNotice(message: String) { noticeState.update { it + message }; log.add(message, true) }
     fun dismissNotices() { noticeState.value = emptyList() }
     private val failures = CoroutineExceptionHandler { _, failure ->
-        if (failure is VirtualMachineError) {
-            onFatalError?.invoke(failure)
-        }
-        try {
+        val fatal = try {
             AppLogger.e("DesktopTask", "后台任务异常", failure)
             log.add("任务发生异常：${failure.message ?: failure.javaClass.simpleName}。请查看诊断日志。", true)
             if (!closed) stopAll("后台任务异常，已停止当前任务")
-        } catch (ignored: Throwable) {
-            if (failure is VirtualMachineError) onFatalError?.invoke(ignored)
+            failure as? VirtualMachineError
+        } catch (secondFailure: Throwable) {
+            (secondFailure as? VirtualMachineError) ?: (failure as? VirtualMachineError)
         }
+        if (fatal != null) onFatalError?.invoke(fatal)
     }
     val context = AppContext(dataDirectory.toFile()) { addNotice("配置损坏，已使用默认值并保留备份：${it.absolutePath}") }
     private val filesDir get() = context.filesDir
@@ -1378,32 +1377,54 @@ class DesktopAppGraph(
         }
     }
 
-    suspend fun shutdown() = shutdownLock.withLock {
+    suspend fun shutdown(): Unit = shutdownLock.withLock {
         if (closed) return@withLock
         closed = true
-        try {
+        var firstFailure: Throwable? = null
+        suspend fun release(stage: suspend () -> Unit) {
+            try {
+                stage()
+            } catch (failure: Throwable) {
+                val first = firstFailure
+                if (first == null) firstFailure = failure
+                else if (first !== failure) first.addSuppressed(failure)
+            }
+        }
+        release {
             val stopped = withTimeoutOrNull(10_000) {
                 stopAll("应用退出").join()
                 true
             }
             if (stopped != true) AppLogger.w(APP_LOG_TAG, "等待任务停止超过 10 秒，继续释放桌面资源")
-        } finally {
-            withContext(NonCancellable) {
-                activeTraceId?.let(::clearRunTrace)
-                deviceConnection.closeAndJoin()
-                ux.closeAndJoin()
-                scoreSidecar?.closeAndJoin()
-                withTimeoutOrNull(5_000) { flushSharedRecords() }
-                sharedHistoryScope.cancel()
-                if (accountViewModel.isInitialized()) accounts.close()
-                databaseUpdateScope.cancel(); accountServerScope.cancel(); autoRunScope.cancel(); mainScope.cancel(); recognitionScope.cancel(); resetScope.cancel()
-                listOf<() -> Unit>({ captureService.close() }, { device.close() }, { ocr.close() }, { battleModel.close() }, { captchaHost.close() },
-                    diagnosticsRecorder::close, { diagnostics.close() }, { database.close() }, { power.close() }, { network.close() })
-                    .forEach { release -> runCatching(release).onFailure { AppLogger.e(APP_LOG_TAG, "释放桌面资源失败", it) } }
-                DesktopBindings.release(installedServices)
-                setPreviewRequested(false)
-                lastCapturedFrameMillis = 0L
-            }
+        }
+        withContext(NonCancellable) {
+            release { activeTraceId?.let(::clearRunTrace) }
+            release { deviceConnection.closeAndJoin() }
+            release { ux.closeAndJoin() }
+            release { scoreSidecar?.closeAndJoin() }
+            release { withTimeoutOrNull(5_000) { flushSharedRecords() } }
+            release { sharedHistoryScope.cancel() }
+            release { if (accountViewModel.isInitialized()) accounts.close() }
+            release { databaseUpdateScope.cancel() }
+            release { accountServerScope.cancel() }
+            release { autoRunScope.cancel() }
+            release { mainScope.cancel() }
+            release { recognitionScope.cancel() }
+            release { resetScope.cancel() }
+            release { captureService.close() }
+            release { device.close() }
+            release { ocr.close() }
+            release { battleModel.close() }
+            release { captchaHost.close() }
+            release { diagnosticsRecorder.close() }
+            release { diagnostics.close() }
+            release { database.close() }
+            release { power.close() }
+            release { network.close() }
+            release { DesktopBindings.release(installedServices) }
+            release { setPreviewRequested(false) }
+            lastCapturedFrameMillis = 0L
+            firstFailure?.let { throw it }
         }
     }
     override fun close() { runBlocking { shutdown() } }
