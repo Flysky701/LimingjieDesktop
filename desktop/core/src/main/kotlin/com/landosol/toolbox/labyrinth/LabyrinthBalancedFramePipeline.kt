@@ -16,18 +16,20 @@ import java.util.concurrent.atomic.AtomicReference
 
 /** A producer mailbox owns each offered handle even when publication throws. */
 internal class LabyrinthBalancedMailbox<T : Any> {
-    private val latest = AtomicReference<RefCountedFrameLease<T>?>(null)
+    internal data class Entry<T : Any>(val handle: RefCountedFrameLease<T>, val sequence: Long)
+    private val latest = AtomicReference<Entry<T>?>(null)
     private val closed = AtomicBoolean(false)
-    fun offer(handle: RefCountedFrameLease<T>): Boolean {
+    fun offer(handle: RefCountedFrameLease<T>, sequence: Long = 0L): Boolean {
         if (closed.get()) { handle.close(); return false }
-        val replaced = latest.getAndSet(handle)
-        replaced?.close()
-        if (closed.get()) latest.getAndSet(null)?.close()
+        val replaced = latest.getAndSet(Entry(handle, sequence))
+        replaced?.handle?.close()
+        if (closed.get()) latest.getAndSet(null)?.handle?.close()
         return replaced != null
     }
-    fun take(): RefCountedFrameLease<T>? = latest.getAndSet(null)
+    fun takeEntry(): Entry<T>? = latest.getAndSet(null)
+    fun take(): RefCountedFrameLease<T>? = takeEntry()?.handle
     val hasPending: Boolean get() = latest.get() != null
-    fun close() { closed.set(true); latest.getAndSet(null)?.close() }
+    fun close() { closed.set(true); latest.getAndSet(null)?.handle?.close() }
 }
 
 internal data class LabyrinthBalancedVisionResult(
@@ -95,7 +97,7 @@ internal class LabyrinthBalancedFramePipeline<F : Any>(
         try {
             handle = RefCountedFrameLease.create(frame, recycle)
             if (closed || !admitted()) { handle.close(); return }
-            if (mailbox.offer(handle)) fastReplacements.incrementAndGet()
+            if (mailbox.offer(handle, offeredSequence.incrementAndGet())) fastReplacements.incrementAndGet()
             handle = null
             scheduleObservation()
         } catch (_: Throwable) { handle?.close() }
@@ -106,7 +108,8 @@ internal class LabyrinthBalancedFramePipeline<F : Any>(
         scope.launch {
             try {
                 while (true) {
-                    val input = mailbox.take() ?: break
+                    val entry = mailbox.takeEntry() ?: break
+                    val input = entry.handle
                     try {
                         if (!closed && admitted()) {
                             if (!foregroundReady()) {
@@ -122,7 +125,7 @@ internal class LabyrinthBalancedFramePipeline<F : Any>(
                                 if (pending != null) replacements++
                                 pending?.close()
                                 pending = input.retain()
-                                pendingSequence = offeredSequence.incrementAndGet()
+                                pendingSequence = entry.sequence
                                 pump()
                                 changed()
                             }

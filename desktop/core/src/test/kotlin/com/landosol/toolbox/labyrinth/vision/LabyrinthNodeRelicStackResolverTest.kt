@@ -57,10 +57,10 @@ class LabyrinthNodeRelicStackResolverTest {
     @Test
     fun `template match never bypasses OCR or manufactures evidenceId for higher counters`() {
         val fixture = generateSequence(java.io.File(".").canonicalFile, java.io.File::getParentFile)
-            .map { java.io.File(it, "desktop/ocr/evaluation/fixtures/node-stack/map-boss-1.png") }
+            .map { java.io.File(it, "desktop/core/src/test/resources/labyrinth/final-boss-active-20260909.jpg") }
             .firstOrNull { it.isFile }
-            ?: return
-        val image = javax.imageio.ImageIO.read(fixture)
+        assertNotNull("Expected tracked fixture final-boss-active-20260909.jpg", fixture)
+        val image = javax.imageio.ImageIO.read(fixture!!)
         val pixels = IntArray(image.width * image.height)
         image.getRGB(0, 0, image.width, image.height, pixels, 0, image.width)
         val bitmap = NativeBitmap.create(pixels, image.width, image.height)

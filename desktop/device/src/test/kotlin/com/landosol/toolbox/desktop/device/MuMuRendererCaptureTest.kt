@@ -247,7 +247,7 @@ class MuMuRendererCaptureTest {
                 verifiedPackageCache = dir.resolve("verified-packages"),
                 backgroundDispatcher = Dispatchers.IO,
                 clockNanos = System::nanoTime,
-                fastCaptureFactory = { _, _, _, _ ->
+                fastCaptureFactory = { _, _, _, _, _ ->
                     object : FastCaptureBackend {
                         override val mode = CaptureMode.MuMu
                         override fun capture(): DeviceFrame {
@@ -406,7 +406,7 @@ class MuMuRendererCaptureTest {
                 verifiedPackageCache = dir.resolve("verified-packages"),
                 backgroundDispatcher = Dispatchers.IO,
                 clockNanos = System::nanoTime,
-                fastCaptureFactory = { _, _, _, _ ->
+                fastCaptureFactory = { _, _, _, _, _ ->
                     object : FastCaptureBackend {
                         override val mode = CaptureMode.MuMu
                         override fun capture(): DeviceFrame {
@@ -423,6 +423,213 @@ class MuMuRendererCaptureTest {
                 failRaw = true
                 val recovered = service.capture()
                 assertEquals(adbFrame.width, recovered.width)
+                assertEquals(CaptureMode.Png, (service.state.value as DeviceConnectionState.Ready).device.selectedMode)
+                assertTrue(lost.isEmpty())
+            }
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `MuMu 15 emulators array JSON, deep nx_device root resolution, and version-aware DLL fallthrough`() {
+        val tempRoot = Files.createTempDirectory("mumu15-coexist-test")
+        try {
+            val dll12 = tempRoot.resolve("nx_device/12.0/shell/sdk/external_renderer_ipc.dll")
+            val dll15 = tempRoot.resolve("nx_device/15.0/shell/sdk/external_renderer_ipc.dll")
+            val managerNxMain = tempRoot.resolve("nx_main/MuMuManager.exe")
+            val managerNested15 = tempRoot.resolve("nx_device/15.0/shell/MuMuManager.exe")
+            val adbNested15 = tempRoot.resolve("nx_device/15.0/shell/adb.exe")
+            val process15 = tempRoot.resolve("nx_device/15.0/shell/MuMuNxDevice.exe")
+            Files.createDirectories(dll12.parent)
+            Files.createDirectories(dll15.parent)
+            Files.createDirectories(managerNxMain.parent)
+            Files.writeString(dll12, "stub12")
+            Files.writeString(dll15, "stub15")
+            Files.writeString(managerNxMain, "stub")
+            Files.writeString(managerNested15, "stub")
+            Files.writeString(adbNested15, "stub")
+            Files.writeString(process15, "stub")
+
+            // Deep MuMu 15 process path must discover both nx_main/MuMuManager.exe and nested manager,
+            // and both resolve to the exact same install root.
+            val managers = MuMuDeviceDiscovery.candidateManagers(adbNested15, listOf(process15))
+            assertTrue(managers.contains(managerNxMain.toAbsolutePath().normalize()))
+            assertEquals(tempRoot.toAbsolutePath().normalize(), MuMuRendererCapture.resolveInstallRoot(managerNxMain))
+            assertEquals(tempRoot.toAbsolutePath().normalize(), MuMuRendererCapture.resolveInstallRoot(managerNested15))
+
+            // MuMu 15 {"error_code":0,"emulators":[...]} array format + string index
+            val mumu15Json = """
+                {
+                  "error_code": 0,
+                  "emulators": [
+                    {
+                      "index": "0",
+                      "name": "MuMuPlayer-15.0-0",
+                      "is_process_started": true,
+                      "is_android_started": true,
+                      "adb_host_ip": "127.0.0.1",
+                      "adb_port": 16384
+                    },
+                    {
+                      "index": "1",
+                      "name": "MuMuPlayer-15.0-1",
+                      "is_process_started": true,
+                      "is_android_started": false,
+                      "adb_host_ip": "127.0.0.1",
+                      "adb_port": 16416
+                    }
+                  ]
+                }
+            """.trimIndent()
+            assertEquals(setOf("127.0.0.1:16384"), MuMuDeviceDiscovery.endpoints(mumu15Json))
+            assertEquals(
+                listOf(MuMuInstanceBinding("127.0.0.1:16384", 0, managerNxMain)),
+                MuMuDeviceDiscovery.instanceBindings(mumu15Json, managerNxMain),
+            )
+            // Root error_code != 0 and non-numeric error_code both fail closed across all JSON shapes.
+            assertTrue(
+                MuMuDeviceDiscovery.instanceBindings(
+                    """{"error_code": 1, "emulators": [{"index":"0","adb_host_ip":"127.0.0.1","adb_port":16384,"is_process_started":true,"is_android_started":true}]}""",
+                    managerNxMain,
+                ).isEmpty(),
+            )
+            assertTrue(
+                MuMuDeviceDiscovery.instanceBindings(
+                    """{"error_code": "ERR", "emulators": [{"index":"0","adb_host_ip":"127.0.0.1","adb_port":16384,"is_process_started":true,"is_android_started":true}]}""",
+                    managerNxMain,
+                ).isEmpty(),
+            )
+            assertTrue(
+                MuMuDeviceDiscovery.instanceBindings(
+                    """{"error_code": 17, "0": {"adb_host_ip":"127.0.0.1","adb_port":16384,"is_process_started":true,"is_android_started":true}}""",
+                    managerNxMain,
+                ).isEmpty(),
+            )
+            assertTrue(
+                MuMuDeviceDiscovery.endpoints(
+                    """{"error_code": 17, "0": {"adb_host_ip":"127.0.0.1","adb_port":16384,"is_process_started":true,"is_android_started":true}}""",
+                ).isEmpty(),
+            )
+
+            // Coexisting 12.0 & 15.0 DLLs: Android 15 prioritizes 15.0 first; Android 12 prioritizes 12.0 first.
+            val pathsFor15 = MuMuRendererCapture.candidateDllPaths(tempRoot, androidRelease = "15")
+            assertTrue(pathsFor15.indexOf(dll15.toAbsolutePath().normalize()) < pathsFor15.indexOf(dll12.toAbsolutePath().normalize()))
+            val pathsFor12 = MuMuRendererCapture.candidateDllPaths(tempRoot, androidRelease = "12")
+            assertTrue(pathsFor12.indexOf(dll12.toAbsolutePath().normalize()) < pathsFor12.indexOf(dll15.toAbsolutePath().normalize()))
+
+            // Fallthrough across multiple DLLs: if the first DLL fails nemu_connect (returns 0), the second succeeds.
+            val tried = mutableListOf<Path>()
+            val events = mutableListOf<String>()
+            val opened = MuMuRendererCapture.openFirstWorking(
+                installRoot = tempRoot,
+                dllPaths = listOf(dll12, dll15),
+                instanceIndex = 0,
+                expectedSize = 2 to 1,
+                androidRelease = "15",
+                loadLibrary = { path ->
+                    tried.add(path)
+                    object : NemuIpcLibrary {
+                        override fun nemu_connect(folder: WString, index: Int): Int = if (path == dll15) 99 else 0
+                        override fun nemu_disconnect(handle: Int) {}
+                        override fun nemu_capture_display(
+                            handle: Int, displayId: Int, bufferSize: Int,
+                            width: IntByReference, height: IntByReference, pixels: Pointer?,
+                        ): Int {
+                            width.value = 2; height.value = 1
+                            return 0
+                        }
+                    }
+                },
+                onEvent = events::add,
+            )
+            assertNotNull(opened)
+            opened!!.close()
+            assertEquals(listOf(dll12, dll15), tried)
+            assertTrue(events.any { "Android 15" in it })
+        } finally {
+            tempRoot.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `AdbLocator discovers deep MuMu 15 and other emulator ADB binaries`() {
+        val tempRoot = Files.createTempDirectory("multi-emu-adb-test")
+        try {
+            val mumuProcess = tempRoot.resolve("MuMu/nx_device/15.0/shell/MuMuNxDevice.exe")
+            val mumuAdb = tempRoot.resolve("MuMu/nx_main/adb.exe")
+            val bsProcess = tempRoot.resolve("BlueStacks/HD-Player.exe")
+            val bsAdb = tempRoot.resolve("BlueStacks/HD-Adb.exe")
+            val noxProcess = tempRoot.resolve("Nox/bin/Nox.exe")
+            val noxAdb = tempRoot.resolve("Nox/bin/nox_adb.exe")
+            Files.createDirectories(mumuProcess.parent)
+            Files.createDirectories(mumuAdb.parent)
+            Files.createDirectories(bsProcess.parent)
+            Files.createDirectories(noxProcess.parent)
+            Files.writeString(mumuAdb, "stub")
+            Files.writeString(bsAdb, "stub")
+            Files.writeString(noxAdb, "stub")
+
+            val candidates = AdbLocator.vendorCandidates(listOf(mumuProcess, bsProcess, noxProcess))
+            assertTrue(candidates.contains(mumuAdb.toAbsolutePath().normalize()))
+            assertTrue(candidates.contains(bsAdb.toAbsolutePath().normalize()))
+            assertTrue(candidates.contains(noxAdb.toAbsolutePath().normalize()))
+
+            // Vendor isolation: non-MuMu process must not discover MuMu binaries or managers.
+            val bsOnly = AdbLocator.vendorCandidates(listOf(bsProcess))
+            assertFalse(bsOnly.contains(mumuAdb.toAbsolutePath().normalize()))
+            assertFalse(bsOnly.contains(noxAdb.toAbsolutePath().normalize()))
+            val mumuManager = tempRoot.resolve("MuMu/nx_main/MuMuManager.exe")
+            Files.writeString(mumuManager, "stub")
+            assertTrue(MuMuDeviceDiscovery.candidateManagers(bsAdb, listOf(bsProcess, noxProcess)).isEmpty())
+        } finally {
+            tempRoot.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `DeviceOffline followed by Raw retry Timeout falls back to healthy Png without losing session`() = runBlocking {
+        val adb = FakeAdb()
+        var rawPhase = 0
+        adb.handler = { call ->
+            if (call.screenshot && "-p" !in call.arguments) {
+                when (rawPhase) {
+                    1 -> { rawPhase = 2; AdbResult.Failure(AdbFailureKind.DeviceOffline, "transient offline") }
+                    2 -> AdbResult.Failure(AdbFailureKind.Timeout, "raw retry timed out")
+                    else -> adb.default(call)
+                }
+            } else {
+                adb.default(call)
+            }
+        }
+        val lost = CopyOnWriteArrayList<String>()
+        val dir = Files.createTempDirectory("raw-offline-timeout-png")
+        try {
+            AdbDeviceService(
+                adb = adb,
+                dataDirectory = dir,
+                gamePackages = setOf(FakeAdb.GAME),
+                onEvent = {},
+                onLost = { lost += it },
+                touchFactory = TouchConnectionFactory { _, _, _ ->
+                    object : TouchConnection {
+                        override val header = MaaTouchHeader(10, 1920, 1080, 255, 123)
+                        override val alive = true
+                        override suspend fun send(commands: String, durationMillis: Long) {}
+                        override fun close() {}
+                    }
+                },
+                leases = UserResourceLeases(dir.resolve("leases")),
+                expectedBootId = null,
+                verifiedPackageCache = dir.resolve("verified-packages"),
+                backgroundDispatcher = Dispatchers.IO,
+                clockNanos = System::nanoTime,
+            ).use { service ->
+                service.connect("127.0.0.1:16384")
+                assertEquals(CaptureMode.Raw, (service.state.value as DeviceConnectionState.Ready).device.selectedMode)
+                rawPhase = 1
+                val frame = service.capture()
+                assertEquals(2, frame.width)
                 assertEquals(CaptureMode.Png, (service.state.value as DeviceConnectionState.Ready).device.selectedMode)
                 assertTrue(lost.isEmpty())
             }

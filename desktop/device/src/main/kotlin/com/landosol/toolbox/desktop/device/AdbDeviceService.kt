@@ -28,7 +28,7 @@ class AdbDeviceService internal constructor(
     private val verifiedPackageCache: Path,
     backgroundDispatcher: CoroutineDispatcher,
     private val clockNanos: () -> Long,
-    private val fastCaptureFactory: suspend (String, String, Pair<Int, Int>, (String) -> Unit) -> FastCaptureBackend? = { _, _, _, _ -> null },
+    private val fastCaptureFactory: suspend (String, String, Pair<Int, Int>, String?, (String) -> Unit) -> FastCaptureBackend? = { _, _, _, _, _ -> null },
 ) : DeviceService {
     constructor(
         adb: AdbExecutor,
@@ -43,9 +43,9 @@ class AdbDeviceService internal constructor(
     ) : this(
         adb, dataDirectory, gamePackages, onEvent, onLost, touchFactory, leases, expectedBootId, verifiedPackageCache,
         backgroundDispatcher = Dispatchers.IO, clockNanos = System::nanoTime,
-        fastCaptureFactory = { serial, executable, size, emit ->
+        fastCaptureFactory = { serial, executable, size, androidRelease, emit ->
             if (adb is ProcessAdbExecutor && adb.isLocalAdbServer) {
-                MuMuRendererCapture.tryOpen(serial, executable, size, emit)
+                MuMuRendererCapture.tryOpen(serial, executable, size, androidRelease, emit)
             } else null
         },
     )
@@ -215,7 +215,7 @@ class AdbDeviceService internal constructor(
             val identity = identities.read(serial, size)
             emit("设备信息与游戏签名检查：${(System.nanoTime() - identityStarted) / 1_000_000} ms")
             val awake = DeviceParsers.awake(adb.shell(serial, listOf("dumpsys", "power")).requireSuccess().text())
-            val fastBackend = fastCaptureFactory(serial, adb.executable, size, ::emit)
+            val fastBackend = fastCaptureFactory(serial, adb.executable, size, identity.release, ::emit)
             capturer = ScreenCapturer(adb, serial, fastBackend)
             if (initial) mutableState.value = DeviceConnectionState.Verifying(serial, "测试截图速度")
             val (timing, selected) = capturer.benchmark(::emit)
@@ -485,7 +485,10 @@ class AdbDeviceService internal constructor(
             }
             val remainingBackups = if (mode == primary) backups else backups.drop(1)
             val allowBackupSweep = if (mode == primary) {
-                preservePrimary && retryKind !in transientTransportFailures
+                preservePrimary && (
+                    retryKind !in transientTransportFailures ||
+                        (retryKind == AdbFailureKind.Timeout && !transportRecovered)
+                    )
             } else {
                 retryKind !in setOf(AdbFailureKind.DeviceOffline, AdbFailureKind.DeviceNotFound, AdbFailureKind.ConnectionRefused)
             }

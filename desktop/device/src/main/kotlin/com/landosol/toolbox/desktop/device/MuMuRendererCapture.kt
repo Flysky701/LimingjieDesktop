@@ -62,41 +62,81 @@ internal object MuMuRendererCapture {
         return os.startsWith("Windows", ignoreCase = true) && ("64" in arch)
     }
 
-    /** Derives MuMu's installation root from `MuMuManager.exe` (v4 `shell/` or v5 `nx_main/`). */
+    /**
+     * Derives MuMu's installation root from `MuMuManager.exe` across v4 (`shell/`),
+     * v5/15 (`nx_main/`), and nested device layouts (`nx_device/<ver>/shell/`).
+     */
     internal fun resolveInstallRoot(managerPath: Path): Path {
         val normalized = managerPath.toAbsolutePath().normalize()
         val parent = normalized.parent ?: return normalized
         val parentName = parent.fileName?.toString().orEmpty()
-        return if (parentName.equals("shell", ignoreCase = true) ||
+        val stepped = if (parentName.equals("shell", ignoreCase = true) ||
             parentName.equals("nx_main", ignoreCase = true)
         ) {
             parent.parent ?: parent
         } else {
             parent
         }
+        val grandParent = stepped.parent
+        return if (grandParent?.fileName?.toString().equals("nx_device", ignoreCase = true)) {
+            grandParent.parent ?: stepped
+        } else {
+            stepped
+        }
     }
 
-    /** Candidate locations of `external_renderer_ipc.dll` across MuMu 12 v4, v5 (Android 12/15), and direct layouts. */
-    internal fun candidateDllPaths(installRoot: Path): List<Path> {
+    internal fun androidMajorVersion(release: String?): String? =
+        release?.trim()?.takeIf { it.isNotEmpty() }?.let { Regex("^(\\d+)").find(it)?.groupValues?.get(1) }
+
+    /**
+     * Candidate locations of `external_renderer_ipc.dll` across MuMu 12 (v4/v5) and MuMu 15 (Android 15).
+     * When [androidRelease] is known (e.g. "15" or "12"), the matching `nx_device/<major>*` SDK path
+     * is prioritized first so coexisting Android 12 and 15 installations bind the matching library.
+     */
+    internal fun candidateDllPaths(installRoot: Path, androidRelease: String? = null): List<Path> {
         val root = installRoot.toAbsolutePath().normalize()
-        val result = linkedSetOf<Path>()
-        // MuMu 12 v4 standard path
-        result.add(root.resolve("shell").resolve("sdk").resolve(DLL_NAME))
-        // MuMu 12 v5 Android 12 standard path
-        result.add(root.resolve("nx_device").resolve("12.0").resolve("shell").resolve("sdk").resolve(DLL_NAME))
-        // MuMu 12 v5 other device versions (e.g. Android 15: nx_device/15.0/shell/sdk/...)
+        val major = androidMajorVersion(androidRelease)
         val nxDevice = root.resolve("nx_device")
-        if (Files.isDirectory(nxDevice)) {
+        val discoveredVersionDirs = if (Files.isDirectory(nxDevice)) {
             runCatching {
                 Files.list(nxDevice).use { children ->
-                    children.filter(Files::isDirectory).sorted().forEach { versionDir ->
-                        result.add(versionDir.resolve("shell").resolve("sdk").resolve(DLL_NAME))
-                    }
+                    children.filter(Files::isDirectory)
+                        .sorted(
+                            compareByDescending<Path> { it.fileName?.toString()?.toDoubleOrNull() ?: Double.NEGATIVE_INFINITY }
+                                .thenByDescending { it.fileName?.toString().orEmpty() },
+                        )
+                        .toList()
+                }
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+
+        val result = linkedSetOf<Path>()
+        if (major != null) {
+            result.add(nxDevice.resolve("$major.0").resolve("shell").resolve("sdk").resolve(DLL_NAME))
+            for (dir in discoveredVersionDirs) {
+                val name = dir.fileName?.toString().orEmpty()
+                if (name == major || name.startsWith("$major.")) {
+                    result.add(dir.resolve("shell").resolve("sdk").resolve(DLL_NAME))
                 }
             }
+            if (major == "12") {
+                // MuMu 12 v4 standard path
+                result.add(root.resolve("shell").resolve("sdk").resolve(DLL_NAME))
+            }
         }
-        // MuMu 12 v5 alternate nx_main placement
+        // MuMu v5/15 unified nx_main placement
         result.add(root.resolve("nx_main").resolve(DLL_NAME))
+        // All discovered nx_device/<ver> directories (newest version first, e.g. 15.0 before 12.0)
+        for (dir in discoveredVersionDirs) {
+            result.add(dir.resolve("shell").resolve("sdk").resolve(DLL_NAME))
+        }
+        // Explicit defaults for Android 15 and Android 12 when directories aren't listed yet
+        result.add(nxDevice.resolve("15.0").resolve("shell").resolve("sdk").resolve(DLL_NAME))
+        result.add(nxDevice.resolve("12.0").resolve("shell").resolve("sdk").resolve(DLL_NAME))
+        // MuMu 12 v4 standard path
+        result.add(root.resolve("shell").resolve("sdk").resolve(DLL_NAME))
         // Root fallback
         result.add(root.resolve(DLL_NAME))
         return result.toList()
@@ -205,30 +245,74 @@ internal object MuMuRendererCapture {
         serial: String,
         adbExecutable: String,
         expectedSize: Pair<Int, Int>,
+        androidRelease: String? = null,
         onEvent: (String) -> Unit,
-    ): FastCaptureBackend? = withContext(Dispatchers.IO) {
-        if (!isSupportedHost()) return@withContext null
-        val binding = MuMuDeviceDiscovery.resolveInstance(serial, adbExecutable) ?: return@withContext null
-        val installRoot = resolveInstallRoot(binding.managerPath)
-        val dllPath = candidateDllPaths(installRoot).firstOrNull(Files::isRegularFile)
-        if (dllPath == null) {
-            onEvent("未找到 MuMu 渲染截图库（$DLL_NAME），继续使用 ADB 截图")
-            return@withContext null
+    ): FastCaptureBackend? {
+        if (!isSupportedHost()) return null
+        var opened: FastCaptureBackend? = null
+        return try {
+            withContext(Dispatchers.IO) {
+                val binding = MuMuDeviceDiscovery.resolveInstance(serial, adbExecutable) ?: return@withContext null
+                val installRoot = resolveInstallRoot(binding.managerPath)
+                val dllPaths = candidateDllPaths(installRoot, androidRelease).filter(Files::isRegularFile)
+                if (dllPaths.isEmpty()) {
+                    onEvent("未找到 MuMu 渲染截图库（$DLL_NAME），继续使用 ADB 截图")
+                    return@withContext null
+                }
+                val candidate = openFirstWorking(
+                    installRoot = installRoot,
+                    dllPaths = dllPaths,
+                    instanceIndex = binding.instanceIndex,
+                    expectedSize = expectedSize,
+                    androidRelease = androidRelease,
+                    loadLibrary = { path -> Native.load(path.toAbsolutePath().toString(), NemuIpcLibrary::class.java) },
+                    onEvent = onEvent,
+                ) ?: return@withContext null
+                opened = candidate
+                if (!currentCoroutineContext().isActive) {
+                    candidate.close()
+                    opened = null
+                    throw CancellationException("MuMu 渲染通道打开期间已取消")
+                }
+                candidate
+            }
+        } catch (cancelled: CancellationException) {
+            // Closes the handle even if cancellation happens while dispatching back from Dispatchers.IO.
+            opened?.close()
+            throw cancelled
         }
-        val opened = openWithLibrary(
-            installRoot = installRoot,
-            dllPath = dllPath,
-            instanceIndex = binding.instanceIndex,
-            expectedSize = expectedSize,
-            loadLibrary = { path -> Native.load(path.toAbsolutePath().toString(), NemuIpcLibrary::class.java) },
-            onEvent = onEvent,
-        ) ?: return@withContext null
-        // Close the native handle immediately if the caller was cancelled while opening.
-        if (!currentCoroutineContext().isActive) {
-            opened.close()
-            throw CancellationException("MuMu 渲染通道打开期间已取消")
+    }
+
+    internal fun openFirstWorking(
+        installRoot: Path,
+        dllPaths: List<Path>,
+        instanceIndex: Int,
+        expectedSize: Pair<Int, Int>,
+        androidRelease: String? = null,
+        loadLibrary: (Path) -> NemuIpcLibrary,
+        onEvent: (String) -> Unit,
+    ): FastCaptureBackend? {
+        val lastErrors = mutableListOf<String>()
+        for (dllPath in dllPaths) {
+            val attemptEvents = mutableListOf<String>()
+            val opened = openWithLibrary(
+                installRoot = installRoot,
+                dllPath = dllPath,
+                instanceIndex = instanceIndex,
+                expectedSize = expectedSize,
+                androidRelease = androidRelease,
+                loadLibrary = loadLibrary,
+                onEvent = attemptEvents::add,
+            )
+            if (opened != null) {
+                attemptEvents.forEach(onEvent)
+                return opened
+            }
+            lastErrors.clear()
+            lastErrors.addAll(attemptEvents)
         }
-        opened
+        lastErrors.forEach(onEvent)
+        return null
     }
 
     internal fun openWithLibrary(
@@ -238,6 +322,7 @@ internal object MuMuRendererCapture {
         expectedSize: Pair<Int, Int>,
         loadLibrary: (Path) -> NemuIpcLibrary,
         onEvent: (String) -> Unit,
+        androidRelease: String? = null,
     ): FastCaptureBackend? {
         val library = try {
             loadLibrary(dllPath)
@@ -276,7 +361,8 @@ internal object MuMuRendererCapture {
                 onEvent("MuMu 渲染通道尺寸（${probed.first}×${probed.second}）与设备尺寸（${expectedSize.first}×${expectedSize.second}）不一致，回退 ADB 截图")
                 null
             } else {
-                onEvent("已启用 MuMu 渲染高速截图通道（实例 #$instanceIndex）")
+                val versionSuffix = androidRelease?.trim()?.takeIf { it.isNotEmpty() }?.let { "，Android $it" }.orEmpty()
+                onEvent("已启用 MuMu 渲染高速截图通道（实例 #$instanceIndex$versionSuffix）")
                 session
             }
         } catch (cancelled: CancellationException) {

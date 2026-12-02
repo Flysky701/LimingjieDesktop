@@ -14,14 +14,83 @@ import java.util.zip.ZipInputStream
 
 object AdbLocator {
     internal fun emulatorCommands(): List<Path> = ProcessHandle.allProcesses().use { processes ->
-        processes.map { it.info().command().orElse("") }.filter { it.isNotBlank() && Regex("mumu|nemu|ldplayer|dnplayer|ldvbox|leidian", RegexOption.IGNORE_CASE).containsMatchIn(it) }
+        processes.map { it.info().command().orElse("") }
+            .filter {
+                it.isNotBlank() &&
+                    Regex("mumu|nemu|ldplayer|dnplayer|ldvbox|leidian|bluestacks|hd-player|nox|memu", RegexOption.IGNORE_CASE)
+                        .containsMatchIn(it)
+            }
             .map { Path.of(it) }.toList()
     }
+
+    private val genericParentNames = setOf("program files", "program files (x86)", "users", "windows", "programdata")
+
+    internal fun isGenericSystemDirectory(path: Path): Boolean {
+        val normalized = path.toAbsolutePath().normalize()
+        if (normalized.parent == null) return true // Drive or filesystem root
+        return normalized.fileName?.toString()?.lowercase() in genericParentNames
+    }
+
     internal fun vendorCandidates(commands: List<Path>): List<Path> = commands.flatMap { command ->
-        generateSequence(command.parent) { it.parent }.take(3).flatMap { root ->
-            sequenceOf(root.resolve("adb.exe"), root.resolve("shell/adb.exe"), root.resolve("nx_main/adb.exe"), root.resolve("vmonitor/bin/adb.exe"))
-        }.toList()
-    }.distinct()
+        val pathText = command.toString()
+        val isMuMu = Regex("mumu|nemu", RegexOption.IGNORE_CASE).containsMatchIn(pathText)
+        val isLdPlayer = Regex("ldplayer|dnplayer|ldvbox|leidian", RegexOption.IGNORE_CASE).containsMatchIn(pathText)
+        val isBlueStacks = Regex("bluestacks|hd-player", RegexOption.IGNORE_CASE).containsMatchIn(pathText)
+        val isNox = Regex("nox", RegexOption.IGNORE_CASE).containsMatchIn(pathText)
+        val isMemu = Regex("memu", RegexOption.IGNORE_CASE).containsMatchIn(pathText)
+        val maxDepth = when {
+            isMuMu -> 4
+            isLdPlayer -> 3
+            isBlueStacks || isNox || isMemu -> 2
+            else -> 3
+        }
+        val ancestors = generateSequence(command.toAbsolutePath().normalize().parent) { it.parent }
+            .take(maxDepth)
+            .takeWhile { !isGenericSystemDirectory(it) }
+            .toList()
+        ancestors.flatMap { root ->
+            buildList {
+                when {
+                    isMuMu -> {
+                        add(root.resolve("adb.exe"))
+                        add(root.resolve("shell/adb.exe"))
+                        add(root.resolve("nx_main/adb.exe"))
+                        add(root.resolve("vmonitor/bin/adb.exe"))
+                        val nxDevice = root.resolve("nx_device")
+                        if (Files.isDirectory(nxDevice)) {
+                            runCatching {
+                                Files.list(nxDevice).use { children ->
+                                    children.filter(Files::isDirectory)
+                                        .sorted(
+                                            compareByDescending<Path> { it.fileName?.toString()?.toDoubleOrNull() ?: Double.NEGATIVE_INFINITY }
+                                                .thenByDescending { it.fileName?.toString().orEmpty() },
+                                        )
+                                        .forEach { versionDir -> add(versionDir.resolve("shell/adb.exe")) }
+                                }
+                            }
+                        }
+                    }
+                    isBlueStacks -> {
+                        add(root.resolve("HD-Adb.exe"))
+                        add(root.resolve("adb.exe"))
+                    }
+                    isNox -> {
+                        add(root.resolve("nox_adb.exe"))
+                        add(root.resolve("bin/adb.exe"))
+                        add(root.resolve("adb.exe"))
+                    }
+                    isMemu -> {
+                        add(root.resolve("adb.exe"))
+                        add(root.resolve("bin/adb.exe"))
+                    }
+                    else -> {
+                        add(root.resolve("adb.exe"))
+                        add(root.resolve("shell/adb.exe"))
+                    }
+                }
+            }
+        }
+    }.map { it.toAbsolutePath().normalize() }.distinct()
 
     suspend fun find(configuredPath: String? = null, downloadedDirectory: Path? = null): AdbLocation? = withContext(Dispatchers.IO) {
         resolve(configuredPath, { automaticCandidates(downloadedDirectory) }) { path ->
