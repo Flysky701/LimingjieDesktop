@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.labyrinth.kernel.planning.ShopPlanningPolicy
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
@@ -19,7 +20,7 @@ data class LabyrinthRerollSettings(
     val customNodePlan: LabyrinthCustomNodePlan = LabyrinthCustomNodePlan(),
     val targetScore: Long = LabyrinthRerollOptions.DEFAULT_TARGET_SCORE,
 ) {
-    fun toConfig(accountId: Long): LabyrinthRerollConfig {
+    fun toConfig(accountId: Long, shopPolicy: ShopPlanningPolicy = ShopPlanningPolicy()): LabyrinthRerollConfig {
         require(validationError() == null)
         return LabyrinthRerollConfig(accountId = accountId, guildId = guildId, difficulty = difficulty,
             maxAttempts = maxAttempts.toInt(), retireExisting = retireExisting,
@@ -29,7 +30,7 @@ data class LabyrinthRerollSettings(
                 thirdBlockChoice = thirdBlockChoice,
                 area3BossIds = area3BossIds.toSet(), area5BossIds = area5BossIds.toSet(),
                 customNodePlan = customNodePlan,
-                targetScore = targetScore))
+                targetScore = targetScore, shopPolicy = shopPolicy))
     }
 
     fun validationError(): String? = when {

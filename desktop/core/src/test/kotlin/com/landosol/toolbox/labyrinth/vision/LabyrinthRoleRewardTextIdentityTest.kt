@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth.vision
 
+import com.landosol.toolbox.vision.NativeBitmap
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -70,5 +71,58 @@ class LabyrinthRoleRewardTextIdentityTest {
 
     @Test fun `repeated icon variants of the same identity are not competing names`() {
         assertEquals("1002", roleRewardExactName("千歌（礼服）", names + names[1])?.characterId)
+    }
+
+    @Test fun `portrait verification is reused only for the same portrait and reward round`() {
+        val width = 640
+        val height = 360
+        val page = LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION
+        val rewardSlot = LabyrinthCharacterRecognizer().roleRewardSlots(
+            com.landosol.toolbox.vision.PixelImage(width, height, IntArray(width * height)),
+        ).first()
+        val rect = rewardSlot.screenRect
+        val portraitPixel = (rect.top + 1) * width + rect.left + 1
+        val old = NativeBitmap.create(width, height)
+        val changed = NativeBitmap.create(IntArray(width * height).apply { this[portraitPixel] = -1 }, width, height)
+        val frame = LabyrinthEntryFrameResult(
+            LabyrinthEntryPageObservation(page, 1.0, mapOf(page to 1.0), LabyrinthAnchorScores(mapOf(
+                EntryAnchorId.ROLE_REWARD_TITLE to 1.0, EntryAnchorId.ROLE_REWARD_INSTRUCTION to 1.0,
+            ))), emptyList(), 0, characterMatches = listOf(rewardSlot),
+        )
+        var nameReads = 0
+        var portraitReads = 0
+        val resolver = LabyrinthRoleRewardNameResolver(
+            names = names,
+            submitTextRead = { _, done -> nameReads++; done("千歌") },
+            recognizePortrait = { bitmap, _ ->
+                portraitReads++
+                val identity = names[if (bitmap.getPixel(rect.left + 1, rect.top + 1) == 0) 0 else 1]
+                rewardSlot.copy(characterId = identity.characterId, displayName = identity.displayName,
+                    trusted = true, confidence = 1.0, rivalMargin = 1.0)
+            },
+        )
+        fun resolve(bitmap: NativeBitmap, round: Long = 1L, rewardInputAt: Long = Long.MIN_VALUE) =
+            resolver.resolve(bitmap, frame, round, rewardInputAt).characterMatches.single().characterId
+
+        try {
+            assertNull(resolve(old))
+            assertEquals("1001", resolve(old))
+            assertEquals("1001", resolve(old))
+            assertEquals(1, portraitReads)
+            assertEquals("1002", resolve(changed))
+            assertEquals(1, nameReads)
+            assertEquals(2, portraitReads)
+
+            // The next round can begin on the same page with identical name and portrait pixels.
+            assertNull(resolve(changed, rewardInputAt = 100L))
+            assertEquals("1002", resolve(changed, rewardInputAt = 100L))
+            assertNull(resolve(changed, round = 2L))
+            assertEquals("1002", resolve(changed, round = 2L))
+            assertEquals(3, nameReads)
+            assertEquals(4, portraitReads)
+        } finally {
+            old.recycle()
+            changed.recycle()
+        }
     }
 }

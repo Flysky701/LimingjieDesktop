@@ -1,6 +1,7 @@
 package com.landosol.toolbox.labyrinth
 
 import com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpening
+import com.landosol.toolbox.labyrinth.kernel.planning.ShopPlanningPolicy
 import com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpeningCheck
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthResume
@@ -49,6 +50,16 @@ class LabyrinthReusableOpeningSnapshotTest {
         )
 
         assertTrue(result is LabyrinthBatchReusableOpeningCheck.Valid)
+    }
+
+    @Test
+    fun `score evaluated opening requires the same shop policy for batch reuse`() {
+        val resume = LabyrinthResume(77L, 2, null, listOf(node))
+        val saved = route.copy(targetScore = 44_000, shopPolicy = ShopPlanningPolicy(refreshFromArea = 4))
+        assertTrue(labyrinthReusableOpeningSnapshotCheck(opening, top, resume, saved, saved.shopPolicy)
+            is LabyrinthBatchReusableOpeningCheck.Valid)
+        assertTrue(labyrinthReusableOpeningSnapshotCheck(opening, top, resume, saved, ShopPlanningPolicy())
+            is LabyrinthBatchReusableOpeningCheck.Stale)
     }
 
     @Test

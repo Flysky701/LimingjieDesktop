@@ -44,12 +44,12 @@ class EventDomainUnknownSlotOcrTest {
             }, readUnknownOptionText = { readSlots })
         try {
             repeat(3) { resolver.resolve(bitmap, frame) }
-            assertEquals(1, requests)
+            assertEquals(2, requests)
             readSlots = true
             repeat(2) { resolver.resolve(bitmap, frame) }
             val obs = requireNotNull(resolver.resolve(bitmap, frame).eventChoiceSelection)
             assertTrue(obs.trusted && !obs.catalogMatched && obs.stableFrames >= 2)
-            assertEquals(3, requests)
+            assertEquals(4, requests)
             assertFalse(UnknownGameEventPolicy.SAFE_PARSE_OR_WAIT.allows(obs.choices[0].choice))
             assertTrue(UnknownGameEventPolicy.SAFE_PARSE_OR_WAIT.allows(obs.choices[1].choice))
             assertTrue(obs.choices.all { it.enabledConfidence >= 0.35 })

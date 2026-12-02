@@ -20,6 +20,7 @@ data class ScoreTargetGateConfig(
     val midRunExWinProb: Double = 0.98,
     val midRunBossWinProb: Double = 0.99,
     val midRunHardUpperOnly: Boolean = false,
+    val shopPolicy: ShopPlanningPolicy = ShopPlanningPolicy(),
 ) {
     init {
         require(lambdaRate.isFinite() && lambdaRate >= 0.0)
@@ -368,7 +369,6 @@ fun replanMidRunRouteFromCurrentNode(
     config: ScoreTargetGateConfig = ScoreTargetGateConfig(),
     shelfModel: ShopShelfModel? = null,
 ): MidRunRouteReplanResult? {
-    val resolvedShelfModel = shelfModel ?: ShopShelfModel.forOwnedRelics(planningState.relicIds)
     val dag = buildForwardReachableGraph(allMapNodes, currentNodeId, area3BossIds, area5BossIds, planningState.remainingPolicy) ?: return null
     val start = dag.starts.singleOrNull() ?: return null
     val currentNode = dag.nodes.getValue(start)
@@ -393,7 +393,7 @@ fun replanMidRunRouteFromCurrentNode(
 
     fun evaluate(graph: RouteGraph) = evaluateOfficialScoreRoute(graph, difficulty, settings, planningState = planningState,
         passEstimator = passEstimator, config = config, zeroRewardNodeIds = zeroSet, confirmedPts = confirmedPts,
-        scoreRemainder = scoreRemainder, shelfModel = resolvedShelfModel, targetScore = targetScore,
+        scoreRemainder = scoreRemainder, shelfModel = shelfModel, targetScore = targetScore,
         includeDistribution = false)
     val candidate: OfficialScoreRouteEval
     val incumbent: OfficialScoreRouteEval

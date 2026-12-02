@@ -268,30 +268,39 @@ class VisionRedundancyHardeningTest {
         }
         assertEquals(LabyrinthShopCategoryState.READING, resolved.shopObservation!!.items.single().categoryState)
 
-        // Coin resolver uses distinct scales; disagreeing s2 ("1234") vs s3 ("5678") must stay unconfirmed until tie-break agrees.
+        // The cross-check sees real pixels just outside the primary crop.
+        val coinCrop = EntryPixelRect(1215, 942, 210, 72)
+        val extraPixel = 0xff345678.toInt()
+        val coinPixels = IntArray(shopFrame.width * shopFrame.height)
+        coinPixels[(coinCrop.top - 2) * shopFrame.width + coinCrop.left - 2] = extraPixel
+        val coinFrame = NativeBitmap.create(coinPixels, shopFrame.width, shopFrame.height)
         var now = 1_000L
-        val scalesSeen = mutableListOf<Int>()
+        val inputs = mutableListOf<Triple<Int, Int, Int>>()
         val responses = ArrayDeque(listOf("1234", "5678", "5678"))
         val coinResolver = LabyrinthShopCoinResolver(
             submitTextRead = { bmp, cb ->
-                scalesSeen += bmp.width
+                inputs += Triple(bmp.width, bmp.height, bmp.getPixel(0, 0))
                 cb(responses.removeFirst())
             },
             clock = { now },
         )
-        val r1 = coinResolver.resolve(shopFrame, frameResult).shopObservation!!
-        assertFalse(r1.coinBalanceConfirmed)
-        now += 500L
-        val r2 = coinResolver.resolve(shopFrame, frameResult).shopObservation!!
-        assertFalse(r2.coinBalanceConfirmed)
-        now += 500L
-        val r3 = coinResolver.resolve(shopFrame, frameResult).shopObservation!!
-        assertFalse(r3.coinBalanceConfirmed)
-        now += 500L
-        val r4 = coinResolver.resolve(shopFrame, frameResult).shopObservation!!
-        assertTrue(r4.coinBalanceConfirmed)
-        assertEquals(5678, r4.coinBalance)
-        assertTrue("Expected distinct crop widths across variants, got $scalesSeen", scalesSeen.toSet().size >= 2)
+        try {
+            repeat(3) {
+                assertFalse(coinResolver.resolve(coinFrame, frameResult).shopObservation!!.coinBalanceConfirmed)
+                now++
+            }
+            val confirmed = coinResolver.resolve(coinFrame, frameResult).shopObservation!!
+            assertTrue(confirmed.coinBalanceConfirmed)
+            assertEquals(5678, confirmed.coinBalance)
+            assertEquals(listOf(
+                Triple(coinCrop.width, coinCrop.height, 0),
+                Triple(coinCrop.width + 4, coinCrop.height + 4, extraPixel),
+                Triple(coinCrop.width + 8, coinCrop.height + 8, 0),
+            ), inputs)
+        } finally {
+            coinFrame.recycle()
+            shopFrame.recycle()
+        }
     }
 
     @Test

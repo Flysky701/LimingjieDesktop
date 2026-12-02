@@ -31,7 +31,7 @@ class LabyrinthEntryFrameProcessorTest {
         "desktop/core/src/main/resources/assets/resource-packs/cn-bilibili/vision",
     )
     private val cleanupRoot = File(projectRoot, "landosol-workspace-cleanup-20260819")
-    private val processor by lazy(::createProcessor)
+    private val processor by lazy { createProcessor() }
 
     @Test
     fun dateChangePopupWinsGenericSessionErrorOnCurrentClient() {
@@ -226,9 +226,9 @@ class LabyrinthEntryFrameProcessorTest {
         assertEquals(null, recognizer.detectBossTeamIndex(ordinary))
     }
 
-    private fun createProcessor(): LabyrinthEntryFrameProcessor =
+    private fun createProcessor(templates: LabyrinthEntryTemplateSet = loadTemplates()): LabyrinthEntryFrameProcessor =
         LabyrinthEntryFrameProcessor(
-            templates = loadTemplates(),
+            templates = templates,
             characterRecognizer = LabyrinthCharacterRecognizer(loadCharacterTemplates()),
             battleTeamRecognizer = LabyrinthBattleTeamRecognizer(loadBattleTeamTemplates()),
             linkChoiceRecognizer = LabyrinthLinkChoiceRecognizer(loadLinkChoiceTemplates()),
@@ -387,7 +387,7 @@ class LabyrinthEntryFrameProcessorTest {
         val source = File(projectRoot, "desktop/core/src/test/resources/shop/live_purchase_confirmation_20260909.jpg")
         assertTrue("missing live purchase confirmation fixture: $source", source.isFile)
 
-        val result = processor.process(readImage(source))
+        val result = createProcessor(loadShippedTemplates()).process(readImage(source))
 
         assertEquals(
             "scores=${result.observation.stateScores} anchors=${result.observation.anchorScores.values}",
@@ -1041,8 +1041,9 @@ class LabyrinthEntryFrameProcessorTest {
         )
         val sourceRoot = File(projectRoot, "desktop/core/src/test/resources/shop")
 
+        val shopProcessor = createProcessor(loadShippedTemplates())
         fixtures.forEach { (fileName, expected) ->
-            val result = processor.process(readImage(File(sourceRoot, fileName)))
+            val result = shopProcessor.process(readImage(File(sourceRoot, fileName)))
             assertEquals(
                 "fixture=$fileName states=${result.observation.stateScores} anchors=${result.observation.anchorScores.values}",
                 expected,
@@ -1050,8 +1051,9 @@ class LabyrinthEntryFrameProcessorTest {
             )
             assertTrue("fixture=$fileName", result.observation.confidence >= 0.45)
             val shop = requireNotNull(result.shopObservation) { "fixture=$fileName" }
-            assertEquals("fixture=$fileName", 3, shop.items.size)
+            assertEquals("fixture=$fileName", 6, shop.items.size)
             if (expected == LabyrinthEntryPageState.SHOP) {
+                assertEquals("fixture=$fileName", 3, shop.items.count { it.visibility == LabyrinthShopItemVisibility.FULL })
                 assertTrue("fixture=$fileName shop=$shop", shop.recognizedButtonCount >= 2)
             }
             if (expected == LabyrinthEntryPageState.SHOP_PURCHASE_CONFIRMATION) {

@@ -324,7 +324,7 @@ class OfficialEconomyRegressionTest {
         val state = planning.planningState(state(4, 0).ownedCharacterIds)
         val exit = ShopExitState(0, 0, state.ownedCharacterIds, state.relicIds, emptyMap(), false)
         fun forecast(context: LabyrinthRunPlanningContext) =
-            requireNotNull(officialShopContinuation(context, state, ScoreTargetGateConfig()) { _, _ -> false })(exit)
+            requireNotNull(officialShopContinuation(context, state, ScoreTargetGateConfig(shopPolicy = ShopPlanningPolicy(refreshEnabled = false))))(exit)
         val unknown = forecast(planning)
         val supported = setOf(setOf(21, 31), setOf(11, 21, 31), setOf(21, 31, 41), setOf(11, 21, 31, 41))
         assertEquals(supported, scanned)

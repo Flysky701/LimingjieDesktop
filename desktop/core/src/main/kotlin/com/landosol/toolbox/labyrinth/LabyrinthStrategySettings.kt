@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.labyrinth.kernel.planning.ShopPlanningPolicy
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
@@ -270,6 +271,8 @@ data class LabyrinthStrategySettings(
             ),
         )
     }
+
+    fun shopPlanningPolicy() = ShopPlanningPolicy(refreshEnabled = refreshShop, refreshFromArea = refreshFromArea)
 
     fun relicPolicy() = LabyrinthRelicChoicePolicy(LabyrinthRelicChoicePolicyConfig(
         baselineTarget = baselineTarget,

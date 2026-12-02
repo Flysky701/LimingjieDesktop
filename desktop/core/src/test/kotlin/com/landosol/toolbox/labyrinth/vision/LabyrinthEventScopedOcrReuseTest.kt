@@ -210,7 +210,7 @@ class LabyrinthEventScopedOcrReuseTest {
     }
 
     @Test
-    fun `full ocr fallback for non custom two choice event tolerates animation jitter and transient waiting ocr`() {
+    fun `event stability requires independent OCR after similar crops and submission`() {
         val ocr = Json.decodeFromString<LabyrinthEventOcrDocument>(
             File("src/main/resources/assets/resource-packs/cn-bilibili/labyrinth-event-ocr.json").readText(),
         )
@@ -298,62 +298,71 @@ class LabyrinthEventScopedOcrReuseTest {
             }
         }
         val bitmapSmallJitter = NativeBitmap.create(pixelsChangedOnce, width, height)
-        val pixelsMajorShift = pixels.copyOf().also { copy ->
-            for (y in fullCrop.top until fullCrop.top + fullCrop.height) {
-                for (x in fullCrop.left until fullCrop.left + fullCrop.width) {
-                    val v = if ((x + y) % 16 < 8) 0xff101010.toInt() else 0xfff0f0f0.toInt()
-                    copy[y * width + x] = v
-                }
-            }
-            for (rect in mapper.buttonRects(2, width, height)) {
-                for (y in rect.top until rect.top + rect.height) {
-                    copy.fill(0xff63a6f7.toInt(), y * width + rect.left, y * width + rect.left + rect.width)
-                }
-            }
-        }
-        val bitmapMajorShift = NativeBitmap.create(pixelsMajorShift, width, height)
+        val nextBody = NativeBitmap.create(pixels.copyOf().apply {
+            this[(fullCrop.top + 46) * width + fullCrop.left + 4] = 0xff000000.toInt()
+        }, width, height)
+        val title = requireNotNull(mapper.titleBounds(2, width, height))
+        val nextTitle = NativeBitmap.create(pixels.copyOf().apply {
+            // Changes the title signature between the sparse dHash sample points.
+            this[(title.top + 4) * width + title.left + 4] = 0xff000000.toInt()
+        }, width, height)
         try {
-            // 1) Initial title-only probe misses custom titles -> TITLE_FALLBACK switches to fullOcrFallback.
             assertEquals("TITLE_WAITING_OCR", resolver.resolve(bitmapA, unknownFrame).eventOcrDiagnostics?.status)
             assertEquals("TITLE_FALLBACK", resolver.resolve(bitmapA, unknownFrame).eventOcrDiagnostics?.status)
-            // 2) Full OCR fallback caches full text and produces first candidate match for 3315.
             assertEquals("WAITING_OCR", resolver.resolve(bitmapA, unknownFrame).eventOcrDiagnostics?.status)
+            holdPending = true
             val firstMatch = resolver.resolve(bitmapA, unknownFrame)
             assertEquals("CANDIDATE_MATCH", firstMatch.eventOcrDiagnostics?.status)
             assertEquals("3315", firstMatch.eventChoiceSelection?.event?.id)
             assertEquals(1, firstMatch.eventChoiceSelection?.stableFrames)
+            assertEquals(1, resolver.resolve(bitmapA, eventPageFrame).eventChoiceSelection?.stableFrames)
 
-            // 3) Transient WAITING_OCR frame (major crop shift forces cache miss) on EVENT_CHOICE preserves stableFrames=1,
-            //    and once OCR completes again the next frame reaches stableFrames=2, trusted=true.
-            holdPending = true
-            val waiting = resolver.resolve(bitmapMajorShift, eventPageFrame)
+            val waiting = resolver.resolve(bitmapSmallJitter, eventPageFrame)
             assertEquals("WAITING_OCR", waiting.eventOcrDiagnostics?.status)
-            deferredDone?.invoke(fullText3315)
-            holdPending = false
-            val secondAfterWait = resolver.resolve(bitmapMajorShift, eventPageFrame)
-            assertEquals("TRUSTED_MATCH", secondAfterWait.eventOcrDiagnostics?.status)
-            assertEquals(2, secondAfterWait.eventChoiceSelection?.stableFrames)
-            assertTrue(secondAfterWait.eventChoiceSelection?.trusted == true)
+            assertEquals("HIT", waiting.eventOcrDiagnostics?.cache?.status)
+            assertTrue(waiting.eventOcrDiagnostics?.cache?.fingerprintDistance in 1..8)
+            assertNull(waiting.eventChoiceSelection)
+            requireNotNull(deferredDone)(fullText3315)
+            assertTrue(resolver.resolve(bitmapA, eventPageFrame).eventChoiceSelection?.trusted == true)
 
-            // 4) Non-custom fullOcrFallback also accepts 1..8 bit crop jitter when reusing text directly.
-            holdPending = true
-            resolver.resolve(bitmapA, eventPageFrame)
-            deferredDone?.invoke(fullText3315)
-            holdPending = false
-            val anchor = resolver.resolve(bitmapA, eventPageFrame)
-            val reused = resolver.resolve(bitmapSmallJitter, eventPageFrame)
-            val distance = reused.eventOcrDiagnostics?.cache?.fingerprintDistance
-            assertEquals("HIT", reused.eventOcrDiagnostics?.cache?.status)
-            assertTrue("expected distance in 1..8, got $distance", distance in 1..8)
-            assertEquals("TRUSTED_MATCH", reused.eventOcrDiagnostics?.status)
-            assertEquals(
-                requireNotNull(anchor.eventChoiceSelection).stableFrames + 1,
-                reused.eventChoiceSelection?.stableFrames,
+            val changedBody = resolver.resolve(nextBody, eventPageFrame)
+            assertEquals("HIT", changedBody.eventOcrDiagnostics?.cache?.status)
+            assertEquals(0, changedBody.eventOcrDiagnostics?.cache?.fingerprintDistance)
+            assertNull(changedBody.eventChoiceSelection)
+            val bodyRequest = requireNotNull(deferredDone)
+            val switched = resolver.resolve(nextTitle, eventPageFrame)
+            assertEquals("TITLE_WAITING_OCR", switched.eventOcrDiagnostics?.status)
+            assertNull(switched.eventChoiceSelection)
+            bodyRequest(fullText3315)
+            val oldRequest = requireNotNull(deferredDone)
+            fun afterSubmit(capturedAt: Long = 101L) = resolver.resolve(
+                bitmapA, eventPageFrame, submittedAt = 100L, capturedAt = capturedAt,
             )
+            assertEquals("PRE_SUBMISSION_FRAME", afterSubmit(capturedAt = 100L).eventOcrDiagnostics?.status)
+            oldRequest(fullText3315)
+            holdPending = false
+            assertEquals("TITLE_WAITING_OCR", afterSubmit().eventOcrDiagnostics?.status)
+            assertEquals("TITLE_FALLBACK", afterSubmit(102L).eventOcrDiagnostics?.status)
+            assertNull(afterSubmit(103L).eventChoiceSelection)
+            holdPending = true
+            assertEquals(1, afterSubmit(104L).eventChoiceSelection?.stableFrames)
+            val reused = requireNotNull(afterSubmit(105L).eventChoiceSelection)
+            assertEquals(1, reused.stableFrames)
+            assertFalse(reused.trusted)
+            requireNotNull(deferredDone)(fullText3315)
+            assertTrue(afterSubmit(106L).eventChoiceSelection?.trusted == true)
+
+            val otherPage = eventPageFrame.copy(
+                observation = eventPageFrame.observation.copy(state = LabyrinthEntryPageState.NODE_SELECTION),
+            )
+            resolver.resolve(bitmapA, otherPage, submittedAt = 100L, capturedAt = 107L)
+            holdPending = false
+            assertNull(afterSubmit(108L).eventChoiceSelection)
         } finally {
             bitmapA.recycle()
             bitmapSmallJitter.recycle()
-            bitmapMajorShift.recycle()
+            nextBody.recycle()
+            nextTitle.recycle()
         }
     }
 

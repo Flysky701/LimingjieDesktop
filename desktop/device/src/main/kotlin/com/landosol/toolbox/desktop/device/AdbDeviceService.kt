@@ -420,10 +420,23 @@ class AdbDeviceService internal constructor(
                 value.lastCaptureCompleted = clockNanos()
             }
             requireCurrent(value)
+            val fastTiming = if (mode != CaptureMode.MuMu) value.capturer.retryFastValidation(frame, ::emit) else null
+            requireCurrent(value)
             if (value.capturePaused) acceptRecoveredFrame(value, mode, frame)
             else {
                 if (value.checkingTransport) lifecycle.withLock { requireCurrent(value) }
                 value.frameSize = frame.width to frame.height
+            }
+            if (fastTiming != null) {
+                lifecycle.withLock {
+                    requireCurrent(value)
+                    val ready = value.ready
+                    val currentTiming = ready.timing.first { it.mode == ready.selectedMode }
+                    val selected = ScreenCapturer.selectCaptureTiming(listOf(currentTiming, fastTiming))!!.mode
+                    value.ready = ready.copy(timing = ready.timing + fastTiming, selectedMode = selected)
+                    mutableState.value = DeviceConnectionState.Ready(value.ready)
+                    emit("MuMu 渲染画面核验通过：p50 ${fastTiming.p50Millis} ms，p95 ${fastTiming.p95Millis} ms，当前使用 $selected")
+                }
             }
             value.failures = 0
             value.failureSince = 0

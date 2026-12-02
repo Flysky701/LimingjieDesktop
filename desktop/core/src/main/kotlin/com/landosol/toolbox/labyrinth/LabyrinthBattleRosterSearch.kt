@@ -37,7 +37,9 @@ internal class LabyrinthBattleRosterSearch {
         val direction: LabyrinthBattleRosterScrollDirection,
         val originPosition: Double,
         val observations: Int = 0,
+        val firstObservationAt: Long? = null,
         val samePositionStableObservations: Int = 0,
+        val firstSamePositionAt: Long? = null,
         val originVisibleSignature: String? = null,
         val isProbe: Boolean = false,
     )
@@ -71,6 +73,7 @@ internal class LabyrinthBattleRosterSearch {
         sessionId: AutomationSessionId,
         observation: LabyrinthBattleTeamObservation,
         recommendedIds: List<String>,
+        timestampMillis: Long,
     ): LabyrinthBattleRosterSearchDecision {
         val stableContext = if (
             observation.recognitionState == LabyrinthBattleTeamRecognitionState.STABLE &&
@@ -97,14 +100,17 @@ internal class LabyrinthBattleRosterSearch {
         }
 
         pendingScroll?.let { pending ->
-            val nextPending = pending.copy(observations = pending.observations + 1)
+            val firstObservationAt = pending.firstObservationAt ?: timestampMillis
+            val nextPending = pending.copy(observations = pending.observations + 1, firstObservationAt = firstObservationAt)
             pendingScroll = nextPending
+            val settleLimitReached = nextPending.observations >= MAX_SCROLL_SETTLE_OBSERVATIONS &&
+                timestampMillis - firstObservationAt >= MAX_SCROLL_SETTLE_MIN_SPAN_MILLIS
             if (
                 observation.recognitionState != LabyrinthBattleTeamRecognitionState.STABLE ||
                 observation.currentFilter == LabyrinthBattleElementFilter.UNKNOWN ||
                 observation.visibleCharacters.isEmpty()
             ) {
-                if (nextPending.observations >= MAX_SCROLL_SETTLE_OBSERVATIONS) {
+                if (settleLimitReached) {
                     pendingScroll = null
                     return probe(observation, nextPending)
                 }
@@ -118,7 +124,7 @@ internal class LabyrinthBattleRosterSearch {
                 val contentMoved = lastVisibleSignature != null &&
                     pending.originVisibleSignature != null &&
                     lastVisibleSignature != pending.originVisibleSignature
-                if (contentMoved || nextPending.observations >= MAX_SCROLL_SETTLE_OBSERVATIONS) {
+                if (contentMoved || settleLimitReached) {
                     pendingScroll = null
                     return probe(observation, nextPending)
                 }
@@ -145,8 +151,9 @@ internal class LabyrinthBattleRosterSearch {
                 // Require repeated stable observations so the actual post-gesture/rebound frame
                 // has time to arrive.
                 val same = nextPending.samePositionStableObservations + 1
-                pendingScroll = nextPending.copy(samePositionStableObservations = same)
-                if (same >= MIN_REBOUND_STABLE_OBSERVATIONS) {
+                val firstSamePositionAt = pending.firstSamePositionAt ?: timestampMillis
+                pendingScroll = nextPending.copy(samePositionStableObservations = same, firstSamePositionAt = firstSamePositionAt)
+                if (same >= MIN_REBOUND_STABLE_OBSERVATIONS && timestampMillis - firstSamePositionAt >= MIN_REBOUND_SPAN_MILLIS) {
                     when (pending.direction) {
                         LabyrinthBattleRosterScrollDirection.TO_TOP -> {
                             if (isAtVisualTopBoundary(scrollbar, rebound = true)) {
@@ -164,14 +171,9 @@ internal class LabyrinthBattleRosterSearch {
                         }
                     }
                 }
-                if (nextPending.observations >= MAX_SCROLL_SETTLE_OBSERVATIONS) {
-                    pendingScroll = null
-                    return probe(observation, nextPending)
-                }
-                return LabyrinthBattleRosterSearchDecision.WAIT_FOR_SETTLE
             }
 
-            if (nextPending.observations >= MAX_SCROLL_SETTLE_OBSERVATIONS) {
+            if (settleLimitReached) {
                 pendingScroll = null
                 return probe(observation, nextPending)
             }
@@ -297,6 +299,8 @@ internal class LabyrinthBattleRosterSearch {
         const val SAME_POSITION_TOLERANCE = 0.025
         const val MIN_REBOUND_STABLE_OBSERVATIONS = 2
         const val MAX_SCROLL_SETTLE_OBSERVATIONS = 12
+        const val MIN_REBOUND_SPAN_MILLIS = (MIN_REBOUND_STABLE_OBSERVATIONS - 1) * LABYRINTH_ADB_FRAME_INTERVAL_MILLIS
+        const val MAX_SCROLL_SETTLE_MIN_SPAN_MILLIS = (MAX_SCROLL_SETTLE_OBSERVATIONS - 1) * LABYRINTH_ADB_FRAME_INTERVAL_MILLIS
         const val MIN_VISUAL_EDGE_GAP_PX = 14
         const val VISUAL_EDGE_GAP_RATIO = 0.04
 

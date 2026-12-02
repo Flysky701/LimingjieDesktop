@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth.kernel.planning
 
+import kotlinx.serialization.Serializable
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
@@ -20,6 +21,7 @@ data class ShopDiscountModel(
 
 enum class ShopItemKind { RELIC_1STAR, RELIC_2STAR, RELIC_3STAR, RELIC_4STAR, ROLE_IMPRINT, ROLE_CHOICE_IMPRINT }
 
+@Serializable
 data class ShopItem(
     val itemId: String,
     val kind: ShopItemKind,
@@ -44,6 +46,7 @@ data class ShopItem(
 }
 
 /** Weighted whole shelves preserve correlations between offers after a refresh or at a later shop. */
+@Serializable
 data class ShopShelfModel(
     val shelves: List<Pair<Double, List<ShopItem>>> = listOf(
         0.5 to listOf(
@@ -82,6 +85,11 @@ data class ShopShelfModel(
 
         /** With no observed Area 4 assortment, model its identified random-imprint offer type. */
         internal val unseenArea4 = forArea4(List(3) { ShopItem("area4-imprint-$it", ShopItemKind.ROLE_IMPRINT, 1200) })
+            .copy(feasibleShelves = (0..3).map { relicSlots ->
+                // Bound the three-row shelf by pricing each item at its cheapest tier.
+                List(relicSlots) { ShopItem("area4-relic-$it", ShopItemKind.RELIC_1STAR, 1800) } +
+                    List(9 - relicSlots) { ShopItem("area4-imprint-$it", ShopItemKind.ROLE_IMPRINT, 1200) }
+            })
 
         /**
          * Exact weighted without-replacement 3-slot relic shelf distribution over the remaining
@@ -177,6 +185,36 @@ data class ShopShelfModel(
             val shelves = filtered.mapIndexed { idx, (triple, _) -> normalizedProbs[idx] to shelf(triple) }
             return ShopShelfModel(shelves, grouped.keys.map(::shelf))
         }
+    }
+}
+
+@Serializable
+data class ShopPlanningPolicy(
+    val refreshEnabled: Boolean = true,
+    val refreshFromArea: Int = 5,
+    val maxRefreshes: Int = 2,
+    val refreshLimitsByArea: Map<Int, Int> = DEFAULT_AREA_LIMITS,
+    val area4ShelfModel: ShopShelfModel? = null,
+    val purchaseSeconds: Double = 2.0,
+    val choiceImprintSeconds: Double = 4.0,
+) {
+    init {
+        require(purchaseSeconds.isFinite() && purchaseSeconds >= 0 && choiceImprintSeconds.isFinite() && choiceImprintSeconds >= 0)
+    }
+
+    fun refreshLimit(area: Int, settings: ScoreSettings): Int =
+        if (refreshEnabled && area >= refreshFromArea)
+            minOf(refreshLimitsByArea[area] ?: maxRefreshes, maxRefreshes).coerceIn(0, settings.maxShopRefreshes)
+        else 0
+
+    internal fun purchaseTime(item: ShopItem): Double =
+        if (item.kind == ShopItemKind.ROLE_CHOICE_IMPRINT) choiceImprintSeconds else purchaseSeconds
+
+    internal fun area4Stock(observed: List<ShopItem>? = null): ShopShelfModel =
+        if (!observed.isNullOrEmpty()) ShopShelfModel.forArea4(observed) else area4ShelfModel ?: ShopShelfModel.unseenArea4
+
+    companion object {
+        val DEFAULT_AREA_LIMITS = mapOf(3 to 1)
     }
 }
 
@@ -445,7 +483,7 @@ internal fun planGlobalShopVisit(
     stock: ShopStockVersion,
     used: Int,
     isLastReachableShop: Boolean,
-    refreshAllowedHere: Boolean,
+    area: Int,
     refreshButtonEnabled: Boolean,
     targetScore: Long,
     config: ScoreTargetGateConfig = ScoreTargetGateConfig(),
@@ -454,6 +492,7 @@ internal fun planGlobalShopVisit(
     require(used >= 0 && initial.gold >= 0 && offers.map { it.itemId }.distinct().size == offers.size)
     require(isLastReachableShop || onExit != null)
     val rate = settings.scoreRates.getValue(difficulty)
+    val refreshLimit = config.shopPolicy.refreshLimit(area, settings)
     val exits = mutableMapOf<ShopExitState, ShopContinuation>()
     data class Position(val assets: ShopExitState, val shelf: List<ShopItem>, val used: Int)
     val plans = mutableMapOf<Position, GlobalShopPlan>()
@@ -497,14 +536,14 @@ internal fun planGlobalShopVisit(
                     concreteAssets = state.concreteAssets && (item.collectionCount == 0 || role != null || item.relicId != null),
                 )
                 val next = solve(Position(after, remaining, count))
-                val seconds = if (item.kind == ShopItemKind.ROLE_CHOICE_IMPRINT) 4.0 else 2.0
+                val seconds = config.shopPolicy.purchaseTime(item)
                 val buy = GlobalShopPlan(ShopFirstAction.Buy(item.itemId, role),
                     next.value.copy(timeSeconds = next.value.timeSeconds + seconds), next.exitStates)
                 if (better(buy, best)) best = buy
             }
         }
         val fee = settings.refreshFeeOrNull(count)
-        if (refreshAllowedHere && (count > used || refreshButtonEnabled) && fee != null && fee <= state.gold) {
+        if (count < refreshLimit && (count > used || refreshButtonEnabled) && fee != null && fee <= state.gold) {
             val after = state.copy(gold = state.gold - fee)
             val branches = shelfModel.shelves.filter { it.first > 0 }.map { (p, items) ->
                 p to solve(Position(after, items, count + 1))

@@ -2,6 +2,7 @@ package com.landosol.toolbox.labyrinth.vision
 
 import com.landosol.toolbox.labyrinth.LabyrinthShopDecision
 import com.landosol.toolbox.labyrinth.LabyrinthShopPolicy
+import com.landosol.toolbox.labyrinth.LabyrinthShopScanController
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
@@ -215,6 +216,44 @@ class LabyrinthShopCategoryResolutionTest {
             refreshAvailable = false) is LabyrinthShopDecision.Wait)
         assertTrue(decide(listOf(resolver.resolve(item(), null, null, 3)), purchased = 3,
             refreshAvailable = false) is LabyrinthShopDecision.Close)
+    }
+
+    @Test fun persistentUnknownButtonStopsBlockingOnlyItsOwnCardAfterFreshReads() {
+        val bitmap = NativeBitmap.create(100, 100)
+        val reader = LabyrinthShopItemResolver { _, _ -> error("Unconfirmed card entered title OCR") }
+        val candidate = item(recognized = true).copy(status = LabyrinthShopItemStatus.UNKNOWN)
+        val frame = LabyrinthEntryFrameResult(
+            LabyrinthEntryPageObservation(LabyrinthEntryPageState.SHOP, 1.0, emptyMap(), LabyrinthAnchorScores(emptyMap())),
+            matchedFeatures = emptyList(), elapsedMillis = 1L, shopObservation = LabyrinthShopObservation(
+                listOf(candidate), viewport = LabyrinthShopViewport(true, true, 0), visualFingerprint = 9))
+        fun read(at: Long) = requireNotNull(reader.resolve(bitmap, frame, at).shopObservation).items.single()
+        try {
+            val pending = read(1000)
+            assertEquals(LabyrinthShopCategoryState.READING, pending.categoryState)
+            assertEquals(LabyrinthShopItemStatus.UNKNOWN, read(1000).status)
+            assertEquals(LabyrinthShopItemStatus.UNKNOWN, read(1499).status)
+            val skipped = read(1500)
+            assertEquals(LabyrinthShopItemStatus.UNCONFIRMED, skipped.status)
+            assertFalse(skipped.purchasable)
+            assertNull(skipped.relicMatch)
+            val ready = item("other", recognized = true).copy(kind = LabyrinthShopItemKind.RELIC,
+                buyButtonRect = rect.copy(left = 100))
+            for (aggregate in listOf(false, true)) {
+                val scan = LabyrinthShopScanController()
+                fun view(item: LabyrinthShopItemMatch) = requireNotNull(frame.shopObservation).copy(items = listOf(item, ready))
+                scan.observe(view(pending), 1000, 1000, aggregate = aggregate)
+                assertTrue(scan.observe(view(pending), 1100, 1100, aggregate = aggregate) is LabyrinthShopScanController.Step.Wait)
+                assertTrue(scan.observe(view(skipped), 1500, 1500, aggregate = aggregate) is LabyrinthShopScanController.Step.Evaluate)
+                scan.advance(view(skipped), 1500)
+                assertTrue(scan.complete)
+                val stock = if (aggregate) scan.wholeShelfItems(view(skipped)) else view(skipped).items
+                assertEquals(ready.slotId, (decide(stock) as LabyrinthShopDecision.BuyRelic).item.slotId)
+            }
+            reader.clear()
+            assertEquals(LabyrinthShopItemStatus.UNKNOWN, read(2000).status)
+        } finally {
+            bitmap.recycle()
+        }
     }
 
     @Test fun `three imprints recover stock and follow area refresh rules`() {

@@ -510,7 +510,7 @@ class LabyrinthRerollWorkflowTest {
             routePolicy = LabyrinthRoutePolicy(
                 evaluationMode = LabyrinthRouteEvaluationMode.VALUE_ROUTE,
                 valueAllowance = 3,
-                targetScore = 49_000L,
+                targetScore = 44_000L,
             ),
         )
 

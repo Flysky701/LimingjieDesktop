@@ -513,7 +513,7 @@ class ShopDomainModule internal constructor(
             if (coins == null) return@synchronized LabyrinthShopDecision.Wait("等待刷新前金币确认")
             val fee = refreshFee ?: return@synchronized LabyrinthShopDecision.Close("本次商店刷新已用完")
             val quote = requireNotNull(shopRefreshTransaction.quote())
-            if (global && shopScan.complete && shop.viewport?.atTop == true &&
+            if (scannedArea && shopScan.complete && shopScan.atTop(shop) &&
                 shop.items.filter { it.visibility == LabyrinthShopItemVisibility.FULL }
                     .let { it.isNotEmpty() && it.all(LabyrinthShopItemMatch::skippedAfterReading) })
                 return@synchronized LabyrinthShopDecision.Close("顶部商品均未能确认身份，无法核对刷新结果", planningSource = decision.planningSource)

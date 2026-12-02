@@ -18,17 +18,20 @@ class LabyrinthShopItemResolver(
     }, maximumAttempts = 2, clock = clock)
     private val categories = LabyrinthShopCategoryResolution()
     private val accepted = mutableMapOf<String, Pair<Long, RelicOcrScheduler.Read>>()
+    private data class ButtonRead(val fingerprint: Long, val position: Int?, val capturedAt: Long)
+    private val unknownButtons = mutableMapOf<String, ButtonRead>()
 
     @Synchronized
     fun clear() {
         ocr.clear()
         categories.clear()
         accepted.clear()
+        unknownButtons.clear()
         lastTitleStartedAt = Long.MIN_VALUE
     }
 
     @Synchronized
-    fun resolve(bitmap: NativeBitmap, result: LabyrinthEntryFrameResult): LabyrinthEntryFrameResult {
+    fun resolve(bitmap: NativeBitmap, result: LabyrinthEntryFrameResult, capturedAt: Long = clock()): LabyrinthEntryFrameResult {
         if (result.observation.state != LabyrinthEntryPageState.SHOP) {
             clear()
             return result
@@ -36,11 +39,19 @@ class LabyrinthShopItemResolver(
         val shop = result.shopObservation ?: return result
         val items = shop.items.map { item ->
             item.skipOcrIfButtonUnknown()?.let { unknown ->
-                // Non-FULL/unknown controls do not consume OCR or reuse pre-scroll title evidence.
-                // FULL UNKNOWN remains READING so the controller requests another recognition.
                 accepted.remove(item.slotId)
-                return@map unknown
+                categories.resetSlot(item.slotId)
+                if (item.visibility != LabyrinthShopItemVisibility.FULL || !shop.layoutReady || shop.visualFingerprint == 0L) {
+                    unknownButtons.remove(item.slotId)
+                    return@map unknown
+                }
+                val first = unknownButtons[item.slotId]?.takeIf {
+                    it.fingerprint == shop.visualFingerprint && it.position == shop.viewport?.position
+                } ?: ButtonRead(shop.visualFingerprint, shop.viewport?.position, capturedAt).also { unknownButtons[item.slotId] = it }
+                return@map if (capturedAt - first.capturedAt >= BUTTON_RECHECK_MILLIS)
+                    unknown.copy(status = LabyrinthShopItemStatus.UNCONFIRMED) else unknown
             }
+            unknownButtons.remove(item.slotId)
             if (item.status == LabyrinthShopItemStatus.DISABLED) {
                 accepted.remove(item.slotId)
                 categories.resetSlot(item.slotId)
@@ -100,6 +111,7 @@ class LabyrinthShopItemResolver(
     }
 
     private companion object {
+        const val BUTTON_RECHECK_MILLIS = 500L
         val STANDARD_REFERENCE = EntryReferenceSize(1920, 1080)
         val TITLE_RECTS = mapOf(
             "shop_item_1" to EntryReferenceRect(125, 230, 390, 55),

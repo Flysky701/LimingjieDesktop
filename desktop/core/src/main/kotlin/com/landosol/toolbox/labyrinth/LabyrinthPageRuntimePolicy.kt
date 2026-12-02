@@ -133,12 +133,9 @@ internal fun labyrinthSingleChoiceEventButtonRect(
     eventCustomizationEnabled: Boolean = false,
 ): EntryPixelRect? {
     if (result.observation.state != LabyrinthEntryPageState.EVENT_CHOICE) return null
-    if (eventCustomizationEnabled) {
-        val diagnostic = result.eventOcrDiagnostics
-        if ((diagnostic?.completeLayoutCount ?: 0) >= 2) return null
-        if (diagnostic?.status?.startsWith("TITLE_") == true) return null
-        if (diagnostic?.status == "WAITING_OCR") return null
-    }
+    val diagnostic = result.eventOcrDiagnostics
+    if (diagnostic?.status == "WAITING_OCR" || diagnostic?.status?.startsWith("TITLE_") == true) return null
+    if (eventCustomizationEnabled && (diagnostic?.completeLayoutCount ?: 0) >= 2) return null
     val scores = result.observation.anchorScores
     if (scores[EntryAnchorId.EVENT_SINGLE_CHOICE_TRIGGER_TITLE] < minimumScore) return null
     val match = result.anchorMatches[EntryAnchorId.EVENT_SINGLE_CHOICE_SELECT_BUTTON] ?: return null

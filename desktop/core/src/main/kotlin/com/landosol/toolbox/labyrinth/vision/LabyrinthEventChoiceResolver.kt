@@ -75,11 +75,28 @@ class LabyrinthEventChoiceResolver(
     private var nextSlotRead = 0
     private var lastEventId: String? = null
     private var lastCompleteLayoutCount: Int? = null
+    private var visibleTitleFingerprint: Long? = null
+    private var previousSceneEpoch = 0L
+    private var previousSubmittedAt = Long.MIN_VALUE
     private var stableFrames = 0
     private var lastOcrRequestAtMillis = Long.MIN_VALUE
 
     @Synchronized
-    fun resolve(bitmap: NativeBitmap, result: LabyrinthEntryFrameResult): LabyrinthEntryFrameResult {
+    fun resolve(
+        bitmap: NativeBitmap,
+        result: LabyrinthEntryFrameResult,
+        sceneEpoch: Long = 0L,
+        submittedAt: Long = Long.MIN_VALUE,
+        capturedAt: Long = Long.MAX_VALUE,
+    ): LabyrinthEntryFrameResult {
+        if (sceneEpoch != previousSceneEpoch || submittedAt != previousSubmittedAt) {
+            clearPageState()
+            previousSceneEpoch = sceneEpoch
+            previousSubmittedAt = submittedAt
+        }
+        if (capturedAt <= submittedAt) return result.copy(
+            eventOcrDiagnostics = LabyrinthEventOcrDiagnostics("PRE_SUBMISSION_FRAME"),
+        )
         val current = catalogSource?.invoke(data.events)
         if (current !== catalog) {
             clearPageState()
@@ -112,6 +129,13 @@ class LabyrinthEventChoiceResolver(
             confidencesByOptionCount = confidencesByOptionCount,
             minimumButtonConfidence = MINIMUM_EVENT_BUTTON_CANDIDATE,
         )
+        val currentTitleFingerprint = completeLayoutCount
+            ?.let { layoutMapper.titleBounds(it, bitmap.width, bitmap.height) }
+            ?.let { inkFingerprint(bitmap, it) }
+        if (currentTitleFingerprint != visibleTitleFingerprint) {
+            clearPageState()
+            visibleTitleFingerprint = currentTitleFingerprint
+        }
         // Probe only complete two-choice pages. Other layouts retain full catalog OCR.
         val titleOnly = customTitleEvents.isNotEmpty() && !fullOcrFallback && completeLayoutCount == 2
         val cropRect = (if (titleOnly) {
@@ -126,16 +150,14 @@ class LabyrinthEventChoiceResolver(
             referenceRect = OCR_REFERENCE_RECT,
         ) ?: return result.copy(eventOcrDiagnostics = LabyrinthEventOcrDiagnostics("INVALID_CROP"))
         val customTitleScope = titleOnly
-        val titleRect = if (customTitleScope) layoutMapper.titleBounds(2, bitmap.width, bitmap.height) else null
-        val currentTitleFingerprint = titleRect?.let { titleFingerprint(bitmap, it) }
-        val fingerprint = if (customTitleScope) {
-            (currentTitleFingerprint ?: titleFingerprint(bitmap, cropRect)) xor
-                (if (titleOnly) 0L else differenceHash(bitmap, cropRect))
+        val fingerprint = if (titleOnly) {
+            currentTitleFingerprint ?: inkFingerprint(bitmap, cropRect)
         } else differenceHash(bitmap, cropRect)
-        val lookup = ocrCache.lookup(
-            LabyrinthEventOcrCache.Key(fingerprint, cropRect, currentTitleFingerprint),
-            MonotonicClock.elapsedRealtime(),
+        val key = LabyrinthEventOcrCache.Key(
+            fingerprint, cropRect, currentTitleFingerprint,
+            textFingerprint = if (titleOnly) null else inkFingerprint(bitmap, cropRect),
         )
+        val lookup = ocrCache.lookup(key, MonotonicClock.elapsedRealtime())
         val diagnostic = LabyrinthEventOcrDiagnostics(
             status = "CACHE_LOOKUP",
             cropRect = cropRect,
@@ -149,7 +171,9 @@ class LabyrinthEventChoiceResolver(
             lookup.text?.let { recognizer.recognizeCustomTitle(it, customTitleEvents) }
         } else null
         val observedText = lookup.text.takeIf {
-            canReuseLabyrinthEventOcrText(lookup, customTitleScope, currentTitleFingerprint, titleMatch)
+            // Similar crops can provide a cache hit while the next event is already visible.
+            lookup.sameInput &&
+                canReuseLabyrinthEventOcrText(lookup, customTitleScope, currentTitleFingerprint, titleMatch)
         }
         if (observedText == null) {
             // Failed/empty/expired title probes have a bounded exit to full OCR.
@@ -176,11 +200,11 @@ class LabyrinthEventChoiceResolver(
             if (eventCustomizationEnabled && !titleOnly && completedWithoutText) {
                 // Preserve the original dual-anchor escape for genuine single-choice events.
                 // Multi-choice layouts remain blocked by their count in runtime policy.
-                retryOcr(bitmap, cropRect, fingerprint, currentTitleFingerprint)
+                retryOcr(bitmap, key)
                 return result.copy(eventOcrDiagnostics = diagnostic.copy(status = "OCR_UNAVAILABLE"))
             }
             if (completedWithoutText) {
-                val scheduled = retryOcr(bitmap, cropRect, fingerprint, currentTitleFingerprint)
+                val scheduled = retryOcr(bitmap, key)
                 return result.copy(eventOcrDiagnostics = diagnostic.copy(
                     status = "OCR_UNAVAILABLE",
                     requestScheduled = scheduled,
@@ -189,7 +213,7 @@ class LabyrinthEventChoiceResolver(
             // Avoid flooding the OCR queue with full-screen fallback crops on noisy UNKNOWN frames
             // when no complete calibrated event button layout is visible.
             val scheduled = if (result.observation.state == LabyrinthEntryPageState.EVENT_CHOICE || completeLayoutCount != null) {
-                schedule(bitmap, cropRect, fingerprint, requestTitleFingerprint = currentTitleFingerprint)
+                schedule(bitmap, key)
             } else {
                 false
             }
@@ -217,12 +241,10 @@ class LabyrinthEventChoiceResolver(
             }
             // An unmatched OCR block on an UNKNOWN animation cannot establish an event page.
             // Only a verified event page and a complete layout supply actionable slot geometry.
-            if (result.observation.state == LabyrinthEntryPageState.EVENT_CHOICE && completeLayoutCount != null &&
-                lookup.diagnostics.fingerprintDistance == 0) {
+            if (result.observation.state == LabyrinthEntryPageState.EVENT_CHOICE && completeLayoutCount != null) {
                 val id = "ocr/$completeLayoutCount/" + UUID.nameUUIDFromBytes(observedText.toByteArray(Charsets.UTF_8))
-                stableFrames = if (lastEventId == id && lastCompleteLayoutCount == completeLayoutCount) stableFrames + 1 else 1
-                lastEventId = id
-                lastCompleteLayoutCount = completeLayoutCount
+                observeOcr(id, completeLayoutCount, lookup)
+                val scheduled = stableFrames < REQUIRED_STABLE_FRAMES && schedule(bitmap, key)
                 val descriptions = if (readUnknownOptionText()) unknownChoiceDescriptions(bitmap, id, completeLayoutCount) else emptyList()
                 val visuals = layoutMapper.buttonRects(completeLayoutCount, bitmap.width, bitmap.height).mapIndexed { index, rect ->
                     val choice = EventChoiceResource(id = "$id/${index + 1}", slot = index + 1, name = "选项${index + 1}",
@@ -233,12 +255,12 @@ class LabyrinthEventChoiceResolver(
                 return result.copy(eventChoiceSelection = LabyrinthEventChoiceObservation(unknown, visuals, observedText,
                     result.observation.confidence, 0.0, stableFrames, stableFrames >= REQUIRED_STABLE_FRAMES, catalogMatched = false, sourceCatalog = catalog),
                     eventOcrDiagnostics = diagnostic.copy(status = "NO_CATALOG_MATCH", rawText = observedText.take(MAX_DIAGNOSTIC_TEXT_LENGTH),
-                        stableFrames = stableFrames))
+                        stableFrames = stableFrames, requestScheduled = scheduled))
             }
             lastEventId = null
             lastCompleteLayoutCount = null
             stableFrames = 0
-            val scheduled = retryOcr(bitmap, cropRect, fingerprint, currentTitleFingerprint)
+            val scheduled = retryOcr(bitmap, key)
             return result.copy(eventOcrDiagnostics = diagnostic.copy(
                 status = "NO_CATALOG_MATCH", requestScheduled = scheduled,
                 rawText = observedText.take(MAX_DIAGNOSTIC_TEXT_LENGTH),
@@ -246,13 +268,7 @@ class LabyrinthEventChoiceResolver(
             ))
         }
         unknownPageId = null
-        stableFrames = if (lastEventId == event.id && (lastCompleteLayoutCount == null || lastCompleteLayoutCount == completeLayoutCount)) {
-            stableFrames + 1
-        } else {
-            1
-        }
-        lastEventId = event.id
-        lastCompleteLayoutCount = completeLayoutCount
+        if (match.trusted) observeOcr(event.id, completeLayoutCount, lookup) else stableFrames = 0
         val orderedChoices = event.choices.sortedBy { it.slot }
         val buttonRects = layoutMapper.buttonRects(orderedChoices.size, bitmap.width, bitmap.height)
         if (buttonRects.size != orderedChoices.size) return result.copy(eventOcrDiagnostics = diagnostic.copy(
@@ -268,9 +284,11 @@ class LabyrinthEventChoiceResolver(
         }
         val layoutConfirmed = !familyMatched || completeLayoutCount == 2
         val trusted = match.trusted && layoutConfirmed && stableFrames >= REQUIRED_STABLE_FRAMES
-        val scheduled = if (!match.trusted && stableFrames >= REQUIRED_STABLE_FRAMES) {
-            retryOcr(bitmap, cropRect, fingerprint, currentTitleFingerprint)
-        } else false
+        val scheduled = when {
+            !match.trusted -> retryOcr(bitmap, key)
+            stableFrames < REQUIRED_STABLE_FRAMES -> schedule(bitmap, key)
+            else -> false
+        }
         val eventObservation = LabyrinthEventChoiceObservation(
             event = event,
             choices = visuals,
@@ -321,6 +339,13 @@ class LabyrinthEventChoiceResolver(
         )
     }
 
+    private fun observeOcr(eventId: String, layoutCount: Int?, lookup: LabyrinthEventOcrCache.Lookup) {
+        if (lastEventId != eventId || lastCompleteLayoutCount != layoutCount) stableFrames = 0
+        if (ocrCache.consumeFresh(lookup)) stableFrames++
+        lastEventId = eventId
+        lastCompleteLayoutCount = layoutCount
+    }
+
     private fun unknownChoiceDescriptions(bitmap: NativeBitmap, id: String, count: Int): List<String?> {
         val rects = layoutMapper.optionBounds(count, bitmap.width, bitmap.height)
         if (rects.isEmpty()) return emptyList()
@@ -330,15 +355,15 @@ class LabyrinthEventChoiceResolver(
             nextSlotRead = 0
         }
         val now = MonotonicClock.elapsedRealtime()
-        val fingerprints = rects.map { titleFingerprint(bitmap, it) }
-        val texts = rects.mapIndexed { slot, rect ->
-            val lookup = slotCaches[slot].lookup(LabyrinthEventOcrCache.Key(fingerprints[slot], rect), now)
+        val keys = rects.map { LabyrinthEventOcrCache.Key(inkFingerprint(bitmap, it), it) }
+        val texts = keys.mapIndexed { slot, key ->
+            val lookup = slotCaches[slot].lookup(key, now)
             lookup.text.takeIf { lookup.diagnostics.fingerprintDistance == 0 }
         }
         // One extra submission per detail frame, only for a policy which needs slot-local text.
         for (offset in rects.indices) {
             val slot = (nextSlotRead + offset) % count
-            if (texts[slot] == null && schedule(bitmap, rects[slot], fingerprints[slot], slotCaches[slot])) {
+            if (texts[slot] == null && schedule(bitmap, keys[slot], slotCaches[slot])) {
                 nextSlotRead = (slot + 1) % count
                 break
             }
@@ -348,18 +373,15 @@ class LabyrinthEventChoiceResolver(
 
     private fun schedule(
         bitmap: NativeBitmap,
-        rect: EntryPixelRect,
-        fingerprint: Long,
+        key: LabyrinthEventOcrCache.Key,
         cache: LabyrinthEventOcrCache = ocrCache,
-        requestTitleFingerprint: Long? = null,
     ): Boolean {
         val now = MonotonicClock.elapsedRealtime()
-        val requestId = cache.begin(
-            LabyrinthEventOcrCache.Key(fingerprint, rect, requestTitleFingerprint), now,
-        ) ?: return false
+        val requestId = cache.begin(key, now) ?: return false
+        val rect = key.rect
         val crop = NativeBitmap.create(bitmap, rect.left, rect.top, rect.width, rect.height)
         if (cache === ocrCache) lastOcrRequestAtMillis = now
-        AppLogger.d(LOG_TAG, "ocr-request id=$requestId elapsedMillis=$now crop=$rect fingerprint=${java.lang.Long.toHexString(fingerprint)}")
+        AppLogger.d(LOG_TAG, "ocr-request id=$requestId elapsedMillis=$now crop=$rect fingerprint=${java.lang.Long.toHexString(key.fingerprint)}")
         runCatching {
             submitTextRead(crop) { text ->
                 val completedAt = MonotonicClock.elapsedRealtime()
@@ -378,17 +400,12 @@ class LabyrinthEventChoiceResolver(
     }
 
     /** A poor first OCR read must never pin a static event page forever. */
-    private fun retryOcr(
-        bitmap: NativeBitmap,
-        rect: EntryPixelRect,
-        fingerprint: Long,
-        requestTitleFingerprint: Long? = null,
-    ): Boolean {
+    private fun retryOcr(bitmap: NativeBitmap, key: LabyrinthEventOcrCache.Key): Boolean {
         val now = MonotonicClock.elapsedRealtime()
         if (lastOcrRequestAtMillis != Long.MIN_VALUE &&
             now - lastOcrRequestAtMillis < MIN_OCR_RETRY_INTERVAL_MILLIS
         ) return false
-        return schedule(bitmap, rect, fingerprint, requestTitleFingerprint = requestTitleFingerprint)
+        return schedule(bitmap, key)
     }
 
     private fun enabledButtonConfidence(bitmap: NativeBitmap, rect: EntryPixelRect): Double =
@@ -397,8 +414,8 @@ class LabyrinthEventChoiceResolver(
     private fun blueButtonConfidence(bitmap: NativeBitmap, rect: EntryPixelRect): Double =
         labyrinthEventBlueButtonConfidence(rect, bitmap::getPixel)
 
-    /** Dense text-mask fingerprint keeps consecutive short stage titles from sharing white-space hashes. */
-    private fun titleFingerprint(bitmap: NativeBitmap, rect: EntryPixelRect): Long {
+    /** Sample the text mask so sparse dHash collisions in titles and choices require another read. */
+    private fun inkFingerprint(bitmap: NativeBitmap, rect: EntryPixelRect): Long {
         var hash = -3750763034362895579L
         for (y in rect.top until rect.top + rect.height step 2) {
             for (x in rect.left until rect.left + rect.width step 2) {
@@ -437,6 +454,7 @@ class LabyrinthEventChoiceResolver(
     }
 
     private fun clearPageState() {
+        visibleTitleFingerprint = null
         unknownPageId = null
         slotCaches = emptyList()
         fullOcrFallback = false

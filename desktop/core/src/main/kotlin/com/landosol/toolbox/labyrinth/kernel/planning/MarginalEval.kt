@@ -186,6 +186,7 @@ private fun battlePoints(
     exam.weight * pts * profile.conditionalPassProbs[index]
 }
 
+@kotlinx.serialization.Serializable
 data class RelicMarkAward(val mark: LabyrinthRelicMark, val count: Int)
 
 fun awardCollections(

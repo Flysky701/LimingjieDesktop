@@ -1,5 +1,6 @@
 package com.landosol.toolbox.desktop.device
 
+import com.landosol.toolbox.desktop.device.MuMuRendererCapture.FrameCompatibility
 import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -65,6 +66,8 @@ class ScreenCapturer internal constructor(
 ) : AutoCloseable {
     constructor(adb: AdbExecutor, serial: String) : this(adb, serial, null)
 
+    @Volatile private var fastValidationPending = false
+
     suspend fun capture(mode: CaptureMode): DeviceFrame {
         if (mode == CaptureMode.MuMu) {
             val backend = fastBackend ?: throw DeviceOperationException("MuMu 渲染截图通道不可用")
@@ -95,55 +98,72 @@ class ScreenCapturer internal constructor(
         }
         val backend = fastBackend
         if (backend != null) {
-            val validated = validateFastBackend(backend, referenceMode, onEvent)
-            if (validated) {
-                val times = mutableListOf<Long>()
-                try {
-                    repeat(5) {
-                        val start = System.nanoTime()
-                        capture(backend.mode)
-                        times += (System.nanoTime() - start) / 1_000_000
-                    }
-                    val sorted = times.sorted()
-                    measurements += CaptureTiming(backend.mode, sorted[2], sorted.last())
-                } catch (error: IOException) {
-                    onEvent("MuMu 高速截图测速失败，回退 ADB 截图：${error.message}")
-                    closeFastBackend()
-                }
-            } else {
+            if (referenceMode == null) {
+                onEvent("无可用 ADB 基准截图，跳过 MuMu 渲染高速截图核验")
                 closeFastBackend()
+            } else {
+                validateFastBackend(backend, 2, onEvent) { capture(referenceMode) }?.let(measurements::add)
+                if (fastValidationPending) onEvent("截图画面信息不足，先使用 ADB 截图并等待后续画面核验 MuMu")
             }
         }
         val best = selectCaptureTiming(measurements) ?: throw DeviceOperationException("Raw 和 PNG 截图均失败，请检查模拟器的 ADB 与渲染设置")
         return measurements to best.mode
     }
 
+    internal suspend fun retryFastValidation(reference: DeviceFrame, onEvent: (String) -> Unit): CaptureTiming? {
+        if (!fastValidationPending) return null
+        val backend = fastBackend ?: return null
+        return validateFastBackend(backend, 1, onEvent) { reference }
+    }
+
     private suspend fun validateFastBackend(
         backend: FastCaptureBackend,
-        referenceMode: CaptureMode?,
+        attempts: Int,
         onEvent: (String) -> Unit,
-    ): Boolean {
-        val refMode = referenceMode ?: run {
-            onEvent("无可用 ADB 基准截图，跳过 MuMu 渲染高速截图核验")
-            return false
-        }
+        captureReference: suspend () -> DeviceFrame,
+    ): CaptureTiming? {
+        var mismatched = false
         return try {
-            // Capture back-to-back with ADB (retrying once in case of a frame transition) to prove
-            // same instance, exact dimensions, and matching vertical/channel orientation.
-            for (attempt in 0..1) {
-                val reference = capture(refMode)
-                val candidate = backend.capture()
-                if (MuMuRendererCapture.framesVisuallyCompatible(reference, candidate)) return true
+            // Try a second pair at connection time in case the first straddled a frame transition.
+            repeat(attempts) {
+                when (MuMuRendererCapture.frameCompatibility(captureReference(), backend.capture())) {
+                    FrameCompatibility.Compatible -> {
+                        fastValidationPending = false
+                        return benchmarkFastBackend(backend, onEvent)
+                    }
+                    FrameCompatibility.Incompatible -> mismatched = true
+                    FrameCompatibility.Deferred -> Unit
+                }
             }
-            onEvent("MuMu 渲染画面与 ADB 画面核验不一致，自动回退 ADB 截图")
-            false
+            fastValidationPending = !mismatched
+            if (mismatched) {
+                onEvent("MuMu 渲染画面与 ADB 画面核验不一致，自动回退 ADB 截图")
+                closeFastBackend()
+            }
+            null
         } catch (error: IOException) {
             onEvent("MuMu 渲染画面核验异常，自动回退 ADB 截图：${error.message}")
-            false
+            closeFastBackend()
+            null
         }
     }
 
+    private fun benchmarkFastBackend(backend: FastCaptureBackend, onEvent: (String) -> Unit): CaptureTiming? =
+        try {
+            val times = List(5) {
+                val start = System.nanoTime()
+                backend.capture()
+                (System.nanoTime() - start) / 1_000_000
+            }.sorted()
+            CaptureTiming(backend.mode, times[2], times.last())
+        } catch (error: IOException) {
+            onEvent("MuMu 高速截图测速失败，回退 ADB 截图：${error.message}")
+            closeFastBackend()
+            null
+        }
+
     private fun closeFastBackend() {
+        fastValidationPending = false
         val existing = fastBackend
         fastBackend = null
         existing?.let { runCatching { it.close() } }

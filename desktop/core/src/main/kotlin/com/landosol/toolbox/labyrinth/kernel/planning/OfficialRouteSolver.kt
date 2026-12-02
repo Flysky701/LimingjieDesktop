@@ -33,7 +33,7 @@ data class OfficialScoreRouteEval(
 private data class Assets(val roles: Set<String>, val relics: Set<Int>, val concrete: Boolean,
     val marks: Map<com.landosol.toolbox.labyrinth.LabyrinthRelicMark, Int> = emptyMap())
 private data class Position(val ticks: Long, val gold: Int, val revive: Boolean, val assets: Assets, val reviveUsed: Int = 0)
-private data class Action(val price: Int, val base: Long, val assets: Assets)
+private data class Action(val price: Int, val base: Long, val assets: Assets, val seconds: Double)
 private data class Eval(
     val score: Double,
     val hit: Double,
@@ -57,12 +57,6 @@ private val wipe = Eval(0.0, 0.0, 0.0, 0.0)
 private val wipeWithPmf = Eval(0.0, 0.0, 0.0, 0.0, tailPmf = mapOf(0L to 1.0))
 // Whole points are relative throughout this decision-free suffix. Only its caller knows the absolute score.
 private const val RELATIVE_TAIL = 3
-
-// Bound the three-row shelf by pricing every imprint and relic at its cheapest tier.
-private val area4CeilingShelves = (0..3).map { relicSlots ->
-    List(relicSlots) { ShopItem("area4-relic-$it", ShopItemKind.RELIC_1STAR, 1800) } +
-        List(9 - relicSlots) { ShopItem("area4-imprint-$it", ShopItemKind.ROLE_IMPRINT, 1200) }
-}
 
 private fun enhancementAlternatives(known: Set<Int>?, state: PlanningState?): List<Set<Int>> =
     OpeningEconomy.alternatives(known).filter { ids ->
@@ -112,11 +106,11 @@ private fun mix(values: List<Pair<Double, Eval>>, computeTailPmf: Boolean = fals
 }
 
 /** A shelf is observed before choosing a basket. Only baskets with the same future assets and
- * no advantage in either collection or remaining coins can be discarded. */
-private class ShopBaskets(val settings: ScoreSettings, val discount: ShopDiscountModel) {
+ * no advantage in collection, remaining coins or purchase time can be discarded. */
+private class ShopBaskets(val settings: ScoreSettings, val discount: ShopDiscountModel, val policy: ShopPlanningPolicy) {
     private val cache = mutableMapOf<Pair<List<ShopItem>, Assets>, List<Action>>()
     fun on(shelf: List<ShopItem>, owned: Assets): List<Action> = cache.getOrPut(shelf to owned) {
-        var baskets = listOf(Action(0, 0, owned))
+        var baskets = listOf(Action(0, 0, owned, 0.0))
         for (item in shelf) {
             val price = discount.price(item.basePrice)
             baskets = (baskets + baskets.map { prior ->
@@ -133,14 +127,13 @@ private class ShopBaskets(val settings: ScoreSettings, val discount: ShopDiscoun
                     } ?: assets.marks,
                     concrete = assets.concrete && count == 1 && (role != null || relic != null))
                 Action(prior.price + price, prior.base + count.toLong() *
-                    (if (item.isRelic) settings.relicPts else settings.unitPts), after)
+                    (if (item.isRelic) settings.relicPts else settings.unitPts), after, prior.seconds + policy.purchaseTime(item))
             }).groupBy(Action::assets).values.flatMap { alternatives ->
-                var best = -1L
-                alternatives.sortedWith(compareBy<Action> { it.price }.thenByDescending { it.base }).filter {
-                    val improves = it.base > best
-                    if (improves) best = it.base
-                    improves
+                val kept = mutableListOf<Action>()
+                for (basket in alternatives.sortedWith(compareBy<Action> { it.price }.thenByDescending { it.base }.thenBy { it.seconds })) {
+                    if (kept.none { it.base >= basket.base && it.seconds <= basket.seconds }) kept += basket
                 }
+                kept
             }
         }
         baskets
@@ -151,9 +144,7 @@ private class OfficialRouteSolver(
     val graph: RouteGraph, val settings: ScoreSettings, val difficulty: Int, val target: Long,
     val config: ScoreTargetGateConfig, val state: PlanningState?, val enhancements: Set<Int>,
     val estimator: BattlePassEstimator?, val shelves: ShopShelfModel, val resolved: Set<Long>,
-    private val refreshAllowedInArea: (area: Int, used: Int) -> Boolean = { _, _ -> true },
-    private val floorSpecificShelves: Boolean = false,
-    private val useOfficialShelfSupport: Boolean = false,
+    private val area4Shelves: ShopShelfModel,
     private val maxStates: Int = DEFAULT_MAX_DP_STATES,
     private val checkCancelled: (() -> Unit)? = null,
     private val collectDistribution: Boolean = true,
@@ -171,11 +162,21 @@ private class OfficialRouteSolver(
         checkCancelled?.invoke()
     }
 
-    private fun shelvesAt(id: Long): ShopShelfModel =
-        if (floorSpecificShelves && graph.nodes.getValue(id).area == 4) ShopShelfModel.unseenArea4 else shelves
+    private val observedArea4 = state?.openShop?.shelf?.takeIf { it.isNotEmpty() }?.let(ShopShelfModel::forArea4)
+
+    private fun shelvesAt(id: Long): ShopShelfModel {
+        val node = graph.nodes.getValue(id)
+        if (node.area != 4) return shelves
+        return if (node.blockId == state?.openShop?.blockId) observedArea4 ?: area4Shelves else area4Shelves
+    }
+
+    private fun refreshLimit(id: Long) = config.shopPolicy.refreshLimit(graph.nodes.getValue(id).area, settings)
+
+    // A visible shelf remains available even if the configured limit has since been reduced.
+    private fun remainingRounds(id: Long, used: Int) = used..maxOf(used, refreshLimit(id))
 
     private fun feeAt(id: Long, used: Int): Int? =
-        settings.refreshFeeOrNull(used)?.takeIf { refreshAllowedInArea(graph.nodes.getValue(id).area, used) }
+        settings.refreshFeeOrNull(used)?.takeIf { used < refreshLimit(id) }
     val rate = settings.scoreRates.getValue(difficulty)
     private val currentRoles = state?.ownedCharacterIds?.mapTo(sortedSetOf(), ::canonicalLabyrinthRoleId)
     private val currentRelics = state?.let { it.relicIds + OpeningEconomy.from(it.guildId, enhancements).relicIds }
@@ -191,7 +192,9 @@ private class OfficialRouteSolver(
             if (children.isEmpty() || (children.size == 1 && children.first() in this)) add(id)
         }
     }
-    private val anonymousStock = shelves.shelves.all { (_, items) -> items.all { it.characterId == null && it.relicId == null } } &&
+    private val anonymousStock = listOf(shelves, area4Shelves).all { model ->
+        model.shelves.all { (_, items) -> items.all { it.characterId == null && it.relicId == null } }
+    } &&
         state?.openShop?.shelf == null
     private fun shiftPmf(pmf: Map<Long, Double>, clear: Double, by: Long): Map<Long, Double> {
         if (by == 0L) return pmf
@@ -306,11 +309,9 @@ private class OfficialRouteSolver(
         val simulatedMaxShelfBase = shelves.shelves.maxOfOrNull { (_, items) ->
             items.sumOf { it.collectionCount.toLong() * (if (it.isRelic) relic else unit) }
         } ?: 0L
-        val area4MaxShelfBase = if (floorSpecificShelves) {
-            ShopShelfModel.unseenArea4.shelves.maxOfOrNull { (_, items) ->
-                items.sumOf { it.collectionCount.toLong() * (if (it.isRelic) relic else unit) }
-            } ?: 0L
-        } else simulatedMaxShelfBase
+        val area4MaxShelfBase = listOfNotNull(area4Shelves, observedArea4).maxOf { model ->
+            model.shelves.maxOf { (_, items) -> items.sumOf { it.collectionCount.toLong() * (if (it.isRelic) relic else unit) } }
+        }
         simulatedMaxShelfBaseVal = simulatedMaxShelfBase
         area4MaxShelfBaseVal = area4MaxShelfBase
 
@@ -319,7 +320,7 @@ private class OfficialRouteSolver(
             var minRatio = Double.POSITIVE_INFINITY
             val allShelves = sequence {
                 yieldAll(shelves.shelves.asSequence().map { it.second })
-                if (floorSpecificShelves) yieldAll(ShopShelfModel.unseenArea4.shelves.asSequence().map { it.second })
+                yieldAll(area4Shelves.shelves.asSequence().map { it.second })
                 state?.openShop?.shelf?.let { yield(it) }
             }
             for (shelf in allShelves) {
@@ -371,14 +372,12 @@ private class OfficialRouteSolver(
             }
             val selfShopBase = if (n.blockType == Node.SHOP && (!skip || state?.openShop?.blockId == n.blockId)) {
                 val open = state?.openShop?.takeIf { it.blockId == n.blockId }
-                val startUsed = (open?.refreshesUsed ?: 0).coerceAtMost(settings.maxShopRefreshes)
                 var totalShop = 0L
-                for (used in startUsed..settings.maxShopRefreshes) {
+                for (used in remainingRounds(id, open?.refreshesUsed ?: 0)) {
                     val shelfBase = if (open != null && used == open.refreshesUsed && open.shelf != null) {
                         open.shelf.sumOf { it.collectionCount.toLong() * (if (it.isRelic) relic else unit) }
                     } else if (n.area == 4) area4MaxShelfBase else simulatedMaxShelfBase
                     totalShop += shelfBase
-                    if (feeAt(id, used) == null) break
                 }
                 totalShop
             } else 0L
@@ -504,9 +503,8 @@ private class OfficialRouteSolver(
         val afterShop = maxAfterShopBase.getValue(id)
         var selfRemainingShopBase = 0L
         if (!skip || open != null) {
-            for (u in used..settings.maxShopRefreshes) {
+            for (u in remainingRounds(id, used)) {
                 selfRemainingShopBase += maxShelfBaseAt(id, u)
-                if (feeAt(id, u) == null) break
             }
         }
         val totalRemainingShopBase = selfRemainingShopBase + afterShop
@@ -514,7 +512,7 @@ private class OfficialRouteSolver(
             0L
         } else if (afterShop == 0L && feeAt(id, used) == null && anonymousStock && (estimator == null || !entered.assets.concrete)) {
             val discount = ShopDiscountModel(21 in enhancements, 40003 in entered.assets.relics)
-            val menu = baskets.getOrPut(discount) { ShopBaskets(settings, discount) }
+            val menu = baskets.getOrPut(discount) { ShopBaskets(settings, discount, config.shopPolicy) }
             val stock = open?.takeIf { it.refreshesUsed == used }?.shelf?.let { listOf(1.0 to it) } ?: shelvesAt(id).shelves
             stock.asSequence().filter { it.first > 0.0 }.maxOfOrNull { (_, shelf) ->
                 menu.on(shelf, entered.assets).filter { it.price <= entered.gold }.maxOfOrNull { it.base } ?: 0L
@@ -565,18 +563,17 @@ private class OfficialRouteSolver(
             val exits = when {
                 n.blockType == Node.SHOP && (!skip || state?.openShop?.blockId == n.blockId) -> {
                     val open = state?.openShop?.takeIf { it.blockId == graph.nodes.getValue(id).blockId }
-                    val feasibleShelves = if (useOfficialShelfSupport && n.area == 4)
-                        shelvesAt(id).feasibleShelves + area4CeilingShelves else shelvesAt(id).feasibleShelves
+                    val feasibleShelves = shelvesAt(id).feasibleShelves
                     var fresh = at
                     val leave = mutableListOf<Position>()
-                    for (used in (open?.refreshesUsed ?: 0).coerceAtMost(settings.maxShopRefreshes)..settings.maxShopRefreshes) {
+                    for (used in remainingRounds(id, open?.refreshesUsed ?: 0)) {
                         checkStep(force = true)
                         val stock = open?.shelf?.takeIf { used == open.refreshesUsed }?.let(::listOf)
                             ?: feasibleShelves
                         val bought = fresh.asSequence().flatMap { pos ->
                             checkStep()
                             val discount = ShopDiscountModel(21 in enhancements, 40003 in pos.assets.relics)
-                            val menu = baskets.getOrPut(discount) { ShopBaskets(settings, discount) }
+                            val menu = baskets.getOrPut(discount) { ShopBaskets(settings, discount, config.shopPolicy) }
                             stock.asSequence().flatMap { menu.on(it, pos.assets) }.distinct().filter { it.price <= pos.gold }.map {
                                 reward(pos.copy(assets = it.assets), it.base, -it.price)
                             }
@@ -713,14 +710,14 @@ private class OfficialRouteSolver(
     private fun shopThresholdTable(id: Long, discount: ShopDiscountModel): ShopThresholdTable =
         shopThresholdTables.getOrPut(id to discount) {
             val emptyAssets = Assets(emptySet(), emptySet(), concrete = false)
-            val menu = baskets.getOrPut(discount) { ShopBaskets(settings, discount) }
+            val menu = baskets.getOrPut(discount) { ShopBaskets(settings, discount, config.shopPolicy) }
             val prices = sortedSetOf(0)
             for ((p, shelf) in shelvesAt(id).shelves) {
                 if (p <= 0.0) continue
                 for (action in menu.on(shelf, emptyAssets)) prices += action.price
             }
             val singleVisit = prices.toIntArray()
-            val maxUsed = settings.maxShopRefreshes
+            val maxUsed = refreshLimit(id)
             val withRefresh = Array(maxUsed + 1) { singleVisit }
             for (u in maxUsed downTo 0) {
                 val fee = feeAt(id, u)
@@ -746,7 +743,7 @@ private class OfficialRouteSolver(
         val fixedAssets = estimator == null || !pos.assets.concrete
         val discount = ShopDiscountModel(21 in enhancements, 40003 in pos.assets.relics)
         val fee = feeAt(id, used)
-        val canPruneByTarget = config.lambdaRate > 0.0 && fixedAssets && anonymousStock && id !in hasPendingEvent
+        val canPruneByTarget = target > 0 && config.lambdaRate > 0.0 && fixedAssets && anonymousStock && id !in hasPendingEvent
         var workingPos = pos
         var effMode = mode
         var shiftBy = 0L
@@ -803,16 +800,16 @@ private class OfficialRouteSolver(
     private fun resolveShop(visitKey: VisitKey, st: ShopLookupState): Eval {
         val (id, effPos, used, effMode) = visitKey
         val (discount, fee, skipRefresh, noFutureCash) = st
-        val menu = baskets.getOrPut(discount) { ShopBaskets(settings, discount) }
+        val menu = baskets.getOrPut(discount) { ShopBaskets(settings, discount, config.shopPolicy) }
         val open = state?.openShop?.takeIf { it.blockId == graph.nodes.getValue(id).blockId && it.refreshesUsed == used }
         val stock = open?.shelf?.let { listOf(1.0 to it) } ?: shelvesAt(id).shelves
         val actions = mutableMapOf<Action, Pair<Eval, ShopDecision>>()
-        fun evaluate(basket: Action): Pair<Eval, ShopDecision> = actions.getOrPut(basket) {
+        fun evaluate(basket: Action, allowRefresh: Boolean): Pair<Eval, ShopDecision> = actions.getOrPut(basket) {
             val bought = reward(effPos.copy(assets = basket.assets,
                 revive = effPos.revive || (effPos.reviveUsed == 0 && REVIVE_RELIC_ID in basket.assets.relics && REVIVE_RELIC_ID !in effPos.assets.relics)),
                 basket.base, -basket.price)
             val exit = after(id, bought, needTailPmf = false, mode = effMode)
-            if (skipRefresh || bought.gold < fee!!) {
+            val decision = if (!allowRefresh || bought.gold < fee!!) {
                 exit to ShopDecision(0.0, bought, refreshed = false, fee = 0)
             } else {
                 val refresh = shop(id, bought.copy(gold = bought.gold - fee), used + 1, effMode, cacheVisit = true)
@@ -823,6 +820,7 @@ private class OfficialRouteSolver(
                     exit to ShopDecision(0.0, bought, refreshed = false, fee = 0)
                 }
             }
+            decision.first.copy(time = decision.first.time + basket.seconds) to decision.second
         }
         val decisions = if (collectDistribution) mutableListOf<ShopDecision>() else null
         val uniformRepeatShelf = anonymousStock && (estimator == null || !effPos.assets.concrete) &&
@@ -830,7 +828,8 @@ private class OfficialRouteSolver(
             stock[0].second.let { shelf ->
                 shelf.isNotEmpty() && shelf.all {
                     it.basePrice == shelf[0].basePrice && it.collectionCount == shelf[0].collectionCount &&
-                        it.isRelic == shelf[0].isRelic && it.extraBattlePts == 0.0
+                        it.isRelic == shelf[0].isRelic && it.extraBattlePts == 0.0 &&
+                        config.shopPolicy.purchaseTime(it) == config.shopPolicy.purchaseTime(shelf[0])
                 }
             }
         val fullUniformBasketPrice = if (uniformRepeatShelf) {
@@ -840,28 +839,23 @@ private class OfficialRouteSolver(
             var bestEval: Eval? = null
             var bestDecision: ShopDecision? = null
             val affordable = menu.on(shelf, effPos.assets).filter { it.price <= effPos.gold }
-            val candidates = if (!noFutureCash) {
+            val bestExit = compareBy<Action> { it.base }.thenByDescending { it.seconds }
+            val candidates = if (noFutureCash && effMode in 1..2 && config.lambdaRate > 0) {
+                // Hit probability is fixed; finish this shelf in minimum time.
+                listOf(affordable.filter { it.seconds == 0.0 }.maxWith(bestExit))
+            } else if (!noFutureCash || target > 0) {
                 affordable
             } else if (skipRefresh) {
-                listOfNotNull(affordable.maxByOrNull { it.base })
+                listOf(affordable.maxWith(bestExit))
             } else {
                 val refreshable = affordable.filter { effPos.gold - it.price >= fee!! }
-                val bestExitOnly = affordable.filter { effPos.gold - it.price < fee!! }.maxByOrNull { it.base }
+                val bestExitOnly = affordable.filter { effPos.gold - it.price < fee!! }.maxWithOrNull(bestExit)
                 if (bestExitOnly == null) refreshable else refreshable + bestExitOnly
             }
             for (basket in candidates) {
                 val allowRefreshForBasket = !skipRefresh &&
                     (fullUniformBasketPrice == null || basket.price == fullUniformBasketPrice)
-                val (v, d) = if (allowRefreshForBasket) {
-                    evaluate(basket)
-                } else {
-                    actions.getOrPut(basket) {
-                        val bought = reward(effPos.copy(assets = basket.assets,
-                            revive = effPos.revive || (effPos.reviveUsed == 0 && REVIVE_RELIC_ID in basket.assets.relics && REVIVE_RELIC_ID !in effPos.assets.relics)),
-                            basket.base, -basket.price)
-                        after(id, bought, needTailPmf = false, mode = effMode) to ShopDecision(0.0, bought, refreshed = false, fee = 0)
-                    }
-                }
+                val (v, d) = evaluate(basket, allowRefreshForBasket)
                 if (bestEval == null || better(v, bestEval)) {
                     bestEval = v
                     bestDecision = d
@@ -1372,7 +1366,6 @@ internal fun officialShopContinuation(
     config: ScoreTargetGateConfig,
     maxStates: Int = DEFAULT_MAX_DP_STATES,
     checkCancelled: (() -> Unit)? = null,
-    refreshAllowedInArea: (area: Int, used: Int) -> Boolean,
 ): ((ShopExitState) -> ShopContinuation)? {
     val graph = planning.remainingGraph ?: return null
     val block = planning.openShop?.blockId ?: planning.cursorBlockId ?: return null
@@ -1385,7 +1378,7 @@ internal fun officialShopContinuation(
         val openingRelics = OpeningEconomy.from(planning.guildId, ids).relicIds
         openingRelics to OfficialRouteSolver(graph, settings, planning.difficulty, planning.targetScore, config,
             state.copy(openShop = null), ids, planning.passEstimator, shelves,
-            emptySet(), refreshAllowedInArea, floorSpecificShelves = true,
+            emptySet(), config.shopPolicy.area4Stock(),
             maxStates = maxStates, checkCancelled = checkCancelled, collectDistribution = false)
     }
     val blockPts = if (block in planning.confirmedBlockIds) 0 else settings.blockPts.getValue(node.area)
@@ -1413,7 +1406,7 @@ private data class OpeningKey(val nodes: Map<Long, LabyrinthMapNode>, val edges:
     val starts: List<Long>, val ends: Set<Long>, val clear: Set<Long>, val settings: ScoreSettings,
     val difficulty: Int, val gold: Int, val ticks: Long, val discount: Int, val boost: Boolean,
     val reducedIncome: Boolean, val revive: Boolean, val target: Long, val config: ScoreTargetGateConfig,
-    val includeDistribution: Boolean = true)
+    val ownedShelfRelics: Set<Int>, val includeDistribution: Boolean = true)
 
 private val openingResults = object : LinkedHashMap<OpeningKey, RouteDpResult>(64, .75f, true) {
     override fun removeEldestEntry(eldest: MutableMap.MutableEntry<OpeningKey, RouteDpResult>?) = size > 64
@@ -1447,7 +1440,8 @@ fun evaluateOfficialScoreRoute(
 
     fun newSolver(ids: Set<Int>) = OfficialRouteSolver(
         graph, settings, difficulty, targetScore, config, state, ids, passEstimator, shelves, zeroRewardNodeIds,
-        useOfficialShelfSupport = shelves === officialShelves, maxStates = maxStates,
+        // An explicitly supplied uniform shelf remains usable by offline fixtures.
+        area4Shelves = config.shopPolicy.area4ShelfModel ?: shelfModel ?: ShopShelfModel.unseenArea4, maxStates = maxStates,
         checkCancelled = checkCancelled, collectDistribution = includeDistribution,
     )
 
@@ -1490,7 +1484,8 @@ fun evaluateOfficialScoreRoute(
             val key = if (state == null && zeroRewardNodeIds.isEmpty() && shelfModel == null)
                 OpeningKey(graph.nodes, graph.children, graph.starts, graph.areaEnds, graph.clearEnds, settings,
                     difficulty, gold, startTicks, (if (21 in ids) 25 else 0) + (if (40003 in assets.relics) 10 else 0), 41 in ids,
-                    40009 in assets.relics, pos.revive, targetScore, config, includeDistribution) else null
+                    40009 in assets.relics, pos.revive, targetScore, config,
+                    if (config.shopPolicy.area4ShelfModel == null) emptySet() else assets.relics, includeDistribution) else null
             val economics = EconomyKey(pos, 21 in ids, 41 in ids, ids.takeIf { passEstimator != null })
             val cached = evaluated[economics] ?: key?.let { k ->
                 synchronized(openingResults) {

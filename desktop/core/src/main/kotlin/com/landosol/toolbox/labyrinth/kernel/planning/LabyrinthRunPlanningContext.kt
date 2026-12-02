@@ -38,6 +38,7 @@ data class LabyrinthRunPlanningContext(
     val confirmedAreaIds: Set<Int> = emptySet(),
     val reviveUsed: Int = 0,
     internal val regularShopShelfModel: ShopShelfModel? = null,
+    val shopPolicy: ShopPlanningPolicy = ShopPlanningPolicy(),
 ) {
     companion object {
         internal fun assetFingerprint(roles: Set<String>, relics: Set<Int>): String =
@@ -65,6 +66,7 @@ data class LabyrinthRunPlanningContext(
             visited: Set<Long> = emptySet(),
             ownedCharacterIds: Set<String> = emptySet(),
             reviveUsed: Int = 0,
+            shopPolicy: ShopPlanningPolicy = route?.shopPolicy ?: ShopPlanningPolicy(),
         ): LabyrinthRunPlanningContext {
             val nodes = allNodes.ifEmpty { route?.toLabyrinthRoute()?.nodes.orEmpty() }
                 .sortedWith(compareBy<LabyrinthMapNode> { it.area }.thenBy { it.column }.thenBy { it.blockId })
@@ -76,6 +78,7 @@ data class LabyrinthRunPlanningContext(
             val growth = mutableSetOf<Long>()
             val exams = mutableListOf<BattleExam>()
             val shops = mutableListOf<ReachableShop>()
+            val settings = ScoreSettings.currentOfficial()
             for (id in graph?.order.orEmpty()) {
                 val node = requireNotNull(graph).nodes.getValue(id)
                 if (node.area < effectiveArea || (resolvedCursor && node.blockId == cursor && node.blockId != openShop?.blockId)) continue
@@ -83,7 +86,7 @@ data class LabyrinthRunPlanningContext(
                 if (!immediate || node.blockType !in listOf(Node.START, Node.CLEAR, Node.UNKNOWN))
                     growth.addAll(graph.children.getValue(id))
                 if (node.blockType == Node.SHOP) {
-                    shops += ReachableShop(node.blockId, node.area, refreshesUsed = openShop?.takeIf {
+                    shops += ReachableShop(node.blockId, node.area, shopPolicy.refreshLimit(node.area, settings), refreshesUsed = openShop?.takeIf {
                         it.blockId == node.blockId }?.refreshesUsed ?: 0)
                 }
                 val boss = node.blockType == Node.BOSS
@@ -97,7 +100,6 @@ data class LabyrinthRunPlanningContext(
             val enhanceNodeIds = route?.openingRelics?.enhanceNodeIds
             val enhanceNode21 = 21 in enhanceNodeIds.orEmpty()
             val difficulty = route?.difficulty ?: 5
-            val settings = ScoreSettings.currentOfficial()
             val ticks = baseScore(settings, confirmedCounts) * settings.scoreRates.getValue(difficulty)
             val relics = observedRelicIds.toSortedSet()
             val marks = markStacks.toSortedMap()
@@ -109,7 +111,7 @@ data class LabyrinthRunPlanningContext(
                 append(relics.joinToString(",")).append('|')
                 append(marks.entries.joinToString(",") { "${it.key.name}:${it.value}" }).append('|')
                 append(alphaRupee).append('|').append(passEstimator != null).append('|').append(estimatorTag).append('|')
-                append(targetScore).append('|').append(cursor).append('|').append(openShop).append('|')
+                append(shopPolicy).append('|').append(targetScore).append('|').append(cursor).append('|').append(openShop).append('|')
                 append(assetFingerprint(ownedCharacterIds, relics)).append('|')
                 append(walletEvidence?.revision).append('|').append(ticks).append('|').append(eventExam)
             }
@@ -121,7 +123,7 @@ data class LabyrinthRunPlanningContext(
                 confirmedPts = ticks / 100, scoreRemainder = (ticks % 100).toInt(), eventExam = eventExam,
                 guildId = route?.guildId ?: 0, remainingGraph = graph,
                 selectedExams = exams.filter { selected == null || it.blockId in selected }.distinctBy { it.blockId },
-                confirmedBlockIds = visited, confirmedAreaIds = confirmedCounts.areaIds(settings), reviveUsed = reviveUsed,
+                confirmedBlockIds = visited, confirmedAreaIds = confirmedCounts.areaIds(settings), reviveUsed = reviveUsed, shopPolicy = shopPolicy,
             )
         }
     }

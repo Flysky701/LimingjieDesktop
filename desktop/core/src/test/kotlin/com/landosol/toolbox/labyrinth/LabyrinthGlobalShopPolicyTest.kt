@@ -58,10 +58,11 @@ class LabyrinthGlobalShopPolicyTest {
         val route = listOf(node(401, 4, Node.SHOP, 501), node(501, 5, Node.SHOP, 502), node(502, 5, Node.BOSS))
         val nextShelf = ShopShelfModel(listOf(1.0 to listOf(ShopItem("next", ShopItemKind.RELIC_1STAR, 1800))))
         val context = context(4, 6600, route).copy(regularShopShelfModel = nextShelf,
-            confirmedAreaIds = setOf(4), targetScore = 5400)
-        val stock = listOf(relic())
+            confirmedAreaIds = setOf(4), targetScore = 5200)
+        // Reach the 600-point gap with a choice imprint + relic (6s), or two later relics + refresh (5s).
+        val stock = listOf(imprint("choice", choice = true))
         assertTrue(decide(LabyrinthShopPolicy(refreshLimitsByArea = mapOf(5 to 0)), stock, context, 0)
-            is LabyrinthShopDecision.BuyRelic)
+            is LabyrinthShopDecision.BuyRoleImprint)
         assertTrue(decide(LabyrinthShopPolicy(refreshLimitsByArea = mapOf(5 to 1)), stock, context, 0)
             is LabyrinthShopDecision.Close)
     }

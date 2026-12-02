@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.labyrinth.kernel.planning.ShopPlanningPolicy
 import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext
 import com.landosol.toolbox.labyrinth.kernel.planning.OfficialRouteSolverBudgetExceededException
 import com.landosol.toolbox.labyrinth.kernel.planning.RelicMarkAward
@@ -43,13 +44,14 @@ internal fun LabyrinthShopItemMatch.isIdentifiedOffer(): Boolean =
         }
 
 internal fun LabyrinthShopItemMatch.skippedAfterReading(): Boolean =
-    purchasable && !imprintLabelPending && (categoryState == LabyrinthShopCategoryState.EXHAUSTED ||
+    status == LabyrinthShopItemStatus.UNCONFIRMED ||
+        purchasable && !imprintLabelPending && (categoryState == LabyrinthShopCategoryState.EXHAUSTED ||
         (categoryState == LabyrinthShopCategoryState.READY && kind == LabyrinthShopItemKind.ROLE_IMPRINT &&
             roleImprintLabel.isNullOrBlank()))
 
 internal fun LabyrinthShopItemMatch.blocksWholeShelf(coins: Int?): Boolean = when {
     status == LabyrinthShopItemStatus.UNKNOWN -> true
-    status == LabyrinthShopItemStatus.DISABLED -> false
+    status == LabyrinthShopItemStatus.DISABLED || status == LabyrinthShopItemStatus.UNCONFIRMED -> false
     categoryState == LabyrinthShopCategoryState.READING || imprintLabelPending -> true
     skippedAfterReading() -> false
     coins != null && observedPrice?.let { it > coins } == true -> false
@@ -95,12 +97,12 @@ sealed interface LabyrinthShopDecision {
  */
 class LabyrinthShopPolicy(
     private val relicChoicePolicy: LabyrinthRelicChoicePolicy = LabyrinthRelicChoicePolicy(),
-    private val finalArea: Int = 5,
+    finalArea: Int = 5,
     private val noPurchaseAreas: Set<Int> = setOf(4),
     private val relicsPerStockCycle: Int = 3,
     private val ambiguousRelicLikeConfidence: Double = 0.45,
     private val buyRelics: Boolean = true,
-    private val refreshEnabled: Boolean = true,
+    refreshEnabled: Boolean = true,
     /**
      * Per-area relic rarity gates. A recognized relic whose rarity is listed for the current
      * area is never bought: the row keeps evaluating as if that good did not exist, so the run
@@ -126,7 +128,7 @@ class LabyrinthShopPolicy(
      * a second refill there routinely returns a row the current balance cannot buy, so it only
      * spends coins. Areas absent from this map keep the unlimited behaviour.
      */
-    private val refreshLimitsByArea: Map<Int, Int> = mapOf(3 to 1),
+    refreshLimitsByArea: Map<Int, Int> = ShopPlanningPolicy.DEFAULT_AREA_LIMITS,
     /**
      * Areas that clear out the row once the refill button is known to be dark.
      *
@@ -143,6 +145,7 @@ class LabyrinthShopPolicy(
     private val planningInputs: (() -> Pair<LabyrinthRunPlanningContext?, Set<String>>)? = null,
     private val observeDecision: ((LabyrinthShopDecision) -> Unit)? = null,
     private val choicePoolFor: (String) -> Set<String> = { emptySet() },
+    internal val planningPolicy: ShopPlanningPolicy = ShopPlanningPolicy(refreshEnabled, finalArea, refreshLimitsByArea = refreshLimitsByArea),
 ) {
     internal val purchasesEnabled get() = buyRelics
 
@@ -215,8 +218,8 @@ class LabyrinthShopPolicy(
         stockVersion: ShopStockVersion,
     ): LabyrinthShopDecision {
         if (!buyRelics) return LabyrinthShopDecision.Close("策略已关闭商店购买，退出商店", immediate = true)
-        val refreshAllowed = refreshEnabled && currentArea != null && currentArea >= finalArea
-        val configuredBudget = currentArea?.let { refreshLimitsByArea[it] }
+        val refreshAllowed = planningPolicy.refreshEnabled && currentArea != null && currentArea >= planningPolicy.refreshFromArea
+        val configuredBudget = currentArea?.let { planningPolicy.refreshLimitsByArea[it] }
         val refreshBudget = if (currentArea in 1..5) minOf(configuredBudget ?: 2, 2) else configuredBudget
         val refreshPermitted = refreshAllowed && (refreshBudget == null || refreshesUsedInVisit < refreshBudget)
 
@@ -381,7 +384,7 @@ class LabyrinthShopPolicy(
             // instead of closing here.
             if (!clearance) {
                 return waitForPendingImprint(
-                    if ((currentArea ?: 0) >= finalArea) {
+                    if ((currentArea ?: 0) >= planningPolicy.refreshFromArea) {
                         "本轮前三个遗物已买完且无法刷新，也没有可购买印记，结束商店"
                     } else {
                         "区域${currentArea ?: "?"}本轮前三个遗物已买完，没有可购买印记，结束商店"
@@ -526,12 +529,12 @@ class LabyrinthShopPolicy(
             when {
                 items.any { it.categoryState == LabyrinthShopCategoryState.EXHAUSTED } ->
                     "未确认商品已完成三轮识别并跳过；没有可确认购买项，退出商店"
-                !refreshEnabled -> "策略禁止刷新，当前无可确认遗物或可购买印记，结束商店"
+                !planningPolicy.refreshEnabled -> "策略禁止刷新，当前无可确认遗物或可购买印记，结束商店"
                 currentArea != null && refreshBudget != null && refreshesUsedInVisit >= refreshBudget ->
                     "区域${currentArea}本店刷新额度已用完（上限${refreshBudget}次），结束商店"
-                (currentArea ?: 0) >= finalArea && refreshAvailable ->
+                (currentArea ?: 0) >= planningPolicy.refreshFromArea && refreshAvailable ->
                     "当前商品行尚未确认已无可购买遗物，不提前刷新；且没有可购买印记，结束商店"
-                (currentArea ?: 0) >= finalArea ->
+                (currentArea ?: 0) >= planningPolicy.refreshFromArea ->
                     "当前无可确认遗物、可购买印记或可用刷新，结束商店"
                 else -> "区域${currentArea ?: "?"}当前无可确认遗物或可购买印记，结束商店"
             },
@@ -558,11 +561,7 @@ class LabyrinthShopPolicy(
         if (items.any { it.blocksWholeShelf(gold) })
             return LabyrinthShopDecision.Wait("等待整店商品识别完成", LabyrinthShopWaitKind.ITEMS)
         val settings = planning.scoreSettings
-        fun refreshLimit(floor: Int) = if (refreshEnabled && floor >= finalArea)
-            (refreshLimitsByArea[floor] ?: settings.maxShopRefreshes).coerceIn(0, settings.maxShopRefreshes) else 0
-        fun refreshAllowedInArea(floor: Int, count: Int) = count < refreshLimit(floor)
-        val visitSettings = settings.copy(shopRefreshCosts = settings.shopRefreshCosts.take(refreshLimit(area)))
-        val refreshFee = visitSettings.refreshFeeOrNull(used)
+        val refreshFee = settings.refreshFeeOrNull(used)?.takeIf { used < planningPolicy.refreshLimit(area, settings) }
         if (refreshFee != null && !buttonKnown && gold >= refreshFee)
             return LabyrinthShopDecision.Wait("等待刷新按钮稳定识别")
         val roles = acquiredRoles.mapTo(sortedSetOf(), ::canonicalLabyrinthRoleId)
@@ -574,7 +573,7 @@ class LabyrinthShopPolicy(
             confirmedAreaIds = planning.confirmedAreaIds)
         val initial = ShopExitState(gold, planning.confirmedPts * 100 + planning.scoreRemainder,
             roles, relicIds, marks, state.reviveAvailable)
-        val config = ScoreTargetGateConfig()
+        val config = ScoreTargetGateConfig(shopPolicy = planningPolicy)
         val block = planning.openShop?.blockId ?: planning.cursorBlockId
         val graph = planning.remainingGraph
         val cacheKey = listOf(area, version, items, state.copy(openShop = null, walletEvidence = null),
@@ -586,7 +585,7 @@ class LabyrinthShopPolicy(
             graph?.nodes?.values.orEmpty().none {
                 it.blockType == com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes.SHOP && it.blockId != block
             }
-        val continuation = officialShopContinuation(planning, state, config, refreshAllowedInArea = ::refreshAllowedInArea)
+        val continuation = officialShopContinuation(planning, state, config)
             ?: if (last && planning.remainingGraph == null) {
                 // A final-boss-only preview can recover the fixed boss, block and clear score from its exam.
                 val boss = planning.upcomingExams.firstOrNull { it.isFinalBoss }
@@ -636,12 +635,12 @@ class LabyrinthShopPolicy(
         } else emptyMap()
         val offers = affordable.map { it.copy(extraBattlePts = battlePoints[it.relicId] ?: 0.0) }
         val refreshModel = if (area == 4) {
-            if (identifiedOffers.isEmpty()) ShopShelfModel.unseenArea4 else ShopShelfModel.forArea4(identifiedOffers)
+            planningPolicy.area4Stock(identifiedOffers)
         } else planning.regularShopShelfModel ?: ShopShelfModel.forOwnedRelics(relicIds)
         val plan = try {
-            planGlobalShopVisit(offers, initial, visitSettings, planning.difficulty,
+            planGlobalShopVisit(offers, initial, settings, planning.difficulty,
                 { ShopDiscountModel(state.discount.enhanceNode21, 40003 in it.relics) },
-                refreshModel, version, used, last, refreshAllowedInArea(area, used), buttonEnabled, planning.targetScore, config, continuation)
+                refreshModel, version, used, last, area, buttonEnabled, planning.targetScore, config, continuation)
         } catch (_: OfficialRouteSolverBudgetExceededException) {
             return LabyrinthShopDecision.Close("后续路线规划超出安全上限，结束当前商店")
         }
@@ -851,18 +850,18 @@ class LabyrinthShopPolicy(
         planningContext: LabyrinthRunPlanningContext? = null,
         acquiredCharacterIds: Set<String> = emptySet(),
     ): LabyrinthShopDecision? {
-        val candidates = recognizedRelicMatches(items, rarities, acquired).mapNotNull { it.relicMatch }
+        val candidates = recognizedRelicMatches(items, rarities, acquired)
         if (candidates.isEmpty()) return null
         val decision = relicChoicePolicy.choose(
             acquired = acquired,
-            candidates = candidates,
+            candidates = candidates.mapNotNull { it.relicMatch },
             lockedFocus = lockedFocus,
             calibratedStacks = calibratedStacks,
             currentArea = area,
             planningContext = planningContext,
             acquiredCharacterIds = acquiredCharacterIds,
         ) ?: return LabyrinthShopDecision.Wait("已识别到遗物，但属性/层数元数据不足，拒绝盲买")
-        val item = items.firstOrNull { it.relicMatch?.relicId == decision.choice.relicId }
+        val item = candidates.firstOrNull { it.relicMatch?.relicId == decision.choice.relicId }
             ?: return LabyrinthShopDecision.Wait("遗物身份复核中，暂不购买")
         return LabyrinthShopDecision.BuyRelic(item, decision)
     }

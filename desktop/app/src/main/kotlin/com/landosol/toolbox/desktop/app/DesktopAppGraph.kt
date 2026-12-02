@@ -48,9 +48,11 @@ import com.landosol.toolbox.automation.GameClientResolver
 import com.landosol.toolbox.automation.ScreenPoint
 import com.landosol.toolbox.automation.SessionBoundActionExecutor
 import com.landosol.toolbox.automation.capture.CaptureFrameBus
+import com.landosol.toolbox.automation.capture.CaptureRotationPolicy
 import com.landosol.toolbox.automation.capture.CapturedFrame
 import com.landosol.toolbox.automation.capture.CaptureStateRegistry
 import com.landosol.toolbox.automation.session.AccessibilityForegroundPresenceObserver
+import com.landosol.toolbox.automation.session.ChannelSdkTraits
 import com.landosol.toolbox.automation.session.CompositeSessionResetBackend
 import com.landosol.toolbox.automation.session.GameClientRelaunchResult
 import com.landosol.toolbox.automation.session.GameSessionResetStartResult
@@ -400,10 +402,6 @@ class DesktopAppGraph(
         // from even when the interesting part of the run happened much later.
         AppLogger.i(APP_LOG_TAG, "黎明界助手启动：${AppVersion.display}")
         logGameClient()
-        // 只有登录时会临时转竖屏的渠道才容忍旋转；其他服务器保持上游「尺寸一变就停止捕获」。
-        com.landosol.toolbox.automation.capture.CaptureRotationPolicy.toleratesTransientRotation = {
-            com.landosol.toolbox.automation.session.ChannelSdkTraits.toleratesTransientRotation(selectedGameServer)
-        }
         // 自动化操作的客户端跟随选中账号的服务器；切换账号即切换目标包。
         accountServerScope.launch {
             accountRepository.observeSelectedServer().collect { server ->
@@ -864,6 +862,10 @@ class DesktopAppGraph(
             accountRepository, gameSessionRegistry, database, { bilibiliNativeLoginCoordinator },
             if (sharedData == null) labyrinthStrategySettings else sharedRerollCache,
             launchForeground = ::startRerollHost,
+            shopPlanningPolicy = { useTaskStrategy ->
+                val frozen = if (useTaskStrategy) taskStrategy?.settings else null
+                (frozen ?: labyrinthStrategySettings.state.value).shopPlanningPolicy()
+            },
             scope = mainScope,
             beforeRerollLogin = { accountId, automaticRetire ->
                 withContext(Dispatchers.IO) { hardCloseChannelClientBeforeReroll(accountId, automaticRetire) }
@@ -1412,6 +1414,7 @@ class DesktopAppGraph(
             release { recognitionScope.cancel() }
             release { resetScope.cancel() }
             release { captureService.close() }
+            release { rotationPolicyRegistration.close() }
             release { device.close() }
             release { ocr.close() }
             release { battleModel.close() }
@@ -1433,6 +1436,11 @@ class DesktopAppGraph(
         ChannelPromptBounds(bounds.left, bounds.top, bounds.right, bounds.bottom), children.map { it.toPromptNode() })
 
     init { start(); ux.start() }
+
+    // 只有登录时会临时转竖屏的渠道才容忍旋转。
+    private val rotationPolicyRegistration = CaptureRotationPolicy.register {
+        ChannelSdkTraits.toleratesTransientRotation(selectedGameServer)
+    }
 
     private companion object {
         val ACTIVE_BATCH_STAGES = setOf(

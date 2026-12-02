@@ -2,6 +2,7 @@ package com.landosol.toolbox.desktop.app
 
 import com.landosol.toolbox.automation.*
 import com.landosol.toolbox.automation.capture.CaptureFrameBus
+import com.landosol.toolbox.automation.capture.CaptureRotationPolicy
 import com.landosol.toolbox.automation.capture.CaptureStateRegistry
 import com.landosol.toolbox.core.logging.AppLogger
 import com.landosol.toolbox.data.local.AccountEntity
@@ -40,6 +41,25 @@ import javax.imageio.ImageIO
 /** Only device I/O is substituted. OCR, classifiers, templates, Room and application wiring are real. */
 class DesktopGraphIntegrationTest {
     @get:Rule val directory = TemporaryFolder()
+
+    @Test fun closingGraphRemovesOnlyItsRotationPolicy() {
+        CaptureRotationPolicy.register { true }.use {
+            DesktopAppGraph(
+                directory.root.toPath().resolve("rotation-policy"),
+                suppliedDevice = FixtureDevice(2, 1, IntArray(2)),
+                startupUpdates = false,
+                dataOnly = true,
+            ).use { graph ->
+                assertFalse(CaptureRotationPolicy.toleratesTransientRotation())
+                CaptureRotationPolicy.register { true }.use {
+                    graph.close()
+                    assertTrue(CaptureRotationPolicy.toleratesTransientRotation())
+                }
+                assertTrue(CaptureRotationPolicy.toleratesTransientRotation())
+            }
+        }
+        assertFalse(CaptureRotationPolicy.toleratesTransientRotation())
+    }
 
     @Test fun realGraphRecognizesUpstreamFixturePausesStopsAndReleasesResources() = runBlocking {
         val existingThreads = ownedThreads().map { it.threadId() }.toSet()

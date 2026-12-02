@@ -48,7 +48,22 @@ internal class CaptureDisplayStabilityGate(
  */
 object CaptureRotationPolicy {
     @Volatile
-    var toleratesTransientRotation: () -> Boolean = { false }
+    private var policies = emptyList<Pair<Any, () -> Boolean>>()
+
+    /** The latest live registration supplies the policy until its token is closed. */
+    @Synchronized
+    fun register(policy: () -> Boolean): AutoCloseable {
+        val token = Any()
+        policies = policies + (token to policy)
+        return AutoCloseable { unregister(token) }
+    }
+
+    @Synchronized
+    private fun unregister(token: Any) {
+        policies = policies.filterNot { it.first === token }
+    }
+
+    fun toleratesTransientRotation(): Boolean = policies.lastOrNull()?.second?.invoke() ?: false
 }
 
 internal sealed interface CaptureRotationDecision {

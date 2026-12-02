@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.labyrinth.kernel.planning.ShopPlanningPolicy
 import com.landosol.toolbox.data.local.AppDatabase
 import com.landosol.toolbox.data.local.LabyrinthRerollCheckpointEntity
 import com.landosol.toolbox.data.local.LabyrinthRouteEntity
@@ -98,6 +99,7 @@ data class LabyrinthRouteJson(
     val forbiddenBlockIds: Set<Long> = emptySet(),
     val requiredBlockTypes: Set<Int> = emptySet(),
     val forbiddenBlockTypes: Set<Int> = emptySet(),
+    val shopPolicy: ShopPlanningPolicy = ShopPlanningPolicy(),
 ) {
     val blockIds: List<Long> get() = nodes.map(LabyrinthNodeJson::blockId)
 
@@ -107,7 +109,7 @@ data class LabyrinthRouteJson(
     internal fun remainingPolicy(visited: Set<Long>) = LabyrinthRoutePolicy(
         requiredBlockIds = requiredBlockIds - visited, forbiddenBlockIds = forbiddenBlockIds,
         requiredBlockTypes = requiredBlockTypes - nodes.filter { it.blockId in visited }.map { it.blockType }.toSet(),
-        forbiddenBlockTypes = forbiddenBlockTypes, perfectStart = perfectStart,
+        forbiddenBlockTypes = forbiddenBlockTypes, perfectStart = perfectStart, shopPolicy = shopPolicy,
         thirdBlockChoice = LabyrinthThirdBlockChoice.entries.firstOrNull { it.name == thirdBlockChoice } ?: LabyrinthThirdBlockChoice.EITHER,
         area3BossIds = area3BossIds.toSet(), area5BossIds = area5BossIds.toSet(),
     )
@@ -221,6 +223,7 @@ private data class LabyrinthRoutePolicyJson(
     val valueAllowance: Int = 0,
     val customNodePlan: LabyrinthCustomNodePlan = LabyrinthCustomNodePlan(),
     val targetScore: Long = 0L,
+    val shopPolicy: ShopPlanningPolicy = ShopPlanningPolicy(),
 )
 
 class RoomLabyrinthRerollCheckpointStore(
@@ -284,6 +287,7 @@ private fun LabyrinthRoutePolicy.toJson() = LabyrinthRoutePolicyJson(
     valueAllowance = valueAllowance,
     customNodePlan = customNodePlan,
     targetScore = targetScore,
+    shopPolicy = shopPolicy,
 )
 
 private fun LabyrinthRoutePolicyJson.toDomain() = LabyrinthRoutePolicy(
@@ -302,6 +306,7 @@ private fun LabyrinthRoutePolicyJson.toDomain() = LabyrinthRoutePolicy(
     },
     area3BossIds = area3BossIds.toSet(),
     area5BossIds = area5BossIds.toSet(),
+    shopPolicy = shopPolicy,
     targetScore = targetScore.coerceIn(0L, LabyrinthRerollOptions.MAX_TARGET_SCORE),
 )
 
@@ -356,6 +361,7 @@ class RoomLabyrinthRouteStore(
             customNodePlan = config.routePolicy.customNodePlan,
             openingRelics = route.openingRelics,
             targetScore = config.routePolicy.targetScore,
+            shopPolicy = config.routePolicy.shopPolicy,
             requiredBlockIds = config.routePolicy.requiredBlockIds, forbiddenBlockIds = config.routePolicy.forbiddenBlockIds,
             requiredBlockTypes = config.routePolicy.requiredBlockTypes, forbiddenBlockTypes = config.routePolicy.forbiddenBlockTypes,
         )

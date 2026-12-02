@@ -42,7 +42,7 @@ class LabyrinthCurrentMemberStripDetectorTest {
         assertTrue(result.scrollbar.contentEndVisible)
         assertEquals(com.landosol.toolbox.labyrinth.LabyrinthBattleRosterSearchDecision.EXHAUSTED,
             com.landosol.toolbox.labyrinth.LabyrinthBattleRosterSearch().observe(
-                com.landosol.toolbox.automation.AutomationSessionId(1L), result, listOf("effective-scan")))
+                com.landosol.toolbox.automation.AutomationSessionId(1L), result, listOf("effective-scan"), timestampMillis = 0L))
     }
 
     @Test

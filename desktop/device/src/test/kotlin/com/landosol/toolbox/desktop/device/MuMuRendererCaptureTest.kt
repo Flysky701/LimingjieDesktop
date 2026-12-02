@@ -1,5 +1,6 @@
 package com.landosol.toolbox.desktop.device
 
+import com.landosol.toolbox.desktop.device.MuMuRendererCapture.FrameCompatibility
 import com.landosol.toolbox.desktop.platform.UserResourceLeases
 import com.sun.jna.Pointer
 import com.sun.jna.WString
@@ -111,17 +112,31 @@ class MuMuRendererCaptureTest {
             else (0xff000000.toInt() or (20 shl 16) or (40 shl 8) or 210)
         }
         val ref = DeviceFrame(w, h, refPixels, 1L)
-        assertTrue(MuMuRendererCapture.framesVisuallyCompatible(ref, DeviceFrame(w, h, refPixels.copyOf(), 2L)))
+        assertEquals(FrameCompatibility.Compatible, MuMuRendererCapture.frameCompatibility(ref, ref.copy(pixels = refPixels.copyOf())))
 
         val upsideDown = IntArray(w * h) { index ->
             val y = index / w
             val x = index % w
             refPixels[(h - 1 - y) * w + x]
         }
-        assertFalse(MuMuRendererCapture.framesVisuallyCompatible(ref, DeviceFrame(w, h, upsideDown, 2L)))
-        assertFalse(MuMuRendererCapture.framesVisuallyCompatible(ref, DeviceFrame(h, w, refPixels.copyOf(), 2L)))
+        assertEquals(FrameCompatibility.Incompatible, MuMuRendererCapture.frameCompatibility(ref, ref.copy(pixels = upsideDown)))
+        assertEquals(FrameCompatibility.Incompatible, MuMuRendererCapture.frameCompatibility(ref, ref.copy(width = h, height = w)))
         val inverted = IntArray(w * h) { index -> refPixels[index] xor 0x00ffffff }
-        assertFalse(MuMuRendererCapture.framesVisuallyCompatible(ref, DeviceFrame(w, h, inverted, 2L)))
+        assertEquals(FrameCompatibility.Incompatible, MuMuRendererCapture.frameCompatibility(ref, ref.copy(pixels = inverted)))
+    }
+
+    @Test
+    fun `cross-validation rejects a mild red-blue swap and defers low-information frames`() {
+        val reference = ScreenCapturer.decodeRaw(FakeAdb.raw())
+        // Swapping R/B adds only 22.7 mean channel error, below the general mismatch cutoff.
+        val swapped = reference.copy(pixels = intArrayOf(0x44332211, 0x7f776655))
+        assertEquals(FrameCompatibility.Incompatible, MuMuRendererCapture.frameCompatibility(reference, swapped))
+
+        val uniform = reference.copy(pixels = intArrayOf(0xff112233.toInt(), 0xff112233.toInt()))
+        val nearlyUniform = uniform.copy(pixels = intArrayOf(0xff112233.toInt(), 0xff132033.toInt()))
+        assertEquals(FrameCompatibility.Deferred, MuMuRendererCapture.frameCompatibility(uniform, uniform))
+        assertEquals(FrameCompatibility.Deferred, MuMuRendererCapture.frameCompatibility(reference, nearlyUniform))
+        assertEquals(FrameCompatibility.Deferred, MuMuRendererCapture.frameCompatibility(nearlyUniform, reference))
     }
 
     @Test
@@ -208,7 +223,7 @@ class MuMuRendererCaptureTest {
         val badBackend = object : FastCaptureBackend {
             override val mode = CaptureMode.MuMu
             var closed = false
-            override fun capture() = DeviceFrame(adbFrame.width, adbFrame.height, IntArray(adbFrame.pixels.size) { 0xffffffff.toInt() }, 100L)
+            override fun capture() = adbFrame.copy(pixels = IntArray(adbFrame.pixels.size) { adbFrame.pixels[it] xor 0x00ffffff })
             override fun close() { closed = true }
         }
         val events = mutableListOf<String>()
@@ -220,9 +235,18 @@ class MuMuRendererCaptureTest {
     }
 
     @Test
-    fun `AdbDeviceService falls back from MuMu capture to Raw ADB on runtime failure`() = runBlocking {
+    fun `AdbDeviceService keeps Raw until a later frame validates MuMu and falls back on runtime failure`() = runBlocking {
         val adb = FakeAdb()
+        var raw = FakeAdb.raw().apply { copyInto(this, destinationOffset = 16, startIndex = 12, endIndex = 16) }
+        adb.handler = { call ->
+            when {
+                !call.screenshot -> adb.default(call)
+                "-p" in call.arguments -> AdbResult.Failure(AdbFailureKind.NonZeroExit, "PNG unavailable")
+                else -> FakeAdb.success(raw)
+            }
+        }
         val adbFrame = ScreenCapturer.decodeRaw(FakeAdb.raw())
+        var rendererFrame = ScreenCapturer.decodeRaw(raw, timestampMillis = 200L)
         var failMuMu = false
         val events = CopyOnWriteArrayList<String>()
         val lost = CopyOnWriteArrayList<String>()
@@ -252,7 +276,7 @@ class MuMuRendererCaptureTest {
                         override val mode = CaptureMode.MuMu
                         override fun capture(): DeviceFrame {
                             if (failMuMu) throw DeviceOperationException("synthetic mumu renderer disconnect")
-                            return DeviceFrame(adbFrame.width, adbFrame.height, adbFrame.pixels.copyOf(), 200L)
+                            return rendererFrame
                         }
                         override fun close() {}
                     }
@@ -260,7 +284,16 @@ class MuMuRendererCaptureTest {
             ).use { service ->
                 service.connect("127.0.0.1:16384")
                 val ready = service.state.value as DeviceConnectionState.Ready
-                assertEquals(CaptureMode.MuMu, ready.device.selectedMode)
+                assertEquals(CaptureMode.Raw, ready.device.selectedMode)
+                assertFalse(ready.device.timing.any { it.mode == CaptureMode.MuMu })
+                assertNotEquals(rendererFrame.timestampMillis, service.capture().timestampMillis)
+                assertEquals(CaptureMode.Raw, (service.state.value as DeviceConnectionState.Ready).device.selectedMode)
+
+                raw = FakeAdb.raw()
+                rendererFrame = adbFrame.copy(timestampMillis = 200L)
+                assertNotEquals(rendererFrame.timestampMillis, service.capture().timestampMillis)
+                assertEquals(CaptureMode.MuMu, (service.state.value as DeviceConnectionState.Ready).device.selectedMode)
+                assertEquals(rendererFrame.timestampMillis, service.capture().timestampMillis)
 
                 failMuMu = true
                 val recovered = service.capture()
@@ -341,13 +374,46 @@ class MuMuRendererCaptureTest {
     }
 
     @Test
+    fun `interrupted close disconnects an idle native handle on the caller thread`() {
+        var disconnectedOn: Thread? = null
+        val library = object : NemuIpcLibrary {
+            override fun nemu_connect(path: WString, index: Int) = 7
+            override fun nemu_disconnect(handle: Int) {
+                disconnectedOn = Thread.currentThread()
+                Thread.interrupted()
+            }
+            override fun nemu_capture_display(
+                handle: Int, displayId: Int, bufferSize: Int,
+                width: IntByReference, height: IntByReference, pixels: Pointer?,
+            ) = error("No capture expected")
+        }
+        MuMuRendererCapture.Session(library, 7, 0).use { session ->
+            val caller = Thread.currentThread()
+            caller.interrupt()
+            try {
+                session.close()
+                assertSame(caller, disconnectedOn)
+                assertTrue(caller.isInterrupted)
+            } finally {
+                Thread.interrupted()
+            }
+        }
+    }
+
+    @Test
     fun `stalled native capture does not block close and disconnects once unwound`() {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
+        val cleanupDone = CountDownLatch(1)
         val disconnected = AtomicInteger(0)
+        var disconnectedOn: Thread? = null
         val stalledLib = object : NemuIpcLibrary {
             override fun nemu_connect(path: WString, index: Int) = 7
-            override fun nemu_disconnect(handle: Int) { disconnected.incrementAndGet() }
+            override fun nemu_disconnect(handle: Int) {
+                disconnectedOn = Thread.currentThread()
+                disconnected.incrementAndGet()
+                cleanupDone.countDown()
+            }
             override fun nemu_capture_display(
                 handle: Int, displayId: Int, bufferSize: Int,
                 width: IntByReference, height: IntByReference, pixels: Pointer?,
@@ -361,13 +427,20 @@ class MuMuRendererCaptureTest {
         }
         val session = MuMuRendererCapture.Session(stalledLib, 7, 0)
         val captureThread = Thread { runCatching { session.capture() } }.apply { start() }
-        assertTrue(entered.await(3, TimeUnit.SECONDS))
-        val closeStart = System.nanoTime()
-        session.close()
-        val closeMillis = (System.nanoTime() - closeStart) / 1_000_000
-        assertTrue("close() must not block indefinitely on a hung DLL call (took ${closeMillis}ms)", closeMillis < 1_500L)
-        release.countDown()
-        captureThread.join(3_000)
+        try {
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            val closeStart = System.nanoTime()
+            session.close()
+            session.close()
+            val closeMillis = (System.nanoTime() - closeStart) / 1_000_000
+            assertTrue("close() must return while capture is blocked (took ${closeMillis}ms)", closeMillis < 1_500L)
+            assertEquals(0, disconnected.get())
+        } finally {
+            release.countDown()
+            captureThread.join(3_000)
+        }
+        assertTrue(cleanupDone.await(3, TimeUnit.SECONDS))
+        assertNotSame(captureThread, disconnectedOn)
         assertEquals(1, disconnected.get())
     }
 

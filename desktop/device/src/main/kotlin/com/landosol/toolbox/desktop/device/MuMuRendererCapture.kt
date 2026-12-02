@@ -13,9 +13,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.nio.file.Files
 import java.nio.file.Path
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.thread
+import kotlin.concurrent.withLock
 import kotlin.math.abs
 
 /** Optional low-latency lossless capture backend (e.g. MuMu 12 external_renderer_ipc.dll). */
@@ -55,6 +56,8 @@ internal object MuMuRendererCapture {
     private const val CROSS_CHECK_GRID_X = 32
     private const val CROSS_CHECK_GRID_Y = 18
     private const val CROSS_CHECK_MAX_MAD = 55.0
+    private const val CROSS_CHECK_ORIENTATION_MARGIN = 15.0
+    private const val CROSS_CHECK_MIN_COLOR_VARIANCE = 144.0
 
     internal fun isSupportedHost(): Boolean {
         val os = System.getProperty("os.name").orEmpty()
@@ -195,20 +198,22 @@ internal object MuMuRendererCapture {
         return DeviceFrame(width, height, pixels, timestampMillis)
     }
 
-    /**
-     * Cross-validates a MuMu renderer frame against an ADB reference frame at connect time.
-     * Proves identical dimensions, matching instance identity, and correct vertical/channel orientation.
-     */
-    internal fun framesVisuallyCompatible(reference: DeviceFrame, candidate: DeviceFrame): Boolean {
-        if (reference.width != candidate.width || reference.height != candidate.height) return false
+    internal enum class FrameCompatibility { Compatible, Incompatible, Deferred }
+
+    /** Compares dimensions, sampled colors, and orientation against an ADB reference. */
+    internal fun frameCompatibility(reference: DeviceFrame, candidate: DeviceFrame): FrameCompatibility {
+        if (reference.width != candidate.width || reference.height != candidate.height) return FrameCompatibility.Incompatible
         val w = reference.width
         val h = reference.height
-        if (w <= 0 || h <= 0) return false
+        if (w <= 0 || h <= 0) return FrameCompatibility.Incompatible
         val stepX = maxOf(1, w / CROSS_CHECK_GRID_X)
         val stepY = maxOf(1, h / CROSS_CHECK_GRID_Y)
         var diffSum = 0L
         var flippedDiffSum = 0L
+        var swappedDiffSum = 0L
         var samples = 0L
+        val referenceVariation = RgbVariation()
+        val candidateVariation = RgbVariation()
         var y = stepY / 2
         while (y < h) {
             val refRowOffset = y * w
@@ -220,18 +225,46 @@ internal object MuMuRendererCapture {
                 val flippedPx = candidate.pixels[flippedRowOffset + x]
                 diffSum += channelDiff(refPx, candPx)
                 flippedDiffSum += channelDiff(refPx, flippedPx)
+                val swappedPx = ((candPx and 0xff) shl 16) or (candPx and 0xff00) or ((candPx ushr 16) and 0xff)
+                swappedDiffSum += channelDiff(refPx, swappedPx)
+                referenceVariation.add(refPx)
+                candidateVariation.add(candPx)
                 samples++
                 x += stepX
             }
             y += stepY
         }
-        if (samples == 0L) return false
-        val mad = diffSum.toDouble() / (samples * 3.0)
-        val flippedMad = flippedDiffSum.toDouble() / (samples * 3.0)
-        // Reject when the frame diverges strongly from ADB or clearly matches upside-down better.
-        if (mad > CROSS_CHECK_MAX_MAD) return false
-        if (flippedMad + 15.0 < mad) return false
-        return true
+        // A nearly uniform loading frame cannot establish that the backends see the same screen.
+        if (referenceVariation.isLow(samples) || candidateVariation.isLow(samples)) return FrameCompatibility.Deferred
+        val channels = samples * 3.0
+        val mad = diffSum / channels
+        if (mad > CROSS_CHECK_MAX_MAD ||
+            flippedDiffSum / channels + CROSS_CHECK_ORIENTATION_MARGIN < mad ||
+            swappedDiffSum / channels + CROSS_CHECK_ORIENTATION_MARGIN < mad
+        ) return FrameCompatibility.Incompatible
+        return FrameCompatibility.Compatible
+    }
+
+    private class RgbVariation {
+        private val sums = LongArray(3)
+        private var squares = 0L
+
+        fun add(pixel: Int) {
+            for (channel in sums.indices) {
+                val value = (pixel ushr (channel * 8)) and 0xff
+                sums[channel] += value.toLong()
+                squares += (value * value).toLong()
+            }
+        }
+
+        fun isLow(samples: Long): Boolean {
+            val count = samples.toDouble()
+            val meanSquares = sums.sumOf {
+                val mean = it / count
+                mean * mean
+            }
+            return (squares / count - meanSquares) / sums.size < CROSS_CHECK_MIN_COLOR_VARIANCE
+        }
     }
 
     private fun channelDiff(a: Int, b: Int): Long {
@@ -383,7 +416,6 @@ internal object MuMuRendererCapture {
     ) : FastCaptureBackend {
         override val mode: CaptureMode = CaptureMode.MuMu
         private val closed = AtomicBoolean(false)
-        private val disconnected = AtomicBoolean(false)
         private val nativeLock = ReentrantLock()
         private var nativeBuffer: Memory? = null
         private var scratchBytes: ByteArray = ByteArray(0)
@@ -396,7 +428,6 @@ internal object MuMuRendererCapture {
             try {
                 return probeDimensionsLocked()
             } finally {
-                if (closed.get()) releaseNativeResourcesLocked()
                 nativeLock.unlock()
             }
         }
@@ -466,7 +497,6 @@ internal object MuMuRendererCapture {
                 buffer.read(0L, scratchBytes, 0, byteCount)
                 return decodeBottomUpRgba(scratchBytes, width, height, clockMillis())
             } finally {
-                if (closed.get()) releaseNativeResourcesLocked()
                 nativeLock.unlock()
             }
         }
@@ -477,32 +507,26 @@ internal object MuMuRendererCapture {
             scratchBytes = ByteArray(0)
             allocatedByteSize = 0
             existing?.let { runCatching { it.close() } }
-            if (disconnected.compareAndSet(false, true)) {
-                runCatching { library.nemu_disconnect(handle) }
-            }
+            runCatching { library.nemu_disconnect(handle) }
         }
 
         override fun close() {
-            closed.set(true)
-            // Bounded wait prevents a hung native DLL call from blocking session teardown or lease release.
-            // If busy, capture()'s finally block releases the native resources upon return.
-            val acquired = try {
-                nativeLock.tryLock(CLOSE_LOCK_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                false
-            }
-            if (acquired) {
+            if (!closed.compareAndSet(false, true)) return
+            if (nativeLock.tryLock()) {
+                val caller = Thread.currentThread()
+                val wasInterrupted = caller.isInterrupted
                 try {
                     releaseNativeResourcesLocked()
                 } finally {
                     nativeLock.unlock()
+                    if (wasInterrupted) caller.interrupt()
+                }
+            } else {
+                // Keep teardown independent of an in-flight DLL call, including the lock handoff.
+                thread(isDaemon = true, name = "mumu-renderer-close") {
+                    nativeLock.withLock { releaseNativeResourcesLocked() }
                 }
             }
-        }
-
-        private companion object {
-            const val CLOSE_LOCK_TIMEOUT_MILLIS = 250L
         }
     }
 }

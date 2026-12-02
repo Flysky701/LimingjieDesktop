@@ -20,6 +20,8 @@ enum class LabyrinthShopItemStatus {
     AVAILABLE,
     DISABLED,
     UNKNOWN,
+    /** Independent button reads failed on this FULL card. Skip it for this view. */
+    UNCONFIRMED,
 }
 
 /** Visibility is geometry evidence, independent of stock/button recognition. */
@@ -90,7 +92,7 @@ internal fun LabyrinthShopItemMatch.stockIdentity(): LabyrinthShopOfferIdentity 
 
 /** An unrecognized purchase control is not proof of an empty or already-purchased slot. */
 internal fun LabyrinthShopItemMatch.skipOcrIfButtonUnknown(): LabyrinthShopItemMatch? =
-    if (visibility == LabyrinthShopItemVisibility.FULL && status != LabyrinthShopItemStatus.UNKNOWN) null else copy(
+    if (purchasable || (visibility == LabyrinthShopItemVisibility.FULL && status == LabyrinthShopItemStatus.DISABLED)) null else copy(
         status = LabyrinthShopItemStatus.UNKNOWN,
         kind = LabyrinthShopItemKind.UNKNOWN,
         relicMatch = null,
@@ -189,6 +191,8 @@ data class LabyrinthShopObservation(
     val layoutReady: Boolean = true,
     /** Reference row pitch in the actual capture resolution. */
     val rowPitchPixels: Int? = null,
+    /** Horizontal contrast signatures in the goods clip, indexed by pixel Y within the clip. */
+    @kotlinx.serialization.Transient val goodsLines: List<Int> = emptyList(),
 ) {
     val availableItemCount: Int get() = items.count(LabyrinthShopItemMatch::purchasable)
     val recognizedButtonCount: Int get() = items.count { it.buyButtonScore >= BUTTON_MIN_CONFIDENCE }
@@ -239,8 +243,9 @@ class LabyrinthShopRecognizer(
             buyButtonTemplate.takeIf { dialogState == LabyrinthShopDialogState.NONE }, fixedSlots)
         val items = layout.slots.map { slot ->
             val full = slot.visibility == LabyrinthShopItemVisibility.FULL
-            val score = slot.buttonScore
-            val enabledEvidence = if (full) buyButtonEnabledEvidence(frame, slot.buyButtonRect) else 0.0
+            val (sampleRect, score) = if (full && slot.buttonScore < minButtonConfidence && buyButtonTemplate != null)
+                resampleButton(frame, slot, buyButtonTemplate) else slot.buyButtonRect to slot.buttonScore
+            val enabledEvidence = if (full) buyButtonEnabledEvidence(frame, sampleRect) else 0.0
             val relicMatch = if (full) matchRelic(frame, slot.id, slot.cardRect, slot.iconRect) else null
             LabyrinthShopItemMatch(
                 slotId = slot.id,
@@ -278,6 +283,8 @@ class LabyrinthShopRecognizer(
             items = items,
             layoutReady = layout.ready,
             rowPitchPixels = (ROW_PITCH * scale).roundToInt(),
+            goodsLines = if (layout.ready && dialogState == LabyrinthShopDialogState.NONE)
+                LabyrinthShopViewportRecognition.goodsLines(frame) else emptyList(),
             dialogState = dialogState,
             refreshButtonEnabledEvidence = buyButtonEnabledEvidence(frame, map(frame, REFRESH_BUTTON_RECT)),
             purchaseCandidate = purchaseCandidate,
@@ -297,6 +304,23 @@ class LabyrinthShopRecognizer(
             referenceSize = STANDARD_REFERENCE,
             referenceRect = rect,
         ) ?: rect.toPixelRect()
+
+    private fun resampleButton(frame: PixelImage, slot: LabyrinthShopLayoutSlot, template: PixelImage): Pair<EntryPixelRect, Double> {
+        val nominal = slot.buyButtonRect
+        val clip = requireNotNull(LabyrinthShopVisibleLayout.clip(frame))
+        val step = max(1, (nominal.height / 15.0).roundToInt())
+        var best = nominal to slot.buttonScore
+        // The nominal tap centre lies inside every sampled control. Keep its row Y for shelf geometry.
+        for (dx in listOf(-step, 0, step)) for (dy in listOf(-step, 0, step)) {
+            if (dx == 0 && dy == 0) continue
+            val rect = nominal.copy(left = nominal.left + dx, top = nominal.top + dy)
+            if (rect.left < clip.left || rect.top < clip.top || rect.left + rect.width > clip.left + clip.width ||
+                rect.top + rect.height > clip.top + clip.height) continue
+            val score = matcher.score(frame, rect, template)
+            if (score > best.second) best = rect to score
+        }
+        return best
+    }
 
     /**
      * The game keeps the same button frame/text when a shop purchase is unaffordable, but dims

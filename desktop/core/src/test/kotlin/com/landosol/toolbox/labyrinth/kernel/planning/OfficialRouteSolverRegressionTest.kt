@@ -22,6 +22,67 @@ class OfficialRouteSolverRegressionTest {
     private val link = route(Node.LINK, Node.CLEAR).toPlanningRouteGraph()
     private val emptyShelf = ShopShelfModel(listOf(1.0 to emptyList()))
 
+    @Test fun openingGateAndScoreOnlyRouteUseTheSamePerVisitRefreshLimit() {
+        val graph = listOf(route(Node.SHOP).single().copy(area = 4)).toPlanningRouteGraph()
+        val shelf = ShopShelfModel(listOf(1.0 to listOf(ShopItem("imprint", ShopItemKind.ROLE_IMPRINT, 10))))
+        val policy = ShopPlanningPolicy(refreshFromArea = 4, area4ShelfModel = shelf)
+        val settings = ScoreSettings.currentOfficial()
+        // Opening + block + clear = 1,300. Enhancement 11 funds both official refresh fees.
+        fun check(policy: ShopPlanningPolicy, refreshes: Int, scores: ScoreSettings = settings) {
+            val config = ScoreTargetGateConfig(shopPolicy = policy)
+            val score = 1400L + 100 * refreshes
+            val route = evaluateOfficialScoreRoute(graph, 1, scores, enhanceNodeIds = setOf(11), config = config).dp
+            assertEquals(score.toDouble(), route.expectedScore, 0.0)
+            assertEquals(score, route.hardUpperBound)
+            assertEquals(14.0 + 3 * refreshes, route.expectedTimeSec, 0.0)
+            val gate = evaluateOpeningScoreTarget(graph, 1, 1500, scores, enhanceNodeIds = setOf(11), config = config)
+            assertEquals(score, gate.hardUpperBound)
+            assertEquals(refreshes == 0, gate.shouldRetire)
+            assertEquals(if (refreshes > 0) 1.0 else 0.0, gate.probReachTarget, 0.0)
+        }
+        check(policy, 2)
+        check(policy.copy(refreshEnabled = false), 0)
+        check(policy.copy(refreshFromArea = 5), 0)
+        check(policy.copy(maxRefreshes = 1), 1)
+        check(policy.copy(refreshLimitsByArea = mapOf(4 to 0)), 0)
+        check(policy, 1, settings.copy(shopRefreshCosts = listOf(300)))
+    }
+
+    @Test fun areaFourShelfAndPurchaseTimesIsolateCachedOpeningValuesAndMatchLiveBaskets() {
+        val graph = listOf(route(Node.SHOP).single().copy(area = 4)).toPlanningRouteGraph()
+        val ordinary = ShopItem("ordinary", ShopItemKind.ROLE_IMPRINT, 20)
+        val choice = ShopItem("choice", ShopItemKind.ROLE_CHOICE_IMPRINT, 10)
+        val offers = listOf(choice, ordinary)
+        val shelf = ShopShelfModel(listOf(1.0 to offers))
+        val policy = ShopPlanningPolicy(area4ShelfModel = shelf)
+        fun check(policy: ShopPlanningPolicy, target: Long, points: Long, seconds: Double) {
+            val config = ScoreTargetGateConfig(shopPolicy = policy)
+            val route = evaluateOfficialScoreRoute(graph, 1, enhanceNodeIds = setOf(11), config = config, targetScore = target).dp
+            assertEquals(points.toDouble(), route.expectedScore, 0.0)
+            assertEquals(12.0 + seconds, route.expectedTimeSec, 0.0)
+            val stock = policy.area4Stock()
+            val live = planGlobalShopVisit(stock.shelves.single().second,
+                ShopExitState(1000, 1300 * 100L, emptySet(), emptySet(), emptyMap(), false),
+                ScoreSettings.currentOfficial(), 1, { ShopDiscountModel() }, stock, ShopStockVersion(1, 0),
+                used = 0, isLastReachableShop = true, area = 4, refreshButtonEnabled = true, targetScore = target, config = config)
+            assertEquals(route.expectedScore, live.value.expectedScore, 0.0)
+            assertEquals(seconds, live.value.timeSeconds, 0.0)
+        }
+        check(policy, 0, 1500, 6.0)
+        check(policy.copy(area4ShelfModel = emptyShelf), 0, 1300, 0.0)
+        // The cheaper choice imprint scores equally, but the ordinary imprint reaches the target sooner.
+        check(policy, 1400, 1400, 2.0)
+        check(policy.copy(purchaseSeconds = 7.0), 1400, 1400, 4.0)
+        check(policy.copy(choiceImprintSeconds = 1.0), 1400, 1400, 1.0)
+        val unseen = evaluateOfficialScoreRoute(graph, 1, enhanceNodeIds = emptySet(), initialGold = 3600).dp
+        assertEquals(1600.0, unseen.expectedScore, 0.0) // three unseen area-four imprints
+        assertEquals(18.0, unseen.expectedTimeSec, 0.0)
+        val floorFive = listOf(route(Node.SHOP).single().copy(area = 5)).toPlanningRouteGraph()
+        val regular = evaluateOfficialScoreRoute(floorFive, 1, enhanceNodeIds = setOf(11),
+            shelfModel = emptyShelf, config = ScoreTargetGateConfig(shopPolicy = policy)).dp
+        assertEquals(1300.0, regular.expectedScore, 0.0)
+    }
+
     @Test fun confirmedTargetStaysHitAtClearAfterLinkPointsAreStripped() {
         for (target in listOf(800L, 900L, 1000L)) {
             val dp = evaluateOfficialScoreRoute(link, 1, enhanceNodeIds = emptySet(), confirmedPts = 1000,

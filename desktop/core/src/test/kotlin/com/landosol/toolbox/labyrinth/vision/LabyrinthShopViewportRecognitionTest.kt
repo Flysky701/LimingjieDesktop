@@ -120,6 +120,28 @@ class LabyrinthShopViewportRecognitionTest {
         return output
     }
 
+    @Test fun oneOffsetControlIsResampledWithoutMovingItsRowOrPromotingADarkButton() {
+        val template = pixelImage(File("src/main/resources/assets/resource-packs/cn-bilibili/vision/shop/shop_buy_button.png"))
+        val recognizer = LabyrinthShopRecognizer(template)
+        for (enabled in listOf(true, false)) {
+            val frame = frameWithButtons(template, 570)
+            for (y in 570 until 666) frame.pixels.fill(-1, y * frame.width + 350, y * frame.width + 646)
+            // The left edge is also occluded. Only the shifted crop has sufficient template support.
+            for (y in 0 until 90) for (x in 40 until 290) {
+                val rgb = template[x * template.width / 290, y * template.height / 90]
+                frame.pixels[(576 + y) * frame.width + 356 + x] = if (enabled) rgb
+                    else (rgb and 0xff000000.toInt()) or ((rgb and 0xfefefe) ushr 1)
+            }
+            val observed = recognizer.recognize(frame)
+            val row = observed.items.filter { it.visibility == LabyrinthShopItemVisibility.FULL }
+            val item = row.first()
+            assertTrue(GradientTemplateMatcher(maxSamples = 1200).score(frame, item.buyButtonRect, template) < 0.55)
+            assertTrue(item.buyButtonScore >= 0.55)
+            assertEquals(row.last().buyButtonRect.top, item.buyButtonRect.top)
+            assertEquals(if (enabled) LabyrinthShopItemStatus.AVAILABLE else LabyrinthShopItemStatus.DISABLED, item.status)
+        }
+    }
+
     /** Finds existing real captures from either project/Android or workspace working directories. */
     private fun shopFrame(captureDirectory: String = "shoplog2"): PixelImage? {
         val file = generateSequence(File(".").canonicalFile, File::getParentFile)

@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.labyrinth.kernel.planning.ScoreTargetGateConfig
 import com.landosol.toolbox.gamedata.EventChoiceResource
 import com.landosol.toolbox.labyrinth.vision.EntryPixelRect
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEventChoiceObservation
@@ -537,6 +538,7 @@ class LabyrinthEventChoicePlanner(
                         passEstimator = planning.passEstimator,
                         zeroRewardNodeIds = setOf(requireNotNull(planning.cursorBlockId)),
                         confirmedPts = after.confirmedPts, scoreRemainder = after.scoreRemainder, targetScore = after.targetScore,
+                        config = ScoreTargetGateConfig(shopPolicy = planning.shopPolicy),
                         includeDistribution = false,
                     ).dp
                 }

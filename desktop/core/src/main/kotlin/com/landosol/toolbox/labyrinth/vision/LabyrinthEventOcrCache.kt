@@ -7,6 +7,7 @@ internal class LabyrinthEventOcrCache {
         val rect: EntryPixelRect,
         /** Request-source metadata only; generic cache similarity remains unchanged. */
         val titleFingerprint: Long? = null,
+        val textFingerprint: Long? = null,
     )
     private data class Request(val id: Long, val key: Key, val startedAt: Long)
     private data class Result(val request: Request, val text: String, val completedAt: Long)
@@ -16,14 +17,26 @@ internal class LabyrinthEventOcrCache {
         val diagnostics: LabyrinthEventOcrCacheDiagnostics,
         /** Comes from the request that produced cached text, never from the current lookup. */
         val requestTitleFingerprint: Long? = null,
+        val sameInput: Boolean = false,
     )
 
     private var sequence = 0L
     private var pending: Request? = null
     private var cached: Result? = null
     private var lastCompletion: Completion? = null
+    private var consumedRequestId: Long? = null
 
     fun read(key: Key, now: Long): String? = lookup(key, now).text
+
+    /** A completed OCR request can contribute to stability at most once. */
+    fun consumeFresh(lookup: Lookup): Boolean {
+        val id = lookup.diagnostics.cachedRequestId ?: return false
+        if (lookup.text == null || !lookup.sameInput ||
+            id == consumedRequestId || id != cached?.request?.id
+        ) return false
+        consumedRequestId = id
+        return true
+    }
 
     fun lookup(key: Key, now: Long): Lookup {
         val result = cached
@@ -50,7 +63,8 @@ internal class LabyrinthEventOcrCache {
             lastResultTextLength = lastCompletion?.textLength,
             lastResultStatus = lastCompletion?.status,
             cacheLifetimeMillis = CACHE_LIFETIME_MILLIS,
-        ), requestTitleFingerprint = result?.request?.key?.titleFingerprint)
+        ), requestTitleFingerprint = result?.request?.key?.titleFingerprint,
+            sameInput = status == "HIT" && result?.request?.key == key)
     }
 
     fun begin(key: Key, now: Long): Long? {

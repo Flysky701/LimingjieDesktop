@@ -2,6 +2,9 @@ package com.landosol.toolbox.labyrinth
 
 import com.landosol.toolbox.labyrinth.kernel.planning.toPlanningRouteGraph
 
+import com.landosol.toolbox.labyrinth.kernel.planning.ScoreTargetGateConfig
+import com.landosol.toolbox.labyrinth.kernel.planning.ShopPlanningPolicy
+import com.landosol.toolbox.labyrinth.kernel.planning.evaluateOfficialScoreRoute
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes as Node
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
 import kotlinx.serialization.json.Json
@@ -133,6 +136,7 @@ class RouteSearchOfficialDpTest {
             area3BossIds = emptyList(),
             area5BossIds = emptyList(),
             nodes = map.filter { it.row == 1 }.map(::snapshotNode),
+            shopPolicy = ShopPlanningPolicy(refreshFromArea = 1),
             allNodes = map.map(::snapshotNode),
             routeEvaluationMode = policy.evaluationMode.name,
         )
@@ -143,9 +147,13 @@ class RouteSearchOfficialDpTest {
         assertEquals(policy.evaluationMode, decoded.evaluationMode)
         assertEquals("官方高分路线", preview.modeLabel)
         assertTrue(preview.issues.toString(), preview.topologyVerified)
-        assertEquals(3000.0, requireNotNull(preview.expectedScore), 0.0)
-        assertEquals(3000L, requireNotNull(preview.hardUpperBound))
-        assertTrue(preview.note.contains("3000"))
+        assertEquals(snapshot.shopPolicy, decoded.shopPolicy)
+        val path = map.filter { it.row == 1 }.map { node -> node.copy(nextBlockIds = node.nextBlockIds.filter { it in decoded.blockIds }) }
+        val expected = evaluateOfficialScoreRoute(path.toPlanningRouteGraph(), 1, guildId = 1,
+            config = ScoreTargetGateConfig(shopPolicy = snapshot.shopPolicy)).dp
+        assertEquals(expected.expectedScore, requireNotNull(preview.expectedScore), 1e-9)
+        assertEquals(expected.hardUpperBound, preview.hardUpperBound)
+        assertTrue(preview.note.contains(expected.expectedScore.toLong().toString()))
     }
 
     @Test

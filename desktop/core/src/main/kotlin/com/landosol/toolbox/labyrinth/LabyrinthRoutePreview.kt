@@ -1,5 +1,7 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.labyrinth.kernel.planning.ScoreTargetGateConfig
+import com.landosol.toolbox.labyrinth.kernel.planning.evaluateOfficialScoreRoute
 import com.landosol.toolbox.labyrinth.kernel.planning.toPlanningRouteGraph
 
 import com.landosol.toolbox.labyrinth.kernel.planning.OfficialRouteSolverBudgetExceededException
@@ -108,15 +110,13 @@ object LabyrinthRoutePreviewBuilder {
                         isAreaLastPoint = next?.area != node.area,
                     )
                 }
-                if (path.map { it.area }.toSet() == (1..5).toSet()) {
-                    try {
-                        com.landosol.toolbox.labyrinth.kernel.planning.evaluateOfficialScoreRoute(path.toPlanningRouteGraph(),
-                            route.difficulty, settings, route.guildId, route.openingRelics?.enhanceNodeIds,
-                            targetScore = route.targetScore, includeDistribution = false).dp
-                    } catch (_: OfficialRouteSolverBudgetExceededException) {
-                        null
-                    }
-                } else scoreRouteOfficialDp(path, route.difficulty, settings)
+                try {
+                    evaluateOfficialScoreRoute(path.toPlanningRouteGraph(), route.difficulty, settings, route.guildId,
+                        route.openingRelics?.enhanceNodeIds, config = ScoreTargetGateConfig(shopPolicy = route.shopPolicy),
+                        targetScore = route.targetScore, includeDistribution = false).dp
+                } catch (_: OfficialRouteSolverBudgetExceededException) {
+                    null
+                }
             } else null
         } else null
 
@@ -193,5 +193,5 @@ object LabyrinthRoutePreviewCache {
     fun payload(): ByteArray = entry.get()?.payload ?: emptyPayload
 
     internal fun keyOf(route: LabyrinthRouteJson): String =
-        "${route.enterId}:${route.currentBlockId ?: -1L}"
+        "${route.enterId}:${route.currentBlockId ?: -1L}:${route.shopPolicy}"
 }

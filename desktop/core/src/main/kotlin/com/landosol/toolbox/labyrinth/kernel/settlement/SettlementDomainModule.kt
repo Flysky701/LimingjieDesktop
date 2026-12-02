@@ -2,6 +2,7 @@ package com.landosol.toolbox.labyrinth.kernel.settlement
 
 import com.landosol.toolbox.automation.AutomationActionResult
 import com.landosol.toolbox.automation.GAME_NOT_FOREGROUND_REASON
+import com.landosol.toolbox.labyrinth.LABYRINTH_ADB_FRAME_INTERVAL_MILLIS
 import com.landosol.toolbox.labyrinth.LabyrinthFallbackTap
 import com.landosol.toolbox.labyrinth.LabyrinthPostBossStage
 import com.landosol.toolbox.labyrinth.LabyrinthPostEntryActionKind as ActionKind
@@ -77,7 +78,7 @@ internal class SettlementDomainModule(private val runtime: KernelRuntime) : Kern
 
     private var lastPage: Page? = null
     private var observedAt = Long.MIN_VALUE
-    private var stableFrames = 0
+    private var pageStable = false
     private var lastEvent: KernelEvent? = null
     private var proposal: SettlementPlan? = null
     private var pending: SettlementDispatch? = null
@@ -99,7 +100,7 @@ internal class SettlementDomainModule(private val runtime: KernelRuntime) : Kern
         chestObserved = false
         lastPage = null
         observedAt = Long.MIN_VALUE
-        stableFrames = 0
+        pageStable = false
         lastEvent = null
         pending = null
     }
@@ -127,16 +128,18 @@ internal class SettlementDomainModule(private val runtime: KernelRuntime) : Kern
     fun onPageObserved(
         page: Page,
         postEntryStableFrames: Int,
+        stableSinceMillis: Long,
         timestampMillis: Long,
         parentEvent: KernelEvent? = null,
     ): SettlementObservation = synchronized(runtime) {
         if (parentEvent != null) lastEvent = parentEvent
-        if (lastPage != page || postEntryStableFrames < POST_ENTRY_STABLE_FRAMES) {
+        pageStable = postEntryStableFrames >= POST_ENTRY_STABLE_FRAMES && stableSinceMillis != Long.MIN_VALUE &&
+            timestampMillis - stableSinceMillis >= LABYRINTH_ADB_FRAME_INTERVAL_MILLIS
+        if (lastPage != page || !pageStable) {
             revoke("settlement_page_changed")
         }
         lastPage = page
         observedAt = timestampMillis
-        stableFrames = postEntryStableFrames
         if ((stage == LabyrinthPostBossStage.SCORE_RESULT || stage == LabyrinthPostBossStage.CHEST_SEQUENCE) &&
             (page == Page.RUN_CLEAR_CHEST_ANIMATION || page == Page.RUN_CLEAR_CHEST_RESULT)
         ) {
@@ -144,7 +147,7 @@ internal class SettlementDomainModule(private val runtime: KernelRuntime) : Kern
         }
         val candidate = labyrinthPostBossStageOnPage(stage, page, chestObserved)
         val next = if (stage == LabyrinthPostBossStage.CHEST_SEQUENCE &&
-            candidate == LabyrinthPostBossStage.SCORE_RESULT && postEntryStableFrames < POST_ENTRY_STABLE_FRAMES
+            candidate == LabyrinthPostBossStage.SCORE_RESULT && !pageStable
         ) stage else candidate
         var transition: KernelEvent? = null
         if (next != stage) {
@@ -156,7 +159,7 @@ internal class SettlementDomainModule(private val runtime: KernelRuntime) : Kern
         }
         if (stage == LabyrinthPostBossStage.WAITING_FOR_DAWN_HOME) {
             if (page == Page.DAWN_REALM_HOME_IDLE) {
-                if (postEntryStableFrames < POST_ENTRY_STABLE_FRAMES) {
+                if (!pageStable) {
                     return@synchronized SettlementObservation(stage, KernelDecision.Wait("等待黎明界主页稳定"))
                 }
                 val reason = "已完成最终结算并返回黎明界主页"
@@ -184,7 +187,7 @@ internal class SettlementDomainModule(private val runtime: KernelRuntime) : Kern
         bossSettlementNextRect: EntryPixelRect?,
     ): SettlementPlan = synchronized(runtime) {
         if (page != lastPage || page != result.observation.state || observedAt < 0 ||
-            stableFrames < POST_ENTRY_STABLE_FRAMES || pending != null
+            !pageStable || pending != null
         ) {
             return@synchronized waitForTap("等待当前结算页面及动作状态确认")
         }
