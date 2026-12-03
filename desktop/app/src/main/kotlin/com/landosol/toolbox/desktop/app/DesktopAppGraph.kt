@@ -627,9 +627,9 @@ class DesktopAppGraph(
                 val recordId = runId?.let { "run:$it" } ?: "recognition:$sessionId"
                 runHistory.scoreFor(recordId)
             },
-            targetScoreProvider = { accountId ->
+            rerollSettingsProvider = { accountId ->
                 val store: LabyrinthRerollSettingsStore = if (sharedData == null) labyrinthStrategySettings else sharedRerollCache
-                accountId?.let { store.load(it).targetScore } ?: 0L
+                accountId?.let(store::load)
             },
             scoreRetireRerollRequester = { accountId, reason ->
                 val stage = labyrinthBatchController.state.value?.stage
@@ -870,6 +870,7 @@ class DesktopAppGraph(
             beforeRerollLogin = { accountId, automaticRetire ->
                 withContext(Dispatchers.IO) { hardCloseChannelClientBeforeReroll(accountId, automaticRetire) }
             },
+            clientClosedForReroll = { gameClientHardCloseLedger.hasPendingClose },
             afterStandaloneReroll = { accountId -> coldStartChannelClientAfterReroll(accountId) },
         )
     }

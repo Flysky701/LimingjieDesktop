@@ -1,5 +1,7 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.labyrinth.kernel.planning.evaluateOpeningScoreTarget
+import com.landosol.toolbox.labyrinth.kernel.planning.toPlanningRouteGraph
 import com.landosol.toolbox.protocol.labyrinth.ClearedDifficulty
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthApi
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthEnter
@@ -499,6 +501,19 @@ class LabyrinthRerollWorkflowTest {
             }
         }
         val strongEnter = matchingEnter(2)
+        val weakUpper = evaluateOpeningScoreTarget(
+            weakMap.toPlanningRouteGraph(),
+            difficulty = 5,
+            targetScore = 1L,
+            guildId = 101,
+        ).hardUpperBound
+        val strongUpper = evaluateOpeningScoreTarget(
+            strongEnter.map.toPlanningRouteGraph(),
+            difficulty = 5,
+            targetScore = 1L,
+            guildId = 101,
+        ).hardUpperBound
+        assertTrue("Expected EX map bound ($strongUpper) > non-EX bound ($weakUpper)", strongUpper > weakUpper)
         val topD5 = LabyrinthTop(null, null, null, listOf(ClearedDifficulty(101, 4)))
         val api = FakeApi(
             top = topD5,
@@ -510,7 +525,7 @@ class LabyrinthRerollWorkflowTest {
             routePolicy = LabyrinthRoutePolicy(
                 evaluationMode = LabyrinthRouteEvaluationMode.VALUE_ROUTE,
                 valueAllowance = 3,
-                targetScore = 44_000L,
+                targetScore = strongUpper,
             ),
         )
 

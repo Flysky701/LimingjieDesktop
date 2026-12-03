@@ -69,6 +69,7 @@ data class LabyrinthUiState(
     val rerollUntilFound: Boolean = true,
     val retireExisting: Boolean = true,
     val targetScore: Long = LabyrinthRerollOptions.DEFAULT_TARGET_SCORE,
+    val strictProbabilityScreening: Boolean = false,
     val isWorking: Boolean = false,
     val progress: String? = null,
     val startedAtMillis: Long? = null,
@@ -101,6 +102,7 @@ private data class LabyrinthChromeState(
     val rerollUntilFound: Boolean = true,
     val retireExisting: Boolean = true,
     val targetScore: Long = LabyrinthRerollOptions.DEFAULT_TARGET_SCORE,
+    val strictProbabilityScreening: Boolean = false,
     val isWorking: Boolean = false,
     val progress: String? = null,
     val startedAtMillis: Long? = null,
@@ -237,6 +239,7 @@ class LabyrinthController(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main),
     private val configurationGate: com.landosol.toolbox.automation.TaskConfigurationGate = com.landosol.toolbox.automation.TaskConfigurationGate(),
     private val shopPlanningPolicy: (useTaskStrategy: Boolean) -> ShopPlanningPolicy = { ShopPlanningPolicy() },
+    private val clientClosedForReroll: () -> Boolean = { false },
 ) {
     // 缺少国服游戏包时，首页构造本 Controller 不应触发 BilibiliSDK 的包查询。
     // 协调器改为按需解析：仅在登录/验证码等真实操作走到时才求值。
@@ -331,6 +334,7 @@ class LabyrinthController(
             rerollUntilFound = current.rerollUntilFound,
             retireExisting = current.retireExisting,
             targetScore = current.targetScore,
+            strictProbabilityScreening = current.strictProbabilityScreening,
             isWorking = current.isWorking,
             progress = current.progress,
             startedAtMillis = current.startedAtMillis,
@@ -564,8 +568,7 @@ class LabyrinthController(
                 )
                 val result = workflow.run(config) { progress ->
                     chrome.update {
-                        val limit = if (progress.rerollUntilFound) "不限" else progress.maxAttempts.toString()
-                        it.copy(progress = "批量 ${progress.attempt}/$limit · ${progress.stage}")
+                        it.copy(progress = progress.status(clientClosed = true))
                     }
                 }
                 when (result) {
@@ -696,8 +699,7 @@ class LabyrinthController(
                     )
                     val workflowResult = workflow.run(config) { progress ->
                         chrome.update {
-                            val limit = if (progress.rerollUntilFound) "不限" else progress.maxAttempts.toString()
-                            it.copy(progress = "${progress.attempt}/$limit · ${progress.stage}")
+                            it.copy(progress = progress.status(clientClosedForReroll()))
                         }
                     }
                     when (val result = workflowResult) {
@@ -1296,7 +1298,8 @@ class LabyrinthController(
             customNodePlan = settings.customNodePlan,
             selectedArea3BossIds = settings.area3BossIds, selectedArea5BossIds = settings.area5BossIds,
             maxAttempts = settings.maxAttempts, rerollUntilFound = settings.rerollUntilFound,
-            retireExisting = settings.retireExisting, targetScore = settings.targetScore, settingsReady = true) }
+            retireExisting = settings.retireExisting, targetScore = settings.targetScore,
+            strictProbabilityScreening = settings.strictProbabilityScreening, settingsReady = true) }
     }
 
     fun dismissMessage() {
@@ -1332,6 +1335,7 @@ class LabyrinthController(
             area3BossIds = current.selectedArea3BossIds,
             area5BossIds = current.selectedArea5BossIds,
             targetScore = current.targetScore,
+            strictProbabilityScreening = current.strictProbabilityScreening,
             shopPolicy = shopPlanningPolicy(false),
         )
     }
@@ -1452,6 +1456,7 @@ class LabyrinthController(
             rerollUntilFound = it.rerollUntilFound,
             retireExisting = it.retireExisting,
             targetScore = it.targetScore,
+            strictProbabilityScreening = it.strictProbabilityScreening,
         )
     }
 

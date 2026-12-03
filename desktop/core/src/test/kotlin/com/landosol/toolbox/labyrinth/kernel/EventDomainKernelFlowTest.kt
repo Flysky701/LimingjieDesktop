@@ -76,6 +76,7 @@ class EventDomainKernelFlowTest {
             assertEquals(expected, chain.map { it.kind }.filter { it in expected }.distinct())
             assertTrue(chain.dropWhile { it.kind != K.FRAME_OBSERVED }.all { it.frameSeq == receipt.frameSeq })
             replay.set("eventChoiceCommittedAt", System.currentTimeMillis() - 8_000)
+            replay.set("eventOcrSubmittedAt", Long.MIN_VALUE)
             replay.set("lastPostEntryActionAt", Long.MIN_VALUE)
             replay.set("lastPostEntryActionLandedAt", Long.MIN_VALUE)
             replay.feed(observation, true)

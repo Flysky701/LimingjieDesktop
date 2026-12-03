@@ -40,6 +40,20 @@ class LabyrinthEventOcrCacheDiagnosticsTest {
     }
 
     @Test
+    fun `queue rejection preserves matching text without renewing its lifetime or confirmation`() {
+        val cache = LabyrinthEventOcrCache()
+        cache.complete(requireNotNull(cache.begin(key, 0)), "钓鱼地点", 100)
+        assertEquals(true, cache.consumeFresh(cache.lookup(key, 101)))
+        cache.complete(requireNotNull(cache.begin(key, 1500)), "", 1503)
+        val lookup = cache.lookup(key, 1504)
+        assertEquals("EMPTY_TEXT", lookup.diagnostics.lastResultStatus)
+        assertEquals("钓鱼地点", lookup.text)
+        assertEquals(false, cache.consumeFresh(lookup))
+        assertNull(cache.lookup(key.copy(rect = crop.copy(left = 4)), 1505).text)
+        assertNull(cache.lookup(key, 5100).text)
+    }
+
+    @Test
     fun `empty OCR and obsolete callbacks remain distinguishable from a pending request`() {
         val cache = LabyrinthEventOcrCache()
         val first = requireNotNull(cache.begin(key, 0L))

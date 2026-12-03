@@ -222,6 +222,7 @@ class ShopDomainModule internal constructor(
         committedRefreshes: Int = 0,
     ) {
         revoke(reason, cause)
+        displayedStockDecision = null
         relicPurchasesThisCycle = 0
         clearPlannedPurchase(cancelRelicLedger)
         shopRefreshTransaction = LabyrinthShopRefreshTransaction(visit = ++visitSequence, committedRefreshes = committedRefreshes)
@@ -471,6 +472,11 @@ class ShopDomainModule internal constructor(
         return null
     }
 
+    @Volatile private var displayedStockDecision: Pair<LabyrinthEntryFrameResult, LabyrinthShopDecision>? = null
+
+    internal fun displayedDecision(result: LabyrinthEntryFrameResult) =
+        displayedStockDecision?.takeIf { it.first === result }?.second
+
     internal fun currentShopDecision(
         result: LabyrinthEntryFrameResult,
         policy: LabyrinthShopPolicy,
@@ -523,7 +529,7 @@ class ShopDomainModule internal constructor(
         }
         if (notifyObserver && inputs?.first != null) policy.notifyDecision(decision)
         decision
-    }
+    }.also { decision -> displayedStockDecision = decision?.let { result to it } }
 
     private fun FramePlan.planStock(
         result: LabyrinthEntryFrameResult,
@@ -565,7 +571,10 @@ class ShopDomainModule internal constructor(
                     inputs = inputs,
                 ))
             }
+            if (planning != null && policy.planningSlot?.let { it.hasReady && capturedAt <= it.readyAt } == true)
+                return wait("等待规划完成后的新商店画面", "shop_planning")
             if (decision is LabyrinthShopDecision.Wait) {
+                if (decision.kind == LabyrinthShopWaitKind.PLANNING) return wait(decision.reason, "shop_planning")
                 if (decision.kind == LabyrinthShopWaitKind.SCAN) return scan(shopScan.advance(shop, now))
                 if ((planning != null || decision.kind == LabyrinthShopWaitKind.OTHER) && shopScan.readTimedOut(now))
                     return stop("商店安全复核超时：${decision.reason}", "shop_read_timeout")

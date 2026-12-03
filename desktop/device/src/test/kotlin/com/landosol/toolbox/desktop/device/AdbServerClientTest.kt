@@ -203,18 +203,58 @@ class AdbServerClientTest {
         }
     }
 
-    @Test fun unsupportedShellV2ReportsActionableFailureWithoutProcessFallback() = runBlocking {
+    @Test fun rejectedShellV2FallsBackOnceAndLegacyShellPreservesCommandExit() = runBlocking {
         ServerSocket(0).use { server ->
+            server.soTimeout = 3000
             val peer = async(Dispatchers.IO) {
-                server.accept().use { socket ->
-                    socket.request(); socket.send("OKAY"); socket.request()
-                    val text = "unknown service"
-                    socket.send("FAIL%04x".format(text.length) + text)
+                for ((rejection, output) in listOf(
+                    "unknown service" to "中文\r\n\r\n__LIMINGJIE_ADB_EXIT__0\r\n",
+                    "protocol fault" to "\n__LIMINGJIE_ADB_EXIT__1\n",
+                    "" to "partial output without exit status",
+                )) {
+                    server.accept().use { socket ->
+                        assertEquals("host:transport:fixture", socket.request()); socket.send("OKAY")
+                        assertEquals("shell,v2,raw:'getprop'", socket.request())
+                        socket.send("FAIL%04x".format(rejection.length) + rejection)
+                    }
+                    server.accept().use { socket ->
+                        assertEquals("host:transport:fixture", socket.request()); socket.send("OKAY")
+                        assertTrue(socket.request().startsWith("shell:('getprop'\n); printf"))
+                        socket.send("OKAY$output")
+                    }
                 }
             }
-            ProcessAdbExecutor("must-not-launch", AdbProcessFactory { error("unexpected fallback") }, client(server)).use { adb ->
-                val result = adb.shell("fixture", listOf("getprop")) as AdbResult.Failure
-                assertTrue(result.detail.contains("shell-v2")); assertTrue(result.detail.contains("更新模拟器 ADB"))
+            ProcessAdbExecutor("must-not-launch", AdbProcessFactory { error("unexpected process") }, client(server)).use { adb ->
+                assertEquals("中文\n", (adb.shell("fixture", listOf("getprop")) as AdbResult.Success).text())
+                assertEquals(AdbResult.Failure(AdbFailureKind.NonZeroExit, "adb 退出码 1"),
+                    adb.shell("fixture", listOf("getprop")))
+                assertEquals(AdbFailureKind.ConnectionRefused, (adb.shell("fixture", listOf("getprop")) as AdbResult.Failure).kind)
+            }
+            peer.await()
+        }
+    }
+
+    @Test fun rejectedShellV2UsesBinaryExecForRawAndPngCapture() = runBlocking {
+        ServerSocket(0).use { server ->
+            server.soTimeout = 3000
+            val peer = async(Dispatchers.IO) {
+                for ((command, data) in listOf("'screencap'" to FakeAdb.raw(), "'screencap' '-p'" to FakeAdb.png())) {
+                    server.accept().use { socket ->
+                        socket.request(); socket.send("OKAY")
+                        assertEquals("shell,v2,raw:$command", socket.request())
+                        socket.send("FAIL000funknown service")
+                    }
+                    server.accept().use { socket ->
+                        assertEquals("host:transport:fixture", socket.request()); socket.send("OKAY")
+                        assertEquals("exec:$command", socket.request()); socket.send("OKAY")
+                        socket.getOutputStream().write(data)
+                    }
+                }
+            }
+            ProcessAdbExecutor("must-not-launch", AdbProcessFactory { error("unexpected process") }, client(server)).use { adb ->
+                val capturer = ScreenCapturer(adb, "fixture")
+                assertEquals(2, capturer.capture(CaptureMode.Raw).width)
+                assertArrayEquals(intArrayOf(0x44112233, 0x7f556677), capturer.capture(CaptureMode.Png).pixels)
             }
             peer.await()
         }

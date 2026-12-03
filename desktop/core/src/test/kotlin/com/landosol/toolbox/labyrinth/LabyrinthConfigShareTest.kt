@@ -81,6 +81,22 @@ class LabyrinthConfigShareTest {
         }
     }
 
+    @Test fun `strict probability screening round trips and older shares default to disabled`() {
+        val original = shared(setOf(LabyrinthConfigModule.REROLL))
+        val strict = original.copy(reroll = original.reroll!!.copy(targetScore = 50_000, strictProbabilityScreening = true))
+        val code = LabyrinthConfigShareCodec.encode(strict)
+        assertEquals(strict, LabyrinthConfigShareCodec.decode(code))
+        val root = Json.parseToJsonElement(unpack(code)).jsonObject
+        val legacyFields = root.getValue("modules").jsonObject.getValue("reroll").jsonObject - "strictProbabilityScreening"
+        val legacy = JsonObject(root + ("modules" to JsonObject(mapOf("reroll" to JsonObject(legacyFields)))))
+        assertEquals(strict.reroll!!.copy(strictProbabilityScreening = false), LabyrinthConfigShareCodec.decode(pack(legacy.toString())).reroll)
+        assertFalse(unpack(LabyrinthConfigShareCodec.encode(original)).contains("strictProbabilityScreening"))
+        val disabled = strict.copy(reroll = strict.reroll.copy(targetScore = 0L))
+        val disabledCode = LabyrinthConfigShareCodec.encode(disabled)
+        assertFalse(unpack(disabledCode).contains("strictProbabilityScreening"))
+        assertEquals(disabled.reroll!!.copy(strictProbabilityScreening = false), LabyrinthConfigShareCodec.decode(disabledCode).reroll)
+    }
+
     @Test fun `each module works independently`() {
         LabyrinthConfigModule.entries.forEach { module ->
             val decoded = LabyrinthConfigShareCodec.decode(LabyrinthConfigShareCodec.encode(shared(setOf(module))))

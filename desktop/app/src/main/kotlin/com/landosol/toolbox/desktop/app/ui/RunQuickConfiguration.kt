@@ -145,6 +145,8 @@ internal class RunSetupDraft(state: LabyrinthUiState, goals: List<DesktopGoal>) 
             perfectStart = if (settings.perfectStart != savedSettings.perfectStart) settings.perfectStart else current.perfectStart,
             rerollUntilFound = if (settings.rerollUntilFound != savedSettings.rerollUntilFound) settings.rerollUntilFound else current.rerollUntilFound,
             maxAttempts = if (settings.maxAttempts != savedSettings.maxAttempts) settings.maxAttempts else current.maxAttempts,
+            strictProbabilityScreening = if (settings.strictProbabilityScreening != savedSettings.strictProbabilityScreening)
+                settings.strictProbabilityScreening else current.strictProbabilityScreening,
             targetScore = if (settings.targetScore != savedSettings.targetScore) settings.targetScore else current.targetScore,
         )
     }
@@ -359,6 +361,16 @@ internal fun RunTaskSetup(
                         )
                     }
                 }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = draft.settings.strictProbabilityScreening,
+                        onCheckedChange = { draft.settings = draft.settings.copy(strictProbabilityScreening = it) },
+                        enabled = canEditSettings,
+                    )
+                    Text("严格概率筛图（开局至少 1%，局内至少 2%）", style = MaterialTheme.typography.bodySmall)
+                }
+                highScoreTargetHint(draft.settings.targetScore)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
 
                 if (state.selectedAccount == null || !state.settingsReady) {
                     Text(

@@ -1,5 +1,6 @@
 package com.landosol.toolbox.desktop.app.strategy
 
+import com.landosol.toolbox.labyrinth.kernel.strategy.BATTLE_MODEL_GOLD_CAP
 import ai.onnxruntime.OnnxJavaType
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValueContext
 import kotlin.math.abs
@@ -58,7 +59,7 @@ internal class BattleFeaturizer(val catalog: BattleFeatureCatalog, val rosterLen
         val relicIds = context.relicIds.toList()
         val relics = relicIds.pad(relicLength)
         val count = context.ownedUnits.size
-        val gold = (context.alphaRupee ?: 0).coerceIn(0, 10000) / 10000.0
+        val gold = (context.alphaRupee ?: 0).coerceIn(0, BATTLE_MODEL_GOLD_CAP).toDouble() / BATTLE_MODEL_GOLD_CAP
         val ownedNorm = minOf(count, 25) / 25.0
         val stacks = context.markStacks.pad(5)
         val roleCounts = IntArray(9)

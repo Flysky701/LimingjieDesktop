@@ -2,11 +2,14 @@ package com.landosol.toolbox.labyrinth
 
 import com.landosol.toolbox.gamedata.EventChoiceResource
 import com.landosol.toolbox.gamedata.EventResource
+import com.landosol.toolbox.labyrinth.kernel.planning.BattlePassEstimator
+import com.landosol.toolbox.labyrinth.kernel.planning.PassEstimate
 import com.landosol.toolbox.labyrinth.kernel.planning.BattleExam
 import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext
 import com.landosol.toolbox.labyrinth.kernel.planning.ModelBattlePassEstimator
 import com.landosol.toolbox.labyrinth.kernel.planning.EventBranchSpec
 import com.landosol.toolbox.labyrinth.kernel.planning.ScoreSettings
+import com.landosol.toolbox.labyrinth.kernel.planning.guildPairBranches
 import com.landosol.toolbox.labyrinth.kernel.planning.applyEventBranch
 import com.landosol.toolbox.labyrinth.kernel.planning.toPlanningRouteGraph
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValue
@@ -141,6 +144,71 @@ class PathBPlannersWiringTest {
         assertEquals("PathB-官方分", dp.planningSource)
         val depleted = List(3) { index -> items.first().copy(slotId = "sold$index", status = LabyrinthShopItemStatus.DISABLED) }
         assertTrue(shop(3, knownWallet, refreshes = 10, shelf = depleted) is LabyrinthShopDecision.Close)
+    }
+
+    @Test fun relicChoiceReusesInferenceAcrossRebuiltGraphsAndInvalidatesChangedBalances() {
+        val policy = LabyrinthRelicChoicePolicy()
+        val nodes = listOf(LabyrinthMapNode(3, 1, 1, 1, Node.BOSS, 42, emptyList(), true))
+        var calls = 0
+        val ctx = planning.copy(remainingShops = 0, passEstimator = BattlePassEstimator { state, _ ->
+            calls++
+            PassEstimate(if (41002 in state.relicIds) .9 else .5, 1.0)
+        })
+        fun choose(gold: Int) = policy.choose(emptyList(), listOf(relic("41001", "加速", "1"), relic("41002", "强化", "1")),
+            currentArea = 3, planningContext = ctx.copy(alphaRupee = gold, remainingGraph = nodes.toPlanningRouteGraph()),
+            acquiredCharacterIds = owned)
+        val first = choose(500)
+        val once = calls
+        assertTrue(once > 0)
+        assertEquals(first, choose(500))
+        assertEquals(once, calls)
+        choose(501)
+        assertTrue(calls > once)
+    }
+
+    @Test fun guildEventShortCircuitsSingleButtonAndSharesModelWorkAcrossWeightedPairs() {
+        val draws = guildPairBranches(listOf("A", "B", "C", "D", "E"), setOf("A", "B"), 1, 200)
+        fun mass(vararg ids: String, anonymous: Int) = draws.filter {
+            it.characterIds == ids.toList() && it.newUnits == anonymous
+        }.sumOf { it.probability }
+        // Ten equiprobable pairs: two owned, one named combat role (C), two anonymous new roles.
+        assertEquals(.1, mass(anonymous = 0), 1e-12)
+        assertEquals(.2, mass("C", anonymous = 0), 1e-12)
+        assertEquals(.4, mass(anonymous = 1), 1e-12)
+        assertEquals(.2, mass("C", anonymous = 1), 1e-12)
+        assertEquals(.1, mass(anonymous = 2), 1e-12)
+
+        val guildProfiles = (1001..1080).associate { n ->
+            n.toString() to profiles.getValue("1002").copy(characterId = n.toString(),
+                roleClass = if (n % 2 == 0) "攻击者" else "破防者")
+        }
+        val planner = LabyrinthEventChoicePlanner(guildProfiles, optimizer)
+        val choices = (1..2).map { EventChoiceResource("1104$it", "职阶$it", it, "") }
+        val obs = LabyrinthEventChoiceObservation(EventResource(id = "1104", name = "公会", choices = choices),
+            choices.map { LabyrinthEventChoiceVisual(it, rect, .9) }, "", .9, .2, 2, true)
+        val calls = mutableListOf<Set<String>>()
+        val graph = listOf(LabyrinthMapNode(5, 1, 1, 1, Node.EVENT, 1104, listOf(2), false),
+            LabyrinthMapNode(5, 2, 1, 2, Node.BOSS, 42, emptyList(), true)).toPlanningRouteGraph()
+        val ctx = planning.copy(currentArea = 5, alphaRupee = 5000, remainingGraph = graph, cursorBlockId = 1,
+            enhanceNodeIds = emptySet(), passEstimator = BattlePassEstimator { s, _ ->
+                calls += s.ownedCharacterIds
+                PassEstimate(1.0, 1.0)
+            })
+        fun decide(context: LabyrinthRunPlanningContext, rejected: Set<String> = emptySet()) =
+            planner.decide(obs, owned, rules, emptyMap(), rejected, context) as LabyrinthEventChoiceDecision.Select
+        val single = decide(ctx, setOf("11042"))
+        assertEquals("11041", single.choiceId)
+        assertTrue(!single.utilityEstimated && calls.isEmpty())
+        val ranked = decide(ctx)
+        assertEquals("PathB-NN", ranked.planningSource)
+        assertTrue(calls.size in 2..21)
+        assertEquals(calls.distinct(), calls)
+        val confirmed = decide(ctx.copy(confirmedBlockIds = setOf(1)))
+        assertEquals(ctx.scoreSettings.blockPts.getValue(5) * ctx.scoreSettings.scoreRates.getValue(5) / 100.0,
+            ranked.utility - confirmed.utility, 1e-6)
+        val degraded = decide(ctx.copy(maxPlanningStates = 1, remainingShops = 1000))
+        assertTrue(degraded.actionSafe && degraded.explanation.contains("超预算降级"))
+        assertTrue(degraded.planningSource.orEmpty().contains("超预算降级"))
     }
 
     @Test fun eventRanksOfficialRewardsAndRetainsFixedPolicies() {

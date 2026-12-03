@@ -40,6 +40,7 @@ import com.landosol.toolbox.desktop.app.ui.theme.*
 import com.landosol.toolbox.desktop.device.DeviceConnectionState
 import com.landosol.toolbox.desktop.ocr.OcrEngineStatus
 import com.landosol.toolbox.labyrinth.*
+import com.landosol.toolbox.labyrinth.kernel.planning.formatReachProbability
 import com.landosol.toolbox.labyrinth.batch.*
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleModelDecisionStatus
 import kotlinx.coroutines.*
@@ -132,6 +133,9 @@ internal fun RunConsole(
                                 style = MaterialTheme.typography.titleMedium,
                             )
                             BatchStages(cp.stage, s.overlay?.paused == true)
+                            if (cp.stage == LabyrinthBatchStage.REROLLING) {
+                                (s.task.progress ?: cp.message)?.let { Text(it, color = Muted, style = MaterialTheme.typography.bodySmall) }
+                            }
                         } else {
                             Text(s.task.progress ?: s.entry.message ?: "等待任务结果", color = Muted, style = MaterialTheme.typography.bodySmall)
                         }
@@ -213,12 +217,12 @@ internal fun RunConsole(
                                 }
                             }
                             s.entry.scoreTargetStatus?.let { score ->
-                                val pct = kotlin.math.round(score.probReachTarget * 100.0).toInt()
+                                val pct = formatReachProbability(score.probReachTarget)
                                 val badgeTone = if (score.willRetire) StatusTone.WARN else StatusTone.OK
                                 val suffix = if (score.willRetire) " · 准备撤退" else ""
                                 DesktopTooltip(score.reason) {
                                     StatusBadge(
-                                        "目标 ${score.targetScore} · 达标率 $pct% · 期望 ${score.expectedScore} · 上界 ${score.hardUpperBound}$suffix",
+                                        "目标 ${score.targetScore} · 达标率 $pct · 期望 ${score.expectedScore ?: "未计算"} · 上界 ${score.hardUpperBound}$suffix",
                                         tone = badgeTone,
                                     )
                                 }

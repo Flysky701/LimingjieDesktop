@@ -47,7 +47,14 @@ data class LabyrinthRerollProgress(
     val maxAttempts: Int,
     val stage: String,
     val rerollUntilFound: Boolean = false,
-)
+) {
+    fun status(clientClosed: Boolean): String {
+        val limit = if (rerollUntilFound) "" else " / 最多 ${maxAttempts} 次"
+        val step = if (attempt == 0) stage else "第 ${attempt} 次$limit，$stage"
+        return if (clientClosed) "为防止顶号，已临时关闭客户端。正在协议筛图（$step），筛中后自动启动游戏"
+        else "正在协议筛图（$step）"
+    }
+}
 
 sealed interface LabyrinthRerollResult {
     data class Success(
@@ -100,6 +107,7 @@ data class LabyrinthRouteJson(
     val requiredBlockTypes: Set<Int> = emptySet(),
     val forbiddenBlockTypes: Set<Int> = emptySet(),
     val shopPolicy: ShopPlanningPolicy = ShopPlanningPolicy(),
+    val strictProbabilityScreening: Boolean = false,
 ) {
     val blockIds: List<Long> get() = nodes.map(LabyrinthNodeJson::blockId)
 
@@ -224,6 +232,7 @@ private data class LabyrinthRoutePolicyJson(
     val customNodePlan: LabyrinthCustomNodePlan = LabyrinthCustomNodePlan(),
     val targetScore: Long = 0L,
     val shopPolicy: ShopPlanningPolicy = ShopPlanningPolicy(),
+    val strictProbabilityScreening: Boolean = false,
 )
 
 class RoomLabyrinthRerollCheckpointStore(
@@ -288,6 +297,7 @@ private fun LabyrinthRoutePolicy.toJson() = LabyrinthRoutePolicyJson(
     customNodePlan = customNodePlan,
     targetScore = targetScore,
     shopPolicy = shopPolicy,
+    strictProbabilityScreening = strictProbabilityScreening,
 )
 
 private fun LabyrinthRoutePolicyJson.toDomain() = LabyrinthRoutePolicy(
@@ -307,6 +317,7 @@ private fun LabyrinthRoutePolicyJson.toDomain() = LabyrinthRoutePolicy(
     area3BossIds = area3BossIds.toSet(),
     area5BossIds = area5BossIds.toSet(),
     shopPolicy = shopPolicy,
+    strictProbabilityScreening = strictProbabilityScreening,
     targetScore = targetScore.coerceIn(0L, LabyrinthRerollOptions.MAX_TARGET_SCORE),
 )
 
@@ -362,6 +373,7 @@ class RoomLabyrinthRouteStore(
             openingRelics = route.openingRelics,
             targetScore = config.routePolicy.targetScore,
             shopPolicy = config.routePolicy.shopPolicy,
+            strictProbabilityScreening = config.routePolicy.strictProbabilityScreening,
             requiredBlockIds = config.routePolicy.requiredBlockIds, forbiddenBlockIds = config.routePolicy.forbiddenBlockIds,
             requiredBlockTypes = config.routePolicy.requiredBlockTypes, forbiddenBlockTypes = config.routePolicy.forbiddenBlockTypes,
         )
@@ -684,7 +696,7 @@ class LabyrinthRerollWorkflow(
         var attempt = 0
         while (config.rerollUntilFound || attempt < config.maxAttempts) {
             attempt += 1
-            onProgress(progress(config, attempt, "生成路线"))
+            onProgress(progress(config, attempt, "生成新地图并筛选路线"))
             saveCheckpoint(
                 config = config,
                 attempt = attempt,

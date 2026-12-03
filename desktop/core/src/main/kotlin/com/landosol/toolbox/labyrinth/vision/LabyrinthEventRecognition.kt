@@ -131,6 +131,9 @@ class LabyrinthEventTextRecognizer(
 ) {
     private val baseEvents = events
     private val events get() = catalogRegistry?.toEventResources() ?: baseEvents
+    internal val uniqueSingleChoiceIds = this.events.groupBy { normalizeEventText(it.name) }.values
+        .mapNotNull { it.singleOrNull()?.takeIf { event -> event.choices.size == 1 }?.id }.toSet()
+
     init {
         val catalog = this.events
         require(catalog.isNotEmpty())

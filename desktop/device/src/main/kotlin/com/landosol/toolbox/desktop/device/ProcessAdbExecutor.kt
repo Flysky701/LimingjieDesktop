@@ -118,6 +118,7 @@ class ProcessAdbExecutor(
             }
         } catch (_: TimeoutCancellationException) {
             terminate(process)
+            currentCoroutineContext().ensureActive()
             AdbResult.Failure(AdbFailureKind.Timeout, "adb 命令超时（${timeoutMillis}ms）")
         } catch (cancelled: CancellationException) { terminate(process); throw cancelled }
         catch (error: IOException) { AdbResult.Failure(AdbFailureKind.LaunchFailed, "adb 数据读取失败：${error.message}") }

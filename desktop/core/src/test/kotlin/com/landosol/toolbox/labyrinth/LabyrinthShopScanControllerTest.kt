@@ -286,6 +286,22 @@ class LabyrinthShopScanControllerTest {
             frozen) is LabyrinthShopScanController.Step.Stop)
     }
 
+    @Test fun completedShelfTimesANewUnreadStreakFromItsFirstMissingFrame() {
+        val driver = Driver(aggregate = true)
+        val known = shop(top = true, bottom = true, position = 0, fingerprint = 1)
+        driver.stable(known)
+        driver.controller.advance(known, driver.now)
+        assertTrue(driver.next(known) is LabyrinthShopScanController.Step.Evaluate)
+        driver.now += 17 * 60_000L
+        val missing = known.copy(items = listOf(item().copy(status = LabyrinthShopItemStatus.UNKNOWN)))
+        assertTrue(driver.next(missing) is LabyrinthShopScanController.Step.Wait)
+        assertTrue(driver.controller.wholeShelfItems(missing).isEmpty())
+        assertTrue((driver.next(known) as LabyrinthShopScanController.Step.Evaluate).complete)
+        assertTrue(driver.next(missing) is LabyrinthShopScanController.Step.Wait)
+        driver.now += LabyrinthShopScanController.ITEM_READ_TIMEOUT
+        assertTrue(driver.next(missing) is LabyrinthShopScanController.Step.Stop)
+    }
+
     @Test fun failedInputsUnknownViewsAndMovingSearchNeverAuthorizeRefresh() {
         val rejected = Driver()
         val top = shop(top = true, position = 0, fingerprint = 1)

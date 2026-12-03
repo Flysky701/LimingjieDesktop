@@ -86,10 +86,18 @@ internal class LabyrinthShopScanController {
         }
         lastCapturedAt = capturedAt; lastFreshAt = now
         currentOffers = emptyMap()
-        if (readTimedOut(now) && unreadSlots(shop).isNotEmpty())
+        val missing = unreadSlots(shop)
+        val key = ViewKey(shop.visualFingerprint, shop.viewport?.position)
+        if (complete && pendingSlots.isEmpty() && lastReadView == stable && stableFrames >= STABLE_FRAMES &&
+            (missing.isNotEmpty() || stable != key)) {
+            // Begin a new verification window on the first loss of completed evidence.
+            viewStartedAt = now
+            stabilityStartedAt = now
+        }
+        if (missing.isNotEmpty()) pendingSlots = missing
+        if (readTimedOut(now) && missing.isNotEmpty())
             return fail("本页商品读取预算已耗尽，未完成覆盖，不回顶、不刷新")
         if (stabilityStartedAt == Long.MIN_VALUE) stabilityStartedAt = now
-        val key = ViewKey(shop.visualFingerprint, shop.viewport?.position)
         if (stable == key) stableFrames++ else { stable = key; stableFrames = 1 }
         if (stableFrames < STABLE_FRAMES) {
             if (now - stabilityStartedAt >= ITEM_READ_TIMEOUT) return fail("商店画面持续不稳定，保留诊断")
@@ -109,8 +117,6 @@ internal class LabyrinthShopScanController {
             viewStartedAt = now
         }
         if (viewStartedAt == Long.MIN_VALUE) viewStartedAt = now
-        val missing = unreadSlots(shop)
-        pendingSlots = missing
         val semantic = if (missing.isEmpty()) semanticKey(shop) else null
         // Completed evidence cannot survive unowned scrolling, stock changes or reinterpretation.
         if (action == null && lastReadView != null &&
@@ -149,6 +155,7 @@ internal class LabyrinthShopScanController {
             return Step.Wait("等待可定位的整行商品")
         }
         lastReadView = key; lastReadSemantic = semantic
+        pendingSlots = emptyList()
         lastWasTop = atTop(shop)
         if (phase == Phase.RETURN_TOP) {
             phase = if (topCovered && bottomCovered) Phase.COMPLETE else Phase.BROWSE

@@ -202,7 +202,7 @@ class AdbDeviceService internal constructor(
         if (!bootCompleted) throw DeviceOperationException("模拟器未完成启动")
         val sdk = adb.shell(serial, listOf("getprop", "ro.build.version.sdk")).requireSuccess().text().trim().toIntOrNull()
             ?: throw DeviceOperationException("无法读取 Android 版本")
-        if (sdk < 26) throw DeviceOperationException("不支持 Android 8 以下的模拟器")
+        if (sdk < 26) throw DeviceOperationException(EMULATOR_ANDROID_HINT)
         if (initial) mutableState.value = DeviceConnectionState.Verifying(serial, "核验游戏安装信息（首次较慢）")
         val size = DeviceParsers.screenSize(adb.shell(serial, listOf("wm", "size")).requireSuccess().text())
         val bootId = readBootId(serial)
@@ -222,7 +222,8 @@ class AdbDeviceService internal constructor(
             timing.forEach { emit("截图 ${it.mode}：p50 ${it.p50Millis} ms，p95 ${it.p95Millis} ms") }
             emit("已选择截图方式：$selected")
             if (timing.first { it.mode == selected }.p95Millis > ScreenCapturer.SLOW_CAPTURE_MILLIS) emit("截图耗时较长，可尝试调整模拟器渲染模式或关闭高帧率")
-            if (maxOf(size.first, size.second) != 1920 || minOf(size.first, size.second) != 1080) emit("上游只在 1920×1080 下验证过")
+            val landscapeSize = maxOf(size.first, size.second) to minOf(size.first, size.second)
+            if (landscapeSize != (1920 to 1080) && landscapeSize != (1280 to 720)) emit(EMULATOR_RESOLUTION_HINT)
             if (!awake) emit("模拟器屏幕已休眠，请先在模拟器中唤醒")
             if (initial) mutableState.value = DeviceConnectionState.Verifying(serial, "连接触控服务")
             verifyBoot(readBootId(serial), bootId)

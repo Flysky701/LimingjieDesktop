@@ -2,6 +2,7 @@ package com.landosol.toolbox.labyrinth.kernel.planning
 
 import com.landosol.toolbox.labyrinth.canonicalLabyrinthRoleId
 import com.landosol.toolbox.labyrinth.LabyrinthRelicMark
+import com.landosol.toolbox.labyrinth.LabyrinthRouteEvaluationMode
 import com.landosol.toolbox.labyrinth.LabyrinthRouteJson
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes as Node
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
@@ -33,12 +34,14 @@ data class LabyrinthRunPlanningContext(
     val eventExam: BattleExam? = null,
     val guildId: Int = 0,
     val remainingGraph: RouteGraph? = null,
+    val selectedShops: List<ReachableShop> = reachableShops,
     val selectedExams: List<BattleExam> = upcomingExams,
     val confirmedBlockIds: Set<Long> = emptySet(),
     val confirmedAreaIds: Set<Int> = emptySet(),
     val reviveUsed: Int = 0,
     internal val regularShopShelfModel: ShopShelfModel? = null,
     val shopPolicy: ShopPlanningPolicy = ShopPlanningPolicy(),
+    internal val maxPlanningStates: Int = DEFAULT_MAX_DP_STATES,
 ) {
     companion object {
         internal fun assetFingerprint(roles: Set<String>, relics: Set<Int>): String =
@@ -67,14 +70,23 @@ data class LabyrinthRunPlanningContext(
             ownedCharacterIds: Set<String> = emptySet(),
             reviveUsed: Int = 0,
             shopPolicy: ShopPlanningPolicy = route?.shopPolicy ?: ShopPlanningPolicy(),
+            forShop: Boolean = false,
         ): LabyrinthRunPlanningContext {
             val nodes = allNodes.ifEmpty { route?.toLabyrinthRoute()?.nodes.orEmpty() }
                 .sortedWith(compareBy<LabyrinthMapNode> { it.area }.thenBy { it.column }.thenBy { it.blockId })
             val cursorNode = cursor?.let { id -> nodes.firstOrNull { it.blockId == id } }
             val effectiveArea = currentArea ?: cursorNode?.area
                 ?: route?.nodes?.firstOrNull { it.blockId == cursor }?.area ?: 1
-            val graph = if (cursor == null) nodes.takeIf { it.isNotEmpty() }?.toPlanningRouteGraph() else
-                buildForwardReachableGraph(nodes, cursor, route?.area3BossIds.orEmpty().toSet(), route?.area5BossIds.orEmpty().toSet(), route?.remainingPolicy(visited))
+            // Only official-score routes replan at forks. Value/template runs will follow the saved path.
+            val fixedPath = route?.takeIf { (forShop || cursorNode?.blockType == Node.EVENT) && cursor != null &&
+                it.evaluationMode != LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP }
+                ?.toLabyrinthRoute()?.nodes?.dropWhile { it.blockId != cursor }
+            val graph = when {
+                fixedPath != null -> fixedPath.takeIf { it.isNotEmpty() }?.toFixedPlanningGraph()
+                cursor == null -> nodes.takeIf { it.isNotEmpty() }?.toPlanningRouteGraph()
+                else -> buildForwardReachableGraph(nodes, cursor, route?.area3BossIds.orEmpty().toSet(),
+                    route?.area5BossIds.orEmpty().toSet(), route?.remainingPolicy(visited))
+            }
             val growth = mutableSetOf<Long>()
             val exams = mutableListOf<BattleExam>()
             val shops = mutableListOf<ReachableShop>()
@@ -85,7 +97,7 @@ data class LabyrinthRunPlanningContext(
                 val immediate = node.area == effectiveArea && id !in growth
                 if (!immediate || node.blockType !in listOf(Node.START, Node.CLEAR, Node.UNKNOWN))
                     growth.addAll(graph.children.getValue(id))
-                if (node.blockType == Node.SHOP) {
+                if (shopPolicy.buyRelics && node.blockType == Node.SHOP) {
                     shops += ReachableShop(node.blockId, node.area, shopPolicy.refreshLimit(node.area, settings), refreshesUsed = openShop?.takeIf {
                         it.blockId == node.blockId }?.refreshesUsed ?: 0)
                 }
@@ -113,6 +125,7 @@ data class LabyrinthRunPlanningContext(
                 append(alphaRupee).append('|').append(passEstimator != null).append('|').append(estimatorTag).append('|')
                 append(shopPolicy).append('|').append(targetScore).append('|').append(cursor).append('|').append(openShop).append('|')
                 append(assetFingerprint(ownedCharacterIds, relics)).append('|')
+                append(graph?.hashCode()).append('|').append(visited.sorted()).append('|')
                 append(walletEvidence?.revision).append('|').append(ticks).append('|').append(eventExam)
             }
             return LabyrinthRunPlanningContext(
@@ -122,6 +135,7 @@ data class LabyrinthRunPlanningContext(
                 cursorBlockId = cursor, openShop = openShop, walletEvidence = walletEvidence,
                 confirmedPts = ticks / 100, scoreRemainder = (ticks % 100).toInt(), eventExam = eventExam,
                 guildId = route?.guildId ?: 0, remainingGraph = graph,
+                selectedShops = shops.filter { selected == null || it.blockId in selected }.distinctBy { it.blockId },
                 selectedExams = exams.filter { selected == null || it.blockId in selected }.distinctBy { it.blockId },
                 confirmedBlockIds = visited, confirmedAreaIds = confirmedCounts.areaIds(settings), reviveUsed = reviveUsed, shopPolicy = shopPolicy,
             )

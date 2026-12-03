@@ -260,7 +260,7 @@ class LabyrinthBatchController(
             currentRunOutcome = null,
             rerollCompletedForNextRun = false,
             clientSessionNeedsInvalidation = false,
-            message = "正在刷取 ${goal.guildId} 的开局",
+            message = "正在准备协议筛图，筛中后自动启动游戏",
             updatedAt = clock(),
         )
         persist(checkpoint)

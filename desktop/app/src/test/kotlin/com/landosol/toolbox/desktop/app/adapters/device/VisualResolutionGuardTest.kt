@@ -24,6 +24,14 @@ class VisualResolutionGuardTest {
         assertEquals("Devices", explainStop(null, guard.status.value.message).destination)
     }
 
+    @Test fun `default and navigation bar cropped BlueStacks frames fail startup`() = runBlocking {
+        for ((width, height) in listOf(1600 to 900, 1920 to 1032)) {
+            val guard = VisualResolutionGuard(FakeDevice(width, height))
+            assertTrue(runCatching { guard.checkForStart() }.isFailure)
+            assertFalse(guard.status.value.supported)
+        }
+    }
+
     @Test fun `real landscape passes even when wm reports portrait and labels use frame dimensions`() = runBlocking {
         for ((width, height) in listOf(1920 to 1080, 1280 to 720)) {
             val fake = FakeDevice(width, height)

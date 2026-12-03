@@ -159,38 +159,41 @@ object MuMuDeviceDiscovery {
         endpoints: Set<String>, registered: List<DeviceDescriptor>,
         connect: suspend (String) -> AdbResult, onEvent: (String) -> Unit,
         disconnect: suspend (String) -> AdbResult = { AdbResult.Success(0, ByteArray(0), "") },
-    ) {
+    ): List<String> {
         val online = registered.filter { it.state == "device" }.map { it.serial }.toSet()
         val offline = registered.filter { it.state == "offline" }.map { it.serial }.toSet()
+        val notices = mutableListOf<String>()
         for (endpoint in endpoints - online) {
             if (endpoint in offline) {
                 onEvent("检测到离线 MuMu 通道，正在重置连接：$endpoint")
                 val reset = disconnect(endpoint)
                 if (reset is AdbResult.Failure && reset.kind == AdbFailureKind.ServerVersionConflict) {
-                    onEvent("MuMu 设备 $endpoint 尚未就绪：${reset.detail}")
+                    "MuMu 设备 $endpoint 尚未就绪：${reset.detail}".also { notices += it; onEvent(it) }
                     continue
                 }
             }
             when (val result = connect(endpoint)) {
                 is AdbResult.Success -> onEvent("已向 ADB 请求连接 MuMu 设备：$endpoint")
-                is AdbResult.Failure -> onEvent("MuMu 设备 $endpoint 尚未就绪：${result.detail}")
+                is AdbResult.Failure -> {
+                    "MuMu 设备 $endpoint 尚未就绪：${result.detail}".also { notices += it; onEvent(it) }
+                }
             }
         }
+        return notices
     }
 
-    suspend fun registerRunning(location: AdbLocation, onEvent: (String) -> Unit) {
-        if (!AdbServerClient.isDefaultAddressLoopback()) return
+    suspend fun registerRunning(location: AdbLocation, onEvent: (String) -> Unit): List<String> {
+        if (!AdbServerClient.isDefaultAddressLoopback()) return emptyList()
         val adbPath = Path.of(location.path)
-        if (!Files.isRegularFile(adbPath)) return
+        if (!Files.isRegularFile(adbPath)) return emptyList()
         val managers = candidateManagers(adbPath)
-        if (managers.isEmpty()) return
+        if (managers.isEmpty()) return emptyList()
         val server = AdbServerClient()
         if (!server.isLoopbackAddress()) {
             server.close()
-            return
+            return emptyList()
         }
-        ProcessAdbExecutor(location.path, server = server).use { adb ->
-            val listed = adb.execute(listOf("devices", "-l")).requireSuccess().text().let(DeviceParsers::devices)
+        return ProcessAdbExecutor(location.path, server = server).use { adb ->
             val found = linkedSetOf<String>()
             for (manager in managers) {
                 try {
@@ -201,6 +204,8 @@ object MuMuDeviceDiscovery {
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { /* Existing registered devices remain discoverable. */ }
             }
+            if (found.isEmpty()) return@use emptyList()
+            val listed = adb.execute(listOf("devices", "-l"), timeoutMillis = 3_000).requireSuccess().text().let(DeviceParsers::devices)
             register(found, listed, { adb.execute(listOf("connect", it), timeoutMillis = 3_000) }, onEvent,
                 { adb.execute(listOf("disconnect", it), timeoutMillis = 3_000) })
         }

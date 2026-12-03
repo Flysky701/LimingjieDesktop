@@ -1,10 +1,12 @@
 package com.landosol.toolbox.labyrinth.kernel.planning
 
 import com.landosol.toolbox.labyrinth.LabyrinthRoutePolicy
+import com.landosol.toolbox.labyrinth.WalletEvidence
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes as Node
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -16,6 +18,32 @@ class ScoreTargetGateTest {
         relics = 2,
         normalWins = 1,
     )
+
+    @Test
+    fun `strict thresholds are inclusive and independent of elapsed time`() {
+        val strict = ScoreTargetGateConfig(strictProbabilityScreening = true)
+        val route = RouteDpResult(emptyList(), emptyMap(), 0.0, 1.0, .01, 10_000.0, 50_000, 300, 1.0, emptyMap())
+        for ((stage, minimum) in listOf(ScoreTargetStage.OPENING to .01, ScoreTargetStage.MID_RUN to .02)) {
+            fun retire(p: Double, config: ScoreTargetGateConfig) =
+                applyScoreTargetGate(stage, 50_000, 0, route.copy(probReachTarget = p), config).shouldRetire
+            assertFalse(retire(0.0, ScoreTargetGateConfig()))
+            assertTrue(retire(Math.nextDown(minimum), strict))
+            assertFalse(retire(minimum, strict))
+        }
+    }
+
+    @Test
+    fun `strict screening weights a rare affordable wallet before applying the threshold`() {
+        val shop = LabyrinthMapNode(4, 1, 1, 1, Node.SHOP, null, emptyList(), true)
+        val state = PlanningState(1, 4, emptySet(), emptySet(), emptyMap(), 1, false, false, null,
+            enhanceNodeIds = emptySet(), walletEvidence = WalletEvidence(0, 0, 0, 1200, mapOf(0 to .99, 1200 to .01), 1))
+        val shelf = ShopShelfModel(listOf(1.0 to listOf(ShopItem("imprint", ShopItemKind.ROLE_IMPRINT, 1200))))
+        val forecast = evaluateMidRunScoreTarget(listOf(shop), ScoreCounts(), 1, 700, state,
+            config = ScoreTargetGateConfig(strictProbabilityScreening = true), shelfModel = shelf)
+        assertEquals(700L, forecast.hardUpperBound)
+        assertEquals(.01, requireNotNull(forecast.probReachTarget), 1e-12)
+        assertTrue(forecast.shouldRetire)
+    }
 
     @Test
     fun `targetScore zero disables the gate`() {
@@ -42,8 +70,12 @@ class ScoreTargetGateTest {
 
         val formerTarget = evaluateOpeningScoreTarget(graph, 5, 50_000L, official, guildId = 1, enhanceNodeIds = setOf(21, 31))
         assertTrue(formerTarget.hardUpperBound >= 50_000L)
-        assertTrue(formerTarget.gate.reason, formerTarget.shouldRetire)
-        assertTrue(formerTarget.probReachTarget < ScoreTargetGateConfig().minOpeningReachProb)
+        assertFalse(formerTarget.gate.reason, formerTarget.shouldRetire)
+        val strict = ScoreTargetGateConfig(strictProbabilityScreening = true)
+        val strictGate = evaluateOpeningScoreTarget(graph, 5, 50_000L, official, guildId = 1,
+            enhanceNodeIds = setOf(21, 31), config = strict)
+        assertNull(formerTarget.probReachTarget)
+        assertEquals(requireNotNull(strictGate.probReachTarget) < strict.minOpeningReachProb, strictGate.shouldRetire)
         println("standard 50000 opening: E=${formerTarget.expectedScore} U=${formerTarget.hardUpperBound} p=${formerTarget.probReachTarget}")
 
         val impossible = evaluateOpeningScoreTarget(
@@ -69,6 +101,7 @@ class ScoreTargetGateTest {
             settings = official,
             guildId = 1,
             enhanceNodeIds = emptySet(),
+            config = ScoreTargetGateConfig(strictProbabilityScreening = true),
         )
         assertTrue("expectedScore=${evaluation.expectedScore} prob=${evaluation.probReachTarget}", evaluation.shouldRetire)
     }
@@ -76,7 +109,7 @@ class ScoreTargetGateTest {
     @Test
     fun `early floor uses the gate without projecting an obscured roster into future fights`() {
         val remaining = fullStandardFiveAreaMap().drop(3)
-        val config = ScoreTargetGateConfig(midRunHardUpperOnly = false)
+        val config = ScoreTargetGateConfig(strictProbabilityScreening = true)
         val pessimisticEstimator = BattlePassEstimator { _, _ -> PassEstimate(pPass = 0.05, expectedTeams = 3.0) }
         for (observedUnits in 4..5) {
             for (target in listOf(50_000L, 52_000L)) {
@@ -93,7 +126,7 @@ class ScoreTargetGateTest {
                 assertFalse(evaluation.usedModel)
                 assertTrue(evaluation.hardUpperBound >= target)
                 assertTrue(evaluation.expectedScore > evaluation.confirmedPts)
-                assertTrue(evaluation.gate.reason, evaluation.shouldRetire || evaluation.gate.reason.contains("未确认"))
+                if (evaluation.shouldRetire) assertTrue(requireNotNull(evaluation.probReachTarget) < config.minMidRunReachProb)
             }
         }
     }
@@ -173,7 +206,7 @@ class ScoreTargetGateTest {
         assertFalse(evaluation.usedModel)
         assertTrue(estimatedExams.isEmpty())
         assertTrue(evaluation.hardUpperBound >= target)
-        val hardOnly = evaluate(config.copy(midRunHardUpperOnly = true))
+        val hardOnly = evaluate(config.copy(strictProbabilityScreening = false))
         assertEquals(evaluation.hardUpperBound, hardOnly.hardUpperBound)
         assertFalse(hardOnly.shouldRetire)
     }
@@ -282,14 +315,67 @@ class ScoreTargetGateTest {
         val lowEval = evaluate(lowProbEstimator)
         assertTrue(lowEval.usedModel)
         assertEquals(50_000L, lowEval.hardUpperBound)
-        assertTrue(lowEval.gate.reason, lowEval.shouldRetire)
+        assertFalse(lowEval.gate.reason, lowEval.shouldRetire)
 
-        val softConfig = ScoreTargetGateConfig(midRunHardUpperOnly = false)
-        assertTrue(lowEval.probReachTarget < softConfig.minMidRunReachProb)
-        assertTrue(evaluate(lowProbEstimator, softConfig).shouldRetire)
+        val softConfig = ScoreTargetGateConfig(strictProbabilityScreening = true)
+        assertNull(lowEval.probReachTarget)
+        val strictLow = evaluate(lowProbEstimator, softConfig)
+        assertTrue(requireNotNull(strictLow.probReachTarget) < softConfig.minMidRunReachProb)
+        assertTrue(strictLow.shouldRetire)
         val highEval = evaluate(highProbEstimator, softConfig)
         assertTrue(highEval.usedModel)
         assertFalse(highEval.shouldRetire)
+    }
+
+    @Test
+    fun `hard gate returns a feasible clear when the expected score winner cannot reach the target`() {
+        val start = LabyrinthMapNode(1, 1, 1, 1, Node.START, null, listOf(2, 3), false)
+        val safe = LabyrinthMapNode(1, 2, 1, 2, Node.RELIC, null, emptyList(), true)
+        val risky = safe.copy(blockId = 3, row = 2, blockType = Node.BOSS)
+        val graph = listOf(start, safe, risky).toPlanningRouteGraph()
+        val config = ScoreTargetGateConfig(openingBossWinProb = .001)
+        fun opening(target: Long, budget: Int) = evaluateOpeningScoreTarget(graph, 1, target,
+            enhanceNodeIds = emptySet(), config = config, maxStates = budget)
+        assertEquals(2L, opening(0, 100).bestRoute.last().blockId)
+        for (budget in listOf(0, 100)) {
+            val result = opening(2200, budget)
+            assertEquals(PlanningDecision.ACCEPT, result.gate.decision)
+            assertEquals(listOf(1L, 3L), result.bestRoute.map { it.blockId })
+            assertTrue(result.hardUpperBound >= 2200)
+            if (budget > 0) assertTrue(result.expectedScore.isFinite())
+        }
+    }
+
+    @Test
+    fun `strict mid-run fork chooses 2_1 percent at 55 seconds over 1_9 percent at 20 seconds`() {
+        val start = LabyrinthMapNode(5, 1, 1, 1, Node.START, null, listOf(2, 3), false)
+        val fast = LabyrinthMapNode(5, 2, 1, 2, Node.BOSS, 2, emptyList(), true)
+        val slow = fast.copy(blockId = 3, row = 2, questId = 3)
+        val state = PlanningState(5, 5, (1..5).map { it.toString() }.toSet(), emptySet(), emptyMap(),
+            0, false, false, alphaRupee = 0, enhanceNodeIds = emptySet())
+        fun model(fastHit: Double) = BattlePassEstimator { _, exam ->
+            val (hit, time) = if (exam.questId == 2) fastHit to 20.0 else .021 to 55.0
+            PassEstimate(hit, 1.0, outcomes = listOf(
+                BattleOutcome(hit, BattleOutcomeResult.WIN, 1, 1, null, 54.0, 0, time),
+                BattleOutcome(1 - hit, BattleOutcomeResult.WIPE, 1, null, null, null, 0, time)))
+        }
+        val nodes = listOf(start, fast, slow)
+        fun evaluate(fastHit: Double, config: ScoreTargetGateConfig) = requireNotNull(
+            evaluateMidRunScoreTargetOnDag(nodes, 1, ScoreCounts(), 5, 1000, state, model(fastHit), config = config))
+        val strict = ScoreTargetGateConfig(strictProbabilityScreening = true)
+        val best = evaluate(.019, strict)
+        assertEquals(listOf(1L, 3L), best.bestRoute.map { it.blockId })
+        assertEquals(.021, requireNotNull(best.probReachTarget), 1e-12)
+        assertEquals(55.0, best.expectedTimeSec, 1e-9)
+        assertEquals(PlanningDecision.ACCEPT, best.gate.decision)
+        val replan = requireNotNull(replanMidRunRouteFromCurrentNode(nodes, listOf(fast), 1, ScoreCounts(),
+            5, 1000, state, model(.019), config = strict))
+        assertTrue(replan.shouldSwitch)
+        assertEquals(3L, replan.bestRemainingRoute.last().blockId)
+        assertEquals(2L, evaluate(.021, strict).bestRoute.last().blockId)
+        val weighted = evaluate(.019, strict.copy(lambdaRate = .0001))
+        assertEquals(2L, weighted.bestRoute.last().blockId)
+        assertEquals(PlanningDecision.RETIRE, weighted.gate.decision)
     }
 
     @Test

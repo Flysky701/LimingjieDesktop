@@ -519,7 +519,8 @@ class AdbDeviceServiceTest {
     @Test fun unsupportedAndroidFailsAndSleepIsVisibleWithoutWakeCommand() = runBlocking {
         val adb = FakeAdb()
         adb.handler = { call -> if (call.arguments == listOf("getprop", "ro.build.version.sdk")) FakeAdb.success("25") else adb.default(call) }
-        service(adb).use { device -> device.connect("fixture"); assertEquals(DeviceConnectionState.Failed("不支持 Android 8 以下的模拟器"), device.state.value) }
+        service(adb).use { device -> device.connect("fixture"); assertTrue(device.state.value is DeviceConnectionState.Failed) }
+        assertFalse(adb.calls.any { it.arguments.firstOrNull() in setOf("wm", "push", "exec-out") })
         val sleeping = FakeAdb()
         sleeping.handler = { call -> if (call.arguments == listOf("dumpsys", "power")) FakeAdb.success("mWakefulness=Asleep") else sleeping.default(call) }
         service(sleeping).use { device -> device.connect("fixture"); assertFalse((device.state.value as DeviceConnectionState.Ready).device.awake); assertFalse(sleeping.calls.any { it.arguments.firstOrNull() == "input" }) }

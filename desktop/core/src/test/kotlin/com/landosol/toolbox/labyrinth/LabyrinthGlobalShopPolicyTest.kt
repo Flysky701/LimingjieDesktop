@@ -91,7 +91,14 @@ class LabyrinthGlobalShopPolicyTest {
         assertTrue(relic is LabyrinthShopDecision.BuyRelic)
 
         val slowRelic = context.copy(passEstimator = BattlePassEstimator { _, _ -> win(seconds = 220.0) })
-        val random = decide(policy, stock, slowRelic, used = 2, enabled = true)
+        // The identified relic keeps the model's certain win; anonymous imprints use the .99 prior.
+        assertTrue(decide(policy, stock, slowRelic, used = 2, enabled = true) is LabyrinthShopDecision.BuyRelic)
+        val equalChance = context.copy(passEstimator = BattlePassEstimator { _, _ ->
+            PassEstimate(.99, 1.0, outcomes = listOf(
+                BattleOutcome(.99, BattleOutcomeResult.WIN, 1, 1, null, 54.0, 0, 220.0),
+                BattleOutcome(.01, BattleOutcomeResult.WIPE, 1, null, null, null, 0, 220.0)))
+        })
+        val random = decide(policy, stock, equalChance, used = 2, enabled = true)
         assertEquals("random-left", (random as LabyrinthShopDecision.BuyRoleImprint).item.slotId)
 
         val choiceContext = context.copy(targetScore = 4400, passEstimator = BattlePassEstimator { state, _ ->
@@ -112,6 +119,244 @@ class LabyrinthGlobalShopPolicyTest {
         assertTrue(decide(policy, emptyList(), refreshOnly, 2, enabled = true) is LabyrinthShopDecision.Close)
         assertTrue(decide(LabyrinthShopPolicy(refreshLimitsByArea = mapOf(5 to 9)),
             emptyList(), refreshOnly, 2, enabled = true) is LabyrinthShopDecision.Close)
+    }
+
+    @Test fun areaFiveHighGoldShopWithLargeChoicePoolAndTwoRefreshesStaysBoundedAndPrunesDominatedModelCalls() {
+        val route = listOf(node(50701, 5, Node.SHOP, 50801), node(50801, 5, Node.BOSS))
+        val stock = listOf(
+            relic().copy(slotId = "r1", relicMatch = requireNotNull(relic().relicMatch).copy(relicId = "11001", rarity = 1, attribute = "加速", attributeBonus = "1")),
+            relic().copy(slotId = "r2", relicMatch = requireNotNull(relic().relicMatch).copy(relicId = "15002", rarity = 1, attribute = "强化", attributeBonus = "1")),
+            relic().copy(slotId = "r3", relicMatch = requireNotNull(relic().relicMatch).copy(relicId = "32001", rarity = 3, attribute = "会心", attributeBonus = "2")),
+            imprint("random-1", choice = false).copy(roleImprintLabel = "增益型职能印记"),
+            imprint("random-2", choice = false).copy(roleImprintLabel = "减益型职能印记"),
+            imprint("choice-1", choice = true).copy(roleImprintLabel = "增益型职能印记"),
+        )
+        val choicePool = (1..60).mapTo(sortedSetOf()) { "10%02d01".format(it + 10) }
+        val policy = LabyrinthShopPolicy(finalArea = 3, choicePoolFor = { choicePool })
+        var estimatorCalls = 0
+        val baseContext = context(5, 12_495, route).copy(
+            enhanceNode21 = true,
+            enhanceNodeIds = setOf(21),
+            observedRelicIds = (1..10).mapTo(mutableSetOf()) { 10_000 + it },
+            confirmedPts = 46_000L,
+            confirmedBlockIds = setOf(50701),
+            passEstimator = BattlePassEstimator { _, _ ->
+                estimatorCalls++
+                win(seconds = 35.0)
+            },
+        )
+
+        val expectedScoreDecision = decide(policy, stock, baseContext.copy(targetScore = 0L), used = 0, enabled = true)
+        assertFalse(expectedScoreDecision is LabyrinthShopDecision.Close)
+        assertFalse(expectedScoreDecision is LabyrinthShopDecision.Wait)
+        // evaluateRelicChoices runs on the 3 relics + initial baseline, and Exit(initial) runs at most once;
+        // the 60-role choice pool across 2 refreshes must NOT trigger hundreds of model calls or OOM.
+        assertTrue("expected bounded model calls, got $estimatorCalls", estimatorCalls <= 16)
+
+        val targetDecision = decide(policy, stock, baseContext.copy(targetScore = 51_500L, passEstimator = null), used = 0, enabled = true)
+        assertFalse(targetDecision is LabyrinthShopDecision.Close)
+        assertFalse(targetDecision is LabyrinthShopDecision.Wait)
+    }
+
+    @Test fun areaFourRefreshStockClearsChoicePoolAndPlansNineItemShelfWithoutExplosion() {
+        val choicePool = (1..50).mapTo(sortedSetOf()) { "20%02d01".format(it) }
+        val identified = listOf(
+            ShopItem("c1", ShopItemKind.ROLE_CHOICE_IMPRINT, 2800, choicePool = choicePool),
+            ShopItem("r1", ShopItemKind.RELIC_2STAR, 2800, relicId = 22001),
+        )
+        val area4Model = ShopShelfModel.forArea4(identified)
+        assertTrue(area4Model.shelves.single().second.all { it.choicePool.isEmpty() && it.relicId == null })
+
+        val route = listOf(
+            node(40801, 4, Node.SHOP, 50701),
+            node(50701, 5, Node.SHOP, 50801),
+            node(50801, 5, Node.BOSS),
+        )
+        val stock = (1..6).map { i ->
+            relic().copy(slotId = "a4-r$i", relicMatch = requireNotNull(relic().relicMatch).copy(
+                relicId = "${30_000 + i}", rarity = 3, attribute = "加速", attributeBonus = "2",
+            ))
+        } + listOf(
+            imprint("a4-i1", choice = false).copy(roleImprintLabel = "增益型职能印记"),
+            imprint("a4-i2", choice = false).copy(roleImprintLabel = "治疗型职能印记"),
+            imprint("a4-i3", choice = true).copy(roleImprintLabel = "攻击型职能印记"),
+        )
+        val policy = LabyrinthShopPolicy(finalArea = 3, choicePoolFor = { choicePool })
+        val ctx = context(4, 10_285, route).copy(
+            enhanceNode21 = true,
+            enhanceNodeIds = setOf(21),
+            confirmedPts = 42_000L,
+            confirmedBlockIds = setOf(40801),
+            targetScore = 0L,
+        )
+        val decision = decide(policy, stock, ctx, used = 0, enabled = true)
+        assertFalse(decision is LabyrinthShopDecision.Wait)
+    }
+
+    @Test fun canonicalizedShopDpMatchesUnoptimizedReferenceAcrossTargetsAndModel() {
+        val settings = ScoreSettings.currentOfficial()
+        val config = ScoreTargetGateConfig(shopPolicy = ShopPlanningPolicy(refreshEnabled = true, refreshFromArea = 3))
+        val simulated = ShopShelfModel(listOf(
+            0.6 to listOf(
+                ShopItem("sim_r1", ShopItemKind.RELIC_1STAR, 1800),
+                ShopItem("sim_i1", ShopItemKind.ROLE_IMPRINT, 1200),
+            ),
+            0.4 to listOf(
+                ShopItem("sim_r2", ShopItemKind.RELIC_2STAR, 2800),
+                ShopItem("sim_c1", ShopItemKind.ROLE_CHOICE_IMPRINT, 2800),
+            ),
+        ))
+        val offers = listOf(
+            ShopItem("r1", ShopItemKind.RELIC_1STAR, 1800, relicId = 11001, markAward = RelicMarkAward(LabyrinthRelicMark.ACCELERATION, 1)),
+            ShopItem("r2", ShopItemKind.RELIC_2STAR, 2800, relicId = 22001, markAward = RelicMarkAward(LabyrinthRelicMark.CRITICAL, 1)),
+            ShopItem("imp", ShopItemKind.ROLE_IMPRINT, 1200),
+            ShopItem("choice", ShopItemKind.ROLE_CHOICE_IMPRINT, 2800, choicePool = setOf("100601", "100701", "100801")),
+        )
+        val routes = listOf(
+            listOf(node(501, 5, Node.SHOP, 502), node(502, 5, Node.BOSS)),
+            listOf(node(401, 4, Node.SHOP, 501), node(501, 5, Node.SHOP, 502), node(502, 5, Node.BOSS)),
+        )
+        val estimators = listOf(
+            null,
+            BattlePassEstimator { s, _ ->
+                val sec = when {
+                    "100701" in s.ownedCharacterIds -> 12.0
+                    22001 in s.relicIds -> 25.0
+                    else -> 55.0
+                }
+                win(seconds = sec)
+            },
+        )
+        val baseRoles = (1..5).mapTo(sortedSetOf()) { "100${it}01" }
+        for (route in routes) {
+            val area = route.first().area
+            for (target in listOf(0L, 4_700L, 5_600L)) {
+                for (estimator in estimators) {
+                    val ctx = context(area, 4_500, route).copy(
+                        enhanceNode21 = true,
+                        enhanceNodeIds = setOf(21),
+                        passEstimator = estimator,
+                        regularShopShelfModel = simulated,
+                        targetScore = target,
+                        confirmedBlockIds = setOf(route.first().blockId),
+                    )
+                    val state = ctx.planningState(baseRoles)
+                    val model = requireNotNull(officialShopContinuationModel(ctx, state, config))
+                    val initial = ShopExitState(4_500, 0L, baseRoles, emptySet(), emptyMap(), false)
+                    val optimized = planGlobalShopVisit(
+                        offers, initial, settings, 5, { ShopDiscountModel(true, 40003 in it.relics) },
+                        simulated, ShopStockVersion(1, 0), used = 0, isLastReachableShop = area == 5, area = area,
+                        refreshButtonEnabled = true, targetScore = target, config = config,
+                        onExit = model.evaluate, continuationSupport = model.support,
+                    )
+                    val baseline = planGlobalShopVisit(
+                        offers, initial, settings, 5, { ShopDiscountModel(true, 40003 in it.relics) },
+                        simulated, ShopStockVersion(1, 0), used = 0, isLastReachableShop = area == 5, area = area,
+                        refreshButtonEnabled = true, targetScore = target, config = config,
+                        onExit = model.evaluate, continuationSupport = ShopContinuationSupport(),
+                    )
+                    assertEquals("area=$area target=$target est=${estimator != null}", baseline.firstAction, optimized.firstAction)
+                    assertEquals(baseline.value.expectedScore, optimized.value.expectedScore, 1e-6)
+                    assertEquals(baseline.value.hitProbability, optimized.value.hitProbability, 1e-9)
+                    assertEquals(baseline.value.timeSeconds, optimized.value.timeSeconds, 1e-6)
+                }
+            }
+        }
+    }
+
+    @Test fun anonymousPurchasesKeepChoiceEligibilityAndOverlappingPoolsKeepDistinctRepresentatives() {
+        val settings = ScoreSettings.currentOfficial()
+        val random = ShopItem("random", ShopItemKind.ROLE_IMPRINT, 10)
+        fun choice(key: String, vararg roles: String) = ShopItem(key, ShopItemKind.ROLE_CHOICE_IMPRINT, 10,
+            choicePool = roles.toSet())
+        fun solve(offers: List<ShopItem>, owned: Set<String>) = planGlobalShopVisit(offers,
+            ShopExitState(30, 0, owned, emptySet(), emptyMap(), false), settings, 1,
+            { ShopDiscountModel() }, ShopShelfModel(), ShopStockVersion(1, 0), 0, true, 5, false, 0,
+            continuationSupport = ShopContinuationSupport(
+                canonicalizeAnonymousShopState = { it.copy(roles = emptySet()) }, rolesMatterForConcreteExit = false))
+        val blocked = solve(listOf(choice("waste", "A"), random), setOf("A"))
+        assertEquals(ShopFirstAction.Buy("random"), blocked.firstAction)
+        assertEquals(unitDeltaPts(settings, 1).toDouble(), blocked.value.expectedScore, 0.0)
+        val overlapping = solve(listOf(choice("wide", "A", "B"), choice("narrow", "A"), random), emptySet())
+        assertEquals(ShopFirstAction.Buy("wide", "B"), overlapping.firstAction)
+        assertEquals(3.0 * unitDeltaPts(settings, 1), overlapping.value.expectedScore, 0.0)
+    }
+
+    @Test fun overBudgetShopBuysUsefulItemsUntilOnlyIneligibleStockRemains() {
+        val policy = LabyrinthShopPolicy(choicePoolFor = { setOf("100101") })
+        val ctx = context(5, 4000, listOf(node(501, 5, Node.SHOP, 502), node(502, 5, Node.BOSS)))
+            .copy(maxPlanningStates = 1)
+        val stale = imprint("owned", choice = true)
+        val first = decide(policy, listOf(stale, relic(), imprint("random")), ctx, 0)
+        assertTrue(first is LabyrinthShopDecision.BuyRoleImprint || first is LabyrinthShopDecision.BuyRelic)
+        assertTrue(first.planningSource.orEmpty().contains("超预算降级"))
+        val nextStock = if (first is LabyrinthShopDecision.BuyRelic) imprint("random") else relic()
+        val second = decide(policy, listOf(stale, nextStock), ctx.copy(alphaRupee = nextStock.shopBasePrice()), 0)
+        assertTrue(second is LabyrinthShopDecision.BuyRoleImprint || second is LabyrinthShopDecision.BuyRelic)
+        assertTrue(decide(policy, listOf(stale), ctx, 0) is LabyrinthShopDecision.Close)
+    }
+
+    @Test fun overBudgetChoiceImprintLeavesTheRoleSelectionToThePicker() {
+        val policy = LabyrinthShopPolicy(choicePoolFor = { setOf("100601", "100701") })
+        val ctx = context(5, 4000, listOf(node(501, 5, Node.SHOP, 502), node(502, 5, Node.BOSS)))
+            .copy(maxPlanningStates = 1)
+        val buy = decide(policy, listOf(imprint("choice", choice = true)), ctx, 0) as LabyrinthShopDecision.BuyRoleImprint
+        assertTrue(buy.planningSource.orEmpty().contains("超预算降级"))
+        assertEquals("choice", buy.item.slotId)
+        assertEquals(setOf("100601", "100701"), buy.choicePool)
+        assertNull(buy.preferredCharacterId)
+    }
+
+    @Test fun anonymousImprintPreservesCoinRelicBattleInputsAndCapsOnlyTheModelKey() {
+        val route = listOf(node(501, 5, Node.SHOP, 502), node(502, 5, Node.BOSS))
+        val roles = (1001..1005).mapTo(sortedSetOf()) { it.toString() }
+        for (relic in listOf(50003, 50009)) {
+            val wallets = mutableListOf<Int>()
+            val ctx = context(5, 15_000, route).copy(observedRelicIds = setOf(relic),
+                passEstimator = BattlePassEstimator { state, _ ->
+                    assertEquals(roles, state.ownedCharacterIds)
+                    assertTrue(relic in state.relicIds)
+                    wallets += requireNotNull(state.alphaRupee)
+                    PassEstimate(if (wallets.last() >= 10_000) 1.0 else .5, 1.0)
+                })
+            val model = requireNotNull(officialShopContinuationModel(ctx, ctx.planningState(roles), ScoreTargetGateConfig()))
+            val exit = ShopExitState(13_000, 0, roles, setOf(relic), emptyMap(), false, concreteAssets = false)
+            fun forecast(gold: Int) = model.evaluate(model.support.canonicalizeAnonymousExit!!.invoke(exit.copy(gold = gold)))
+            assertTrue(forecast(13_000).usedBattleModel)
+            assertEquals(forecast(13_000).expectedScore, forecast(12_000).expectedScore, 0.0)
+            assertTrue(forecast(9000).expectedScore < forecast(12_000).expectedScore)
+            assertEquals(listOf(13_000, 9000), wallets)
+        }
+    }
+
+    @Test fun globalShopDpRespectsCancellationAndStateBudget() {
+        val settings = ScoreSettings.currentOfficial()
+        val config = ScoreTargetGateConfig(shopPolicy = ShopPlanningPolicy(refreshEnabled = true, refreshFromArea = 3))
+        val offers = listOf(
+            ShopItem("r1", ShopItemKind.RELIC_1STAR, 1800, relicId = 11001),
+            ShopItem("i1", ShopItemKind.ROLE_IMPRINT, 1200),
+            ShopItem("i2", ShopItemKind.ROLE_IMPRINT, 1200),
+        )
+        val initial = ShopExitState(12_000, 0L, emptySet(), emptySet(), emptyMap(), false)
+        val shelves = ShopShelfModel.forOwnedRelics(emptySet())
+
+        assertThrows(kotlinx.coroutines.CancellationException::class.java) {
+            planGlobalShopVisit(
+                offers, initial, settings, 5, { ShopDiscountModel(true, false) },
+                shelves, ShopStockVersion(1, 0), used = 0, isLastReachableShop = true, area = 5,
+                refreshButtonEnabled = true, targetScore = 0L, config = config,
+                checkCancelled = { throw kotlinx.coroutines.CancellationException("cancelled") },
+            )
+        }
+
+        assertThrows(OfficialRouteSolverBudgetExceededException::class.java) {
+            planGlobalShopVisit(
+                offers, initial, settings, 5, { ShopDiscountModel(true, false) },
+                shelves, ShopStockVersion(1, 0), used = 0, isLastReachableShop = true, area = 5,
+                refreshButtonEnabled = true, targetScore = 0L, config = config,
+                maxStates = 4,
+            )
+        }
     }
 
     private fun decide(

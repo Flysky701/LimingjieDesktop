@@ -44,6 +44,7 @@ data class LabyrinthRoutePolicy(
     val customNodePlan: LabyrinthCustomNodePlan = LabyrinthCustomNodePlan(),
     val targetScore: Long = 0L,
     val shopPolicy: ShopPlanningPolicy = ShopPlanningPolicy(),
+    val strictProbabilityScreening: Boolean = false,
 ) {
     fun targetAreas(difficulty: Int): List<Int> = if (difficulty == 1) listOf(1, 2, 3) else AREA_REQUIREMENTS.keys.toList()
 
@@ -328,7 +329,7 @@ class LabyrinthOpeningRouteMatcher(
                 settings = settings,
                 guildId = guildId,
                 enhanceNodeIds = enhanceNodeIds,
-                config = ScoreTargetGateConfig(shopPolicy = policy.shopPolicy),
+                config = ScoreTargetGateConfig(shopPolicy = policy.shopPolicy, strictProbabilityScreening = policy.strictProbabilityScreening),
                 maxStates = maxOfficialStates,
                 checkCancelled = checkCancelled,
             )
@@ -385,7 +386,7 @@ class LabyrinthOpeningRouteMatcher(
             scoreWithRequiredBlockTypes(
                 graph, settings, difficulty, policy.requiredBlockTypes,
                 if (enforceTarget) policy.targetScore else 0L, guildId, enhanceNodeIds,
-                if (screenSix) 6 else 0, policy.shopPolicy, checkCancelled, maxOfficialStates,
+                if (screenSix) 6 else 0, policy, checkCancelled, maxOfficialStates,
             ) ?: return RouteSearchResult.NoRoute
         } catch (_: OfficialRouteSolverBudgetExceededException) {
             return RouteSearchResult.Rejected(
@@ -485,7 +486,7 @@ class LabyrinthOpeningRouteMatcher(
         guildId: Int = 0,
         enhanceNodeIds: Set<Int>? = null,
         requiredEx: Int,
-        shopPolicy: ShopPlanningPolicy,
+        policy: LabyrinthRoutePolicy,
         checkCancelled: (() -> Unit)? = null,
         maxOfficialStates: Int = DEFAULT_MAX_DP_STATES,
     ): RequiredBlockScoreResult? {
@@ -504,7 +505,7 @@ class LabyrinthOpeningRouteMatcher(
                 settings = settings,
                 guildId = guildId,
                 enhanceNodeIds = enhanceNodeIds,
-                config = ScoreTargetGateConfig(shopPolicy = shopPolicy),
+                config = ScoreTargetGateConfig(shopPolicy = policy.shopPolicy, strictProbabilityScreening = policy.strictProbabilityScreening),
                 maxStates = maxOfficialStates,
                 checkCancelled = checkCancelled,
             )
@@ -521,7 +522,7 @@ class LabyrinthOpeningRouteMatcher(
                 settings = settings,
                 guildId = guildId,
                 enhanceNodeIds = enhanceNodeIds,
-                config = ScoreTargetGateConfig(shopPolicy = shopPolicy),
+                config = ScoreTargetGateConfig(shopPolicy = policy.shopPolicy, strictProbabilityScreening = policy.strictProbabilityScreening),
                 maxStates = maxOfficialStates,
                 checkCancelled = checkCancelled,
                 includeDistribution = false,

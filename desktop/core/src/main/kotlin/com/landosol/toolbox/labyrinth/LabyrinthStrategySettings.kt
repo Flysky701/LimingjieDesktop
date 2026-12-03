@@ -272,7 +272,7 @@ data class LabyrinthStrategySettings(
         )
     }
 
-    fun shopPlanningPolicy() = ShopPlanningPolicy(refreshEnabled = refreshShop, refreshFromArea = refreshFromArea)
+    fun shopPlanningPolicy() = ShopPlanningPolicy(refreshEnabled = refreshShop, refreshFromArea = refreshFromArea, buyRelics = buyRelics)
 
     fun relicPolicy() = LabyrinthRelicChoicePolicy(LabyrinthRelicChoicePolicyConfig(
         baselineTarget = baselineTarget,

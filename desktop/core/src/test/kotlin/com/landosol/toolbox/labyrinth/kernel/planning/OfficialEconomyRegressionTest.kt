@@ -116,14 +116,17 @@ class OfficialEconomyRegressionTest {
     }
 
     @Test fun gateUsesTheActualFailureAndPassesEqualityEvenOnFloorOne() {
-        val config = ScoreTargetGateConfig()
-        fun gate(upper: Long, p: Double, target: Long = 50000) = applyScoreTargetGate(ScoreTargetStage.MID_RUN,
-            target, 0, RouteDpResult(emptyList(), emptyMap(), 0.0, 1.0, p, 500.0, upper, 300, 1.0, emptyMap()),
-            config, state(1, 1000))
+        val defaultConfig = ScoreTargetGateConfig()
+        val strictConfig = ScoreTargetGateConfig(strictProbabilityScreening = true)
+        fun gate(upper: Long, p: Double, target: Long = 50000, config: ScoreTargetGateConfig = defaultConfig) =
+            applyScoreTargetGate(ScoreTargetStage.MID_RUN, target, 0,
+                RouteDpResult(emptyList(), emptyMap(), 0.0, 1.0, p, 500.0, upper, 300, 1.0, emptyMap()),
+                config, state(1, 1000))
         assertTrue(gate(49800, 1.0).reason.contains("上界"))
-        assertTrue(gate(51000, .02).reason.contains("概率"))
-        assertTrue(gate(51000, .04).reason.contains("时间"))
-        assertFalse(gate(51000, .05).shouldRetire)
+        assertFalse(gate(50000, 0.0).shouldRetire)
+        assertFalse(gate(51000, .01).shouldRetire)
+        assertTrue(gate(51000, .019, config = strictConfig).reason.contains("概率"))
+        assertFalse(gate(51000, .02, config = strictConfig).shouldRetire)
         assertFalse(gate(0, 0.0, 0).shouldRetire)
     }
 
@@ -183,7 +186,10 @@ class OfficialEconomyRegressionTest {
         val evaluation = evaluateMidRunScoreTarget(listOf(shop, boss), ScoreCounts(), 5, 4600, s, shelfModel = shelf)
         assertFalse(evaluation.gate.reason, evaluation.shouldRetire)
         assertTrue(evaluation.gate.reason.contains("未确认"))
-        assertEquals(.495, evaluation.probReachTarget, 1e-9)
+        assertNull(evaluation.probReachTarget)
+        val strict = evaluateMidRunScoreTarget(listOf(shop, boss), ScoreCounts(), 5, 4600, s, shelfModel = shelf,
+            config = ScoreTargetGateConfig(strictProbabilityScreening = true))
+        assertEquals(.495, requireNotNull(strict.probReachTarget), 1e-9)
         val impossible = evaluateMidRunScoreTarget(listOf(shop, boss), ScoreCounts(), 5, 10000, s, shelfModel = shelf)
         assertTrue(impossible.retireLive(false))
         assertFalse(impossible.retireLive(true))
@@ -277,7 +283,11 @@ class OfficialEconomyRegressionTest {
         }
         val regular = solve(0, 10.0)
         val target = solve(1, 10.0)
-        assertEquals(regular.scoreDistribution, target.scoreDistribution)
+        // One imprint adds 200 points on a clear. With the target already secured, skip its purchase time.
+        assertEquals(regular.scoreDistribution.mapKeys { (points, _) -> if (points == 0L) 0L else points - 200 },
+            target.scoreDistribution)
+        assertEquals(regular.clearProb, target.probReachTarget, 1e-12)
+        assertTrue(target.expectedTimeSec < regular.expectedTimeSec)
         assertEquals(regular.hardUpperBound, target.hardUpperBound)
         assertEquals(20.0, solve(1, 30.0).expectedTimeSec - target.expectedTimeSec, 1e-9)
         val after = evaluateOfficialScoreRoute(listOf(shop, boss).toPlanningRouteGraph(), 5,

@@ -30,6 +30,8 @@ import com.landosol.toolbox.protocol.bilibili.GameServer
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
 
+internal const val EMULATOR_ADB_ADDRESS_HINT = "手动地址示例为 MuMu 的 127.0.0.1:16384 和雷电首个实例的 127.0.0.1:5555。蓝叠在「设置 → 高级」开启 Android 调试桥 (ADB) 后，可从 bluestacks.conf 查看当前实例的动态端口。"
+
 @Composable
 internal fun DevicesPage(graph: ControlSessionUi, managed: Boolean = false) {
     val busy = LocalTaskBusy.current
@@ -142,9 +144,12 @@ internal fun DeviceConnectionPanel(graph: ControlSessionUi, autoDetect: Boolean 
         }
         if (busy) Text("任务运行中，停止后可连接、断开或修改设备。", color = Muted, style = MaterialTheme.typography.bodySmall)
         TextButton(onClick = { advanced = !advanced }) { Text(if (advanced) "收起手动地址" else "高级：手动填写地址") }
-        if (advanced) Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(address, { address = it }, modifier = Modifier.weight(1f), singleLine = true, label = { Text("设备序列号或本机地址：端口") }, enabled = canConnect)
-            Button(shape = MaterialTheme.shapes.small, onClick = { actions.run { graph.connectDevice(address.trim()) } }, enabled = address.isNotBlank() && canConnect) { Text("连接") }
+        if (advanced) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(address, { address = it }, modifier = Modifier.weight(1f), singleLine = true, label = { Text("设备序列号或本机地址：端口") }, enabled = canConnect)
+                Button(shape = MaterialTheme.shapes.small, onClick = { actions.run { graph.connectDevice(address.trim()) } }, enabled = address.isNotBlank() && canConnect) { Text("连接") }
+            }
+            Text(EMULATOR_ADB_ADDRESS_HINT, color = Muted, style = MaterialTheme.typography.bodySmall)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             OutlinedButton(shape = MaterialTheme.shapes.small, onClick = { actions.run { graph.deviceConnection.discover() } }, enabled = canConnect) { Text("重新检测") }
@@ -152,9 +157,9 @@ internal fun DeviceConnectionPanel(graph: ControlSessionUi, autoDetect: Boolean 
             if (message != null && address.isNotBlank()) TextButton(onClick = { actions.run { graph.connectDevice(address.trim()) } }, enabled = canConnect) { Text("重试连接") }
         }
         Detail("实际画面", if (ready == null) "等待连接" else resolution.dimensionsLabel)
-        Text("自动执行支持 1920 × 1080 或 1280 × 720 横屏，任务启动时检查；720p 已开放测试。", color = Muted, fontSize = 12.5.sp)
+        Text(EMULATOR_RESOLUTION_HINT, color = Muted, fontSize = 12.5.sp)
         OutlinedButton(onClick = { actions.run { graph.recheckResolution() } }, enabled = ready != null && canConnect) { Text("重新检查画面尺寸") }
-        if (devices.isEmpty() && !connecting && message == null) Text("启动模拟器后点击“重新检测”，或展开手动地址。", color = Muted, style = MaterialTheme.typography.bodySmall)
+        if (devices.isEmpty() && !connecting && message == null) Text("启动 MuMu、雷电或蓝叠并开启 ADB 调试，然后点击“重新检测”。", color = Muted, style = MaterialTheme.typography.bodySmall)
         devices.forEach { device ->
             Surface(onClick = { address = device.serial; actions.run { graph.connectDevice(device.serial) } }, enabled = canConnect && ready?.serial != device.serial, color = Background, shape = DesktopCorners.sm) {
                 Row(Modifier.fillMaxWidth().padding(10.dp)) {
@@ -247,7 +252,7 @@ internal fun SettingsPage(graph: ControlSessionUi, openWizard: () -> Unit, openD
                             Detail("模拟器连接", deviceLabel(device, resolution.dimensionsLabel))
                             Detail("截图", ready?.timing?.firstOrNull { it.mode == ready.selectedMode }?.let { "p95 ${it.p95Millis} ms${if (it.p95Millis > 600) "，偏慢" else ""}" } ?: "未完成测速")
                             Detail("实际画面", if (ready == null) "等待连接" else resolution.dimensionsLabel)
-                            Text("自动执行支持 1920 × 1080 或 1280 × 720 横屏，任务启动时检查；720p 已开放测试。", color = Muted, fontSize = 12.5.sp)
+                            Text(EMULATOR_RESOLUTION_HINT, color = Muted, fontSize = 12.5.sp)
                             OutlinedButton(onClick = { actions.run { graph.recheckResolution() } }, enabled = ready != null && !busy && !actions.working) { Text("重新检查画面尺寸") }
                             Detail("触控", if (ready?.touchReady == true) if (saved.touchMode == PreferredTouchMode.COMPATIBILITY) "兼容模式（速度较慢）" else "MaaTouch 就绪" else "未就绪")
                             Detail("屏幕", if (ready == null) "未读取" else if (ready.awake) "已唤醒" else "未唤醒")
@@ -534,7 +539,9 @@ internal fun SetupWizard(graph: ControlSessionUi, shared: Boolean = false, devic
                             Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(accepted, { accepted = it }); Text("我已阅读并理解") }
                         }
                         2 -> {
-                            Text("推荐 MuMu 12 或雷电模拟器 9，使用 1920 × 1080 横屏并打开 ADB 调试。")
+                            Text("可检测 MuMu 12、雷电 9 和蓝叠 5。请开启模拟器的 ADB 调试。")
+                            Text(EMULATOR_RESOLUTION_HINT)
+                            Text(EMULATOR_ANDROID_HINT)
                             Text("游戏内黎明界设置请关闭“播放角色加入动画”。连接也可以稍后在设备页完成。", color = Muted)
                             if (deviceContent != null) Box(Modifier.height(400.dp)) { deviceContent() } else DeviceConnectionPanel(graph, autoDetect = true)
                         }

@@ -1,5 +1,7 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.labyrinth.kernel.planning.degradation
+import com.landosol.toolbox.labyrinth.kernel.planning.walletCurve
 import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext
 import com.landosol.toolbox.labyrinth.kernel.planning.PlanningState
 import com.landosol.toolbox.labyrinth.kernel.planning.RelicChoiceEval
@@ -164,7 +166,7 @@ class LabyrinthRelicChoicePolicy(
                 planningContext, acquiredCharacterIds, ownedIds.mapNotNull(String::toIntOrNull).toSet(), stacks, awards,
             ) else null
         } else null
-        val byId = ranked.orEmpty().associateBy { it.relicId }
+        val byId = ranked?.values.orEmpty().associateBy { it.relicId }
         val pathBChoice = usable.filter { it.match.relicId?.toIntOrNull() in byId }.maxWithOrNull(
             compareBy<Candidate> { byId.getValue(requireNotNull(it.match.relicId).toInt()).totalScore }
                 .thenBy(::score).thenBy { it.bonus },
@@ -206,8 +208,8 @@ class LabyrinthRelicChoicePolicy(
             else ->
                 "按增量与档位收益选择${choice.mark.label}+${choice.bonus}；本轮没有${focus.label}，不切换主追印记"
         }
-        return LabyrinthRelicChoiceDecision(choice.match, phase, stacks, effectiveFocus, reason,
-            pathB?.let { pathBSource(it.usedModel) } ?: "规则")
+        return LabyrinthRelicChoiceDecision(choice.match, phase, stacks, effectiveFocus, listOfNotNull(ranked?.degraded, reason).joinToString("，"),
+            ranked?.degraded ?: pathB?.let { pathBSource(it.usedModel) } ?: "规则")
     }
 
     private data class EstimateKey(
@@ -216,7 +218,8 @@ class LabyrinthRelicChoicePolicy(
         val awards: Map<Int, RelicMarkAward>,
     )
 
-    private var lastEvaluation: Pair<EstimateKey, List<RelicChoiceEval>?>? = null
+    private data class Evaluation(val values: List<RelicChoiceEval>?, val degraded: String?)
+    private var lastEvaluation: Pair<EstimateKey, Evaluation>? = null
 
     internal fun completesCapstone(decision: LabyrinthRelicChoiceDecision): Boolean {
         val mark = LabyrinthRelicMark.fromLabel(decision.choice.attribute) ?: return false
@@ -232,22 +235,22 @@ class LabyrinthRelicChoicePolicy(
         ownedRelics: Set<Int>,
         stacks: Map<LabyrinthRelicMark, Int>,
         awards: Map<Int, RelicMarkAward>,
-    ): List<RelicChoiceEval>? {
+    ): Evaluation? {
         val planning = context?.takeIf { it.enabled && it.passEstimator != null } ?: return null
         val state = planning.planningState(ownedRoles).copy(relicIds = planning.observedRelicIds + ownedRelics, markStacks = stacks)
         if (awards.keys.any { it in state.relicIds }) return null
         val key = EstimateKey(planning, state, awards)
         lastEvaluation?.takeIf { it.first == key }?.let { return it.second }
-        val evaluation = tryPathB {
+        var degraded: String? = null
+        val evaluation = tryPathB({ degraded = it.degradation("遗物选择") }) {
             evaluateRelicChoices(state, awards.keys, planning.selectedExams, planning.passEstimator,
                 planning.scoreSettings,
-                shelfModel = com.landosol.toolbox.labyrinth.kernel.planning.ShopShelfModel.forOwnedRelics(state.relicIds),
+                shopCurve = planning.walletCurve()::value,
                 relicMarks = awards)
         }?.takeIf { results ->
             results.all { it.totalScore.isFinite() && (planning.selectedExams.isEmpty() || it.usedModel) }
         }
-        lastEvaluation = key to evaluation
-        return evaluation
+        return Evaluation(evaluation, degraded).also { lastEvaluation = key to it }
     }
 
     fun markStacks(

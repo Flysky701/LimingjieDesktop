@@ -64,14 +64,15 @@ internal fun SharedDeviceManager(
             Button(onClick = { detect() }, enabled = !actions.working, shape = MaterialTheme.shapes.small) {
                 Text(if (discovering) "正在检测…" else "重新检测")
             }
-            OutlinedTextField(address, { address = it }, label = { Text("手动 ADB 地址") }, placeholder = { Text("127.0.0.1:16384") }, singleLine = true, modifier = Modifier.weight(1f))
+            OutlinedTextField(address, { address = it }, label = { Text("手动 ADB 地址") }, placeholder = { Text("127.0.0.1:5555") }, singleLine = true, modifier = Modifier.weight(1f))
             OutlinedButton(onClick = { callbacks.connect(address.trim()) }, enabled = address.isNotBlank() && !actions.working, shape = MaterialTheme.shapes.small) {
                 Text("添加并连接")
             }
         }
+        Text(EMULATOR_ADB_ADDRESS_HINT, color = Muted, style = MaterialTheme.typography.bodySmall)
         if (discovering) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (devices.isEmpty() && !discovering) Panel("暂无可连接的设备") {
-            Text("启动模拟器并打开 ADB 调试后重新检测。MuMu 会自动识别端口；也可以手动填写其他设备的 ADB 地址。", color = Muted)
+            Text("启动 MuMu、雷电或蓝叠并开启 ADB 调试后，点击重新检测。", color = Muted)
             Text("可以先在账号和策略页完成全局配置。", color = Muted)
         }
         devices.forEach { device ->

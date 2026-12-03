@@ -5,6 +5,7 @@ import com.landosol.toolbox.core.logging.AppLogger
 import com.landosol.toolbox.account.*
 import com.landosol.toolbox.automation.GameClientResolution
 import com.landosol.toolbox.desktop.app.*
+import com.landosol.toolbox.desktop.app.adapters.device.VisualResolutionGuard
 import com.landosol.toolbox.desktop.app.adapters.device.VisualResolutionStatus
 import com.landosol.toolbox.desktop.app.adapters.storage.*
 import com.landosol.toolbox.desktop.app.strategy.BattleModelStatus
@@ -205,7 +206,7 @@ class ControlSessionUi(val port:ControlSessionPort,previous:ControlSessionUi?=nu
     suspend fun messageRequest(op:String):String=request(op)["message"]?.jsonPrimitive?.contentOrNull ?: "操作已完成"
     override fun close(){scope.cancel()}
 
-    inner class ResolutionView {val status=field("resolution"){it.model("resolution",VisualResolutionStatus(message=VisualResolutionGuardMessage))}}
+    inner class ResolutionView {val status=field("resolution"){it.model("resolution",VisualResolutionStatus(message=VisualResolutionGuard.UNCHECKED))}}
     inner class OcrView {
         val status:StateFlow<OcrEngineStatus> = field("ocr"){it.model("ocr",OcrEngineStatus.NotLoaded as OcrEngineStatus)}
         val telemetry:StateFlow<OcrEngineTelemetry> = field("ocrTelemetry"){it.model("ocrTelemetry",OcrEngineTelemetry())}
@@ -347,7 +348,6 @@ class ControlSessionUi(val port:ControlSessionPort,previous:ControlSessionUi?=nu
         request(op,JsonObject(next.filter{(key,value)->key!="_type"&&old[key]!=value}))
     }
     companion object {
-        private const val VisualResolutionGuardMessage = "自动执行要求 1920 × 1080 横屏，请检查实际截图尺寸"
         private const val CONSOLE_DECODE_ERROR = "前后台状态同步解析失败，已保留上次有效状态"
     }
 }

@@ -2,7 +2,8 @@ package com.landosol.toolbox.labyrinth.kernel.planning
 
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes as Node
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
-import kotlin.math.roundToInt
+import java.math.BigDecimal
+import java.math.RoundingMode
 
 enum class ScoreTargetStage {
     OPENING,
@@ -10,16 +11,16 @@ enum class ScoreTargetStage {
 }
 
 data class ScoreTargetGateConfig(
-    val lambdaRate: Double = 1e-4,
-    val minOpeningReachProb: Double = 0.05,
-    val minMidRunReachProb: Double = 0.03,
+    val lambdaRate: Double = 0.0,
+    val minOpeningReachProb: Double = 0.01,
+    val minMidRunReachProb: Double = 0.02,
     val openingNormalWinProb: Double = 0.995,
     val openingExWinProb: Double = 0.98,
     val openingBossWinProb: Double = 0.99,
     val midRunNormalWinProb: Double = 0.995,
     val midRunExWinProb: Double = 0.98,
     val midRunBossWinProb: Double = 0.99,
-    val midRunHardUpperOnly: Boolean = false,
+    val strictProbabilityScreening: Boolean = false,
     val shopPolicy: ShopPlanningPolicy = ShopPlanningPolicy(),
 ) {
     init {
@@ -36,7 +37,7 @@ data class ScoreTargetEvaluation(
     val confirmedPts: Long,
     val expectedScore: Double,
     val hardUpperBound: Long,
-    val probReachTarget: Double,
+    val probReachTarget: Double?,
     val expectedTimeSec: Double,
     val gate: EarlyStopDecision,
     val bestRoute: List<LabyrinthMapNode>,
@@ -44,6 +45,13 @@ data class ScoreTargetEvaluation(
 ) {
     val shouldRetire: Boolean get() = gate.shouldRetire
     fun retireLive(dryRun: Boolean) = shouldRetire && !dryRun
+}
+
+fun formatReachProbability(probability: Double?): String {
+    if (probability == null) return "未计算"
+    if (probability > 0.0 && probability < 0.0001) return "<0.01%"
+    val percent = BigDecimal.valueOf(probability.coerceIn(0.0, 1.0)).movePointRight(2)
+    return percent.setScale(2, RoundingMode.DOWN).stripTrailingZeros().toPlainString() + "%"
 }
 
 fun applyScoreTargetGate(
@@ -60,26 +68,24 @@ fun applyScoreTargetGate(
     val upper = routeResult.hardUpperBound
     if (upper < targetScore) return EarlyStopDecision(PlanningDecision.RETIRE,
         "单条可达路径的分数上界 $upper 低于目标 $targetScore")
-    val hardUpperOnly = stage == ScoreTargetStage.MID_RUN && config.midRunHardUpperOnly
+    if (!config.strictProbabilityScreening) return EarlyStopDecision(PlanningDecision.ACCEPT,
+        "单条可达路径的分数上界 $upper 已达到目标 $targetScore")
     val minProb = when (stage) {
         ScoreTargetStage.OPENING -> config.minOpeningReachProb
         ScoreTargetStage.MID_RUN -> config.minMidRunReachProb
     }
-    val pct = (routeResult.probReachTarget * 100.0).roundToInt()
+    val pct = formatReachProbability(routeResult.probReachTarget)
     val exp = routeResult.expectedScore.toLong()
-    if (!hardUpperOnly && routeResult.probReachTarget < minProb) {
-        val minPct = (minProb * 100.0).roundToInt()
+    if (routeResult.probReachTarget < minProb) {
+        val minPct = formatReachProbability(minProb)
         return EarlyStopDecision(
             PlanningDecision.RETIRE,
-            "刷分目标 $targetScore 达标概率 $pct% 低于门禁 $minPct%（期望 $exp，上界 $upper）",
+            "刷分目标 $targetScore 达标概率 $pct 低于门禁 $minPct（期望 $exp，上界 $upper）",
         )
     }
-    if (!hardUpperOnly && routeResult.probReachTarget < config.lambdaRate * routeResult.expectedTimeSec)
-        return evaluateEarlyStop(confirmedPts, upper - confirmedPts, targetScore, routeResult.probReachTarget,
-            routeResult.expectedTimeSec, config.lambdaRate)
     return EarlyStopDecision(
         PlanningDecision.ACCEPT,
-        "刷分目标 $targetScore 可达（达标率 $pct%，期望 $exp，上界 $upper）",
+        "刷分目标 $targetScore 可达（达标率 $pct，期望 $exp，上界 $upper）",
     )
 }
 
@@ -110,6 +116,7 @@ fun evaluateMidRunScoreTarget(
     settings: ScoreSettings = ScoreSettings.currentOfficial(),
     config: ScoreTargetGateConfig = ScoreTargetGateConfig(),
     shelfModel: ShopShelfModel? = null,
+    maxStates: Int = DEFAULT_MAX_DP_STATES,
 ): ScoreTargetEvaluation {
     val (confirmedPts, scoreRemainder) = confirmedPointsAndRemainder(confirmedCounts, settings, difficulty)
 
@@ -142,19 +149,22 @@ fun evaluateMidRunScoreTarget(
         )
     }
 
-    val linearNodes = remainingRouteNodes.mapIndexed { index, node ->
-        val next = remainingRouteNodes.getOrNull(index + 1)
-        node.copy(
-            nextBlockIds = listOfNotNull(next?.blockId),
-            isAreaLastPoint = next?.area != node.area,
-        )
+    return try {
+        evaluateOfficialScoreRoute(remainingRouteNodes.toFixedPlanningGraph(), difficulty, settings,
+            planningState = planningState.copy(confirmedAreaIds = confirmedCounts.areaIds(settings)),
+            passEstimator = passEstimator, config = config, confirmedPts = confirmedPts, scoreRemainder = scoreRemainder,
+            shelfModel = shelfModel, targetScore = targetScore, maxStates = maxStates,
+            allowCeilingShortCircuit = true, includeDistribution = false)
+            .targetEvaluation(ScoreTargetStage.MID_RUN, targetScore, config)
+    } catch (e: OfficialRouteSolverBudgetExceededException) {
+        e.keepCurrentRun(targetScore, confirmedPts, "固定路线")
     }
-    val graph = linearNodes.toPlanningRouteGraph()
-    return evaluateOfficialScoreRoute(graph, difficulty, settings, planningState = planningState.copy(confirmedAreaIds = confirmedCounts.areaIds(settings)),
-        passEstimator = passEstimator, config = config, confirmedPts = confirmedPts, scoreRemainder = scoreRemainder,
-        shelfModel = shelfModel, targetScore = targetScore, allowCeilingShortCircuit = true, includeDistribution = false)
-        .targetEvaluation(ScoreTargetStage.MID_RUN, targetScore, config)
 }
+
+internal fun List<LabyrinthMapNode>.toFixedPlanningGraph(): RouteGraph = mapIndexed { index, node ->
+    val next = getOrNull(index + 1)
+    node.copy(nextBlockIds = listOfNotNull(next?.blockId), isAreaLastPoint = next?.area != node.area)
+}.toPlanningRouteGraph()
 
 fun evaluateMidRunScoreTargetOnDag(
     allMapNodes: List<LabyrinthMapNode>,
@@ -180,21 +190,18 @@ fun evaluateMidRunScoreTargetOnDag(
             maxStates = maxStates, allowCeilingShortCircuit = true, includeDistribution = false)
             .targetEvaluation(ScoreTargetStage.MID_RUN, targetScore, config)
     } catch (e: OfficialRouteSolverBudgetExceededException) {
-        // No policy forecast completed. Keep confirmed points and any completed full-graph ceiling.
-        ScoreTargetEvaluation(
-            stage = ScoreTargetStage.MID_RUN,
-            targetScore = targetScore,
-            confirmedPts = confirmedPts,
-            expectedScore = confirmedPts.toDouble(),
-            hardUpperBound = e.hardUpperBound ?: Long.MAX_VALUE,
-            probReachTarget = 0.0,
-            expectedTimeSec = 0.0,
-            gate = EarlyStopDecision(PlanningDecision.ACCEPT, "全图刷分评估超出状态预算，保留当前局"),
-            bestRoute = emptyList(),
-            usedModel = false,
-        )
+        e.keepCurrentRun(targetScore, confirmedPts, "全图")
     }
 }
+
+private fun OfficialRouteSolverBudgetExceededException.keepCurrentRun(target: Long, confirmed: Long, scope: String) =
+    ScoreTargetEvaluation(
+        stage = ScoreTargetStage.MID_RUN, targetScore = target, confirmedPts = confirmed,
+        expectedScore = confirmed.toDouble(), hardUpperBound = hardUpperBound ?: Long.MAX_VALUE,
+        probReachTarget = null, expectedTimeSec = 0.0,
+        gate = EarlyStopDecision(PlanningDecision.ACCEPT, "${scope}刷分评估超出状态预算，保留当前局"),
+        bestRoute = emptyList(), usedModel = false,
+    )
 
 private fun confirmedPointsAndRemainder(
     confirmedCounts: ScoreCounts,
@@ -217,15 +224,16 @@ private fun OfficialScoreRouteEval.targetEvaluation(stage: ScoreTargetStage, tar
         else -> applyScoreTargetGate(stage, target, confirmedPts, dp, config)
     }
     return ScoreTargetEvaluation(stage, target, confirmedPts, dp.expectedScore, dp.hardUpperBound,
-        dp.probReachTarget, dp.expectedTimeSec, gate, dp.bestRoute, usedModel)
+        if (dp.hardUpperBound < target) 0.0 else dp.probReachTarget.takeIf(Double::isFinite),
+        dp.expectedTimeSec, gate, dp.bestRoute, usedModel)
 }
 
 data class MidRunRouteReplanResult(
     val bestRemainingRoute: List<LabyrinthMapNode>,
     val expectedScore: Double,
     val incumbentExpectedScore: Double,
-    val probReachTarget: Double,
-    val incumbentProbReachTarget: Double,
+    val probReachTarget: Double?,
+    val incumbentProbReachTarget: Double?,
     val hardUpperBound: Long,
     val incumbentHardUpperBound: Long,
     val usedModel: Boolean,
@@ -376,15 +384,8 @@ fun replanMidRunRouteFromCurrentNode(
 
     val linearRaw = listOf(currentNode) + incumbentRemainingRoute
     if (linearRaw.map { it.blockId }.distinct().size != linearRaw.size) return null
-    val linearNodes = linearRaw.mapIndexed { index, node ->
-        val next = linearRaw.getOrNull(index + 1)
-        node.copy(
-            nextBlockIds = listOfNotNull(next?.blockId),
-            isAreaLastPoint = next?.area != node.area,
-        )
-    }
     val incumbentGraph = try {
-        linearNodes.toPlanningRouteGraph()
+        linearRaw.toFixedPlanningGraph()
     } catch (_: IllegalArgumentException) {
         return null
     }
@@ -394,7 +395,7 @@ fun replanMidRunRouteFromCurrentNode(
     fun evaluate(graph: RouteGraph) = evaluateOfficialScoreRoute(graph, difficulty, settings, planningState = planningState,
         passEstimator = passEstimator, config = config, zeroRewardNodeIds = zeroSet, confirmedPts = confirmedPts,
         scoreRemainder = scoreRemainder, shelfModel = shelfModel, targetScore = targetScore,
-        includeDistribution = false)
+        allowCeilingShortCircuit = !config.strictProbabilityScreening, includeDistribution = false)
     val candidate: OfficialScoreRouteEval
     val incumbent: OfficialScoreRouteEval
     try {
@@ -410,9 +411,21 @@ fun replanMidRunRouteFromCurrentNode(
     val newNext = candidateDp.bestRoute.getOrNull(1)?.blockId
     val incNext = incumbentRemainingRoute.firstOrNull()?.blockId
     val branchChanged = newNext != null && newNext != incNext && candidateDp.bestRoute.firstOrNull()?.blockId == currentNodeId
-    val switchByTarget = if (targetScore > 0L) {
+    val switchByTarget = if (targetScore > 0L && config.strictProbabilityScreening && config.lambdaRate == 0.0) {
+        val hit = candidateDp.probReachTarget
+        val previousHit = incumbentDp.probReachTarget
+        when {
+            hit == previousHit && candidateDp.expectedTimeSec != incumbentDp.expectedTimeSec ->
+                candidateDp.expectedTimeSec < incumbentDp.expectedTimeSec
+            hit == previousHit -> candidateDp.expectedScore > incumbentDp.expectedScore + REPLAN_SCORE_HYSTERESIS
+            previousHit < config.minMidRunReachProb && hit >= config.minMidRunReachProb -> true
+            else -> hit > previousHit + REPLAN_PROB_HYSTERESIS
+        }
+    } else if (targetScore > 0L && config.strictProbabilityScreening) {
         candidateDp.probReachTarget - config.lambdaRate * candidateDp.expectedTimeSec >
             incumbentDp.probReachTarget - config.lambdaRate * incumbentDp.expectedTimeSec + REPLAN_PROB_HYSTERESIS
+    } else if (targetScore > 0L && incumbentDp.hardUpperBound < targetScore) {
+        candidateDp.hardUpperBound >= targetScore
     } else {
         candidateDp.expectedScore > incumbentDp.expectedScore + REPLAN_SCORE_HYSTERESIS
     }
@@ -426,8 +439,8 @@ fun replanMidRunRouteFromCurrentNode(
         bestRemainingRoute = candidateDp.bestRoute,
         expectedScore = candidateDp.expectedScore,
         incumbentExpectedScore = incumbentDp.expectedScore,
-        probReachTarget = candidateDp.probReachTarget,
-        incumbentProbReachTarget = incumbentDp.probReachTarget,
+        probReachTarget = candidateDp.probReachTarget.takeIf { config.strictProbabilityScreening || targetScore <= 0L },
+        incumbentProbReachTarget = incumbentDp.probReachTarget.takeIf { config.strictProbabilityScreening || targetScore <= 0L },
         hardUpperBound = candidateDp.hardUpperBound,
         incumbentHardUpperBound = incumbentDp.hardUpperBound,
         usedModel = usedModel,

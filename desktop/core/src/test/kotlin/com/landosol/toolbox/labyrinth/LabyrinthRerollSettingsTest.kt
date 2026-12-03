@@ -20,8 +20,10 @@ class LabyrinthRerollSettingsTest {
         val disk = mutableMapOf<String, String>()
         fun store() = JsonLabyrinthRerollSettingsStore(disk::get) { key, text -> disk[key] = text }
         val custom = LabyrinthRerollSettings(guildId = 2, difficulty = 3, perfectStart = false,
-            maxAttempts = "7", rerollUntilFound = false, retireExisting = false,
+            maxAttempts = "7", rerollUntilFound = false, retireExisting = false, strictProbabilityScreening = true,
             thirdBlockChoice = LabyrinthThirdBlockChoice.EVENT, area3BossIds = emptySet())
+        disk["account.11"] = """{"guildId":2,"targetScore":50000}"""
+        assertEquals(LabyrinthRerollSettings(guildId = 2, targetScore = 50_000), store().load(11))
         store().save(12, custom)
         assertEquals(custom, store().load(12))
         assertEquals(LabyrinthRerollSettings(), store().load(13))

@@ -5,6 +5,7 @@ import com.landosol.toolbox.desktop.app.UserLogKind
 import com.landosol.toolbox.desktop.app.adapters.device.VisualResolutionStatus
 import com.landosol.toolbox.desktop.app.adapters.storage.*
 import com.landosol.toolbox.desktop.device.DeviceConnectionState
+import com.landosol.toolbox.desktop.device.EMULATOR_RESOLUTION_HINT
 import com.landosol.toolbox.desktop.ocr.OcrEngineStatus
 import com.landosol.toolbox.labyrinth.*
 import com.landosol.toolbox.labyrinth.batch.*
@@ -26,7 +27,7 @@ data class StopExplanation(val title:String,val reason:String,val advice:String,
 fun explainStop(halt:LabyrinthBatchHaltReason?,raw:String):StopExplanation {
     if(halt==null) {
         val rules=listOf(
-            listOf("1920 × 1080","画面尺寸不符合要求","请在模拟器中设置 1920 × 1080 或 1280 × 720 横屏，再重新启动任务。","Devices","检查画面尺寸"),
+            listOf("1920 × 1080","画面尺寸不符合要求","$EMULATOR_RESOLUTION_HINT 调整后请重新启动任务。","Devices","检查画面尺寸"),
             listOf("请先在设备页连接","模拟器未连接","连接模拟器后，再开始画面任务。","Devices","连接设备"),
             listOf("休眠","模拟器屏幕正在休眠","请先手动唤醒模拟器，再重新检查。","Devices","检查设备"),
             listOf("无法确定游戏客户端","游戏客户端未就绪","核对账号服务器，并确认模拟器中安装了对应游戏。","Devices","检查客户端"),
@@ -132,7 +133,10 @@ class DesktopUxController(private val graph:DesktopAppGraph) {
     }
     suspend fun refreshForeground()=withContext(Dispatchers.IO) { foregroundMutable.value=graph.device.queryForeground() }
     private fun begin(id:String,type:String,goal:String,s:RunConsoleState,single:Boolean=false) {
-        if(history.records.value.none { it.id==id }) { history.put(DesktopRunRecord(id,System.currentTimeMillis(),s.task.selectedAccount?.alias ?: "未选择",type,goal,singleRun=single,strategy=if(single) graph.taskStrategyIdentity else null)); graph.log.add("开始：$type",kind=UserLogKind.KEY) }
+        if(history.records.value.none { it.id==id }) { history.put(DesktopRunRecord(id,System.currentTimeMillis(),s.task.selectedAccount?.alias ?: "未选择",type,goal,singleRun=single,strategy=if(single) graph.taskStrategyIdentity else null)); graph.log.add("开始：$type",kind=UserLogKind.KEY)
+            if (type in setOf(DesktopTask.BATCH.title, DesktopTask.REROLL.title, DesktopTask.ENTRY.title))
+                highScoreTargetHint(s.task.targetScore)?.let { graph.log.add(it, kind = UserLogKind.KEY) }
+        }
     }
     private fun record(s:RunConsoleState) {
         val batch=s.batch

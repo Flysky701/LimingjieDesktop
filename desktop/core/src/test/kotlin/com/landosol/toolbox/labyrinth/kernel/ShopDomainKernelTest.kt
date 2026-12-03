@@ -14,6 +14,15 @@ import com.landosol.toolbox.labyrinth.LabyrinthPostEntryActionKind.*
 import com.landosol.toolbox.labyrinth.LabyrinthRelicIdentityGate
 import com.landosol.toolbox.labyrinth.LabyrinthRelicMark.ACCELERATION
 import com.landosol.toolbox.labyrinth.LabyrinthShopDecision
+import com.landosol.toolbox.labyrinth.LabyrinthBalancedPlanningSlot
+import com.landosol.toolbox.labyrinth.concurrent.LabyrinthFourThreadRuntime
+import com.landosol.toolbox.labyrinth.kernel.planning.BattlePassEstimator
+import com.landosol.toolbox.labyrinth.kernel.planning.OfficialRouteSolverBudgetExceededException
+import com.landosol.toolbox.labyrinth.kernel.planning.toPlanningRouteGraph
+import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import com.landosol.toolbox.labyrinth.LabyrinthShopPolicy
 import com.landosol.toolbox.labyrinth.LabyrinthShopRefreshOutcome
 import com.landosol.toolbox.labyrinth.LabyrinthShopRefreshPhase
@@ -366,6 +375,52 @@ class ShopDomainKernelTest {
                 f.plan(stock, 1200).expectAction(SHOP_CLOSE)
             }
         }
+    }
+
+    @Test fun slowRouteBudgetCloseUsesOneCalculationAndDispatchesOnAFreshFrame() = runBlocking(LabyrinthFourThreadRuntime.controlDispatcher) {
+        val graph = listOf(
+            LabyrinthMapNode(3, 6, 1, 30601, LabyrinthNodeTypes.SHOP, null, listOf(30701), false),
+            LabyrinthMapNode(3, 7, 1, 30701, LabyrinthNodeTypes.BOSS, 17, emptyList(), true),
+        ).toPlanningRouteGraph()
+        var estimatorCalls = 0
+        val context = LabyrinthRunPlanningContext(true, 5, 3, emptyList(), 1, true, false,
+            emptySet(), emptyMap(), 9605, passEstimator = BattlePassEstimator { _, _ ->
+                estimatorCalls++
+                throw OfficialRouteSolverBudgetExceededException(600_001, 600_000)
+            }, cacheFingerprint = "budget", enhanceNodeIds = setOf(21), cursorBlockId = 30601, remainingGraph = graph)
+        val policy = LabyrinthShopPolicy(refreshEnabled = false, planningInputs = {
+            context to setOf("101", "102", "103", "104", "105")
+        })
+        var now = 1_000L
+        val slot = LabyrinthBalancedPlanningSlot<List<Any?>, LabyrinthShopDecision>(this, { now }, {})
+        policy.planningSlot = slot
+        val f = Fixture(3, policy)
+        val frame = shelf(imprintItem().copy(choiceRoleImprint = false), coins = 9605)
+        repeat(3) { f.plan(frame, ++now) }
+        assertTrue(slot.busy)
+        now += 30_000L
+        assertNull(f.plan(frame, now).tapPlan)
+        now++
+        withTimeout(5_000L) { while (slot.busy) yield() }
+        assertNull(f.plan(frame, now).tapPlan)
+        val buy = f.plan(frame, ++now).expectAction(SHOP_BUY_IMPRINT)
+        assertTrue(buy.tapPlan!!.label.contains("600001/600000"))
+        assertTrue(buy.tapPlan!!.label.contains("超预算降级"))
+        assertEquals(1L, slot.submittedCount)
+        assertEquals(1, estimatorCalls)
+        f.perform(buy, now)
+        f.perform(f.plan(confirmation(null), now + 100L).expectAction(SHOP_CONFIRM_IMPRINT), now + 100L)
+        f.perform(f.plan(frame(SHOP_PURCHASE_COMPLETE), now + 200L).expectAction(SHOP_CLOSE_PURCHASE_COMPLETE), now + 200L)
+        now += 1_200L
+        val soldOut = shelf(coins = 8405, visual = 88L)
+        repeat(3) { f.plan(soldOut, ++now) }
+        withTimeout(5_000L) { while (slot.busy) yield() }
+        assertNull(f.plan(soldOut, now).tapPlan)
+        val close = f.plan(soldOut, ++now).expectAction(SHOP_CLOSE)
+        assertTrue(close.tapPlan!!.label.contains("600001/600000"))
+        assertEquals(1, estimatorCalls)
+        f.perform(close, now)
+        Unit
     }
 
     @Test fun globalShopMergesOverlappingRowsAndReacquiresAnOffScreenOfferBeforePermit() {

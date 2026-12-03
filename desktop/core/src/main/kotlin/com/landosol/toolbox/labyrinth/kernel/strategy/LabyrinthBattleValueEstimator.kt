@@ -25,6 +25,8 @@ import kotlin.math.ln
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
+const val BATTLE_MODEL_GOLD_CAP = 10_000
+
 /** Database unit_id is the catalog key. The existing scorer uses the supplied character profile. */
 data class BattleRosterUnit(
     val unitId: Int,
@@ -179,6 +181,7 @@ internal class OrderedBattlePackEvaluator(
     fun select(
         pool: List<EvaluatedTeam>, maxTeams: Int, legalLeads: Set<List<Int>>? = null,
         withinTier: Boolean = true,
+        checkCancelled: (() -> Unit)? = null,
     ): PassEstimate? {
         if (pool.isEmpty() || maxTeams < 1) return null
         val ordered = pool.sortedWith(battleTeamIdOrder)
@@ -188,6 +191,7 @@ internal class OrderedBattlePackEvaluator(
         val chosen = IntArray(maxTeams)
         val values = ArrayList<BattleValue>(maxTeams)
         fun visit(previous: Double, consume: (Double) -> Unit) {
+            com.landosol.toolbox.labyrinth.kernel.planning.checkPlanningCancellation(checkCancelled)
             val depth = values.size
             for ((index, candidate) in ordered.withIndex()) {
                 if (depth == 0 && legalLeads != null && candidate.unitIds !in legalLeads) continue
