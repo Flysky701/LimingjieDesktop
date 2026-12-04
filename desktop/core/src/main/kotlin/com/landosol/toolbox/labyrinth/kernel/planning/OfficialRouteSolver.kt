@@ -6,13 +6,16 @@ import com.landosol.toolbox.labyrinth.canonicalLabyrinthRoleId
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes as Node
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
 import kotlinx.coroutines.CancellationException
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.TimeUnit
 
 internal class OfficialRouteSolverBudgetExceededException(
     val states: Int,
     val budget: Int,
     val nodeStates: Int = states,
     val visitStates: Int = 0,
-) : RuntimeException("官方高分路线规划状态数超过安全上限（$states > $budget，nodes=$nodeStates，visits=$visitStates）") {
+    val resource: String = "状态",
+) : RuntimeException("官方高分路线规划${resource}超过安全上限（$states > $budget，nodes=$nodeStates，visits=$visitStates）") {
     var hardUpperBound: Long? = null
 }
 
@@ -22,8 +25,48 @@ internal fun checkPlanningCancellation(checkCancelled: (() -> Unit)? = null) {
     com.landosol.toolbox.labyrinth.concurrent.LabyrinthFourThreadRuntime.checkpoint()
 }
 
-internal class PlanningBudget(val limit: Int, val checkCancelled: (() -> Unit)? = null) {
-    private var used = 0
+internal const val SHOP_PLANNING_TIMEOUT_MS = 3_000L
+internal const val SHOP_MODEL_ESTIMATE_LIMIT = 24
+
+class PlanningBudget internal constructor(
+    val limit: Int,
+    val checkCancelled: (() -> Unit)? = null,
+    private val modelLimit: Int = Int.MAX_VALUE,
+) {
+    @Volatile var estimates = 0
+        private set
+
+    fun reserveEstimate() {
+        reserve()
+        if (++estimates > modelLimit) {
+            throw OfficialRouteSolverBudgetExceededException(estimates, modelLimit, resource = "模型估算")
+        }
+    }
+
+    fun metered(estimator: BattlePassEstimator) = object : SeedAwareBattlePassEstimator {
+        override val supportsUnknownNormal = estimator.supportsUnknownNormal
+        override fun estimate(state: PlanningState, exam: BattleExam, seedTeams: List<List<Int>>): PassEstimate? {
+            reserveEstimate()
+            return if (estimator is SeedAwareBattlePassEstimator) estimator.estimate(state, exam, seedTeams)
+                else estimator.estimate(state, exam)
+        }
+    }
+
+    internal companion object {
+        fun forShop(limit: Int, nanoTime: (() -> Long)?, cancelled: (() -> Unit)?): PlanningBudget {
+            if (nanoTime == null) return PlanningBudget(limit, cancelled, SHOP_MODEL_ESTIMATE_LIMIT)
+            val start = nanoTime()
+            return PlanningBudget(limit, {
+                cancelled?.invoke()
+                if (nanoTime() - start >= TimeUnit.MILLISECONDS.toNanos(SHOP_PLANNING_TIMEOUT_MS)) {
+                    throw TimeoutException("整店规划超过 ${SHOP_PLANNING_TIMEOUT_MS}ms")
+                }
+            }, SHOP_MODEL_ESTIMATE_LIMIT)
+        }
+    }
+
+    @Volatile var used = 0
+        private set
     fun reserve(count: Int = 1, nodes: Int = 0, visits: Int = 0) {
         checkPlanningCancellation(checkCancelled)
         used += count
@@ -31,11 +74,11 @@ internal class PlanningBudget(val limit: Int, val checkCancelled: (() -> Unit)? 
     }
 }
 
-internal fun OfficialRouteSolverBudgetExceededException.degradation(scope: String): String {
-    val reason = "超预算降级（$states/$budget）"
-    com.landosol.toolbox.core.logging.AppLogger.w("PathB", "$scope：$reason")
-    return reason
-}
+internal val OfficialRouteSolverBudgetExceededException.degradationReason: String
+    get() = if (resource == "状态") "超预算降级（$states/$budget）" else "${resource}超预算降级（$states/$budget）"
+
+internal fun OfficialRouteSolverBudgetExceededException.degradation(scope: String): String =
+    degradationReason.also { com.landosol.toolbox.core.logging.AppLogger.w("PathB", "$scope：$it", this) }
 
 internal const val DEFAULT_MAX_DP_STATES = 600_000
 internal const val DEFAULT_MAX_CEILING_FRONTIER_SIZE = 50_000
@@ -301,6 +344,7 @@ private class OfficialRouteSolver(
 
     private val unknownEvents = UnknownEventPool(settings, if (state == null) config.openingExWinProb else config.midRunExWinProb)
     private val hasPendingEvent: Set<Long>
+    private val minClearTicks = mutableMapOf<Long, Long>()
     private val maxNonShopTicks: Map<Long, Long>
     private val maxAfterNonShopTicks: Map<Long, Long>
     private val maxNonShopGoldNo40009: Map<Long, Int>
@@ -385,6 +429,14 @@ private class OfficialRouteSolver(
                 else -> 0L
             }
             val selfTicks = baseTicks + extraBase * rate
+            // Every clearing outcome receives these points, before any collection or shop spending.
+            val winBase = if (!scored) 0 else when (n.blockType) {
+                Node.NORMAL_BATTLE -> settings.normalPts
+                Node.EX_BATTLE -> settings.exPts
+                Node.BOSS -> settings.bossPts
+                else -> 0
+            }
+            minClearTicks[id] = baseTicks + winBase.toLong() * rate + minChildClearTicks(id)
             val selfGoldNo40009 = if (!scored) 0 else when (n.blockType) {
                 Node.NORMAL_BATTLE -> BattleIncomeRules.goldOnWin(LabyrinthCombatKind.NORMAL, 1, 54.0, false, effectsNo40009) ?: 0
                 Node.EX_BATTLE -> BattleIncomeRules.goldOnWin(LabyrinthCombatKind.EX, 1, 54.0, false, effectsNo40009) ?: 0
@@ -512,6 +564,8 @@ private class OfficialRouteSolver(
         }
         return if (n.area == 4) area4MaxShelfBaseVal else simulatedMaxShelfBaseVal
     }
+
+    private fun minChildClearTicks(id: Long) = graph.children.getValue(id).minOfOrNull(minClearTicks::getValue) ?: 0L
 
     private fun upperTicksFrom(id: Long, pos: Position): Long {
         val allShop = maxAllShopBase.getValue(id)
@@ -808,8 +862,10 @@ private class OfficialRouteSolver(
             (pos.assets.roles.size >= 5 || exam.questId == BattleExam.UNRECOGNIZED_QUEST && pos.assets.roles.isNotEmpty()) &&
             (state.currentArea == exam.area || pos.assets.roles != currentRoles || pos.assets.relics.hasCoinBattleRelic())
 
+    // Collection certainty controls admission to inference, but is not an input to the estimate.
     private fun estimateKey(exam: BattleExam, pos: Position) =
-        exam to pos.copy(ticks = 0, gold = pos.gold.coerceIn(0, BATTLE_MODEL_GOLD_CAP))
+        exam to pos.copy(ticks = 0, gold = pos.gold.coerceIn(0, BATTLE_MODEL_GOLD_CAP),
+            assets = if (pos.assets.concrete) pos.assets.copy(concrete = false) else pos.assets)
 
     private fun shopLookupState(id: Long, pos: Position, used: Int, mode: Int): ShopLookupState {
         val fixedAssets = !modelAssets(pos.assets)
@@ -831,7 +887,7 @@ private class OfficialRouteSolver(
                 workingPos = pos.copy(ticks = pos.ticks % 100)
                 effMode = 1
             } else {
-                val alreadyHit = mode == 2 || (mode == 0 && pos.ticks >= target * 100L)
+                val alreadyHit = mode == 2 || (mode == 0 && pos.ticks + minChildClearTicks(id) >= target * 100L)
                 if (alreadyHit && (id in linear || (!pos.revive && id in maxClearTimeUniform))) {
                     shiftBy = pos.ticks / 100
                     workingPos = pos.copy(ticks = pos.ticks % 100)
@@ -872,6 +928,12 @@ private class OfficialRouteSolver(
     private fun resolveShop(visitKey: VisitKey, st: ShopLookupState): Eval {
         val (id, effPos, used, effMode) = visitKey
         val (discount, fee, skipRefresh, noFutureCash) = st
+        if (noFutureCash && skipRefresh && effMode in 1..2 &&
+            config.shopPolicy.purchaseSeconds > 0 && config.shopPolicy.choiceImprintSeconds > 0) {
+            // Every purchase costs time and the target outcome on a clear is already fixed.
+            if (collectDistribution) shopChoices[visitKey] = listOf(ShopDecision(1.0, effPos, false, 0))
+            return after(id, effPos, needTailPmf = false, mode = effMode)
+        }
         val menu = baskets.getOrPut(discount) { ShopBaskets(settings, discount, config.shopPolicy) }
         val open = state?.openShop?.takeIf { it.blockId == graph.nodes.getValue(id).blockId && it.refreshesUsed == used }
         val stock = open?.shelf?.let { listOf(1.0 to it) } ?: shelvesAt(id).shelves
@@ -978,6 +1040,14 @@ private class OfficialRouteSolver(
     private val economicAssets = listOf(emptySet(), setOf(40003), setOf(40009), setOf(40003, 40009))
         .map { Assets(emptySet(), it, concrete = false) }
 
+    private fun fixedTargetKey(id: Long, pos: Position, mode: Int): NormalizedNodeKey {
+        // On a fixed path with a fixed hit outcome, positive-time anonymous purchases cannot help.
+        // The reduced-income event can still read the wallet even when no purchase is selected.
+        val gold = if (id in linear && 40009 !in pos.assets.relics &&
+            config.shopPolicy.purchaseSeconds > 0 && config.shopPolicy.choiceImprintSeconds > 0) 0 else pos.gold
+        return NormalizedNodeKey(pos.ticks / 100, pos.copy(ticks = pos.ticks % 100, gold = gold), mode)
+    }
+
     private fun normalizeNodeKey(id: Long, incoming: Position, inheritedMode: Int): NormalizedNodeKey {
         var pos = if (incoming.gold != 0 && id !in cashNeeded && (!modelAssets(incoming.assets)))
             incoming.copy(gold = 0) else incoming
@@ -995,16 +1065,17 @@ private class OfficialRouteSolver(
             val hopeless = inheritedMode == 1 || (inheritedMode == 0 && upperTicksFrom(id, pos) < target * 100L)
             if (hopeless) {
                 if (id in linear || (!pos.revive && id in minTimeClearUniform)) {
-                    return NormalizedNodeKey(pos.ticks / 100, pos.copy(ticks = pos.ticks % 100), 1)
+                    return fixedTargetKey(id, pos, 1)
                 }
             } else {
-                val alreadyHit = inheritedMode == 2 || (inheritedMode == 0 && pos.ticks >= target * 100L)
+                val alreadyHit = inheritedMode == 2 || (inheritedMode == 0 && pos.ticks + minClearTicks.getValue(id) >= target * 100L)
                 if (alreadyHit && (id in linear || (!pos.revive && id in maxClearTimeUniform))) {
-                    return NormalizedNodeKey(pos.ticks / 100, pos.copy(ticks = pos.ticks % 100), 2)
+                    return fixedTargetKey(id, pos, 2)
                 }
             }
         }
-        val noDecisions = id in linear && id !in cashNeeded && fixedAssets
+        // The score shifts the payout on a clear. Even a wallet-sensitive battle reads no accumulated points.
+        val noDecisions = id in linear && id !in cashNeeded
         val affine = target <= 0 && id in linear && fixedAssets && anonymousStock
         val by = if (noDecisions || affine) pos.ticks / 100 else 0L
         val key = if (by == 0L) pos else pos.copy(ticks = pos.ticks % 100)
@@ -1387,7 +1458,7 @@ private class OfficialRouteSolver(
         val estimate = if (estimator != null && exam != null && canEstimateBattle(exam, pos)) {
             val key = estimateKey(exam, pos)
             if (key !in estimates) {
-                budget.reserve()
+                budget.reserveEstimate()
                 val battleState = requireNotNull(state).copy(currentArea = n.area, ownedCharacterIds = pos.assets.roles,
                     relicIds = pos.assets.relics, alphaRupee = pos.gold, enhanceNodeIds = enhancements,
                     reviveAvailable = pos.revive, reviveUsed = pos.reviveUsed, markStacks = pos.assets.marks,

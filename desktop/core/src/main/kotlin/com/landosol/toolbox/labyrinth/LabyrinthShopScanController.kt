@@ -92,14 +92,16 @@ internal class LabyrinthShopScanController {
             return Step.Wait("等待商店动作完成")
         }
         if (capturedAt <= requiredAfter || capturedAt <= lastCapturedAt) {
-            if (lastFreshAt != Long.MIN_VALUE && now - lastFreshAt >= ITEM_READ_TIMEOUT)
+            if (lastFreshAt == Long.MIN_VALUE) lastFreshAt = now
+            if (now - lastFreshAt >= ITEM_READ_TIMEOUT)
                 return fail("商店未收到动作后的新采集帧，保留诊断")
             return Step.Wait("等待动作后的独立采集帧")
         }
         lastCapturedAt = capturedAt; lastFreshAt = now
         currentOffers = emptyMap()
         val missing = unreadSlots(shop)
-        val key = ViewKey(shop.visualFingerprint, shop.viewport?.position)
+        val semantic = if (missing.isEmpty()) semanticKey(shop) else null
+        val key = readKey(shop, semantic)
         if (complete && pendingSlots.isEmpty() && lastReadView == stable && stableFrames >= STABLE_FRAMES &&
             (missing.isNotEmpty() || stable != key)) {
             // Begin a new verification window on the first loss of completed evidence.
@@ -117,11 +119,17 @@ internal class LabyrinthShopScanController {
         }
         stabilityStartedAt = now
         if (action != null) {
-            if (!action.alignment) {
-                if (action.before != key) { noMotionUp = 0; noMotionDown = 0 }
-                else if (key.fingerprint != 0L) {
-                    if (action.up) { noMotionUp++; noMotionDown = 0 }
-                    else { noMotionDown++; noMotionUp = 0 }
+            if (action.before != key) {
+                noMotionUp = 0
+                noMotionDown = 0
+            } else if (!action.alignment && key.fingerprint != 0L) {
+                // A verified boundary still holds when the opposite swipe leaves this same view in place.
+                if (action.up) {
+                    noMotionUp++
+                    if (noMotionDown < 2) noMotionDown = 0
+                } else {
+                    noMotionDown++
+                    if (noMotionUp < 2) noMotionUp = 0
                 }
             }
             pending = null
@@ -129,7 +137,6 @@ internal class LabyrinthShopScanController {
             viewStartedAt = now
         }
         if (viewStartedAt == Long.MIN_VALUE) viewStartedAt = now
-        val semantic = if (missing.isEmpty()) semanticKey(shop) else null
         // Completed evidence cannot survive unowned scrolling, stock changes or reinterpretation.
         if (action == null && lastReadView != null &&
             ((lastReadView?.position != key.position) ||
@@ -162,15 +169,18 @@ internal class LabyrinthShopScanController {
         }
         if (wholeShelf && !merge(shop, allowNew = phase == Phase.BROWSE)) {
             if (readTimedOut(now)) return fail("商店货架位置或商品无法复核")
-            if (alignmentAttempts < MAX_ALIGNMENT_ATTEMPTS)
-                return Step.Reposition(up = if (shop.viewport == null) !lastSwipeUp else !atBottom(shop))
+            if (alignmentAttempts < MAX_ALIGNMENT_ATTEMPTS) return Step.Reposition(up = when {
+                atTop(shop) && shop.hasEdgePartial(top = true) -> false
+                shop.viewport == null -> !lastSwipeUp
+                else -> !atBottom(shop)
+            })
             return Step.Wait("等待可定位的整行商品")
         }
         lastReadView = key; lastReadSemantic = semantic
         pendingSlots = emptyList()
         lastWasTop = atTop(shop)
         if (phase != Phase.COMPLETE) {
-            alignmentAttempts = 0
+            if (!wholeShelf || !atBottom(shop) || !shop.hasEdgePartial(top = false)) alignmentAttempts = 0
         } else if (seekTargetKey != null && seekTargetKey in currentOffers) {
             alignmentAttempts = 0
             seekTargetKey = null
@@ -190,22 +200,31 @@ internal class LabyrinthShopScanController {
 
     @Synchronized fun readTimedOut(now: Long) = viewStartedAt != Long.MIN_VALUE && now - viewStartedAt >= ITEM_READ_TIMEOUT
 
+    @Synchronized fun deferReadTimeout(now: Long) {
+        viewStartedAt = maxOf(viewStartedAt, now)
+    }
+
     /** No Buy is insufficient: the exact current visible read must have finished as well. */
     @Synchronized fun advance(shop: LabyrinthShopObservation, now: Long): Step {
         failure?.let { return Step.Stop(it) }
-        val key = ViewKey(shop.visualFingerprint, shop.viewport?.position)
         if (unreadSlots(shop).isNotEmpty()) {
             if (readTimedOut(now)) return fail("本页商品识别超时，未完成覆盖，不回顶、不刷新")
             return Step.Wait("本页识别尚未完成，不回顶、不刷新")
         }
-        if (lastReadView != key || lastReadSemantic != semanticKey(shop))
+        val semantic = semanticKey(shop)
+        val key = readKey(shop, semantic)
+        if (lastReadView != key || lastReadSemantic != semantic)
             return Step.Wait("本页读取证据与当前画面不一致")
         return when (phase) {
             Phase.BROWSE -> {
                 completedViews += key
                 if (atTop(shop)) topCovered = true
                 if (atBottom(shop)) {
-                    if (wholeShelf && !hasContinuousRows(shop)) return fail("整店货架存在未覆盖的商品行")
+                    if (wholeShelf && !hasContinuousRows(shop)) {
+                        if (shop.hasEdgePartial(top = false) && alignmentAttempts < MAX_ALIGNMENT_ATTEMPTS)
+                            return Step.Reposition(up = true)
+                        return fail("整店货架存在未覆盖的商品行")
+                    }
                     bottomCovered = true
                     phase = if (atTop(shop) && topCovered) Phase.COMPLETE else Phase.RETURN_TOP
                     directionalSteps = 0; alignmentAttempts = 0; seekTargetKey = null; viewStartedAt = now
@@ -253,8 +272,11 @@ internal class LabyrinthShopScanController {
 
     @Synchronized fun wholeShelfItems(shop: LabyrinthShopObservation? = null): List<LabyrinthShopItemMatch> {
         if (!wholeShelf || !complete) return emptyList()
-        if (shop != null && (lastReadView != ViewKey(shop.visualFingerprint, shop.viewport?.position) ||
-                unreadSlots(shop).isNotEmpty() || lastReadSemantic != semanticKey(shop))) return emptyList()
+        if (shop != null) {
+            val semantic = semanticKey(shop)
+            if (unreadSlots(shop).isNotEmpty() || lastReadSemantic != semantic || lastReadView != readKey(shop, semantic))
+                return emptyList()
+        }
         return shelf.values.map(Offer::item)
     }
 
@@ -286,12 +308,15 @@ internal class LabyrinthShopScanController {
 
     private fun hasContinuousRows(shop: LabyrinthShopObservation): Boolean {
         val rows = shelf.keys.groupBy(Slot::row)
-        if (rows.isEmpty() || rows.keys.sorted() != (0..rows.keys.max()).toList()) return false
-        if (shop.rowPitchPixels == null) return true
-        val lastFullY = shop.items.filter { it.visibility == LabyrinthShopItemVisibility.FULL }
-            .maxOf { it.buyButtonRect.top }
-        return rows.values.all { it.map(Slot::column).toSet() == setOf(0, 1, 2) } &&
-            shop.items.none { it.visibility == LabyrinthShopItemVisibility.PARTIAL && it.buyButtonRect.top > lastFullY }
+        if (rows.isEmpty() || rows.keys.sorted() != (0..rows.keys.max()).toList() || shop.hasEdgePartial(top = false)) return false
+        return shop.rowPitchPixels == null || rows.values.all { it.map(Slot::column).toSet() == setOf(0, 1, 2) }
+    }
+
+    private fun LabyrinthShopObservation.hasEdgePartial(top: Boolean): Boolean {
+        val full = items.filter { it.visibility == LabyrinthShopItemVisibility.FULL }
+        val edge = if (top) full.minOf { it.buyButtonRect.top } else full.maxOf { it.buyButtonRect.top }
+        return items.any { it.visibility == LabyrinthShopItemVisibility.PARTIAL &&
+            (if (top) it.buyButtonRect.top < edge else it.buyButtonRect.top > edge) }
     }
 
     private fun merge(shop: LabyrinthShopObservation, allowNew: Boolean): Boolean {
@@ -303,9 +328,7 @@ internal class LabyrinthShopScanController {
             b.first().buyButtonRect.top - a.first().buyButtonRect.top
         }
         val firstY = rows.first().first().buyButtonRect.top
-        if (atTop(shop) && shop.items.any {
-                it.visibility == LabyrinthShopItemVisibility.PARTIAL && it.buyButtonRect.top < firstY
-            }) return false
+        if (atTop(shop) && shop.hasEdgePartial(top = true)) return false
         if (atTop(shop) && topY == null) topY = firstY
         val relativeRows = rows.mapIndexed { index, row ->
             if (pitch != null && pitch > 0) ((row.first().buyButtonRect.top - firstY) / pitch.toDouble()).roundToInt()
@@ -428,6 +451,15 @@ internal class LabyrinthShopScanController {
             else it.slotId + ":" + it.status + ":" + it.categoryState + ":" + it.kind + ":" +
                 (it.relicMatch?.relicId ?: "") + ":" +
                 (it.roleImprintLabel ?: "") + ":" + it.choiceRoleImprint + ":" + (it.titleText ?: "") }
+    private fun readKey(shop: LabyrinthShopObservation, semantic: String?): ViewKey {
+        val position = shop.viewport?.position
+        val last = lastReadView
+        if (complete && pending == null && last?.position != null && position != null &&
+            last.fingerprint == shop.visualFingerprint && semantic != null && semantic == lastReadSemantic &&
+            abs(position - last.position) <= COMPLETE_POSITION_TOLERANCE) return last
+        return ViewKey(shop.visualFingerprint, position)
+    }
+
     private fun invalidateView(capturedAfter: Long) {
         generation++; phase = Phase.BROWSE; pending = null; requiredAfter = capturedAfter
         lastCapturedAt = Long.MIN_VALUE; lastFreshAt = Long.MIN_VALUE
@@ -440,7 +472,7 @@ internal class LabyrinthShopScanController {
         revision++; shelf.clear(); currentOffers = emptyMap(); topY = null; locatedView = null; seekTargetKey = null
     }
     @Synchronized fun atTop(shop: LabyrinthShopObservation) = shop.viewport?.atTop == true || noMotionDown >= 2
-    private fun atBottom(shop: LabyrinthShopObservation): Boolean {
+    @Synchronized fun atBottom(shop: LabyrinthShopObservation): Boolean {
         val viewport = shop.viewport
         if (viewport?.atBottom == true) return true
         // A measured thumb offset is stronger evidence than unchanged coarse goods pixels.
@@ -453,6 +485,7 @@ internal class LabyrinthShopScanController {
         const val SETTLE_MILLIS = 700L
         const val ITEM_READ_TIMEOUT = 20_000L
         private const val STABLE_FRAMES = 2
+        private const val COMPLETE_POSITION_TOLERANCE = 15
         private const val ALIGN_WAIT = 1_500L
         private const val MAX_ALIGNMENT_ATTEMPTS = 2
         private const val ACTION_TIMEOUT = 8_000L

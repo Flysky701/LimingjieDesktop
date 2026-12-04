@@ -4,6 +4,7 @@ import com.landosol.toolbox.labyrinth.kernel.planning.degradation
 import com.landosol.toolbox.labyrinth.kernel.planning.walletCurve
 import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext
 import com.landosol.toolbox.labyrinth.kernel.planning.PlanningState
+import com.landosol.toolbox.labyrinth.kernel.planning.PlanningBudget
 import com.landosol.toolbox.labyrinth.kernel.planning.RelicChoiceEval
 import com.landosol.toolbox.labyrinth.kernel.planning.RelicMarkAward
 import com.landosol.toolbox.labyrinth.kernel.planning.evaluateRelicChoices
@@ -96,6 +97,7 @@ class LabyrinthRelicChoicePolicy(
         currentArea: Int? = null,
         planningContext: LabyrinthRunPlanningContext? = null,
         acquiredCharacterIds: Set<String> = emptySet(),
+        budget: PlanningBudget? = null,
     ): LabyrinthRelicChoiceDecision? {
         val stacks = markStacks(acquired, calibratedStacks)
         val ownedIds = acquired.map { it.relicId }.toSet()
@@ -163,7 +165,7 @@ class LabyrinthRelicChoicePolicy(
                 candidate.match.relicId?.toIntOrNull()?.let { it to RelicMarkAward(candidate.mark, candidate.bonus) }
             }.toMap()
             if (awards.size == usable.size) evaluatePathB(
-                planningContext, acquiredCharacterIds, ownedIds.mapNotNull(String::toIntOrNull).toSet(), stacks, awards,
+                planningContext, acquiredCharacterIds, ownedIds.mapNotNull(String::toIntOrNull).toSet(), stacks, awards, budget,
             ) else null
         } else null
         val byId = ranked?.values.orEmpty().associateBy { it.relicId }
@@ -228,29 +230,44 @@ class LabyrinthRelicChoicePolicy(
         return before < config.capstoneTarget && bonus >= config.capstoneTarget - before
     }
 
-    @Synchronized
     private fun evaluatePathB(
         context: LabyrinthRunPlanningContext?,
         ownedRoles: Set<String>,
         ownedRelics: Set<Int>,
         stacks: Map<LabyrinthRelicMark, Int>,
         awards: Map<Int, RelicMarkAward>,
+        budget: PlanningBudget?,
     ): Evaluation? {
         val planning = context?.takeIf { it.enabled && it.passEstimator != null } ?: return null
-        val state = planning.planningState(ownedRoles).copy(relicIds = planning.observedRelicIds + ownedRelics, markStacks = stacks)
+        val state = planning.planningState(ownedRoles).copy(relicIds = planning.observedRelicIds + ownedRelics,
+            markStacks = stacks, checkCancelled = budget?.checkCancelled)
         if (awards.keys.any { it in state.relicIds }) return null
+        // Budgeted async shop calls skip the shared cache lock so a slow background model
+        // evaluation can never stall T2 when a subsequent relic-choice page enters this policy.
+        if (budget != null) return runPathBEvaluation(planning, state, awards, budget)
         val key = EstimateKey(planning, state, awards)
-        lastEvaluation?.takeIf { it.first == key }?.let { return it.second }
+        return synchronized(this) {
+            lastEvaluation?.takeIf { it.first == key }?.let { return@synchronized it.second }
+            runPathBEvaluation(planning, state, awards, budget = null).also { lastEvaluation = key to it }
+        }
+    }
+
+    private fun runPathBEvaluation(
+        planning: LabyrinthRunPlanningContext,
+        state: com.landosol.toolbox.labyrinth.kernel.planning.PlanningState,
+        awards: Map<Int, RelicMarkAward>,
+        budget: PlanningBudget?,
+    ): Evaluation {
         var degraded: String? = null
-        val evaluation = tryPathB({ degraded = it.degradation("遗物选择") }) {
-            evaluateRelicChoices(state, awards.keys, planning.selectedExams, planning.passEstimator,
+        fun evaluate() = evaluateRelicChoices(state, awards.keys, planning.selectedExams,
+                budget?.metered(requireNotNull(planning.passEstimator)) ?: planning.passEstimator,
                 planning.scoreSettings,
-                shopCurve = planning.walletCurve()::value,
+                shopCurve = planning.walletCurve(budget ?: PlanningBudget(planning.maxPlanningStates))::value,
                 relicMarks = awards)
-        }?.takeIf { results ->
+        val evaluation = (if (budget != null) evaluate() else tryPathB({ degraded = it.degradation("遗物选择") }, ::evaluate))?.takeIf { results ->
             results.all { it.totalScore.isFinite() && (planning.selectedExams.isEmpty() || it.usedModel) }
         }
-        return Evaluation(evaluation, degraded).also { lastEvaluation = key to it }
+        return Evaluation(evaluation, degraded)
     }
 
     fun markStacks(

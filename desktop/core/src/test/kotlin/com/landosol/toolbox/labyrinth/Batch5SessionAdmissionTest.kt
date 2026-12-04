@@ -4,6 +4,8 @@ import com.landosol.toolbox.automation.*
 import com.landosol.toolbox.labyrinth.concurrent.LabyrinthFourThreadRuntime
 import com.landosol.toolbox.labyrinth.kernel.KernelEventKinds
 import com.landosol.toolbox.labyrinth.kernel.SessionLifecyclePayload
+import com.landosol.toolbox.labyrinth.kernel.shop.ShopDomainModule
+import com.landosol.toolbox.labyrinth.kernel.shop.ShopPlanOutcome
 import com.landosol.toolbox.labyrinth.vision.*
 import java.lang.reflect.InvocationTargetException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -59,12 +61,15 @@ class Batch5SessionAdmissionTest {
             assertTrue(session.startAutomation() is LabyrinthEntryRecognitionStartResult.Started)
             withContext(LabyrinthFourThreadRuntime.controlDispatcher) { set("entryPhaseComplete", true) }
         }
+        fun detail(capturedAt: Long, sourceEpoch: Long? = null) {
+            set("balancedDetailCapturedAt", capturedAt)
+            set("balancedDetailWidth", 1920); set("balancedDetailHeight", 1080)
+            set("balancedDetailEpoch", sourceEpoch ?: get("balancedSceneEpoch"))
+        }
         suspend fun feed(result: LabyrinthEntryFrameResult, capturedAt: Long, handledAt: Long = capturedAt, sourceEpoch: Long? = null) =
             withContext(LabyrinthFourThreadRuntime.controlDispatcher) {
                 clock.set(handledAt)
-                set("balancedDetailCapturedAt", capturedAt)
-                set("balancedDetailWidth", 1920); set("balancedDetailHeight", 1080)
-                set("balancedDetailEpoch", sourceEpoch ?: get("balancedSceneEpoch"))
+                detail(capturedAt, sourceEpoch)
                 suspendCoroutine<Unit> { continuation ->
                     val method = session.javaClass.declaredMethods.first { it.name.startsWith("processFrameResult") && it.parameterCount == 6 }
                     method.isAccessible = true
@@ -108,10 +113,12 @@ class Batch5SessionAdmissionTest {
             assertEquals(0, fixture.calls.get())
             assertFalse(fixture.round().blocksPlanning())
             assertEquals("OPEN", fixture.round().snapshot().phase)
+            assertEquals(3000L, fixture.get("postEntryStallSince"))
             assertTrue(fixture.session.state.value.running)
             fixture.feed(frame, capturedAt = 3300)
             fixture.choose(frame); fixture.awaitActions()
             assertEquals(1, fixture.calls.get())
+            assertEquals(Long.MIN_VALUE, fixture.get("postEntryStallSince"))
             assertTrue(fixture.round().blocksPlanning())
             assertEquals("INPUT_FINISHED", fixture.round().snapshot().phase)
             fixture.choose(frame); fixture.awaitActions()
@@ -162,6 +169,130 @@ class Batch5SessionAdmissionTest {
             assertTrue(fixture.session.state.value.running)
         } finally { fixture.awaitActions(); fixture.session.stop("fixture done") }
     }
+
+    @Test fun viewportGesturesRetainTheShopDecisionAndFenceOldFramesUntilReacquisition() =
+        runBlocking(LabyrinthFourThreadRuntime.controlDispatcher) {
+            val f = Fixture()
+            try {
+                f.start()
+                @Suppress("UNCHECKED_CAST")
+                val slot = f.get("shopPlanning") as LabyrinthBalancedPlanningSlot<List<Any?>, LabyrinthShopDecision>
+                val key = listOf("whole shelf")
+                val decision = LabyrinthShopDecision.Close("cached")
+                slot.request(key) { decision }
+                withTimeout(2_000) { while (slot.busy) yield() }
+                val shop = LabyrinthShopObservation(emptyList())
+                for (step in listOf(LabyrinthShopScanController.Step.Swipe(true), LabyrinthShopScanController.Step.Reposition(false))) {
+                    val now = f.clock.addAndGet(2_000)
+                    f.detail(now)
+                    assertEquals(true, f.invoke("balancedFreshInput"))
+                    val version = f.get("shopEvidenceVersion") as Long
+                    val epoch = f.get("balancedSceneEpoch") as Long
+                    f.invoke("consumeShopScanStep", step, shop, f.id, 1920, 1080)
+                    f.awaitActions()
+                    assertEquals(version + 1, f.get("shopEvidenceVersion"))
+                    assertEquals(epoch + 1, f.get("balancedSceneEpoch"))
+                    assertEquals(now + LabyrinthShopScanController.SETTLE_MILLIS, f.get("shopRequiredCapturedAfter"))
+                    assertEquals(false, f.invoke("balancedFreshInput"))
+                    assertSame(decision, slot.request(key) { error("recomputed shelf") })
+                }
+                assertEquals(2, f.calls.get())
+                f.invoke("consumeShopScanStep", LabyrinthShopScanController.Step.Reacquire("stock changed"), shop, f.id, 1920, 1080)
+                assertFalse(slot.hasReady)
+                assertEquals(1L, slot.submittedCount)
+            } finally { f.session.stop("fixture done") }
+        }
+
+    @Test fun rejectedShopEvidenceAndSuppressedDispatchShareThePageDeadline() =
+        runBlocking(LabyrinthFourThreadRuntime.controlDispatcher) {
+            val f = Fixture()
+            try {
+                f.start()
+                f.feed(f.roleFrame(), 2_000)
+                val page = LabyrinthEntryPageState.SHOP_EXIT_CONFIRMATION
+                f.set("lastPostEntryState", page)
+                val frame = f.roleFrame().let {
+                    it.copy(
+                        observation = it.observation.copy(state = page),
+                        shopRefreshDialog = com.landosol.toolbox.labyrinth.vision.LabyrinthShopRefreshDialog(
+                            com.landosol.toolbox.labyrinth.vision.LabyrinthShopRefreshDialogKind.EXIT,
+                            confirmed = true,
+                        ),
+                    )
+                }
+                fun plan() = f.invoke("planShopTap", frame, 1920, 1080, f.clock.get()) as ShopPlanOutcome
+                fun dispatch(plan: ShopPlanOutcome) {
+                    val tap = requireNotNull(plan.tapPlan)
+                    f.invoke("executePostEntryPlan", f.id, tap.kind, tap.label, tap.rect, f.clock.get(), null, null,
+                        null, null, null, false, emptyList<String>(), null, null, plan, null, null)
+                }
+                f.set("eventFrameGeometryValid", false)
+                dispatch(plan())
+                assertEquals(2_000L, f.get("postEntryStallSince"))
+                f.set("eventFrameGeometryValid", true)
+                val revoked = plan()
+                (f.get("shopDomain") as ShopDomainModule).revoke("test")
+                dispatch(revoked)
+                assertEquals(2_000L, f.get("postEntryStallSince"))
+                dispatch(plan())
+                f.clock.addAndGet(2_000) // The queued tap now fails its freshness check at execution.
+                f.awaitActions()
+                assertEquals(2_000L, f.get("postEntryStallSince"))
+                assertEquals(0, f.calls.get())
+                f.clock.set(2_000 + POST_ENTRY_STALL_TIMEOUT_MILLIS)
+                dispatch(plan())
+                withTimeout(3_000) { while (f.session.state.value.running) yield() }
+                assertEquals(0, f.calls.get())
+            } finally { f.session.stop("fixture done") }
+        }
+
+    @Test fun missingFreeRolePlannerAndBackloggedPlanningBothReachThePickerDeadline() =
+        runBlocking(LabyrinthFourThreadRuntime.controlDispatcher) {
+            for (missingPlanner in listOf(true, false)) {
+                val f = Fixture()
+                val release = CountDownLatch(1)
+                try {
+                    f.start()
+                    val frame = f.roleFrame().copy(openingCharacterSelection = LabyrinthBattleTeamObservation(
+                        currentFilter = LabyrinthBattleElementFilter.ALL, filters = emptyList(),
+                        visibleCharacters = listOf(LabyrinthBattleCharacterMatch("role", "1044", "伊莉亚", "31", 0.94,
+                            EntryPixelRect(120, 280, 195, 195), selected = false)), selectedCharacters = emptyList(),
+                        scrollbar = LabyrinthBattleScrollbarObservation(EntryPixelRect(1800, 280, 20, 580), null, false, false, 0.0)))
+                    val slot = LabyrinthBalancedPlanningSlot<List<Any?>, LabyrinthRoleRewardChoiceDecision>(this,
+                        f.clock::get, {}, { TimeUnit.MILLISECONDS.toNanos(f.clock.get()) })
+                    if (!missingPlanner) {
+                        f.set("roleRewardChoicePlanner", LabyrinthRoleRewardChoicePlanner(emptyMap(),
+                            LabyrinthRoleChoicePolicy(LabyrinthTeamOptimizer(LabyrinthTeamScorer(
+                                LabyrinthTeamScoringConfig(attributeDamageBonus = (1..5).associateWith { 0.0 }))))))
+                        f.set("freeRolePlanning", slot)
+                        val entered = CountDownLatch(1)
+                        slot.request(listOf("older picker")) {
+                            entered.countDown()
+                            release.await()
+                            LabyrinthRoleRewardChoiceDecision.Wait("obsolete")
+                        }
+                        assertTrue(entered.await(2, TimeUnit.SECONDS))
+                    }
+                    val id = f.id
+                    fun handle() { f.invoke("handleEventFreeRoleSelection", id, frame, 1_000L) }
+                    handle()
+                    assertEquals(1_000L, f.get("eventFreeRoleBlockedSince"))
+                    f.clock.addAndGet(EVENT_FREE_ROLE_SETTLE_MILLIS)
+                    handle()
+                    if (!missingPlanner) {
+                        assertTrue(slot.hasReady)
+                        assertTrue(slot.busy)
+                    }
+                    f.clock.set(1_000 + EVENT_FREE_ROLE_GIVE_UP_MILLIS - 1)
+                    handle()
+                    assertTrue(f.session.state.value.running)
+                    f.clock.incrementAndGet()
+                    handle()
+                    withTimeout(3_000) { while (f.session.state.value.running) yield() }
+                    assertEquals(0, f.calls.get())
+                } finally { release.countDown(); f.session.stop("fixture done") }
+            }
+        }
 
     @Test fun `one false positive fast page preserves planning while two fresh captures commit migration`() = runBlocking {
         val fixture = Fixture()

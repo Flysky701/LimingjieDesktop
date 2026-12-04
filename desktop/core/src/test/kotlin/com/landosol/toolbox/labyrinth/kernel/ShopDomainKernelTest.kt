@@ -10,6 +10,7 @@ import com.landosol.toolbox.labyrinth.LabyrinthEntryRecognitionStartResult
 import com.landosol.toolbox.labyrinth.LabyrinthEntryRecognitionStatus
 import com.landosol.toolbox.labyrinth.LabyrinthExecutionGateResult
 import com.landosol.toolbox.labyrinth.LabyrinthNodeJson
+import com.landosol.toolbox.labyrinth.LabyrinthObservedRelic
 import com.landosol.toolbox.labyrinth.LabyrinthRouteJson
 import com.landosol.toolbox.labyrinth.LabyrinthPostEntryActionKind
 import com.landosol.toolbox.labyrinth.LabyrinthPostEntryActionKind.*
@@ -19,6 +20,8 @@ import com.landosol.toolbox.labyrinth.LabyrinthShopDecision
 import com.landosol.toolbox.labyrinth.LabyrinthBalancedPlanningSlot
 import com.landosol.toolbox.labyrinth.concurrent.LabyrinthFourThreadRuntime
 import com.landosol.toolbox.labyrinth.kernel.planning.BattlePassEstimator
+import com.landosol.toolbox.labyrinth.kernel.planning.BattleExam
+import com.landosol.toolbox.labyrinth.kernel.planning.PassEstimate
 import com.landosol.toolbox.labyrinth.kernel.planning.OfficialRouteSolverBudgetExceededException
 import com.landosol.toolbox.labyrinth.kernel.planning.toPlanningRouteGraph
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
@@ -66,6 +69,8 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
 import java.lang.reflect.InvocationTargetException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import javax.imageio.ImageIO
 import kotlin.math.roundToInt
 import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
@@ -134,7 +139,14 @@ class ShopDomainKernelTest {
         assertEquals(1, f.module.relicPurchasesThisCycle)
         assertNull(f.module.plannedPurchaseRelicId)
         assertFalse("receipt-relic" in f.cancelled)
-        assertWait(f.plan(frame(SHOP_PURCHASE_COMPLETE), 1_700L), "人工购买完成")
+        val version = f.module.shopRefreshTransaction.stockVersion
+        val retry = f.plan(frame(SHOP_PURCHASE_COMPLETE), 1_700L).expectAction(SHOP_CLOSE_PURCHASE_COMPLETE)
+        assertEquals(close.actionKey!!.targetId, retry.actionKey!!.targetId)
+        f.perform(retry, 1_700L)
+        assertEquals(1, f.module.relicPurchasesThisCycle)
+        assertEquals(version, f.module.shopRefreshTransaction.stockVersion)
+        f.plan(shop(), 1_800L)
+        assertWait(f.plan(frame(SHOP_PURCHASE_COMPLETE), 1_900L), "人工购买完成")
     }
 
     @Test fun choiceImprintConfirmationUsesItsAnchorAndKeepsThePickerPending() {
@@ -159,7 +171,12 @@ class ShopDomainKernelTest {
         f.perform(f.plan(stock, 2_000L).expectAction(SHOP_BUY_IMPRINT), 2_000L)
         f.perform(f.plan(confirmation(null), 2_100L).expectAction(SHOP_CONFIRM_IMPRINT), 2_100L)
         assertTrue(f.module.choiceImprintRolePending)
-        val exit = f.plan(frame(SHOP_EXIT_CONFIRMATION), 2_200L).expectAction(SHOP_CONFIRM_EXIT)
+        val exit = f.plan(
+            frame(SHOP_EXIT_CONFIRMATION).copy(
+                shopRefreshDialog = LabyrinthShopRefreshDialog(LabyrinthShopRefreshDialogKind.EXIT, confirmed = true),
+            ),
+            2_200L,
+        ).expectAction(SHOP_CONFIRM_EXIT)
         f.perform(exit, 2_200L)
         assertFalse(f.module.choiceImprintRolePending)
         assertNull(f.module.plannedRoleImprintLabel)
@@ -209,6 +226,30 @@ class ShopDomainKernelTest {
         assertEquals(600, f.module.shopRefreshTransaction.pending?.expectedFee)
         assertWait(f.refresh(refreshDialog(11_800L, fee = 300), 11_800L), "未结算")
         f.refresh(refreshDialog(11_900L, fee = 600), 11_900L).expectAction(SHOP_CONFIRM_REFRESH)
+    }
+
+    @Test fun exitConfirmationChecksSharedDialogBeforeIssuingOrKeepingAPermit() {
+        val f = Fixture()
+        val shared = refreshDialog(1000L).copy(observation = frame(SHOP_EXIT_CONFIRMATION).observation)
+        assertNull(f.module.shopRefreshTransaction.pending)
+        val confirmedExit = shared.copy(
+            shopRefreshDialog = LabyrinthShopRefreshDialog(LabyrinthShopRefreshDialogKind.EXIT, confirmed = true),
+        )
+        val permit = requireNotNull(f.plan(confirmedExit, 1000).expectAction(SHOP_CONFIRM_EXIT).permitToken)
+        assertWait(f.plan(shared, 1001), "刷新确认弹窗保持人工控制")
+        assertFalse(permit.isCurrent(1001))
+        assertWait(f.plan(shared.copy(shopRefreshDialog = LabyrinthShopRefreshDialog()), 1002), "等待识别")
+        assertWait(f.plan(shared.copy(shopRefreshDialog = null), 1003), "等待识别")
+        assertWait(f.plan(shared.copy(shopRefreshDialog = LabyrinthShopRefreshDialog(LabyrinthShopRefreshDialogKind.EXIT, confirmed = false)), 1004), "等待识别")
+        assertWait(f.plan(shared.copy(shopRefreshDialog = LabyrinthShopRefreshDialog(LabyrinthShopRefreshDialogKind.EXIT, confirmed = true, isErrorPrompt = true)), 1005), "等待识别")
+        // Missing dual-button detection still requires confirmed EXIT OCR before tapping confirm.
+        assertWait(f.plan(frame(SHOP_EXIT_CONFIRMATION), 1006), "等待识别")
+        f.plan(
+            frame(SHOP_EXIT_CONFIRMATION).copy(
+                shopRefreshDialog = LabyrinthShopRefreshDialog(LabyrinthShopRefreshDialogKind.EXIT, confirmed = true),
+            ),
+            1007,
+        ).expectAction(SHOP_CONFIRM_EXIT)
     }
 
     @Test fun genericStaleAndWrongFeeDialogsRevokeConfirmationAndExitStopsTheVisit() {
@@ -341,6 +382,55 @@ class ShopDomainKernelTest {
         f.plan(ready, 1_100L).expectAction(SHOP_REFRESH)
     }
 
+    @Test fun refreshButtonHysteresisControlsBothPlanningAndDispatchUntilStockChanges() {
+        val policy = LabyrinthShopPolicy(finalArea = 1)
+        val f = Fixture(policy = policy)
+        val frame = shelf(*Array(3) { imprintItem().copy(slotId = "offer-$it") })
+        fun stock(score: Double) = frame.copy(shopObservation = frame.shopObservation!!.copy(refreshButtonEnabledEvidence = score))
+        fun enabled(score: Double) = f.module.currentShopDecision(stock(score), policy, 1, emptyList(), emptyMap()) is LabyrinthShopDecision.Refresh
+
+        assertTrue(enabled(0.50))
+        for (score in listOf(0.49, 0.51, 0.45)) assertTrue(enabled(score))
+        assertFalse(enabled(0.449))
+        for (score in listOf(0.49, 0.51, 0.55)) assertFalse(enabled(score))
+        assertTrue(enabled(0.551))
+        f.module.onPurchaseCompacted(100)
+        assertFalse(enabled(0.49))
+        f.module.onEnterShopNode()
+        assertTrue(enabled(0.50))
+        f.perform(f.plan(stock(0.49), 1_000).expectAction(SHOP_REFRESH), 1_000)
+        val paid = shelf(relicItem(relic("22002")), coins = 19_700, visual = 99)
+        f.refresh(paid, 1_100)
+        assertEquals(LabyrinthShopRefreshOutcome.COMMITTED, f.refresh(paid, 1_200).refreshOutcome)
+        assertFalse(enabled(0.49))
+    }
+
+    @Test fun aThumbLessShelfRequiresBothProvenBoundariesBeforeRefreshAndSettlesOnce() {
+        val f = Fixture(5)
+        val stock = shelf().let { it.copy(shopObservation = it.shopObservation!!.copy(viewport = null)) }
+        val scan = f.module.shopScan
+        var at = 1000L
+        var plan = f.plan(stock, at)
+        repeat(16) {
+            if (plan.tapPlan == null) {
+                val swipe = plan.scanStep as? LabyrinthShopScanController.Step.Swipe
+                if (swipe != null) {
+                    val id = scan.submitSwipe(swipe.up, stock.shopObservation!!, at)
+                    assertTrue(scan.swipeExecuted(id, at))
+                    at += LabyrinthShopScanController.SETTLE_MILLIS
+                }
+                plan = f.plan(stock, ++at)
+            }
+        }
+        val view = requireNotNull(stock.shopObservation)
+        assertTrue(scan.complete && scan.atTop(view) && scan.atBottom(view))
+        f.perform(plan.expectAction(SHOP_REFRESH), at)
+        val paid = refreshedShelf(19_700).let { it.copy(shopObservation = it.shopObservation!!.copy(viewport = null)) }
+        assertEquals(LabyrinthShopRefreshOutcome.WAIT, f.refresh(paid, ++at).refreshOutcome)
+        assertEquals(LabyrinthShopRefreshOutcome.COMMITTED, f.refresh(paid, ++at).refreshOutcome)
+        assertEquals(1, f.module.refreshesUsedInVisit)
+    }
+
     @Test fun unreadOrMovingStockRevokesATapAndCannotAuthorizeARefresh() {
         val f = Fixture(area = 5)
         val imprint = imprintItem().copy(choiceRoleImprint = false)
@@ -366,18 +456,73 @@ class ShopDomainKernelTest {
         val policy = LabyrinthShopPolicy(finalArea = 3, planningInputs = { context to emptySet() })
         val unknown = relicItem(relic("22002")).copy(kind = LabyrinthShopItemKind.UNKNOWN,
             categoryState = LabyrinthShopCategoryState.EXHAUSTED)
-        for (unidentified in listOf(unknown, unknown.copy(status = LabyrinthShopItemStatus.UNCONFIRMED,
+        val expensive = unknown.copy(categoryState = LabyrinthShopCategoryState.READY, observedPrice = 9999)
+        for (unidentified in listOf(unknown, expensive, unknown.copy(status = LabyrinthShopItemStatus.UNCONFIRMED,
             categoryState = LabyrinthShopCategoryState.READING))) {
             val stock = shelf(unidentified, coins = 9050)
             assertTrue(policy.decide(3, listOf(unidentified), emptyList(), refreshAvailable = true,
                 planningContext = context) is LabyrinthShopDecision.Refresh)
-            for (visitPolicy in listOf(policy, LabyrinthShopPolicy(finalArea = 3))) {
+            val policies = if (unidentified == expensive) listOf(policy) else listOf(policy, LabyrinthShopPolicy(finalArea = 3))
+            for (visitPolicy in policies) {
                 val f = Fixture(3, visitPolicy)
                 assertNull(f.plan(stock, 1000).permitToken)
                 assertNull(f.plan(stock, 1100).permitToken)
                 f.plan(stock, 1200).expectAction(SHOP_CLOSE)
             }
         }
+    }
+
+    @Test fun finalOfferCheckUsesBothDiscountsAndBoundsAnUnconfirmedNewPrice() {
+        val context = LabyrinthRunPlanningContext(true, 5, 5, emptyList(), 1, false, false, emptySet(),
+            emptyMap(), 780, passEstimator = null, cacheFingerprint = "discount", enhanceNodeIds = setOf(21))
+        val policy = LabyrinthShopPolicy(refreshEnabled = false, planningInputs = { context to emptySet() })
+        val f = Fixture(5, policy)
+        val acquired = listOf(LabyrinthObservedRelic("40003", "", "", "", "", 1.0, 0, 0))
+        val item = imprintItem().copy(choiceRoleImprint = false)
+        val frame = shelf(item, coins = 780)
+        repeat(2) { f.plan(frame, 1000L + it, acquired = acquired) }
+        f.plan(frame, 1002L, acquired = acquired).expectAction(SHOP_BUY_IMPRINT)
+        val oldDecision = requireNotNull(f.module.displayedDecision(frame))
+        val poorer = shelf(item, coins = 779)
+        f.plan(poorer, 1100L, acquired = acquired).expectAction(SHOP_CLOSE)
+        // Replay a stale Buy at the planner boundary. The domain must independently check today's wallet.
+        val cache = policy.javaClass.getDeclaredField("lastWholeShelf").apply { isAccessible = true }
+        cache.set(policy, (cache.get(policy) as Pair<*, *>).first to oldDecision)
+        assertEquals("shop_offer_unconfirmed", f.plan(poorer, 1101L, acquired = acquired).decisionEvent?.reasonCode)
+        assertEquals("shop_read_timeout", f.plan(poorer, 22_000L, acquired = acquired).decisionEvent?.reasonCode)
+    }
+
+    @Test fun failedModelPublishesOnePurchasableFallbackAcrossEquivalentFrames() = runBlocking(LabyrinthFourThreadRuntime.controlDispatcher) {
+        val route = listOf(
+            LabyrinthMapNode(5, 7, 1, 50701, LabyrinthNodeTypes.SHOP, null, listOf(50801), false),
+            LabyrinthMapNode(5, 8, 1, 50801, LabyrinthNodeTypes.BOSS, 17, emptyList(), true),
+        )
+        var calls = 0
+        val context = LabyrinthRunPlanningContext(true, 5, 5, emptyList(), 1, false, false,
+            emptySet(), emptyMap(), 2500, passEstimator = BattlePassEstimator { _, _ ->
+                calls++
+                throw IllegalStateException("failed estimate")
+            }, cacheFingerprint = "", enhanceNodeIds = emptySet(), cursorBlockId = 50701,
+            remainingGraph = route.toPlanningRouteGraph())
+        val slot = LabyrinthBalancedPlanningSlot<List<Any?>, LabyrinthShopDecision>(this, { 1000L }, {})
+        val policy = LabyrinthShopPolicy(refreshEnabled = false).also { it.planningSlot = slot }
+        val roles = (6001..6006).mapTo(sortedSetOf()) { it.toString() }
+        fun frame(index: Int) = policy.decide(5, listOf(imprintItem().copy(choiceRoleImprint = false,
+            titleEvidenceId = index.toLong(), buyButtonScore = 0.90 + index * 0.001)), emptyList(),
+            refreshAvailable = index % 2 == 0, coinBalance = 2500,
+            planningContext = context.copy(cacheFingerprint = "frame-$index", remainingGraph = route.toPlanningRouteGraph()),
+            acquiredCharacterIds = roles)
+        assertTrue(frame(0) is LabyrinthShopDecision.Wait)
+        repeat(10) { frame(it + 1) }
+        withTimeout(5_000) { while (slot.busy) yield() }
+        repeat(10) {
+            val buy = frame(it + 11) as LabyrinthShopDecision.BuyRoleImprint
+            assertEquals("整店规划异常降级", buy.planningSource)
+        }
+        assertEquals(1, calls)
+        assertEquals(1L, slot.submittedCount)
+        assertEquals(0L, slot.cancelledCount)
+        assertTrue(slot.lastFailureMessage.orEmpty().contains("failed estimate"))
     }
 
     @Test fun slowRouteBudgetCloseUsesOneCalculationAndDispatchesOnAFreshFrame() = runBlocking(LabyrinthFourThreadRuntime.controlDispatcher) {
@@ -403,6 +548,7 @@ class ShopDomainKernelTest {
         assertTrue(slot.busy)
         now += 30_000L
         assertNull(f.plan(frame, now).tapPlan)
+        assertFalse(f.module.shopScan.readTimedOut(now + LabyrinthShopScanController.ITEM_READ_TIMEOUT - 1))
         now++
         withTimeout(5_000L) { while (slot.busy) yield() }
         assertNull(f.plan(frame, now).tapPlan)
@@ -424,6 +570,140 @@ class ShopDomainKernelTest {
         assertEquals(1, estimatorCalls)
         f.perform(close, now)
         Unit
+    }
+
+    @Test fun firstFreshFrameAfterChurnUsesItsOwnLocalOfferWithoutAnotherWorker() = runBlocking(LabyrinthFourThreadRuntime.controlDispatcher) {
+        val context = LabyrinthRunPlanningContext(true, 5, 5, emptyList(), 1, false, false, emptySet(),
+            emptyMap(), 1200, passEstimator = null, cacheFingerprint = "oscillation",
+            regularShopShelfModel = ShopShelfModel(listOf(1.0 to emptyList())))
+        var now = 1000L
+        val slot = LabyrinthBalancedPlanningSlot<List<Any?>, LabyrinthShopDecision>(this, { now }, {}, { now * 1_000_000 })
+        val policy = LabyrinthShopPolicy(planningInputs = { context to emptySet() }).also { it.planningSlot = slot }
+        val f = Fixture(5, policy)
+        val stock = shelf(imprintItem().copy(choiceRoleImprint = false), coins = 1200)
+        fun frame(at: Long, score: Double): ShopPlanOutcome {
+            now = at
+            return f.plan(stock.copy(shopObservation = stock.shopObservation!!.copy(refreshButtonEnabledEvidence = score)), at)
+        }
+        frame(1000, 0.60)
+        frame(1001, 0.60)
+        assertNull(frame(1002, 0.60).tapPlan)
+        now = 1003
+        withTimeout(2_000) { while (slot.busy) yield() }
+        assertWait(frame(1003, 0.60), "新商店画面")
+        assertNull(frame(3999, 0.40).tapPlan)
+        now = 4000
+        withTimeout(2_000) { while (slot.busy) yield() }
+        assertWait(frame(4000, 0.40), "新商店画面")
+        assertNull(frame(4002, 0.60).tapPlan)
+        assertEquals(4002L, slot.readyAt)
+        frame(4003, 0.40).expectAction(SHOP_BUY_IMPRINT)
+        assertEquals(2L, slot.submittedCount)
+        assertEquals(0L, slot.cancelledCount)
+    }
+
+    @Test fun completedPlanCannotAuthorizeBackloggedFrames() = runBlocking(LabyrinthFourThreadRuntime.controlDispatcher) {
+        val context = LabyrinthRunPlanningContext(true, 5, 5, emptyList(), 1, false, false,
+            emptySet(), emptyMap(), 2500, passEstimator = null, cacheFingerprint = "backlog")
+        var now = 1000L
+        val slot = LabyrinthBalancedPlanningSlot<List<Any?>, LabyrinthShopDecision>(this, { now }, {})
+        val policy = LabyrinthShopPolicy(refreshEnabled = false, planningInputs = { context to emptySet() })
+        policy.planningSlot = slot
+        val fixture = Fixture(5, policy)
+        val frame = shelf(imprintItem().copy(choiceRoleImprint = false), coins = 2500)
+        repeat(3) { fixture.plan(frame, ++now) }
+        val nextCapture = now + 1
+        now += 10
+        withTimeout(5_000) { while (slot.busy) yield() }
+        assertTrue(slot.hasReady)
+        assertNull(fixture.plan(frame, now, capturedAt = nextCapture).tapPlan)
+        assertFalse(fixture.module.shopScan.readTimedOut(now + LabyrinthShopScanController.ITEM_READ_TIMEOUT - 1))
+        now += LabyrinthShopScanController.ITEM_READ_TIMEOUT
+        val stopped = fixture.plan(frame, now, capturedAt = nextCapture + 1)
+        assertTrue(stopped.decision is KernelDecision.FinishRun)
+        assertEquals("shop_read_timeout", stopped.decisionEvent?.reasonCode)
+        assertNull(stopped.tapPlan)
+    }
+
+    @Test fun failedShopRecoveryStopsOnTheNextFrameWithItsDiagnostic() = runBlocking(LabyrinthFourThreadRuntime.controlDispatcher) {
+        // An unknown difficulty fails both the forecast and the local fallback's price-to-points ranking.
+        val context = LabyrinthRunPlanningContext(true, 99, 5, emptyList(), 1, false, false,
+            emptySet(), emptyMap(), 2500, passEstimator = null, cacheFingerprint = "invalid-difficulty")
+        var now = 1000L
+        val slot = LabyrinthBalancedPlanningSlot<List<Any?>, LabyrinthShopDecision>(this, { now }, {})
+        val policy = LabyrinthShopPolicy(refreshEnabled = false, planningInputs = { context to emptySet() })
+        policy.planningSlot = slot
+        val fixture = Fixture(5, policy)
+        val frame = shelf(imprintItem().copy(choiceRoleImprint = false), coins = 2500)
+        repeat(3) { assertNull(fixture.plan(frame, ++now).tapPlan) }
+        withTimeout(2_000) { while (slot.busy) yield() }
+        val message = requireNotNull(slot.terminalFailureMessage)
+        assertTrue(message, message.contains("99"))
+        repeat(2) { assertStopped(fixture.plan(frame, ++now), message) }
+        assertEquals(1L, slot.submittedCount)
+    }
+
+    @Test fun areaTwoMetersModelCallsOnTheWorkerAndFallsBackToTheCurrentRuleOffer() = runBlocking(LabyrinthFourThreadRuntime.controlDispatcher) {
+        var now = 1000L
+        val slot = LabyrinthBalancedPlanningSlot<List<Any?>, LabyrinthShopDecision>(this, { now }, {})
+        var calls = 0
+        val exams = (1..9).map { BattleExam(it, 2, isBoss = true) }
+        val context = LabyrinthRunPlanningContext(true, 5, 2, exams, 0, false, false,
+            emptySet(), emptyMap(), 5000, passEstimator = BattlePassEstimator { _, _ ->
+                check(!LabyrinthFourThreadRuntime.isControlThread())
+                calls++
+                PassEstimate(0.9, 1.0)
+            }, cacheFingerprint = "area2")
+        val policy = LabyrinthShopPolicy(planningInputs = { context to emptySet() }).also { it.planningSlot = slot }
+        val fixture = Fixture(2, policy)
+        val item = relicItem(relic("22001"))
+        val stock = shelf(item)
+        assertEquals("shop_planning", fixture.plan(stock, now).decisionEvent?.reasonCode)
+        withTimeout(2_000) { while (slot.busy) yield() }
+        assertEquals(24, calls)
+        assertTrue(slot.lastFailureMessage.orEmpty().contains("25 > 24"))
+        assertWait(fixture.plan(stock, now), "新商店画面")
+        val moved = item.copy(buyButtonRect = BUTTON.copy(left = BUTTON.left + 4), titleEvidenceId = 1001)
+        val freshFrame = shelf(moved)
+        val buy = fixture.plan(freshFrame, ++now).expectAction(SHOP_BUY_RELIC)
+        assertEquals(moved.buyButtonRect, buy.tapPlan?.rect)
+        assertEquals("规则", fixture.module.displayedDecision(freshFrame)?.planningSource)
+        assertEquals(1L, slot.submittedCount)
+        assertEquals(24, calls)
+    }
+
+    @Test fun areaTwoFallsBackAtThreeSecondsWhileItsModelIsStillRunning() = runBlocking(LabyrinthFourThreadRuntime.controlDispatcher) {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        var now = 1000L
+        val slot = LabyrinthBalancedPlanningSlot<List<Any?>, LabyrinthShopDecision>(this, { now }, {}, { now * 1_000_000 })
+        val context = LabyrinthRunPlanningContext(true, 5, 2, listOf(BattleExam(17, 2, isBoss = true)), 0,
+            false, false, emptySet(), emptyMap(), 5000, passEstimator = BattlePassEstimator { _, _ ->
+                check(!LabyrinthFourThreadRuntime.isControlThread())
+                entered.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+                PassEstimate(0.9, 1.0)
+            }, cacheFingerprint = "area2-timeout")
+        val policy = LabyrinthShopPolicy(planningInputs = { context to emptySet() }).also { it.planningSlot = slot }
+        val fixture = Fixture(2, policy)
+        val stock = shelf(relicItem(relic("22001")))
+        try {
+            assertNull(fixture.plan(stock, now).tapPlan)
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            now = 3999
+            assertFalse(slot.hasReady)
+            assertEquals("shop_planning", fixture.plan(stock, now).decisionEvent?.reasonCode)
+            now++
+            assertWait(fixture.plan(stock, now), "新商店画面")
+            assertTrue(slot.busy)
+            assertEquals(now, slot.readyAt)
+            fixture.plan(stock, ++now).expectAction(SHOP_BUY_RELIC)
+            assertEquals("规则", fixture.module.displayedDecision(stock)?.planningSource)
+            assertEquals(1L, slot.submittedCount)
+        } finally {
+            release.countDown()
+            withTimeout(2_000) { while (slot.busy) yield() }
+        }
     }
 
     @Test fun globalShopMergesOverlappingRowsAndReacquiresAnOffScreenOfferBeforePermit() {
@@ -635,9 +915,28 @@ class ShopDomainKernelTest {
 
         val expired = relic("expired")
         f.perform(f.planBuy(expired, 4_000L), 4_100L)
-        assertWait(f.plan(confirmation(expired), 12_101L), "购买确认已超时")
+        assertStopped(f.plan(confirmation(expired), 12_101L), "购买确认已超时")
         assertNull(f.module.plannedPurchaseRelicId)
         assertEquals(listOf("cancelled", "expired"), f.cancelled.filterNotNull())
+    }
+
+    @Test fun executedRelicAndImprintConfirmationsAllowFiveSecondsForALateCompletion() {
+        for (imprint in listOf(false, true)) {
+            val f = Fixture()
+            val relic = relic("late")
+            if (imprint) {
+                f.perform(f.plan(shop(imprintItem()), 1_000).expectAction(SHOP_BUY_IMPRINT), 1_000)
+                f.perform(f.plan(confirmation(null), 1_300).expectAction(SHOP_CONFIRM_IMPRINT), 1_300)
+            } else {
+                f.perform(f.planBuy(relic, 1_000), 1_100)
+                f.plan(confirmation(relic), 1_200)
+                f.perform(f.plan(confirmation(relic), 1_300).expectAction(SHOP_CONFIRM_RELIC), 1_300)
+            }
+            f.plan(shop(), 1_400)
+            assertNull(f.plan(shop(), 6_399).tapPlan)
+            if (imprint) f.plan(frame(SHOP_PURCHASE_COMPLETE), 6_400).expectAction(SHOP_CLOSE_PURCHASE_COMPLETE)
+            else f.plan(shop(), 6_400).expectAction(SHOP_CLOSE)
+        }
     }
 
     @Test fun permitTracksTheLatestDecisionAndExpiresOrRevokesWhenItsKeyChanges() {
@@ -1014,12 +1313,13 @@ class ShopDomainKernelTest {
         }
 
         fun plan(result: LabyrinthEntryFrameResult, at: Long, coins: Int? = null, scroll: Int? = null,
-                 purchaseAlreadyObserved: Boolean = false): ShopPlanOutcome {
+                 purchaseAlreadyObserved: Boolean = false, capturedAt: Long = at,
+                 acquired: List<LabyrinthObservedRelic> = emptyList()): ShopPlanOutcome {
             now = at
-            return module.planShopPage(result, result.observation.state, policy, area, emptyList(),
+            return module.planShopPage(result, result.observation.state, policy, area, acquired,
                 mapOf(ACCELERATION to 6), identity, { true }, { cancelled.add(it) },
                 result.frameWidth, result.frameHeight, at, observedAlphaCoin = coins, scrollStage = scroll,
-                purchaseAlreadyObserved = purchaseAlreadyObserved)
+                purchaseAlreadyObserved = purchaseAlreadyObserved, capturedAt = capturedAt)
         }
 
         fun refresh(result: LabyrinthEntryFrameResult, at: Long): ShopPlanOutcome {

@@ -1,11 +1,24 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.automation.AutomationSessionId
+import com.landosol.toolbox.labyrinth.vision.EntryPixelRect
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LabyrinthOrphanDialogBudgetTest {
+    @Test fun dimmedShopDialogsReachTheShopHandlerWithoutBackgroundAnchors() {
+        val handler = LabyrinthSessionMoveConfirmation({ _, _ -> error("held frame") }, { _, _ -> error("stopped") },
+            { _, _, _ -> error("confirmed") }, { _, _, _ -> error("dismissed") })
+        for (page in listOf(LabyrinthEntryPageState.SHOP_PURCHASE_CONFIRMATION, LabyrinthEntryPageState.SHOP_EXIT_CONFIRMATION)) {
+            repeat(3) { frame ->
+                assertFalse(handler.handleOrphan(AutomationSessionId(1), page, EntryPixelRect(0, 0, 10, 10),
+                    frame * 60_000L, shopBackground = false))
+            }
+        }
+    }
+
     @Test fun `a cleared screen gives the cancel budget back`() {
         // 2026-09-19 report: a run stopped with "移动确认弹窗多次取消无效，请手动关闭后继续" without
         // tapping 取消 even once. The budget only ever reset on a session error, so three stray

@@ -128,7 +128,9 @@ class BattleOutcomePlanningTest {
         val ordinary = boss.copy(isBoss = false, maxTeams = 1, limitSeconds = 60.0)
         var timer: Double? = .75
         var scored = 0
+        var unknownNormal = false
         val model = object : ContextualBattleValueEstimator {
+            override val supportsUnknownNormal get() = unknownNormal
             override fun stateValue(context: BattleValueContext) = .80
             override fun stateValueRemTime(context: BattleValueContext) = timer
             override fun estimateWithSource(context: BattleValueContext, candidates: List<List<Int>>): BattleValueEstimate {
@@ -147,6 +149,11 @@ class BattleOutcomePlanningTest {
         assertEquals(45.0, win.gameRemainingSec!!, 0.0)
         assertEquals(450, win.goldEstimate)
         assertEquals(14.0, win.realElapsedSec, 0.0)
+        val unknown = ordinary.copy(questId = BattleExam.UNRECOGNIZED_QUEST)
+        assertNull(estimator.estimateRouteState(owned, unknown))
+        unknownNormal = true
+        assertEquals(fast, estimator.estimateRouteState(owned, unknown))
+        assertEquals(0, scored)
         assertNull(estimator.estimateRouteState(owned, boss))
         assertNull(estimator.estimateRouteState(owned, ordinary.copy(isEx = true)))
         timer = null

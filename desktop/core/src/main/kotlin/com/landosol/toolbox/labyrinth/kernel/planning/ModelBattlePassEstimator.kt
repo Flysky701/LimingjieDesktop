@@ -64,7 +64,7 @@ class ModelBattlePassEstimator(
     /** Cheap state-only estimate for ordinary route battles, where no formation is selected. */
     internal fun estimateRouteState(state: PlanningState, exam: BattleExam): PassEstimate? {
         if (exam.isBoss || exam.isEx || exam.origin != BattleEncounterOrigin.MAP ||
-            exam.questId == BattleExam.UNRECOGNIZED_QUEST
+            (exam.questId == BattleExam.UNRECOGNIZED_QUEST && !supportsUnknownNormal)
         ) return null
         val context = context(state, exam) ?: return null
         if (context.ownedUnits.size <= TEAM_SIZE) return null

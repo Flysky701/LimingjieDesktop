@@ -1,11 +1,15 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.labyrinth.concurrent.LabyrinthFourThreadRuntime
+import com.landosol.toolbox.labyrinth.concurrent.WorkKind
 import com.landosol.toolbox.labyrinth.kernel.planning.*
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes as Node
 import com.landosol.toolbox.labyrinth.vision.*
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class LabyrinthGlobalShopPolicyTest {
     @Test fun areaThree7205BuysRefreshesOrExitsAsTheTargetGapChanges() {
@@ -42,16 +46,27 @@ class LabyrinthGlobalShopPolicyTest {
         val missingPrice = relic().copy(relicMatch = requireNotNull(relic().relicMatch).copy(rarity = 0))
         for (pending in listOf(exhausted.copy(status = LabyrinthShopItemStatus.UNKNOWN, observedPrice = 9999),
                 relic().copy(categoryState = LabyrinthShopCategoryState.READING),
-                nameless.copy(imprintLabelPending = true), unrecognized, missingPrice)) {
+                nameless.copy(imprintLabelPending = true), unrecognized)) {
             val wait = decide(policy, listOf(pending), context, 0) as LabyrinthShopDecision.Wait
             assertEquals(LabyrinthShopWaitKind.ITEMS, wait.kind)
             assertFalse(pending.isIdentifiedOffer())
         }
         for (skipped in listOf(exhausted, exhausted.copy(kind = LabyrinthShopItemKind.UNKNOWN),
-                nameless, nameless.copy(choiceRoleImprint = false, roleImprintLabel = " "))) {
+                nameless, nameless.copy(choiceRoleImprint = false, roleImprintLabel = " "), missingPrice)) {
             assertFalse(skipped.isIdentifiedOffer())
             assertTrue(decide(policy, listOf(skipped), context, 0) is LabyrinthShopDecision.Close)
         }
+    }
+
+    @Test fun missingContinuationInAnIntermediateShopUsesAffordableLocalStock() {
+        val route = listOf(node(301, 3, Node.SHOP, 501), node(501, 5, Node.SHOP))
+        val context = context(3, 1200, route).copy(remainingGraph = null)
+        val policy = LabyrinthShopPolicy()
+        val offers = listOf(relic(), imprint("available"))
+        val buy = decide(policy, offers, context, 0) as LabyrinthShopDecision.BuyRoleImprint
+        assertEquals("available", buy.item.slotId)
+        assertEquals("缺少后续路线降级", buy.planningSource)
+        assertTrue(decide(policy, offers, context.copy(alphaRupee = 100), 0) is LabyrinthShopDecision.Close)
     }
 
     @Test fun wholeShelfUsesTheConfiguredRefreshBudgetAtTheNextShop() {
@@ -327,6 +342,89 @@ class LabyrinthGlobalShopPolicyTest {
             assertTrue(forecast(9000).expectedScore < forecast(12_000).expectedScore)
             assertEquals(listOf(13_000, 9000), wallets)
         }
+    }
+
+    @Test fun fixedThreeShopRouteBoundsWalletSensitiveInferenceAndKeepsUnmodeledEconomy() {
+        val path = listOf(30601 to Node.SHOP, 30701 to Node.BOSS, 40101 to Node.START, 40201 to Node.EVENT,
+            40302 to Node.EX_BATTLE, 40402 to Node.RELIC, 40501 to Node.EX_BATTLE, 40601 to Node.NORMAL_BATTLE,
+            40702 to Node.EVENT, 40801 to Node.SHOP, 50101 to Node.START, 50201 to Node.NORMAL_BATTLE,
+            50301 to Node.RELIC, 50401 to Node.EX_BATTLE, 50501 to Node.LINK, 50603 to Node.EX_BATTLE,
+            50701 to Node.SHOP, 50801 to Node.BOSS)
+        val route = path.mapIndexed { i, (id, type) ->
+            LabyrinthMapNode(id / 10_000, id / 100 % 100, id % 100, id.toLong(), type,
+                when (id) { 30701 -> 770331901; 50801 -> 770532001; else -> null },
+                listOfNotNull(path.getOrNull(i + 1)?.first?.toLong()), false)
+        }
+        val stock = (1..3).map { index ->
+            relic().let { it.copy(slotId = "r$index", relicMatch = it.relicMatch!!.copy(relicId = "2100$index")) }
+        } + (1..3).map { imprint("i$it") }
+        val roles = (6001..6028).mapTo(sortedSetOf()) { it.toString() }
+        for (coinRelic in listOf(50003, 50009, null)) {
+            val calls = mutableListOf<BattleExam>()
+            val estimator = object : BattlePassEstimator {
+                override val supportsUnknownNormal = true
+                override fun estimate(state: PlanningState, exam: BattleExam): PassEstimate {
+                    calls += exam
+                    return win(30.0)
+                }
+            }
+            for (area in 3..5) {
+                calls.clear()
+                val suffix = route.dropWhile { it.area != area || it.blockType != Node.SHOP }
+                val ctx = context(area, 9400, suffix).copy(confirmedPts = 18_200, targetScore = 50_000,
+                    guildId = 3, enhanceNode21 = true, enhanceNodeIds = (1..41).toSet() - 31,
+                    observedRelicIds = setOfNotNull(40003, coinRelic), passEstimator = estimator)
+                val choice = LabyrinthShopPolicy(finalArea = 3).decide(area, stock, emptyList(),
+                    refreshAvailable = true, coinBalance = ctx.alphaRupee, planningContext = ctx, acquiredCharacterIds = roles)
+                assertFalse(choice is LabyrinthShopDecision.Wait)
+                assertTrue("area=$area relic=$coinRelic calls=${calls.size}", calls.size <= SHOP_MODEL_ESTIMATE_LIMIT)
+                if (area == 3 && coinRelic != null) {
+                    assertTrue(calls.any { it.questId == 770331901 })
+                    assertTrue(calls.any { it.questId == 770532001 })
+                    assertEquals(setOf(4, 5), calls.filter { it.questId == 0 }.map { it.area }.toSet())
+                    assertTrue(choice.planningSource.orEmpty().contains("模型估算超预算"))
+                } else if (coinRelic == null) {
+                    assertFalse(calls.any { it.area != area })
+                }
+            }
+        }
+    }
+
+    @Test fun shopDeadlineUsesElapsedTimeOnlyForLivePlanning() {
+        var nanos = 0L
+        val live = PlanningBudget.forShop(100, { nanos }, null)
+        val offline = PlanningBudget.forShop(100, null, null)
+        nanos = SHOP_PLANNING_TIMEOUT_MS * 1_000_000 - 1
+        live.reserve()
+        nanos++
+        assertThrows(java.util.concurrent.TimeoutException::class.java) { live.reserveEstimate() }
+        offline.reserveEstimate()
+    }
+
+    @Test fun aCancelledWorkerCannotMarkTheNextCalculationInTheSameVisitDegraded() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val quiesced = CountDownLatch(1)
+        val route = listOf(node(301, 3, Node.SHOP, 501), node(501, 5, Node.BOSS))
+        val context = context(3, 2800, route)
+        val policy = LabyrinthShopPolicy(refreshEnabled = false, planningNanoTime = {
+            if (LabyrinthFourThreadRuntime.currentToken() != null) {
+                entered.countDown()
+                release.await()
+                throw IllegalStateException("late failure")
+            }
+            0L
+        })
+        val work = LabyrinthFourThreadRuntime.submitWork(WorkKind.PLANNING, onQuiesced = quiesced::countDown) {
+            decide(policy, listOf(relic()), context, 0)
+        }
+        try {
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            work.cancel()
+        } finally { release.countDown() }
+        assertTrue(quiesced.await(2, TimeUnit.SECONDS))
+        val fresh = decide(policy, listOf(imprint("available")), context, 0)
+        assertEquals(pathBSource(false), fresh.planningSource)
     }
 
     @Test fun globalShopDpRespectsCancellationAndStateBudget() {

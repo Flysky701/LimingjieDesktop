@@ -478,10 +478,58 @@ class LabyrinthShopScanControllerTest {
         assertEquals("未能对齐目标商品", stopped.reason)
     }
 
+    @Test fun partialEdgesAlignTowardTheirBoundaryAndStopAfterTwoFailedBottomNudges() {
+        fun card(column: Int, y: Int, partial: Boolean = false): LabyrinthShopItemMatch {
+            val rect = EntryPixelRect(column * 100, y, 80, 40)
+            return item().copy(slotId = "card-$column-$y", screenRect = rect, buyButtonRect = rect,
+                visibility = if (partial) LabyrinthShopItemVisibility.PARTIAL else LabyrinthShopItemVisibility.FULL)
+        }
+        val row = (0..2).map { card(it, 300) }
+        val page = shop(top = true, bottom = true, position = 0, fingerprint = 21)
+            .copy(items = row, rowPitchPixels = 240)
+        val top = page.copy(items = listOf(card(0, 60, true)) + row)
+        for (pitch in listOf(240, null)) {
+            val bottom = page.copy(items = row + card(0, 540, true), rowPitchPixels = pitch)
+            val driver = Driver(aggregate = true)
+            assertFalse((driver.stable(top) as LabyrinthShopScanController.Step.Reposition).up)
+            driver.reposition(false, top, page)
+            driver.stable(bottom)
+            repeat(2) {
+                assertTrue((driver.controller.advance(bottom, driver.now) as LabyrinthShopScanController.Step.Reposition).up)
+                driver.reposition(true, bottom, bottom)
+            }
+            assertTrue(driver.controller.advance(bottom, driver.now) is LabyrinthShopScanController.Step.Stop)
+            assertFalse(driver.controller.complete)
+        }
+    }
+
+    @Test fun completedShelfAcceptsOnePixelThumbJitterWithoutAcceptingAccumulatedMotion() {
+        val driver = Driver(aggregate = true)
+        val page = shop(top = true, bottom = true, position = 0, fingerprint = 30)
+        driver.stable(page)
+        driver.controller.advance(page, driver.now)
+        for (position in listOf(15, 0, 14, 1, 15)) {
+            val jitter = page.copy(viewport = page.viewport!!.copy(position = position))
+            assertTrue((driver.next(jitter) as LabyrinthShopScanController.Step.Evaluate).complete)
+            assertEquals(1, driver.controller.wholeShelfItems(jitter).size)
+        }
+        val moved = page.copy(viewport = page.viewport!!.copy(position = 16))
+        assertTrue(driver.stable(moved) is LabyrinthShopScanController.Step.Reacquire)
+    }
+
     private fun assertSwipe(step: LabyrinthShopScanController.Step, up: Boolean) {
         assertTrue("expected swipe up=" + up + ", actual=" + step, step is LabyrinthShopScanController.Step.Swipe)
         assertEquals(up, (step as LabyrinthShopScanController.Step.Swipe).up)
     }
+    @Test fun firstFrameAfterResetAlsoHasAFreshnessDeadline() {
+        val controller = LabyrinthShopScanController()
+        val frame = shop(top = true, bottom = true, position = 0, fingerprint = 1)
+        controller.reset(capturedAfter = 1000)
+        assertTrue(controller.observe(frame, 1001, 1000) is LabyrinthShopScanController.Step.Wait)
+        assertTrue(controller.observe(frame, 1001 + LabyrinthShopScanController.ITEM_READ_TIMEOUT, 1000)
+            is LabyrinthShopScanController.Step.Stop)
+    }
+
     private class Driver(private val aggregate: Boolean = false) {
         val controller = LabyrinthShopScanController()
         var now = 1_000L

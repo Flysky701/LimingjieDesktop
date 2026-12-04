@@ -14,7 +14,7 @@ class LabyrinthShopRefreshResolverTest {
             val logsBefore = shopLogs()
             repeat(3) {
                 // Login navigation can see a title or an unclassified dialog.
-                for (page in listOf(TITLE_WAITING_TAP, UNKNOWN, NODE_SELECTION)) {
+                for (page in listOf(TITLE_WAITING_TAP, UNKNOWN, NODE_SELECTION, SHOP_PURCHASE_CONFIRMATION)) {
                     assertNull(reader.resolve(page))
                 }
             }
@@ -26,8 +26,8 @@ class LabyrinthShopRefreshResolverTest {
     }
 
     @Test fun `refresh and exit retain their confirmation and fee rules`() {
-        for (page in listOf(SHOP, SHOP_EXIT_CONFIRMATION, UNKNOWN)) {
-            Reader("更新商店商品确认 是否消耗阿尔法金币刷新商品", refreshPending = page == UNKNOWN).use { reader ->
+        for (page in listOf(SHOP, SHOP_EXIT_CONFIRMATION, UNKNOWN, SHOP_PURCHASE_CONFIRMATION)) {
+            Reader("更新商店商品确认 是否消耗阿尔法金币刷新商品", refreshPending = page == UNKNOWN || page == SHOP_PURCHASE_CONFIRMATION).use { reader ->
                 repeat(3) { reader.resolve(page) }
                 assertTrue(page.name, requireNotNull(reader.resolve(page)).authorizesRefresh(300))
                 assertTrue(reader.feeCalls >= 2)
@@ -36,6 +36,14 @@ class LabyrinthShopRefreshResolverTest {
         Reader("是否离开商店").use { reader ->
             repeat(2) { reader.resolve(SHOP_EXIT_CONFIRMATION) }
             val exit = requireNotNull(reader.resolve(SHOP_EXIT_CONFIRMATION))
+            assertEquals(LabyrinthShopRefreshDialogKind.EXIT, exit.kind)
+            assertTrue(exit.confirmed)
+            assertEquals(0, reader.feeCalls)
+        }
+        // Exit confirmation still runs title/body OCR when the dual-button detector misses.
+        Reader("是否离开商店").use { reader ->
+            repeat(2) { reader.resolve(SHOP_EXIT_CONFIRMATION, hasModal = false) }
+            val exit = requireNotNull(reader.resolve(SHOP_EXIT_CONFIRMATION, hasModal = false))
             assertEquals(LabyrinthShopRefreshDialogKind.EXIT, exit.kind)
             assertTrue(exit.confirmed)
             assertEquals(0, reader.feeCalls)

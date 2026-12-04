@@ -2,7 +2,10 @@ package com.landosol.toolbox.labyrinth
 
 import com.landosol.toolbox.automation.capture.RefCountedFrameLease
 import com.landosol.toolbox.labyrinth.concurrent.LabyrinthFourThreadRuntime
+import com.landosol.toolbox.labyrinth.concurrent.LabyrinthHelpingExecutor
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Future
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.*
@@ -59,6 +62,172 @@ class Batch5PlanningAndDiagnosticTest {
             withContext(control) { assertEquals("ok", slot.request("same") { error("cached") }) }
             assertEquals(2, attempts.get())
         } finally { withContext(control) { slot.invalidate() }; awaitCondition { !slot.busy } }
+    }
+
+    @Test fun `timed out request publishes current fallback while the obsolete worker quiesces`() = runBlocking {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val slot = LabyrinthBalancedPlanningSlot<String, String>(scope, { 1234L }, {})
+        try {
+            withContext(control) {
+                slot.request("before", 60_000, { error("unexpected recovery") }) {
+                    entered.countDown()
+                    release.await()
+                    "obsolete"
+                }
+            }
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            withContext(control) {
+                val decision = slot.request("latest", 0, { failure ->
+                    assertTrue(failure is java.util.concurrent.TimeoutException)
+                    "local"
+                }) { error("queued after deadline") }
+                assertEquals("local", decision)
+                assertTrue(slot.busy)
+                assertEquals(1234L, slot.readyAt)
+            }
+            release.countDown()
+            awaitCondition { !slot.busy }
+            withContext(control) {
+                assertEquals("local", slot.request("latest") { error("late worker replaced recovery") })
+                assertEquals(1L, slot.submittedCount)
+            }
+        } finally { release.countDown(); withContext(control) { slot.invalidate() }; awaitCondition { !slot.busy } }
+    }
+
+    @Test fun alternatingUnconsumedCompletionsFallBackAtThreeSecondsWithoutCancellation() = runBlocking(control) {
+        var millis = 0L
+        val slot = LabyrinthBalancedPlanningSlot<Int, String>(this, { millis }, {}, { TimeUnit.MILLISECONDS.toNanos(millis) })
+        fun poll(key: Int) = slot.request(key, 3_000, { failure ->
+            assertTrue(failure is java.util.concurrent.TimeoutException)
+            "fallback-$key"
+        }) { "ready-$key" }
+
+        repeat(60) { frame ->
+            assertNull(poll(frame % 2))
+            withTimeout(2_000) { while (slot.busy) yield() }
+            millis += 50
+        }
+        assertEquals("fallback-0", poll(0))
+        assertEquals("fallback-0", poll(0))
+        assertEquals(60L, slot.completedCount)
+        assertEquals(0L, slot.cancelledCount)
+        slot.confirmConsumed(0)
+        assertNull(poll(1))
+        withTimeout(2_000) { while (slot.busy) yield() }
+        assertEquals("ready-1", poll(1))
+    }
+
+    @Test fun staleReadyReadsAndUnconsumedFallbacksKeepTheOriginalDeadline() = runBlocking(control) {
+        var millis = 0L
+        var adopted = 0
+        val slot = LabyrinthBalancedPlanningSlot<Int, String>(this, { millis }, {}, { millis * 1_000_000 })
+        fun poll(key: Int) = slot.request(key, 3_000, { "fallback-$key" }, { adopted++ }) { "ready-$key" }
+        repeat(6) { index ->
+            val key = index % 2
+            assertNull(poll(key))
+            withTimeout(2_000) { while (slot.busy) yield() }
+            assertEquals("ready-$key", poll(key))
+            assertEquals(millis, slot.readyAt) // Captured at completion; the caller cannot adopt this frame.
+            millis += 500
+        }
+        assertEquals("fallback-0", poll(0))
+        slot.confirmConsumed(1) // An obsolete reader cannot consume the fallback.
+        assertEquals("fallback-1", poll(1))
+        assertEquals(6L, slot.submittedCount)
+        assertEquals(0, adopted)
+        millis++
+        assertEquals("fallback-1", poll(1))
+        slot.confirmConsumed(1)
+        slot.confirmConsumed(1)
+        assertEquals(1, adopted)
+        assertNull(poll(0))
+        withTimeout(2_000) { while (slot.busy) yield() }
+    }
+
+    @Test fun failedRecoveryIsTerminalForItsKeyOnCompletionAndTimeout() = runBlocking(control) {
+        for (timeout in listOf(3_000L, 0L)) {
+            val slot = LabyrinthBalancedPlanningSlot<String, String>(this, { 100L }, {})
+            var recoveries = 0
+            fun request(key: String) = slot.request(key, timeout, {
+                recoveries++
+                error("recovery detail")
+            }) { error("planner detail") }
+            assertNull(request("A"))
+            withTimeout(2_000) { while (slot.busy) yield() }
+            repeat(3) {
+                assertNull(request("A"))
+                assertTrue(slot.terminalFailureMessage.orEmpty().contains("recovery detail"))
+                assertFalse(slot.hasReady)
+            }
+            assertEquals(1, recoveries)
+            assertEquals(if (timeout == 0L) 0L else 1L, slot.submittedCount)
+            assertNull(slot.request("B") { "new key" })
+            withTimeout(2_000) { while (slot.busy) yield() }
+            assertNull(slot.terminalFailureMessage)
+            assertEquals("new key", slot.request("B") { error("resubmitted") })
+            assertNull(request("A"))
+            withTimeout(2_000) { while (slot.busy) yield() }
+            slot.invalidate()
+            assertNull(slot.terminalFailureMessage)
+            assertNull(slot.request("A") { "reset" })
+            withTimeout(2_000) { while (slot.busy) yield() }
+            assertEquals("reset", slot.request("A") { error("resubmitted") })
+        }
+    }
+
+    @Test fun assertionErrorIsRecoveredOnceForTheCurrentKey() = runBlocking(control) {
+        val slot = LabyrinthBalancedPlanningSlot<String, String>(this, { 1234L }, {})
+        val failure = AssertionError("model assertion")
+        var recoveries = 0
+        assertNull(slot.request("same", 3_000, {
+            assertSame(failure, it)
+            recoveries++
+            "local"
+        }) { throw failure })
+        withTimeout(2_000) { while (slot.busy) yield() }
+        repeat(3) { assertEquals("local", slot.request("same") { error("resubmitted") }) }
+        assertEquals(1, recoveries)
+        assertEquals(1L, slot.submittedCount)
+    }
+
+    @Test fun errorWithoutRecoveryIsSurfacedWithoutRetryingTheSameKey() = runBlocking(control) {
+        val slot = LabyrinthBalancedPlanningSlot<String, String>(this, { 1234L }, {})
+        val failure = LinkageError("unavailable model")
+        assertNull(slot.request("same") { throw failure })
+        withTimeout(2_000) { while (slot.busy) yield() }
+        repeat(3) {
+            assertSame(failure, runCatching { slot.request("same") { "resubmitted" } }.exceptionOrNull())
+        }
+        assertEquals(1L, slot.submittedCount)
+        slot.invalidate()
+        assertNull(slot.request("same") { "reloaded" })
+        withTimeout(2_000) { while (slot.busy) yield() }
+        assertEquals("reloaded", slot.request("same") { error("resubmitted") })
+    }
+
+    @Test fun fullQueueRecoversTheRejectionCauseWithoutRetrying() = runBlocking(control) {
+        val pool = LabyrinthFourThreadRuntime.computeExecutor as LabyrinthHelpingExecutor
+        val entered = CountDownLatch(pool.workerCount)
+        val release = CountDownLatch(1)
+        val queued = mutableListOf<Future<*>>()
+        val slot = LabyrinthBalancedPlanningSlot<String, String>(this, { 1234L }, {})
+        try {
+            repeat(pool.workerCount) { pool.execute { entered.countDown(); release.await() } }
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            repeat(pool.queueCapacity) { queued += pool.submit {} }
+            assertNull(slot.request("same", 3_000, { failure ->
+                assertTrue(failure is RejectedExecutionException)
+                assertTrue(failure.message.orEmpty().contains("capacity="))
+                "local"
+            }) { error("queue full") })
+            assertFalse(slot.busy)
+            assertEquals("local", slot.request("same") { error("resubmitted") })
+            assertEquals(1L, slot.submittedCount)
+        } finally {
+            queued.forEach { it.cancel(false) }
+            release.countDown()
+        }
     }
 
     @Test fun `pause invalidation discards old completion and cannot clear resumed new slot`() = runBlocking {

@@ -21,14 +21,14 @@ class LabyrinthShopRefreshResolver(
 
     @Synchronized
     fun resolve(bitmap: NativeBitmap, result: LabyrinthEntryFrameResult, capturedAtMillis: Long): LabyrinthEntryFrameResult {
-        if (result.nodeMoveConfirmation == null) {
+        if (result.nodeMoveConfirmation == null && result.observation.state != LabyrinthEntryPageState.SHOP_EXIT_CONFIRMATION) {
             clear()
             return result.copy(shopRefreshDialog = null)
         }
         val shopDialog = when (result.observation.state) {
             LabyrinthEntryPageState.SHOP, LabyrinthEntryPageState.SHOP_EXIT_CONFIRMATION -> true
             // A refresh modal can obscure the shop anchors or be classified as an exit modal.
-            LabyrinthEntryPageState.UNKNOWN -> isShopRefreshPending()
+            LabyrinthEntryPageState.UNKNOWN, LabyrinthEntryPageState.SHOP_PURCHASE_CONFIRMATION -> isShopRefreshPending()
             else -> false
         }
         if (!shopDialog && !readSessionExpiryDialog()) {

@@ -17,9 +17,10 @@ import com.landosol.toolbox.labyrinth.LabyrinthShopRefreshTransaction
 import com.landosol.toolbox.labyrinth.LabyrinthShopScanController
 import com.landosol.toolbox.labyrinth.LabyrinthShopScanController.Step
 import com.landosol.toolbox.labyrinth.LabyrinthShopWaitKind
+import com.landosol.toolbox.labyrinth.hasRefreshStock
 import com.landosol.toolbox.labyrinth.isIdentifiedOffer
+import com.landosol.toolbox.labyrinth.refreshButtonEnabled
 import com.landosol.toolbox.labyrinth.shopPrice
-import com.landosol.toolbox.labyrinth.skippedAfterReading
 import com.landosol.toolbox.labyrinth.kernel.*
 import com.landosol.toolbox.labyrinth.kernel.KernelEventKinds as K
 import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext
@@ -75,6 +76,7 @@ internal data class ShopVisitProgress(
     val refreshTransaction: LabyrinthShopRefreshTransaction? = null,
     val choicePool: Set<String> = emptySet(),
     val preferredCharacterId: String? = null,
+    val purchaseConfirmationExecuted: Boolean = false,
 )
 
 /** The run ledger and the planner share the very same purchase target during a suspended write. */
@@ -126,6 +128,8 @@ class ShopDomainModule internal constructor(
     internal val plannedRefreshConfirmedAt get() = shopRefreshTransaction.pending?.confirmedAt ?: Long.MIN_VALUE
     @Volatile internal var focusMark: LabyrinthRelicMark? = null
 
+    private var purchaseConfirmationExecuted = false
+    private var closingPurchaseCompleteTarget: String? = null
     internal var plannedPurchaseCounted = false
         private set
     internal var pendingPurchaseRelic by purchase::confirmedRelic
@@ -150,10 +154,12 @@ class ShopDomainModule internal constructor(
 
     internal val shopScan = LabyrinthShopScanController()
     private var shopCoinUnconfirmedSince = Long.MIN_VALUE
+    private var refreshButtonEnabled: Boolean? = null
     internal var shopRefreshTransaction = LabyrinthShopRefreshTransaction()
         private set
     private data class RefreshBaseline(
         val timestamp: Long, val before: LabyrinthShopObservation, val quote: ShopRefreshQuote,
+        val allowSinglePage: Boolean, val buttonEnabled: Boolean,
     )
     private var preparedShopRefresh: RefreshBaseline? = null
     // Keep the dispatched baseline until its executor receipt, even if pause revokes planning evidence.
@@ -229,6 +235,7 @@ class ShopDomainModule internal constructor(
     ) {
         revoke(reason, cause)
         displayedStockDecision = null
+        closingPurchaseCompleteTarget = null
         relicPurchasesThisCycle = 0
         clearPlannedPurchase(cancelRelicLedger)
         shopRefreshTransaction = LabyrinthShopRefreshTransaction(visit = ++visitSequence, committedRefreshes = committedRefreshes)
@@ -263,6 +270,7 @@ class ShopDomainModule internal constructor(
         plannedRoleImprintLabel = progress.imprint
         plannedPurchaseStartedAt = progress.purchaseStartedAt
         plannedPurchaseCounted = progress.purchaseCounted
+        purchaseConfirmationExecuted = progress.purchaseConfirmationExecuted
         choiceImprintRolePending = progress.choiceImprintPending
         choiceImprintPool = progress.choicePool
         preferredImprintCharacterId = progress.preferredCharacterId
@@ -275,12 +283,14 @@ class ShopDomainModule internal constructor(
         ShopVisitProgress(relicPurchasesThisCycle, refreshesUsedInVisit, plannedPurchaseRelicId,
             plannedRoleImprintLabel, plannedPurchaseStartedAt, plannedPurchaseCounted, choiceImprintRolePending,
             plannedRefreshStartedAt, plannedRefreshConfirmedAt, focusMark, shopConfirmClosedFrames, shopConfirmClosedAt,
-            shopRefreshTransaction.takeIf { it.pending != null }, choiceImprintPool, preferredImprintCharacterId)
+            shopRefreshTransaction.takeIf { it.pending != null }, choiceImprintPool, preferredImprintCharacterId,
+            purchaseConfirmationExecuted)
     }
 
     internal fun resetShopScrollState(capturedAfter: Long = Long.MIN_VALUE) = synchronized(runtime) {
         revoke("shop_scan_reset")
         shopScan.reset(capturedAfter)
+        refreshButtonEnabled = null
         resetLegacyScanPasses()
         shopCoinUnconfirmedSince = Long.MIN_VALUE
         observedAlphaCoin = null
@@ -290,6 +300,7 @@ class ShopDomainModule internal constructor(
     internal fun onPurchaseCompacted(at: Long) = synchronized(runtime) {
         revoke("shop_stock_compacted")
         shopRefreshTransaction.stockCompacted()
+        refreshButtonEnabled = null
         shopScan.purchased(at)
     }
 
@@ -356,6 +367,7 @@ class ShopDomainModule internal constructor(
         if (page == SHOP) {
             this.observedAlphaCoin = shop?.coinBalance?.takeIf { shop.coinBalanceConfirmed } ?: observedAlphaCoin
             this.scrollStage = scrollStage ?: shop?.viewport?.position
+            if (shop != null && anchorRect(result, EntryAnchorId.SHOP_REFRESH_BUTTON) != null) observeRefreshButton(shop)
             if (this.observedAlphaCoin != null) shopCoinUnconfirmedSince = Long.MIN_VALUE
         }
         val candidate = shop?.purchaseCandidate
@@ -391,7 +403,7 @@ class ShopDomainModule internal constructor(
             SHOP_PURCHASE_CONFIRMATION ->
                 frame.planPurchaseConfirmation(result, candidate, relicIdentityGate, cancelRelicLedger)
             SHOP_PURCHASE_COMPLETE -> {
-                val target = plannedPurchaseRelicId ?: plannedRoleImprintLabel
+                val target = plannedPurchaseRelicId ?: plannedRoleImprintLabel ?: closingPurchaseCompleteTarget
                 if (target == null) {
                     frame.wait("人工购买完成弹窗保持人工控制", "manual_purchase_complete")
                 } else {
@@ -399,9 +411,20 @@ class ShopDomainModule internal constructor(
                         frame.fallback(LabyrinthFallbackTap.SHOP_PURCHASE_COMPLETE_CLOSE), target)
                 }
             }
-            SHOP_EXIT_CONFIRMATION -> frame.act(SHOP_CONFIRM_EXIT, "确认退出商店",
-                anchorRect(result, EntryAnchorId.SHOP_EXIT_CONFIRM_BUTTON)
-                    ?: frame.fallback(LabyrinthFallbackTap.SHOP_EXIT_CONFIRM))
+            SHOP_EXIT_CONFIRMATION -> {
+                val dialog = result.shopRefreshDialog
+                when {
+                    dialog?.kind == LabyrinthShopRefreshDialogKind.REFRESH ->
+                        frame.wait("未发起刷新，刷新确认弹窗保持人工控制", "manual_shop_refresh")
+                    dialog != null && dialog.kind == LabyrinthShopRefreshDialogKind.EXIT &&
+                        dialog.confirmed && !dialog.isErrorPrompt ->
+                        frame.act(SHOP_CONFIRM_EXIT, "确认退出商店",
+                            anchorRect(result, EntryAnchorId.SHOP_EXIT_CONFIRM_BUTTON)
+                                ?: frame.fallback(LabyrinthFallbackTap.SHOP_EXIT_CONFIRM))
+                    else ->
+                        frame.wait("等待识别商店弹窗是退出还是刷新", "shop_dialog_unconfirmed")
+                }
+            }
             else -> frame.wait("当前页面由其他流程处理", "outside_shop", handled = false)
         }
     }
@@ -436,6 +459,7 @@ class ShopDomainModule internal constructor(
         cancelRelicLedger: (String?) -> Unit,
     ): LabyrinthRelicMatch? {
         lastObservedPage = page
+        if (page != SHOP_PURCHASE_COMPLETE) closingPurchaseCompleteTarget = null
         if (labyrinthPageUiOwner(page) != LabyrinthPageUiOwner.SHOP) {
             if (!labyrinthKeepsPlannedShopPurchaseAcrossPage(page, plannedPurchaseRelicId ?: plannedRoleImprintLabel,
                     plannedPurchaseStartedAt, now, TRANSITION_TIMEOUT_MILLIS)) {
@@ -475,7 +499,8 @@ class ShopDomainModule internal constructor(
                     shopConfirmClosedAt = now
                 } else if (shopConfirmClosedFrames > 0) {
                     shopConfirmClosedFrames++
-                    if (shopConfirmClosedFrames >= 2 && now - shopConfirmClosedAt >= CONFIRM_CLOSE_GRACE_MILLIS) {
+                    val grace = if (purchaseConfirmationExecuted) CONFIRM_CLOSE_GRACE_MILLIS else UNCONFIRMED_CLOSE_GRACE_MILLIS
+                    if (shopConfirmClosedFrames >= 2 && now - shopConfirmClosedAt >= grace) {
                         clearPlannedPurchase(cancelRelicLedger)
                     }
                 }
@@ -489,6 +514,13 @@ class ShopDomainModule internal constructor(
 
     internal fun displayedDecision(result: LabyrinthEntryFrameResult) =
         displayedStockDecision?.takeIf { it.first === result }?.second
+
+    private fun observeRefreshButton(shop: LabyrinthShopObservation) =
+        shop.refreshButtonEnabled(refreshButtonEnabled).also { refreshButtonEnabled = it }
+
+    private fun allowsSinglePage(shop: LabyrinthShopObservation) =
+        shop.viewport?.let { it.atTop && it.atBottom } == true ||
+            shopScan.complete && shopScan.atTop(shop) && shopScan.atBottom(shop)
 
     internal fun currentShopDecision(
         result: LabyrinthEntryFrameResult,
@@ -509,16 +541,17 @@ class ShopDomainModule internal constructor(
         val coins = shop.coinBalance?.takeIf { shop.coinBalanceConfirmed } ?: observedAlphaCoin.takeUnless { global }
         if (global && policy.purchasesEnabled && coins == null) return@synchronized LabyrinthShopDecision.Wait(
             "等待金币识别两次一致后重试", LabyrinthShopWaitKind.COINS)
-        val singlePage = shop.viewport?.let { it.atTop && it.atBottom } == true
+        val singlePage = allowsSinglePage(shop)
         val legacyMultiPass = !global && (area == 3 || area == 5) && !singlePage
         val allowSecondary = !legacyMultiPass || legacyScanPass != LegacyScanPass.PRIORITY
         val allowClearance = !legacyMultiPass || legacyScanPass == LegacyScanPass.CLEARANCE
         val refreshReady = anchorRect(result, EntryAnchorId.SHOP_REFRESH_BUTTON) != null
+        val buttonEnabled = refreshReady && observeRefreshButton(shop)
         val decision = policy.decide(
             currentArea = area,
             items = if (global) shopScan.wholeShelfItems() else shop.items.filter { it.visibility == LabyrinthShopItemVisibility.FULL },
             acquired = acquired, calibratedStacks = stacks, lockedFocus = focusMark,
-            refreshAvailable = refreshReady && shop.refreshButtonEnabled && refreshFee != null, refreshAvailabilityKnown = refreshReady,
+            refreshAvailable = buttonEnabled && refreshFee != null, refreshAvailabilityKnown = refreshReady,
             relicPurchasesInCycle = relicPurchasesThisCycle, refreshesUsedInVisit = refreshesUsedInVisit,
             coinBalance = coins,
             stockScanComplete = !scannedArea || scanComplete,
@@ -536,12 +569,10 @@ class ShopDomainModule internal constructor(
             if (coins == null) return@synchronized LabyrinthShopDecision.Wait("等待刷新前金币确认")
             val fee = refreshFee ?: return@synchronized LabyrinthShopDecision.Close("本次商店刷新已用完")
             val quote = requireNotNull(shopRefreshTransaction.quote())
-            if (scannedArea && shopScan.complete && shopScan.atTop(shop) &&
-                shop.items.filter { it.visibility == LabyrinthShopItemVisibility.FULL }
-                    .let { it.isNotEmpty() && it.all(LabyrinthShopItemMatch::skippedAfterReading) })
-                return@synchronized LabyrinthShopDecision.Close("顶部商品均未能确认身份，无法核对刷新结果", planningSource = decision.planningSource)
-            val returningToTop = global && shop.viewport?.atTop == false
-            if (coins < fee || (!returningToTop && !shopRefreshTransaction.accepts(quote, shop)))
+            val returningToTop = global && !shopScan.atTop(shop)
+            if (shopScan.complete && !returningToTop && !shop.hasRefreshStock(singlePage))
+                return@synchronized LabyrinthShopDecision.Close("完整扫描后无法核对刷新前库存", planningSource = decision.planningSource)
+            if (coins < fee || (!returningToTop && !shopRefreshTransaction.accepts(quote, shop, singlePage, buttonEnabled)))
                 return@synchronized LabyrinthShopDecision.Wait("等待可信的刷新前余额和库存画面")
         }
         if (notifyObserver && inputs?.first != null) policy.notifyDecision(decision)
@@ -588,7 +619,7 @@ class ShopDomainModule internal constructor(
             var scanDone = step.complete
             var decisionFresh = false
             val legacyMultiPass = planning == null && (area == 3 || area == 5) &&
-                shop.viewport?.let { it.atTop && it.atBottom } != true
+                !allowsSinglePage(shop)
             if (legacyMultiPass) {
                 noteLegacyScanCandidates(
                     area = area,
@@ -642,14 +673,30 @@ class ShopDomainModule internal constructor(
                     inputs = inputs,
                 ))
             }
-            if (planning != null && policy.planningSlot?.let { it.hasReady && capturedAt <= it.readyAt } == true)
-                return wait("等待规划完成后的新商店画面", "shop_planning")
-            if (decision is LabyrinthShopDecision.Wait) {
-                if (decision.kind == LabyrinthShopWaitKind.PLANNING) return wait(decision.reason, "shop_planning")
-                if (decision.kind == LabyrinthShopWaitKind.SCAN) return scan(shopScan.advance(shop, now))
-                if ((planning != null || decision.kind == LabyrinthShopWaitKind.OTHER) && shopScan.readTimedOut(now))
-                    return stop("商店安全复核超时：${decision.reason}", "shop_read_timeout")
+        }
+        val slot = policy.planningSlot
+        val key = policy.requestedPlanningKey
+        if (slot != null && key != null) {
+            slot.terminalFailureMessage?.let { return stop(it, "shop_planning_failed") }
+            if (slot.isReadyFor(key)) {
+                val readyAt = slot.readyAt
+                shopScan.deferReadTimeout(if (capturedAt <= readyAt) now else readyAt)
+                if (capturedAt <= readyAt) {
+                    if (now - readyAt >= LabyrinthShopScanController.ITEM_READ_TIMEOUT)
+                        return stop("商店规划完成后未收到新采集帧", "shop_read_timeout")
+                    return wait("等待规划完成后的新商店画面", "shop_planning")
+                }
             }
+        }
+        if (decision is LabyrinthShopDecision.Wait && decision.kind == LabyrinthShopWaitKind.PLANNING) {
+            shopScan.deferReadTimeout(now)
+            return wait(decision.reason, "shop_planning")
+        }
+        if (key != null) slot?.confirmConsumed(key)
+        if (area in 3..5 && decision is LabyrinthShopDecision.Wait) {
+            if (decision.kind == LabyrinthShopWaitKind.SCAN) return scan(shopScan.advance(shop, now))
+            if ((planning != null || decision.kind == LabyrinthShopWaitKind.OTHER) && shopScan.readTimedOut(now))
+                return stop("商店安全复核超时：${decision.reason}", "shop_read_timeout")
         }
         val plannedItem = when (decision) {
             is LabyrinthShopDecision.BuyRelic -> decision.item
@@ -660,9 +707,11 @@ class ShopDomainModule internal constructor(
             val offerKey = requireNotNull(plannedItem.offerKey)
             val fresh = shopScan.currentOffer(offerKey) ?: return scan(shopScan.seek(offerKey, shop))
             val coins = shop.coinBalance?.takeIf { shop.coinBalanceConfirmed }
-            val discount = ShopDiscountModel(planning.enhanceNode21, 40003 in planning.observedRelicIds)
+            val discount = ShopDiscountModel(planning.enhanceNodeIds?.contains(21) ?: planning.enhanceNode21,
+                40003 in planning.observedRelicIds || acquired.any { it.relicId.toIntOrNull() == 40003 })
             if (coins == null || !fresh.isIdentifiedOffer() ||
                 fresh.shopPrice(discount)?.let { it <= coins } != true) {
+                if (shopScan.readTimedOut(now)) return stop("目标商品价格或可购买状态复核超时", "shop_read_timeout")
                 return wait("等待目标商品价格与可购买状态复核", "shop_offer_unconfirmed")
             }
             fresh
@@ -700,13 +749,13 @@ class ShopDomainModule internal constructor(
             }
             is LabyrinthShopDecision.Refresh -> {
                 clearPlannedPurchase(cancelRelicLedger)
-                if (planning != null && shop.viewport?.atTop == false) return scan(shopScan.seekTop())
+                if (planning != null && !shopScan.atTop(shop)) return scan(shopScan.seekTop())
                 val quote = shopRefreshTransaction.quote() ?: return wait("本次商店刷新已用完", "refresh_limit_reached")
                 if (decision.quote != null && decision.quote != quote)
                     return wait("刷新报价已过期", "refresh_quote_expired")
-                if (!shopRefreshTransaction.accepts(quote, shop))
+                val baseline = RefreshBaseline(timestamp, shop, quote, allowsSinglePage(shop), refreshButtonEnabled == true)
+                if (!shopRefreshTransaction.accepts(quote, shop, baseline.allowSinglePage, baseline.buttonEnabled))
                     return wait("等待确认当前刷新按钮、金币和同一视口库存", "refresh_baseline_unconfirmed")
-                val baseline = RefreshBaseline(timestamp, shop, quote)
                 act(SHOP_REFRESH, "刷新商店：${decision.reason}", anchorRect(result, EntryAnchorId.SHOP_REFRESH_BUTTON),
                     missingRectReason = "策略允许刷新，但刷新按钮没有达到安全识别线").also {
                     if (it.permitToken != null) preparedShopRefresh = baseline
@@ -751,7 +800,7 @@ class ShopDomainModule internal constructor(
         }
         if (plannedPurchaseStartedAt == Long.MIN_VALUE || timestamp - plannedPurchaseStartedAt > TRANSITION_TIMEOUT_MILLIS) {
             clearPlannedPurchase(cancelRelicLedger)
-            return wait("程序发起的购买确认已超时，本次弹窗保持人工控制", "purchase_confirmation_timeout")
+            return stop("程序发起的购买确认已超时，停止并保留诊断", "purchase_confirmation_timeout")
         }
         val rect = anchorRect(result, EntryAnchorId.SHOP_EXIT_CONFIRM_BUTTON)
         if (imprint != null) {
@@ -810,7 +859,7 @@ class ShopDomainModule internal constructor(
         val frame = FramePlan(page, sessionId, timestampMillis, frameWidth, frameHeight,
             observeFrame(page, capturedAt, cause))
         val shop = result.shopObservation?.takeIf { page == SHOP }
-        val outcome = shopRefreshTransaction.observe(shop, nowMillis, capturedAt)
+        val outcome = shopRefreshTransaction.observe(shop, nowMillis, capturedAt, shop != null && allowsSinglePage(shop))
         val plan = when (outcome) {
             LabyrinthShopRefreshOutcome.COMMITTED -> {
                 relicPurchasesThisCycle = 0
@@ -864,7 +913,7 @@ class ShopDomainModule internal constructor(
         if (actionKind !in SHOP_ACTIONS || !actionAllowed(actionKind, key, permitToken, timestampMillis) ||
             lastDispatch != null && lastReceipt == null) return@synchronized null
         if (actionKind == SHOP_REFRESH && preparedShopRefresh?.let {
-                it.timestamp == timestampMillis && shopRefreshTransaction.accepts(it.quote, it.before)
+                it.timestamp == timestampMillis && shopRefreshTransaction.accepts(it.quote, it.before, it.allowSinglePage, it.buttonEnabled)
             } != true ||
             actionKind == SHOP_CONFIRM_REFRESH && !authorizesRefresh(dialog)) {
             revoke("refresh_evidence_invalid", cause)
@@ -927,20 +976,27 @@ class ShopDomainModule internal constructor(
         var reason = K.ACTION_RECEIPT_OBSERVED
         when (actionKind) {
             SHOP_CLOSE_PURCHASE_COMPLETE -> {
-                countRelicPurchase()
-                onPurchaseCompacted(timestampMillis)
-                clearPlannedPurchase()
+                if (closingPurchaseCompleteTarget == null) {
+                    closingPurchaseCompleteTarget = plannedPurchaseRelicId ?: plannedRoleImprintLabel
+                    countRelicPurchase()
+                    onPurchaseCompacted(timestampMillis)
+                    clearPlannedPurchase()
+                }
             }
             SHOP_REFRESH -> {
                 val baseline = dispatchedRefresh
                 dispatchedRefresh = null
                 preparedShopRefresh = null
-                if (baseline == null || !shopRefreshTransaction.begin(timestampMillis, baseline.before, baseline.quote))
+                if (baseline == null || !shopRefreshTransaction.begin(timestampMillis, baseline.before, baseline.quote,
+                        baseline.allowSinglePage, baseline.buttonEnabled))
                     reason = "refresh_baseline_invalid"
                 clearPlannedPurchase(cancelRelicLedger)
             }
             SHOP_CONFIRM_REFRESH -> shopRefreshTransaction.confirmed(timestampMillis)
-            SHOP_CONFIRM_IMPRINT -> imprintRewardConfirmedAt = timestampMillis
+            SHOP_CONFIRM_RELIC, SHOP_CONFIRM_IMPRINT -> {
+                purchaseConfirmationExecuted = true
+                if (actionKind == SHOP_CONFIRM_IMPRINT) imprintRewardConfirmedAt = timestampMillis
+            }
             SHOP_CLOSE, SHOP_CONFIRM_EXIT -> {
                 clearPlannedPurchase(cancelRelicLedger)
                 clearChoiceImprintRolePending()
@@ -1051,6 +1107,7 @@ class ShopDomainModule internal constructor(
         plannedRoleImprintLabel = null
         plannedPurchaseStartedAt = Long.MIN_VALUE
         plannedPurchaseCounted = false
+        purchaseConfirmationExecuted = false
         pendingPurchaseRelic = null
         resetConfirmCloseGrace()
     }
@@ -1135,7 +1192,8 @@ class ShopDomainModule internal constructor(
     private companion object {
         const val ANCHOR_MIN_SCORE = 0.45
         const val ACTION_INTERVAL_MILLIS = 1_500L
-        const val CONFIRM_CLOSE_GRACE_MILLIS = 2_000L
+        const val CONFIRM_CLOSE_GRACE_MILLIS = 5_000L
+        const val UNCONFIRMED_CLOSE_GRACE_MILLIS = 2_000L
         const val TRANSITION_TIMEOUT_MILLIS = 8_000L
         val SHOP_ACTIONS = setOf(SHOP_BUY_RELIC, SHOP_BUY_IMPRINT, SHOP_CONFIRM_RELIC, SHOP_CONFIRM_IMPRINT,
             SHOP_CLOSE_PURCHASE_COMPLETE, SHOP_REFRESH, SHOP_CONFIRM_REFRESH, SHOP_CLOSE, SHOP_CONFIRM_EXIT)

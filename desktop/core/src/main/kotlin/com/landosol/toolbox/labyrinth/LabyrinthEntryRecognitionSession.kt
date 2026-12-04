@@ -1330,7 +1330,7 @@ class LabyrinthEntryRecognitionSession(
     /** When the single-action latch was claimed; see [beginGuardedAction]. */
     @Volatile
     private var actionInFlightSince = Long.MIN_VALUE
-    /** Start of the current no-action, no-page-change, no-message-change stretch. */
+    /** Start of the current stall. Changing wait reasons on the same shop page is not progress. */
     @Volatile
     private var postEntryStallSince = Long.MIN_VALUE
     /** First frame of an uninterrupted relic-detail popup; that popup is a human's to close. */
@@ -2130,7 +2130,7 @@ class LabyrinthEntryRecognitionSession(
         runCatching { fastFramePublisher?.invoke(fast, _state.value) }
     }
 
-    private fun invalidateBalancedPlanning() {
+    private fun invalidateBalancedPlanning(preserveShopPlanning: Boolean = false) {
         nodeActionEvidence.invalidate()
         nodeConflictRecovery.reset()
         resetPendingNodeClickStability()
@@ -2138,7 +2138,7 @@ class LabyrinthEntryRecognitionSession(
         if (!balancedMode) return
         lastBattleTeamRecommendationKey = null
         invalidateEventPermission("scene_invalidated")
-        shopPlanning.invalidate()
+        if (!preserveShopPlanning) shopPlanning.invalidate()
         rolePlanning.invalidate(); freeRolePlanning.invalidate(); eventPlanning.invalidate(); battlePlanning.invalidate(); battleRetryPlanning.invalidate()
     }
 
@@ -2626,7 +2626,17 @@ class LabyrinthEntryRecognitionSession(
         if (current.dryRun && pathBPlanningEnabled) {
             when (pageState) {
                 LabyrinthEntryPageState.RELIC_CHOICE -> currentRelicChoice(result)?.let(::publishRelicPlanningDecision)
-                LabyrinthEntryPageState.SHOP -> currentShopDecision(result)?.let(::publishShopPlanningDecision)
+                LabyrinthEntryPageState.SHOP -> currentShopDecision(result)?.let { decision ->
+                    val slot = shopPolicy.planningSlot
+                    val key = shopPolicy.requestedPlanningKey
+                    if (slot != null && key != null && slot.isReadyFor(key)) {
+                        if (shopCapturedAt(timestampMillis) <= slot.readyAt) return@let
+                        if (decision !is LabyrinthShopDecision.Wait || decision.kind != LabyrinthShopWaitKind.PLANNING) {
+                            slot.confirmConsumed(key)
+                        }
+                    }
+                    publishShopPlanningDecision(decision)
+                }
                 else -> Unit
             }
         }
@@ -4206,6 +4216,7 @@ class LabyrinthEntryRecognitionSession(
                 relicChoicePolicy = relicChoicePolicy,
                 buyRelics = snapshot.settings.buyRelics,
                 planningPolicy = snapshot.settings.shopPlanningPolicy(),
+                planningNanoTime = System::nanoTime,
                 planningInputs = {
                     buildRunPlanningContext(forShop = true) to planningAcquiredIds()
                 },
@@ -5582,7 +5593,9 @@ class LabyrinthEntryRecognitionSession(
         }
 
     @Synchronized
-    private fun invalidateShopEvidence(settleMillis: Long = LabyrinthShopScanController.SETTLE_MILLIS) {
+    private fun invalidateShopEvidence(
+        settleMillis: Long = LabyrinthShopScanController.SETTLE_MILLIS, preserveShopPlanning: Boolean = false,
+    ) {
         shopEvidenceVersion++
         shopRequiredCapturedAfter = clock() + settleMillis
         clearQueuedFrame()
@@ -5591,7 +5604,7 @@ class LabyrinthEntryRecognitionSession(
             balancedRequiredCapturedAfter = maxOf(balancedRequiredCapturedAfter, shopRequiredCapturedAfter)
             balancedSceneEpoch++
             balancedPipeline?.clearPending()
-            invalidateBalancedPlanning()
+            invalidateBalancedPlanning(preserveShopPlanning)
         }
     }
 
@@ -5637,7 +5650,7 @@ class LabyrinthEntryRecognitionSession(
                     is AutomationActionResult.Executed -> {
                         val landed = clock()
                         if (!shopScan.swipeExecuted(id, landed)) return@launchGuardedAction
-                        invalidateShopEvidence()
+                        invalidateShopEvidence(preserveShopPlanning = true)
                         lastPostEntryActionAt = landed
                         lastPostEntryActionLandedAt = landed
                         resetPostEntryStall()
@@ -6034,9 +6047,7 @@ class LabyrinthEntryRecognitionSession(
         }
 
         val planner = roleRewardChoicePlanner ?: run {
-            _state.value = _state.value.copy(
-                message = roleRewardChoiceUnavailableReason ?: "事件自由选角：角色评分资料未加载",
-            )
+            noteEventFreeRoleBlocked(sessionId, timestampMillis, roleRewardChoiceUnavailableReason ?: "事件自由选角：角色评分资料未加载")
             return
         }
         val defenseStacks = relicChoicePolicy.markStacks(
@@ -6068,23 +6079,33 @@ class LabyrinthEntryRecognitionSession(
                 candidates.sortedWith(compareBy({ it.screenRect.top }, { it.screenRect.left }))
                     .map { listOf(it.characterId, it.trusted, it.selected) }, acquiredIds.toList(), context,
                 planningContext?.cacheFingerprint, preferredImprint, imprintPool)
-            val ready = freeRolePlanning.request(key) {
+            val ready = freeRolePlanning.request(key, EVENT_FREE_ROLE_SETTLE_MILLIS, { failure ->
+                LabyrinthRoleRewardChoiceDecision.Wait("自由选角规划未完成：${failure.message ?: failure.javaClass.simpleName}")
+            }) {
                 planner.decideFreeVisibleRole(candidates, acquiredIds, context, planningContext, preferredImprint)
             }
+            freeRolePlanning.terminalFailureMessage?.let {
+                finishFromPlanner(sessionId, it, stopImmediately = true)
+                return
+            }
             if (ready == null || (balancedDetailCapturedAt ?: Long.MIN_VALUE) <= freeRolePlanning.readyAt) {
-                _state.value = _state.value.copy(message = "事件自由选角规划中，等待返回后的新详细帧")
+                noteEventFreeRoleBlocked(sessionId, timestampMillis, "事件自由选角规划中，等待返回后的新详细帧")
                 return
             }
             balancedRequiredCapturedAfter = maxOf(balancedRequiredCapturedAfter, freeRolePlanning.readyAt)
-            if (ready is LabyrinthRoleRewardChoiceDecision.Select) {
+            val freshDecision = if (ready is LabyrinthRoleRewardChoiceDecision.Select) {
                 val safe = candidates.firstOrNull { it.characterId == ready.characterId && it.trusted && !it.selected }
-                if (safe == null) LabyrinthRoleRewardChoiceDecision.Wait("自由选角目标等待最新安全卡片") else {
-                    val card = safe.screenRect
-                    ready.copy(buttonRect = EntryPixelRect(card.left + (card.width * 0.05f).toInt(),
-                        card.top + (card.height * 0.72f).toInt(), (card.width * 0.22f).toInt().coerceAtLeast(4),
-                        (card.height * 0.24f).toInt().coerceAtLeast(4)))
+                if (safe == null) {
+                    noteEventFreeRoleBlocked(sessionId, timestampMillis, "自由选角目标等待最新安全卡片")
+                    return
                 }
+                val card = safe.screenRect
+                ready.copy(buttonRect = EntryPixelRect(card.left + (card.width * 0.05f).toInt(),
+                    card.top + (card.height * 0.72f).toInt(), (card.width * 0.22f).toInt().coerceAtLeast(4),
+                    (card.height * 0.24f).toInt().coerceAtLeast(4)))
             } else ready
+            freeRolePlanning.confirmConsumed(key)
+            freshDecision
         } else planner.decideFreeVisibleRole(
             candidates = visibleCandidates,
             acquiredCharacterIds = acquiredIds,
@@ -6394,6 +6415,21 @@ class LabyrinthEntryRecognitionSession(
         }
     }
 
+    private fun notePostEntryStall(
+        sessionId: AutomationSessionId, page: LabyrinthEntryPageState, now: Long, message: String,
+    ): Boolean {
+        if (postEntryStallSince == Long.MIN_VALUE ||
+            labyrinthPageUiOwner(page) != LabyrinthPageUiOwner.SHOP && postEntryStallMessage != message) {
+            postEntryStallSince = now
+        }
+        postEntryStallMessage = message
+        val elapsed = now - postEntryStallSince
+        if (!labyrinthPageStallExpired(elapsed, battlePage = page == LabyrinthEntryPageState.BATTLE_IN_PROGRESS)) return false
+        finishFromPlanner(sessionId, "${page.name} 页面连续${elapsed / 1000}秒无进展：$message；已停止并保留诊断状态",
+            stopImmediately = labyrinthPageUiOwner(page) == LabyrinthPageUiOwner.SHOP || actionInFlight.get())
+        return true
+    }
+
     private fun resetPostEntryStall() {
         postEntryStallSince = Long.MIN_VALUE
         postEntryStallMessage = null
@@ -6414,8 +6450,9 @@ class LabyrinthEntryRecognitionSession(
         timestampMillis: Long,
         reason: String,
     ) {
-        if (eventFreeRoleBlockedSince == Long.MIN_VALUE) eventFreeRoleBlockedSince = timestampMillis
-        when (labyrinthEventFreeRoleBlockedAction(timestampMillis - eventFreeRoleBlockedSince)) {
+        val now = maxOf(clock(), timestampMillis)
+        if (eventFreeRoleBlockedSince == Long.MIN_VALUE) eventFreeRoleBlockedSince = now
+        when (labyrinthEventFreeRoleBlockedAction(now - eventFreeRoleBlockedSince)) {
             LabyrinthEventFreeRoleBlockedAction.WAIT ->
                 if (_state.value.message != reason) _state.value = _state.value.copy(message = reason)
 
@@ -7207,22 +7244,7 @@ class LabyrinthEntryRecognitionSession(
                 }
                 _state.value = _state.value.copy(message = message)
                 if (shopPlan != null) overlayCoordinator.update(sessionId, buildOverlayPresentation(sessionId))
-                // A different message means some sub-state advanced, so the stretch restarts.
-                if (postEntryStallMessage != message || postEntryStallSince == Long.MIN_VALUE) {
-                    postEntryStallMessage = message
-                    postEntryStallSince = timestampMillis
-                } else if (
-                    labyrinthPageStallExpired(
-                        stalledMillis = timestampMillis - postEntryStallSince,
-                        battlePage = pageState == LabyrinthEntryPageState.BATTLE_IN_PROGRESS,
-                    )
-                ) {
-                    finishFromPlanner(
-                        sessionId,
-                        "${pageState.name} 页面连续${(timestampMillis - postEntryStallSince) / 1000}秒无进展：$message；已停止并保留诊断状态",
-                    )
-                    return
-                }
+                if (notePostEntryStall(sessionId, pageState, clock(), message)) return
             }
             // Publish the wait first. A completed swipe then owns the last message and resets the stall timer.
             shopPlan?.scanStep?.let { step ->
@@ -8762,19 +8784,26 @@ class LabyrinthEntryRecognitionSession(
                 return
             }
         }
+        val page = shopPlan?.actionKey?.pageState ?: lastPostEntryState ?: _state.value.lastResult?.observation?.state
+            ?: LabyrinthEntryPageState.UNKNOWN
+        fun noteBlocked() {
+            if (activeSessionId == sessionId && !_state.value.paused && !manualPauseRequested.get() && !stopRequested.get())
+                notePostEntryStall(sessionId, page, clock(), "${kind.name} 未执行，等待有效画面和动作许可")
+        }
         if (shopDomain.ownsAction(kind) && (!eventFrameGeometryValid || shopPlan?.tapPlan?.kind != kind || shopPlan.tapPlan.rect != rect ||
                 timestampMillis <= shopRequiredCapturedAfter)) {
             traceReject("SHOP_ACTION_EVIDENCE_INVALID")
+            noteBlocked()
             return
         }
         if (!beginGuardedAction()) {
             onProbeFinished?.invoke(null)
+            noteBlocked()
             return
         }
         val action = KernelDecision.Act(kind.name, label,
             roleRewardSelectedCharacterId ?: eventFreeRoleCandidateId ?: pendingRelicSelection?.relicId
                 ?.takeIf { kind == LabyrinthPostEntryActionKind.SELECT_RELIC }, rect)
-        val page = lastPostEntryState ?: _state.value.lastResult?.observation?.state ?: LabyrinthEntryPageState.UNKNOWN
         val battleAction = kind.name.startsWith("BATTLE_") || kind.name.startsWith("EX_")
         val rewardAction = RewardActionKind.entries.any { it.name == kind.name }
         val authorization = when {
@@ -8797,6 +8826,7 @@ class LabyrinthEntryRecognitionSession(
         }
         if ((shopPlan != null && shopDispatch == null) || (settlementPlan != null && settlementDispatch == null)) {
             endGuardedAction()
+            noteBlocked()
             return
         }
         if (settlementDispatch != null) mirrorSettlementProgress()
@@ -8856,7 +8886,6 @@ class LabyrinthEntryRecognitionSession(
             endGuardedAction(); traceReject("role-round-no-current-safe-target"); return
         }
         traceAction(label)
-        resetPostEntryStall()
         postEntryAttempts++
         lastPostEntryActionAt = timestampMillis
         lastPostEntryActionPage = lastPostEntryState
@@ -8872,6 +8901,7 @@ class LabyrinthEntryRecognitionSession(
         launchKernelInput(kernelPermit, eventPermit, onSuppressed = {
             onProbeFinished?.invoke(null)
             recordDomainReceipt(AutomationActionResult.Paused, suppressed = true)
+            noteBlocked()
             if (!executorEntered && dispatchCause != null && dispatchedEventChoiceId != null)
                 eventDomain.receipt(dispatchedEventChoiceId, "SUPPRESSED", dispatchCause)
             if (kind == LabyrinthPostEntryActionKind.SELECT_ROLE_REWARD && roleDispatchToken != null &&
@@ -8928,8 +8958,10 @@ class LabyrinthEntryRecognitionSession(
                 if (!currentRound) return@launchKernelInput
                 roleRewardChoiceCommitted = false
             }
+            if (actionResult !is AutomationActionResult.Executed) noteBlocked()
             when (actionResult) {
                 is AutomationActionResult.Executed -> {
+                    resetPostEntryStall()
                     lastPostEntryActionLandedAt = clock()
                     if (shopDispatch != null) {
                         invalidateShopEvidence()

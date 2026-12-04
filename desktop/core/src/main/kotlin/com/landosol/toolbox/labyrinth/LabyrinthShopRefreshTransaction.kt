@@ -32,13 +32,17 @@ data class LabyrinthShopRefreshPending(
     val expectedFee: Int get() = quote.expectedFee
 }
 
+private const val SINGLE_PAGE_POSITION = -1
+
 private data class RefreshStock(
-    val position: Int?,
+    val position: Int,
     val visual: Long,
     val slots: Map<Pair<Int, Int>, LabyrinthShopOfferIdentity>,
 ) {
-    fun differsAtSameViewport(before: RefreshStock): Boolean {
-        if (position == null || position != before.position || visual == before.visual) return false
+    fun differsAtSameViewport(before: RefreshStock, measuredAtTop: Boolean): Boolean {
+        // Restocking a single page can bring the scroll thumb back at the top.
+        if (position != before.position && !(before.position == SINGLE_PAGE_POSITION && measuredAtTop)) return false
+        if (visual == before.visual) return false
         return slots.any { (rect, item) ->
             before.slots.entries.singleOrNull { (prior, _) -> prior.first == rect.first &&
                 abs(prior.second - rect.second) <= 3 }?.value?.let { previous ->
@@ -53,7 +57,16 @@ private data class RefreshStock(
     }
 }
 
-private fun LabyrinthShopObservation.refreshStock(): RefreshStock? {
+internal fun LabyrinthShopObservation.refreshButtonEnabled(previous: Boolean?) = when (previous) {
+    true -> refreshButtonEnabledEvidence >= 0.45
+    false -> refreshButtonEnabledEvidence > 0.55
+    null -> refreshButtonEnabled
+}
+
+internal fun LabyrinthShopObservation.hasRefreshStock(allowSinglePage: Boolean) = refreshStock(allowSinglePage) != null
+
+private fun LabyrinthShopObservation.refreshStock(allowSinglePage: Boolean): RefreshStock? {
+    val position = viewport?.position ?: if (allowSinglePage) SINGLE_PAGE_POSITION else return null
     if (!layoutReady || visualFingerprint == 0L || dialogState != LabyrinthShopDialogState.NONE) return null
     val slots = items.filter { it.visibility == LabyrinthShopItemVisibility.FULL }.mapNotNull { item ->
         val identity = item.stockIdentity()
@@ -65,7 +78,7 @@ private fun LabyrinthShopObservation.refreshStock(): RefreshStock? {
             else -> null
         }
     }.toMap()
-    return slots.takeIf { it.isNotEmpty() }?.let { RefreshStock(viewport?.position, visualFingerprint, it) }
+    return slots.takeIf { it.isNotEmpty() }?.let { RefreshStock(position, visualFingerprint, it) }
 }
 
 /**
@@ -112,15 +125,21 @@ class LabyrinthShopRefreshTransaction(
         if (pending == null) stockVersion = stockVersion.copy(generation = stockVersion.generation + 1)
     }
 
-    fun accepts(quote: ShopRefreshQuote, before: LabyrinthShopObservation): Boolean =
-        pending == null && quote.expectedFee in setOf(300, 600) && quote == quote() &&
-            before.refreshButtonEnabled && before.coinBalanceConfirmed &&
-            before.coinBalance?.let { it >= quote.expectedFee } == true && before.refreshStock()?.position != null
+    fun accepts(
+        quote: ShopRefreshQuote, before: LabyrinthShopObservation, allowSinglePage: Boolean = false,
+        previousButtonEnabled: Boolean? = null,
+    ): Boolean = pending == null && quote.expectedFee in setOf(300, 600) && quote == quote() &&
+        before.refreshButtonEnabled(previousButtonEnabled) && before.coinBalanceConfirmed &&
+        before.coinBalance?.let { it >= quote.expectedFee } == true &&
+        before.hasRefreshStock(allowSinglePage)
 
-    fun begin(requestedAt: Long, before: LabyrinthShopObservation, quote: ShopRefreshQuote): Boolean {
-        if (requestedAt < 0 || !accepts(quote, before)) return false
+    fun begin(
+        requestedAt: Long, before: LabyrinthShopObservation, quote: ShopRefreshQuote, allowSinglePage: Boolean = false,
+        previousButtonEnabled: Boolean? = null,
+    ): Boolean {
+        if (requestedAt < 0 || !accepts(quote, before, allowSinglePage, previousButtonEnabled)) return false
         val coins = requireNotNull(before.coinBalance)
-        val stock = requireNotNull(before.refreshStock())
+        val stock = requireNotNull(before.refreshStock(allowSinglePage))
         baseline = stock
         latest = null
         pending = LabyrinthShopRefreshPending(requestedAt, coins, stock.visual, quote)
@@ -141,7 +160,9 @@ class LabyrinthShopRefreshTransaction(
         return true
     }
 
-    fun observe(shop: LabyrinthShopObservation?, now: Long, capturedAt: Long): LabyrinthShopRefreshOutcome {
+    fun observe(
+        shop: LabyrinthShopObservation?, now: Long, capturedAt: Long, allowSinglePage: Boolean = false,
+    ): LabyrinthShopRefreshOutcome {
         var receipt = pending ?: return LabyrinthShopRefreshOutcome.WAIT
         val timedOut = now - (receipt.confirmedAt ?: receipt.requestedAt) >= timeoutMillis
         val newFrame = capturedAt > (receipt.lastCapturedAt ?: receipt.requestedAt) && capturedAt <= now
@@ -158,7 +179,7 @@ class LabyrinthShopRefreshTransaction(
             else LabyrinthShopRefreshOutcome.WAIT
         }
 
-        val stock = shop?.refreshStock()
+        val stock = shop?.refreshStock(allowSinglePage)
         if (shop == null || stock == null || !shop.coinBalanceConfirmed || shop.coinBalance == null
         ) {
             receipt = receipt.copy(lastCapturedAt = capturedAt, stableFrames = 0)
@@ -181,7 +202,7 @@ class LabyrinthShopRefreshTransaction(
             },
         )
         pending = receipt
-        val fresh = stock.differsAtSameViewport(requireNotNull(baseline))
+        val fresh = stock.differsAtSameViewport(requireNotNull(baseline), shop.viewport?.atTop == true)
         if (paid && fresh && receipt.stableFrames >= 2) {
             lastSettled = receipt.copy(reason = "可信余额扣除预期费用，两个新截图稳定，刷新提交一次")
             pending = null

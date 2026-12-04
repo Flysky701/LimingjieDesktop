@@ -528,6 +528,7 @@ internal fun planGlobalShopVisit(
     maxStates: Int = DEFAULT_MAX_DP_STATES,
     checkCancelled: (() -> Unit)? = null,
     budget: PlanningBudget = PlanningBudget(maxStates, checkCancelled),
+    onBestPlan: ((GlobalShopPlan) -> Unit)? = null,
 ): GlobalShopPlan {
     require(used >= 0 && initial.gold >= 0 && offers.map { it.itemId }.distinct().size == offers.size)
     require(isLastReachableShop || onExit != null)
@@ -893,19 +894,17 @@ internal fun planGlobalShopVisit(
 
     fun consider(action: ShopFirstAction, value: ShopContinuation, priority: Int) {
         val current = bestPlan
-        if (current == null) {
-            bestPlan = GlobalShopPlan(action, value)
-            bestPriority = priority
-            return
+        if (current != null) {
+            val diff = objective(value) - objective(current.value)
+            val tied = abs(diff) <= 1e-9
+            val strictlyBetter = diff > 1e-9 || (tied && value.timeSeconds + 1e-9 < current.value.timeSeconds)
+            val winsTie = tied && abs(value.timeSeconds - current.value.timeSeconds) <= 1e-9 && priority < bestPriority
+            if (!strictlyBetter && !winsTie) return
         }
-        val diff = objective(value) - objective(current.value)
-        val strictlyBetter = diff > 1e-9 || (abs(diff) <= 1e-9 && value.timeSeconds + 1e-9 < current.value.timeSeconds)
-        val tieBreakBetter = abs(diff) <= 1e-9 && abs(value.timeSeconds - current.value.timeSeconds) <= 1e-9 &&
-            priority < bestPriority
-        if (strictlyBetter || tieBreakBetter) {
-            bestPlan = GlobalShopPlan(action, value)
-            bestPriority = priority
-        }
+        val plan = GlobalShopPlan(action, value)
+        bestPlan = plan
+        bestPriority = priority
+        onBestPlan?.invoke(plan)
     }
 
     fun allRefreshedLevelsBeatBound(afterConcrete: ShopExitState, ub: Double): Boolean {
@@ -1032,6 +1031,7 @@ fun evaluateShopVisit(
     futureRefreshAvailable: List<Boolean> = emptyList(),
     maxStates: Int = DEFAULT_MAX_DP_STATES,
     checkCancelled: (() -> Unit)? = null,
+    budget: PlanningBudget = PlanningBudget(maxStates, checkCancelled),
 ): ShopPlanEvaluation {
     val shelf = items.toList()
     require(gold >= 0 && remainingShops >= 1 && refreshCount >= 0 && scoreRemainder in 0..99)
@@ -1042,7 +1042,7 @@ fun evaluateShopVisit(
     }
     val flags = if (isFinalArea) List(remainingShops - 1) { false } else futureRefreshAvailable
     val dp = ShopDp(settings, difficulty, discountModel, shelfModel, maxRefreshes, coinRetentionValueFn, flags,
-        budget = PlanningBudget(maxStates, checkCancelled))
+        budget = budget)
     return dp.plan(VisibleShop(shelf, ShopWallet(gold, owned, scoreRemainder), remainingShops, refreshCount,
         bought, refreshAvailable && !isFinalArea))
 }
@@ -1066,10 +1066,11 @@ fun planShopVisit(
     futureRefreshAvailable: List<Boolean> = emptyList(),
     maxStates: Int = DEFAULT_MAX_DP_STATES,
     checkCancelled: (() -> Unit)? = null,
+    budget: PlanningBudget = PlanningBudget(maxStates, checkCancelled),
 ): ShopPlanResult = evaluateShopVisit(
     items, gold, settings, difficulty, discountModel, shelfModel, refreshCount, maxRefreshes,
     refreshAvailable, isFinalArea, remainingShops, boughtMask, coinRetentionValueFn,
-    ownedCharacterIds, scoreRemainder, futureRefreshAvailable, maxStates, checkCancelled,
+    ownedCharacterIds, scoreRemainder, futureRefreshAvailable, maxStates, checkCancelled, budget,
 ).plan
 
 /** A single evaluation owns these memo tables. Only identities queried by a shelf

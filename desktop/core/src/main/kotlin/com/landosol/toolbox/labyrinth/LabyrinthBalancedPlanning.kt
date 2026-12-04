@@ -1,21 +1,35 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.core.logging.AppLogger
 import com.landosol.toolbox.labyrinth.concurrent.LabyrinthFourThreadRuntime
 import com.landosol.toolbox.labyrinth.concurrent.WorkHandle
 import com.landosol.toolbox.labyrinth.concurrent.WorkKind
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleModelTrace
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValueContext
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.concurrent.CancellationException
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /** T2-owned single flight: cancellation does not free the instance until onQuiesced. */
 internal class LabyrinthBalancedPlanningSlot<K : Any, T : Any>(
     private val scope: CoroutineScope,
     private val now: () -> Long,
     private val changed: () -> Unit,
+    private val nanoTime: () -> Long,
 ) {
-    private class Request<K, T>(val key: K, val body: () -> T) {
+    constructor(scope: CoroutineScope, now: () -> Long, changed: () -> Unit) :
+        this(scope, now, changed, System::nanoTime)
+
+    private class Request<K, T>(
+        val id: Long, val queuedAtNanos: Long,
+        val key: K, val body: () -> T, val recover: ((Throwable) -> T)?, val onConsumed: ((T) -> Unit)?,
+    ) {
+        var submitting = true
         var handle: WorkHandle<T>? = null
         var outcome: Result<T>? = null
         var obsolete = false
@@ -25,9 +39,21 @@ internal class LabyrinthBalancedPlanningSlot<K : Any, T : Any>(
     }
     private var active: Request<K, T>? = null
     private var pending: Request<K, T>? = null
+    private var waitingSinceNanos: Long? = null
+    private var keyChanges = 0
+    private var firstKeyChange: String? = null
+    private var timeoutReported = false
+    private val slotId = Integer.toHexString(System.identityHashCode(this))
+    private var cancellationsAtStart = 0L
+    private var rejectionReason: String? = null
+    private var onReadyConsumed: ((T) -> Unit)? = null
     private var desired: K? = null
     private var readyKey: K? = null
     private var ready: T? = null
+    private var terminalFailure: Pair<K, Error>? = null
+    private var terminalFailureKey: K? = null
+    var terminalFailureMessage: String? = null
+        private set
     var readyAt: Long = Long.MIN_VALUE
         private set
     var discarded: Long = 0
@@ -56,6 +82,7 @@ internal class LabyrinthBalancedPlanningSlot<K : Any, T : Any>(
     var lastFailureMessage: String? = null
         private set
     val hasReady: Boolean get() = readyKey != null
+    fun isReadyFor(key: K): Boolean = readyKey == key
 
     private fun cancel(request: Request<K, T>, reason: String) {
         if (!request.obsolete) {
@@ -66,17 +93,60 @@ internal class LabyrinthBalancedPlanningSlot<K : Any, T : Any>(
         }
     }
 
-    fun request(key: K, body: () -> T): T? {
+    fun request(key: K, body: () -> T): T? = request(key, null, null, body)
+
+    fun request(key: K, timeoutMillis: Long?, recover: ((Throwable) -> T)?, body: () -> T): T? =
+        request(key, timeoutMillis, recover, null, body)
+
+    fun request(
+        key: K, timeoutMillis: Long?, recover: ((Throwable) -> T)?,
+        onConsumed: ((T) -> Unit)?, body: () -> T,
+    ): T? {
+        if (terminalFailureKey == key) return null
+        terminalFailureKey = null
+        terminalFailureMessage = null
+        terminalFailure?.let { (failedKey, failure) ->
+            if (failedKey == key) throw failure
+            terminalFailure = null
+        }
+        if (desired != null && desired != key) keyChanges++
         desired = key
         if (key == readyKey) return ready
+        ready = null; readyKey = null; onReadyConsumed = null
+        if (timeoutMillis != null && recover != null) {
+            val current = nanoTime()
+            val start = waitingSinceNanos ?: current.also {
+                waitingSinceNanos = it
+                cancellationsAtStart = cancelledCount
+            }
+            // Include queueing and input churn. A blocked native call can still own the worker lease.
+            if (current - start >= TimeUnit.MILLISECONDS.toNanos(timeoutMillis)) {
+                val matching = active?.takeIf { !it.obsolete && it.key == key }
+                pending = null
+                active?.let { cancel(it, "PLANNING_TIMEOUT") }
+                val failure = TimeoutException("规划超过 ${timeoutMillis}ms")
+                if (!timeoutReported) {
+                    AppLogger.w("LabyrinthPlanning", "slot=$slotId 规划超时，等待 ${timeoutMillis}ms", failure)
+                    timeoutReported = true
+                }
+                runRecover(key, failure, matching?.recover ?: recover)?.let {
+                    publish(key, it, matching?.onConsumed ?: onConsumed)
+                }
+                changed()
+                return ready
+            }
+        }
         if (active?.key == key && active?.obsolete == false) return null
         if (pending?.key == key) return null
-        ready = null; readyKey = null
         requestCount++
-        val request = Request(key, body)
+        val request = Request(requestCount, nanoTime(), key, body, recover, onConsumed)
         val running = active
         if (running == null) start(request) else {
             pending = request
+            if (!running.obsolete && firstKeyChange == null) {
+                firstKeyChange = describeKeyChange(running.key, key)
+                firstKeyChange?.let { AppLogger.d("LabyrinthPlanning", "slot=$slotId 取消 requestId=${running.id}，$it") }
+            }
             cancel(running, "SEMANTIC_INPUT_CHANGED")
         }
         changed()
@@ -84,25 +154,117 @@ internal class LabyrinthBalancedPlanningSlot<K : Any, T : Any>(
     }
 
     fun invalidate(reason: String = "INVALIDATED") {
-        desired = null; readyKey = null; ready = null; pending = null
+        desired = null; readyKey = null; ready = null; pending = null; onReadyConsumed = null
         active?.let { cancel(it, reason) }
+        finishWait(reason)
+        terminalFailure = null
+        terminalFailureKey = null
+        terminalFailureMessage = null
+        rejectionReason = null
+        lastFailureMessage = null
         changed()
+    }
+
+    private fun publish(key: K, value: T, onConsumed: ((T) -> Unit)?) {
+        ready = value
+        readyKey = key
+        readyAt = now()
+        onReadyConsumed = onConsumed
+    }
+
+    fun confirmConsumed(key: K) {
+        if (key != desired || key != readyKey) return
+        val value = ready ?: return
+        finishWait("规划已采用")
+        onReadyConsumed?.invoke(value)
+        onReadyConsumed = null
+    }
+
+    /** The worker already degraded this visit. Re-evaluate the current shelf under the same frame fence. */
+    fun recheckFallback(key: K, failure: Throwable, onConsumed: ((T) -> Unit)?, recover: (Throwable) -> T): T? {
+        check(hasReady && desired != key)
+        if (waitingSinceNanos != null) keyChanges++
+        desired = key
+        ready = null
+        readyKey = null
+        onReadyConsumed = null
+        return runRecover(key, failure, recover)?.also {
+            ready = it
+            readyKey = key
+            onReadyConsumed = onConsumed
+        }
+    }
+
+    private fun describeKeyChange(old: K, new: K): String? {
+        if (old !is List<*> || new !is List<*>) return null
+        val index = (0 until minOf(old.size, new.size)).firstOrNull { old[it] != new[it] }
+            ?: minOf(old.size, new.size)
+        fun summary(value: Any?): String = when (value) {
+            null -> "null"
+            is Number, is Boolean, is Enum<*> -> value.toString()
+            is String -> AppLogger.redact(value).take(32)
+            is Collection<*> -> "集合(${value.size})#${value.hashCode().toUInt().toString(16)}"
+            else -> "${value.javaClass.simpleName}#${value.hashCode().toUInt().toString(16)}"
+        }
+        return "key[$index]=${summary(old.getOrNull(index))}→${summary(new.getOrNull(index))}"
+    }
+
+    private fun finishWait(reason: String) {
+        val start = waitingSinceNanos
+        val cancelled = cancelledCount - cancellationsAtStart
+        if (firstKeyChange != null || start != null && (keyChanges > 0 || cancelled > 0)) {
+            val elapsed = start?.let { "，等待 ${TimeUnit.NANOSECONDS.toMillis(nanoTime() - it)}ms" }.orEmpty()
+            AppLogger.i("LabyrinthPlanning", "slot=$slotId $reason$elapsed，输入变化 $keyChanges 次，取消 $cancelled 次")
+        }
+        keyChanges = 0
+        firstKeyChange = null
+        cancellationsAtStart = cancelledCount
+        waitingSinceNanos = null
+        timeoutReported = false
+    }
+
+    private fun runRecover(key: K, failure: Throwable, recover: (Throwable) -> T): T? = try {
+        recover(failure)
+    } catch (error: Throwable) {
+        if (error is CancellationException || error is VirtualMachineError) throw error
+        val message = AppLogger.redact("规划降级失败（${failure.javaClass.simpleName}）：${error.javaClass.simpleName}: ${error.message.orEmpty()}")
+        terminalFailureKey = key
+        terminalFailureMessage = message
+        lastFailureMessage = message
+        AppLogger.w("LabyrinthPlanning", "slot=$slotId $message", error)
+        null
     }
 
     private fun complete(request: Request<K, T>) {
         val outcome = request.outcome ?: return
-        if (active !== request || !request.quiesced) return
+        if (active !== request || request.submitting || !request.quiesced) return
         active = null
         completedCount++
         lastWorkStartedAt = request.startedAt
         lastWorkEndedAt = request.endedAt
-        lastFailureMessage = outcome.exceptionOrNull()?.takeUnless { it is CancellationException }?.let { "${it.javaClass.simpleName}: ${it.message ?: "未知错误"}" }
-        if (!request.obsolete && desired == request.key && outcome.isSuccess) {
-            ready = outcome.getOrThrow(); readyKey = request.key; readyAt = now()
-        } else {
-            discarded++
-            readyKey = null
+        val failure = outcome.exceptionOrNull()
+        val previousFailure = lastFailureMessage
+        val current = !request.obsolete && desired == request.key
+        if (current) lastFailureMessage = failure?.takeUnless { it is CancellationException }?.let { "${it.javaClass.simpleName}: ${it.message.orEmpty()}" }
+        if (current && failure is Error && (failure is VirtualMachineError || request.recover == null)) {
+            terminalFailure = request.key to failure
         }
+        if (failure is VirtualMachineError) throw failure
+        if (current && failure !is CancellationException) {
+            if (failure == null) {
+                publish(request.key, outcome.getOrThrow(), request.onConsumed)
+            } else {
+                val rejectedOnSubmit = failure is RejectedExecutionException && request.startedAt == null
+                if (!rejectedOnSubmit && previousFailure != lastFailureMessage) {
+                    val elapsed = (request.endedAt ?: now()) - (request.startedAt ?: now())
+                    AppLogger.w("LabyrinthPlanning", "slot=$slotId 后台规划失败，耗时 ${elapsed}ms：$lastFailureMessage", failure)
+                }
+                if (request.recover != null) runRecover(request.key, failure, request.recover)?.let {
+                    publish(request.key, it, request.onConsumed)
+                }
+                else discarded++
+            }
+        } else discarded++
         val next = pending; pending = null
         if (next != null && desired == next.key) start(next)
         changed()
@@ -112,7 +274,6 @@ internal class LabyrinthBalancedPlanningSlot<K : Any, T : Any>(
         active = request
         submittedCount++
         lastSubmittedAt = now()
-        lastFailureMessage = null
         try {
             request.handle = LabyrinthFourThreadRuntime.submitWork(
                 kind = WorkKind.PLANNING,
@@ -124,12 +285,31 @@ internal class LabyrinthBalancedPlanningSlot<K : Any, T : Any>(
                 } },
                 body = {
                     request.startedAt = now()
-                    try { request.body() } finally { request.endedAt = now() }
+                    val queueMillis = TimeUnit.NANOSECONDS.toMillis(nanoTime() - request.queuedAtNanos)
+                    val label = "slot=$slotId requestId=${request.id}"
+                    AppLogger.d("LabyrinthPlanning", "$label 开始计算，排队 ${queueMillis}ms")
+                    val slowWarning = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        delay(1_500)
+                        if (request.endedAt == null) AppLogger.w("LabyrinthPlanning", "$label 计算已超过 1500ms")
+                    }
+                    try { request.body() } finally {
+                        request.endedAt = now()
+                        slowWarning.cancel()
+                    }
                 },
             )
-        } catch (_: java.util.concurrent.RejectedExecutionException) {
-            // Runtime guarantees result + quiesced callbacks even for rejection.
+            rejectionReason = null
+        } catch (rejected: RejectedExecutionException) {
+            val reason = rejected.message ?: rejected.javaClass.simpleName
+            if (reason != rejectionReason) AppLogger.w("LabyrinthPlanning", "slot=$slotId 规划队列拒绝提交：$reason", rejected)
+            rejectionReason = reason
+            // The runtime has already cancelled and quiesced the task. Keep the rejection as its cause.
+            request.outcome = Result.failure(rejected)
+            request.quiesced = true
+        } finally {
+            request.submitting = false
         }
+        complete(request)
     }
 }
 

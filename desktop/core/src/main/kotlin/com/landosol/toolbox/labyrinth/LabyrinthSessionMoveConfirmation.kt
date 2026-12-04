@@ -96,7 +96,7 @@ internal class LabyrinthSessionMoveConfirmation(
         shopBackground: Boolean,
     ): Boolean {
         clearFrames = 0
-        if (shopBackground) {
+        if (shopBackground || labyrinthPageUiOwner(pageState) == LabyrinthPageUiOwner.SHOP) {
             orphanFrames = 0
             return false
         }

@@ -9,6 +9,11 @@ import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContex
 import com.landosol.toolbox.labyrinth.kernel.planning.ModelBattlePassEstimator
 import com.landosol.toolbox.labyrinth.kernel.planning.EventBranchSpec
 import com.landosol.toolbox.labyrinth.kernel.planning.ScoreSettings
+import com.landosol.toolbox.labyrinth.kernel.planning.PlanningBudget
+import com.landosol.toolbox.labyrinth.kernel.planning.ShopItem
+import com.landosol.toolbox.labyrinth.kernel.planning.ShopItemKind
+import com.landosol.toolbox.labyrinth.kernel.planning.ShopShelfModel
+import com.landosol.toolbox.labyrinth.kernel.planning.planShopVisit
 import com.landosol.toolbox.labyrinth.kernel.planning.guildPairBranches
 import com.landosol.toolbox.labyrinth.kernel.planning.applyEventBranch
 import com.landosol.toolbox.labyrinth.kernel.planning.toPlanningRouteGraph
@@ -164,6 +169,26 @@ class PathBPlannersWiringTest {
         assertEquals(once, calls)
         choose(501)
         assertTrue(calls > once)
+    }
+
+    @Test fun areaTwoChargesRelicEstimatesAndShelfStatesToTheSameOfflineBudget() {
+        val candidate = relic("41001", "加速", "1")
+        val item = LabyrinthShopItemMatch(candidate.slotId, rect, rect, 0.9, status = LabyrinthShopItemStatus.AVAILABLE,
+            kind = LabyrinthShopItemKind.RELIC, relicMatch = candidate)
+        val shelfBudget = PlanningBudget(10_000)
+        planShopVisit(listOf(ShopItem(item.slotId, ShopItemKind.RELIC_1STAR, 1800, relicId = 41001)),
+            1800, shelfModel = ShopShelfModel.forOwnedRelics(emptySet()), refreshAvailable = false,
+            ownedCharacterIds = owned, budget = shelfBudget)
+        var calls = 0
+        val context = planning.copy(currentArea = 2, remainingShops = 0, alphaRupee = 1800,
+            passEstimator = BattlePassEstimator { _, _ -> calls++; PassEstimate(0.9, 1.0) })
+        fun decide(limit: Int) = LabyrinthShopPolicy().decide(2, listOf(item), emptyList(), refreshAvailable = false,
+            planningContext = context.copy(maxPlanningStates = limit), acquiredCharacterIds = owned)
+        assertEquals("PathB-NN", decide(10_000).planningSource)
+        val estimates = calls
+        assertTrue(estimates > 0)
+        assertEquals("规则", decide(maxOf(estimates, shelfBudget.used)).planningSource)
+        assertEquals(2 * estimates, calls)
     }
 
     @Test fun guildEventShortCircuitsSingleButtonAndSharesModelWorkAcrossWeightedPairs() {

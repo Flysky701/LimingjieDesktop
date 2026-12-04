@@ -2,8 +2,11 @@ package com.landosol.toolbox.labyrinth
 
 import com.landosol.toolbox.labyrinth.kernel.strategy.BATTLE_MODEL_GOLD_CAP
 import com.landosol.toolbox.labyrinth.concurrent.LabyrinthFourThreadRuntime
+import com.landosol.toolbox.core.logging.AppLogger
+import com.landosol.toolbox.labyrinth.kernel.planning.GlobalShopPlan
+import com.landosol.toolbox.labyrinth.kernel.planning.SHOP_PLANNING_TIMEOUT_MS
 import com.landosol.toolbox.labyrinth.kernel.planning.PlanningBudget
-import com.landosol.toolbox.labyrinth.kernel.planning.degradation
+import com.landosol.toolbox.labyrinth.kernel.planning.degradationReason
 import com.landosol.toolbox.labyrinth.kernel.planning.ShopPlanningPolicy
 import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext
 import com.landosol.toolbox.labyrinth.kernel.planning.OfficialRouteSolverBudgetExceededException
@@ -28,6 +31,10 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemKind
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopCategoryState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemStatus
+import com.landosol.toolbox.labyrinth.vision.stockIdentity
+import java.util.concurrent.CancellationException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 enum class LabyrinthShopWaitKind { COINS, ITEMS, SCAN, PLANNING, OTHER }
 
@@ -52,8 +59,9 @@ internal fun LabyrinthShopItemMatch.isIdentifiedOffer(): Boolean =
 internal fun LabyrinthShopItemMatch.skippedAfterReading(): Boolean =
     status == LabyrinthShopItemStatus.UNCONFIRMED ||
         purchasable && !imprintLabelPending && (categoryState == LabyrinthShopCategoryState.EXHAUSTED ||
-        (categoryState == LabyrinthShopCategoryState.READY && kind == LabyrinthShopItemKind.ROLE_IMPRINT &&
-            roleImprintLabel.isNullOrBlank()))
+        categoryState == LabyrinthShopCategoryState.READY && (
+            kind == LabyrinthShopItemKind.ROLE_IMPRINT && roleImprintLabel.isNullOrBlank() ||
+            kind == LabyrinthShopItemKind.RELIC && relicMatch?.recognized == true && shopBasePrice() == null))
 
 internal fun LabyrinthShopItemMatch.blocksWholeShelf(coins: Int?): Boolean = when {
     status == LabyrinthShopItemStatus.UNKNOWN -> true
@@ -152,13 +160,27 @@ class LabyrinthShopPolicy(
     private val observeDecision: ((LabyrinthShopDecision) -> Unit)? = null,
     private val choicePoolFor: (String) -> Set<String> = { emptySet() },
     internal val planningPolicy: ShopPlanningPolicy = ShopPlanningPolicy(refreshEnabled, finalArea, refreshLimitsByArea = refreshLimitsByArea, buyRelics = buyRelics),
+    private val planningNanoTime: (() -> Long)? = null,
 ) {
+    // Only completed forecasts cross from the worker to a control-thread timeout.
+    private class ShelfProgress {
+        val submittedAt = System.nanoTime()
+        @Volatile var budget: PlanningBudget? = null
+        var failure: Throwable? = null
+        @Volatile var best: GlobalShopPlan? = null
+        @Volatile var battlePoints: Map<Int, Double> = emptyMap()
+    }
+
     internal val purchasesEnabled get() = buyRelics
 
     internal var planningSlot: LabyrinthBalancedPlanningSlot<List<Any?>, LabyrinthShopDecision>? = null
-    @Volatile private var degradedVisit: Pair<Pair<Long?, Long>, String>? = null
+    internal var requestedPlanningKey: List<Any?>? = null
+        private set
+    @Volatile private var degradedVisit: Pair<Pair<Long?, Long>, Throwable>? = null
     @Volatile private var area4Assortment: Pair<Pair<Long?, Long>, ShopShelfModel>? = null
     @Volatile private var lastWholeShelf: Pair<List<Any?>, LabyrinthShopDecision>? = null
+    private var loggedStock: Pair<Long?, ShopStockVersion>? = null
+    private val loggedActions = mutableSetOf<Pair<String, String?>>()
 
     fun decide(
         currentArea: Int?,
@@ -179,6 +201,7 @@ class LabyrinthShopPolicy(
         notifyObserver: Boolean = true,
         stockVersion: ShopStockVersion = ShopStockVersion(0, 0),
     ): LabyrinthShopDecision {
+        requestedPlanningKey = null
         val inputs = if (planningContext == null) planningInputs?.invoke() else null
         val rawPlanning = planningContext ?: inputs?.first
         val effectiveCoinBalance = coinBalance ?: rawPlanning?.alphaRupee
@@ -238,6 +261,74 @@ class LabyrinthShopPolicy(
                 planningContext, acquiredCharacterIds)
         }
 
+        if (currentArea == 3) return decideArea3(items, acquired, calibratedStacks, refreshAllowed, refreshAvailable, lockedFocus, refreshAvailabilityKnown, refreshesUsedInVisit, coinBalance, stockScanComplete, allowSecondaryPurchases, planningContext, acquiredCharacterIds)
+        if (currentArea == 4) return decideArea4(items, acquired, calibratedStacks, refreshAllowed, refreshAvailable, lockedFocus, refreshAvailabilityKnown, refreshesUsedInVisit, coinBalance, stockScanComplete, allowSecondaryPurchases)
+        if (currentArea == 5) return decideArea5(items, acquired, calibratedStacks, refreshAllowed, refreshAvailable, lockedFocus, refreshAvailabilityKnown, refreshesUsedInVisit, coinBalance, stockScanComplete, allowSecondaryPurchases, allowClearancePurchases, planningContext, acquiredCharacterIds)
+        if (currentArea in noPurchaseAreas) return LabyrinthShopDecision.Close("区域${currentArea}按策略不购买商店商品，直接退出")
+
+        fun local(context: LabyrinthRunPlanningContext?, budget: PlanningBudget?) = decideLocalStock(
+            currentArea, items, acquired, calibratedStacks, lockedFocus, relicPurchasesInCycle, refreshAvailable,
+            refreshAvailabilityKnown, refreshesUsedInVisit, refreshAllowed, refreshPermitted, refreshBudget,
+            context, acquiredCharacterIds, budget)
+        if (planningContext?.enabled != true) return local(null, null)
+        val slot = planningSlot
+        val visit = (planningContext.openShop?.blockId ?: planningContext.cursorBlockId) to stockVersion.visit
+        fun recover(failure: Throwable): LabyrinthShopDecision {
+            if (failure is CancellationException || failure is VirtualMachineError) throw failure
+            val rules = local(null, null)
+            degradedVisit = visit to failure
+            return rules
+        }
+        fun calculate(): LabyrinthShopDecision {
+            if (degradedVisit?.first == visit) return local(null, null)
+            val budget = shopBudget(planningContext, slot != null)
+            return local(planningContext, budget).also { budget.checkCancelled?.invoke() }
+        }
+        if (slot == null) return try {
+            calculate()
+        } catch (failure: Throwable) {
+            recover(failure).also { AppLogger.w("PathB", "区域${currentArea}商店规划降级，采用规则", failure) }
+        }
+
+        // Only inputs that affect the viewport decision participate. Bind the button to this frame below.
+        val offers = items.map { item ->
+            val relic = item.relicMatch
+            listOf(item.slotId, item.stockIdentity(), item.purchasable, item.categoryState, item.imprintLabelPending,
+                relic?.relicId, relic?.attribute, relic?.attributeBonus,
+                (relic?.confidence ?: 0.0) >= ambiguousRelicLikeConfidence)
+        }
+        val owned = acquired.map { listOf(it.relicId, it.attribute, it.attributeBonus) }
+        val key = listOf(this, currentArea, stockVersion, offers, owned, calibratedStacks, lockedFocus,
+            relicPurchasesInCycle, refreshAvailable, refreshAvailabilityKnown, refreshesUsedInVisit,
+            planningContext.copy(walletEvidence = null, cacheFingerprint = "", remainingGraph = null, openShop = null),
+            acquiredCharacterIds)
+        requestedPlanningKey = key
+        val degraded = degradedVisit?.takeIf { it.first == visit }?.second
+        val result = if (degraded != null && slot.hasReady && !slot.isReadyFor(key)) {
+            slot.recheckFallback(key, degraded, null, ::recover)
+        } else slot.request(key, SHOP_PLANNING_TIMEOUT_MS, ::recover, ::calculate)
+        return when (result) {
+            null -> LabyrinthShopDecision.Wait("正在计算商店商品收益", LabyrinthShopWaitKind.PLANNING)
+            is LabyrinthShopDecision.BuyRelic -> {
+                val item = items.first { it.slotId == result.item.slotId }
+                result.copy(item = item, relicDecision = result.relicDecision.copy(choice = requireNotNull(item.relicMatch)))
+            }
+            is LabyrinthShopDecision.BuyRoleImprint -> result.copy(item = items.first { it.slotId == result.item.slotId })
+            else -> result
+        }
+    }
+
+    private fun shopBudget(context: LabyrinthRunPlanningContext, async: Boolean): PlanningBudget =
+        PlanningBudget.forShop(context.maxPlanningStates, planningNanoTime ?: System::nanoTime.takeIf { async },
+            LabyrinthFourThreadRuntime.currentToken()?.let { it::checkpoint })
+
+    private fun decideLocalStock(
+        currentArea: Int?, items: List<LabyrinthShopItemMatch>, acquired: List<LabyrinthObservedRelic>,
+        calibratedStacks: Map<LabyrinthRelicMark, Int>, lockedFocus: LabyrinthRelicMark?, relicPurchasesInCycle: Int,
+        refreshAvailable: Boolean, refreshAvailabilityKnown: Boolean, refreshesUsedInVisit: Int,
+        refreshAllowed: Boolean, refreshPermitted: Boolean, refreshBudget: Int?, planningContext: LabyrinthRunPlanningContext?,
+        acquiredCharacterIds: Set<String>, budget: PlanningBudget?,
+    ): LabyrinthShopDecision {
         fun planShelf(
             relics: List<LabyrinthShopItemMatch>,
             imprint: LabyrinthShopItemMatch?,
@@ -272,24 +363,18 @@ class LabyrinthShopPolicy(
             })
             if (offers.size != relics.size + (if (imprint == null) 0 else 1) ||
                 offers.map { it.itemId }.distinct().size != offers.size || items.any { it.imprintLabelPending }) return null
-            var degraded: String? = null
-            val plan = tryPathB({ degraded = it.degradation("商店") }) {
-                planShopVisit(offers, gold, planning.scoreSettings, planning.difficulty,
-                    ShopDiscountModel(planning.enhanceNode21, 40003 in planning.observedRelicIds),
-                    shelfModel = ShopShelfModel.forOwnedRelics(planning.observedRelicIds),
-                    refreshCount = refreshesUsedInVisit,
-                    maxRefreshes = minOf(areaRefreshBudget ?: Int.MAX_VALUE, planning.scoreSettings.maxShopRefreshes),
-                    refreshAvailable = areaRefreshPermitted && refreshAvailable,
-                    remainingShops = planning.remainingShops.coerceAtLeast(1),
-                    maxStates = planning.maxPlanningStates,
-                    ownedCharacterIds = acquiredCharacterIds.mapTo(hashSetOf(), ::canonicalLabyrinthRoleId))
-            }
-            if (plan == null && degraded == null) return null
-            val plannedSlots = plan?.buyIndices?.map { offers[it].itemId } ?: offers.filter {
-                planning.planningState(acquiredCharacterIds).discount.price(it.basePrice) <= gold
-            }.map { it.itemId }
-            val source = degraded ?: "PathB-官方分"
-            val explanation = degraded ?: "按当前余额与参考价估计商店收益 ${"%.1f".format(requireNotNull(plan).expectedPts)} 分"
+            val plan = planShopVisit(offers, gold, planning.scoreSettings, planning.difficulty,
+                ShopDiscountModel(planning.enhanceNode21, 40003 in planning.observedRelicIds),
+                shelfModel = ShopShelfModel.forOwnedRelics(planning.observedRelicIds),
+                refreshCount = refreshesUsedInVisit,
+                maxRefreshes = minOf(areaRefreshBudget ?: Int.MAX_VALUE, planning.scoreSettings.maxShopRefreshes),
+                refreshAvailable = areaRefreshPermitted && refreshAvailable,
+                remainingShops = planning.remainingShops.coerceAtLeast(1),
+                budget = requireNotNull(budget),
+                ownedCharacterIds = acquiredCharacterIds.mapTo(hashSetOf(), ::canonicalLabyrinthRoleId))
+            val plannedSlots = plan.buyIndices.map { offers[it].itemId }
+            val source = "PathB-官方分"
+            val explanation = "按当前余额与参考价估计商店收益 ${"%.1f".format(plan.expectedPts)} 分"
             val selected = relics.firstOrNull { it.relicMatch == relicDecision?.choice }
             if (selected != null && selected.slotId in plannedSlots && relicDecision != null) {
                 return LabyrinthShopDecision.BuyRelic(selected, relicDecision, relicDecision.planningSource
@@ -301,24 +386,15 @@ class LabyrinthShopPolicy(
             if (imprint != null && imprint.slotId in plannedSlots) {
                 return LabyrinthShopDecision.BuyRoleImprint(imprint, requireNotNull(imprint.roleImprintLabel), explanation, source)
             }
-            if (plan?.shouldRefresh == true) return LabyrinthShopDecision.Refresh(explanation, source)
+            if (plan.shouldRefresh) return LabyrinthShopDecision.Refresh(explanation, source)
             return LabyrinthShopDecision.Close(explanation, planningSource = source)
         }
 
-        if (currentArea == 3) return decideArea3(items, acquired, calibratedStacks, refreshAllowed, refreshAvailable, lockedFocus, refreshAvailabilityKnown, refreshesUsedInVisit, coinBalance, stockScanComplete, allowSecondaryPurchases, planningContext, acquiredCharacterIds)
-        if (currentArea == 4) return decideArea4(items, acquired, calibratedStacks, refreshAllowed, refreshAvailable, lockedFocus, refreshAvailabilityKnown, refreshesUsedInVisit, coinBalance, stockScanComplete, allowSecondaryPurchases)
-        if (currentArea == 5) return decideArea5(items, acquired, calibratedStacks, refreshAllowed, refreshAvailable, lockedFocus, refreshAvailabilityKnown, refreshesUsedInVisit, coinBalance, stockScanComplete, allowSecondaryPurchases, allowClearancePurchases, planningContext, acquiredCharacterIds)
         // See [clearanceArea]: a dark refill button in area 5 unlocks the clearance ladder at the
         // end of this function, and suspends the "still reading / ambiguous / unknown" waits so a
         // row that never resolves cannot park the visit for ever.
         val clearance = currentArea != null && currentArea in clearanceArea &&
             refreshPermitted && refreshAvailabilityKnown && !refreshAvailable
-        // Area 4 is a hard saving stop: no purchase and no 300-coin refresh, so the coins survive
-        // into area 5. This is independent of the configured refresh starting area -- lowering
-        // that to 3 must affect areas 3 and 5 only, never hand area 4 a spending license.
-        if (currentArea != null && currentArea in noPurchaseAreas) {
-            return LabyrinthShopDecision.Close("区域${currentArea}按策略不购买商店商品，直接退出")
-        }
 
         // Exact role identity is required before spending coins on an imprint. A coarse
         // ROLE_IMPRINT classification is still useful because it proves the slot is not a relic
@@ -445,6 +521,7 @@ class LabyrinthShopPolicy(
                 lockedFocus = lockedFocus,
                 planningContext = planningContext,
                 acquiredCharacterIds = acquiredCharacterIds,
+                budget = budget,
             )
             if (relicDecision != null) {
                 planShelf(recognizedRelicItems, purchasableRoleImprint, relicDecision)?.let { return it }
@@ -525,6 +602,7 @@ class LabyrinthShopPolicy(
                 lockedFocus = lockedFocus,
                 planningContext = planningContext,
                 acquiredCharacterIds = acquiredCharacterIds,
+                budget = budget,
             )
             if (relicDecision != null) {
                 val item = clearanceRelicItems.first { it.relicMatch?.relicId == relicDecision.choice.relicId }
@@ -591,115 +669,47 @@ class LabyrinthShopPolicy(
         val block = planning.openShop?.blockId ?: planning.cursorBlockId
         val visit = block to version.visit
         val graph = planning.remainingGraph
-        val cacheKey = listOf(this, area, block, version, items, state.copy(openShop = null, walletEvidence = null),
-            gold, used, buttonEnabled, graph?.nodes, graph?.children, graph?.starts, graph?.areaEnds, graph?.clearEnds,
-            planning.passEstimator, planning.upcomingExams, planning.reachableShops,
-            planning.selectedExams, planning.confirmedBlockIds, settings, planning.regularShopShelfModel, planning.maxPlanningStates, planning.openShop?.initialShelf, focus)
+        val buyable = items.filter { it.purchasable }
+        val current = buyable.associateBy { it.offerKey ?: it.slotId }
+        if (current.size != buyable.size) return LabyrinthShopDecision.Wait("等待整店商品位置复核", LabyrinthShopWaitKind.ITEMS)
+        val identifiedOffers = current.mapNotNull { (key, item) ->
+            if (!item.isIdentifiedOffer()) return@mapNotNull null
+            val price = item.shopBasePrice() ?: return@mapNotNull null
+            val relic = item.relicMatch?.takeIf { item.kind == LabyrinthShopItemKind.RELIC }
+            val id = relic?.relicId?.toIntOrNull()
+            val kind = if (id == null) {
+                if (item.choiceRoleImprint) ShopItemKind.ROLE_CHOICE_IMPRINT else ShopItemKind.ROLE_IMPRINT
+            } else when (relic?.rarity) {
+                1 -> ShopItemKind.RELIC_1STAR
+                2 -> ShopItemKind.RELIC_2STAR
+                3 -> ShopItemKind.RELIC_3STAR
+                4 -> ShopItemKind.RELIC_4STAR
+                else -> return@mapNotNull null
+            }
+            val mark = LabyrinthRelicMark.fromLabel(relic?.attribute)
+            val bonus = relic?.attributeBonus?.trim()?.toIntOrNull()?.takeIf { it > 0 }
+            val award = if (mark != null && bonus != null) RelicMarkAward(mark, bonus) else null
+            val pool = if (item.choiceRoleImprint) choicePoolFor(requireNotNull(item.roleImprintLabel))
+                .mapTo(sortedSetOf(), ::canonicalLabyrinthRoleId) else emptySet()
+            ShopItem(key, kind, price, relicId = id, markAward = award,
+                choicePool = pool, observedPrice = item.observedPrice)
+        }
+        val affordable = identifiedOffers.filter { it.relicId !in relicIds && (it.observedPrice ?: state.discount.price(it.basePrice)) <= gold }
+        val canRefresh = refreshFee != null && gold >= refreshFee && buttonEnabled
+        val cacheKey = listOf(this, area, block, version, identifiedOffers, identifiedOffers.map { current.getValue(it.itemId).roleImprintLabel },
+            state.copy(openShop = null, walletEvidence = null), used, canRefresh, graph,
+            planning.passEstimator, planning.upcomingExams, planning.reachableShops, planning.selectedExams,
+            planning.confirmedBlockIds, settings, planning.regularShopShelfModel, planning.maxPlanningStates,
+            planning.openShop?.initialShelf, focus)
         lastWholeShelf?.takeIf { it.first == cacheKey }?.let { return it.second }
         val slot = planningSlot
-        fun calculate(): LabyrinthShopDecision {
-            val last = planning.reachableShops.none { it.blockId != block } && planning.remainingShops <= 1 &&
-                graph?.nodes?.values.orEmpty().none {
-                    it.blockType == com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes.SHOP && it.blockId != block
-                }
-            val work = LabyrinthFourThreadRuntime.currentToken()
-            val checkCancelled = work?.let { it::checkpoint }
-            val buyable = items.filter { it.purchasable }
-            val current = buyable.associateBy { it.offerKey ?: it.slotId }
-            if (current.size != buyable.size) return LabyrinthShopDecision.Wait("等待整店商品位置复核", LabyrinthShopWaitKind.ITEMS)
-            val identifiedOffers = current.mapNotNull { (key, item) ->
-                if (!item.isIdentifiedOffer()) return@mapNotNull null
-                val price = item.shopBasePrice() ?: return@mapNotNull null
-                val relic = item.relicMatch?.takeIf { item.kind == LabyrinthShopItemKind.RELIC }
-                val id = relic?.relicId?.toIntOrNull()
-                val kind = if (id == null) {
-                    if (item.choiceRoleImprint) ShopItemKind.ROLE_CHOICE_IMPRINT else ShopItemKind.ROLE_IMPRINT
-                } else when (relic?.rarity) {
-                    1 -> ShopItemKind.RELIC_1STAR
-                    2 -> ShopItemKind.RELIC_2STAR
-                    3 -> ShopItemKind.RELIC_3STAR
-                    4 -> ShopItemKind.RELIC_4STAR
-                    else -> return@mapNotNull null
-                }
-                val mark = LabyrinthRelicMark.fromLabel(relic?.attribute)
-                val bonus = relic?.attributeBonus?.trim()?.toIntOrNull()?.takeIf { it > 0 }
-                val award = if (mark != null && bonus != null) RelicMarkAward(mark, bonus) else null
-                val pool = if (item.choiceRoleImprint) choicePoolFor(requireNotNull(item.roleImprintLabel))
-                    .mapTo(sortedSetOf(), ::canonicalLabyrinthRoleId) else emptySet()
-                ShopItem(key, kind, price, relicId = id, markAward = award,
-                    choicePool = pool, observedPrice = item.observedPrice)
-            }
-            val affordable = identifiedOffers.filter { it.relicId !in relicIds && (it.observedPrice ?: state.discount.price(it.basePrice)) <= gold }
-            val relicOffers = affordable.mapNotNull { item -> item.relicId?.let { it to item.markAward } }.toMap()
-            val refreshModel = if (area == 4) {
-                planning.openShop?.initialShelf?.let(planningPolicy::area4Stock)
-                    ?: area4Assortment?.takeIf { it.first == visit }?.second
-                    ?: planningPolicy.area4Stock(identifiedOffers).also { if (identifiedOffers.isNotEmpty()) area4Assortment = visit to it }
-            } else planning.regularShopShelfModel ?: ShopShelfModel.forOwnedRelics(relicIds)
-            var battlePoints = emptyMap<Int, Double>()
-            var degraded = degradedVisit?.takeIf { it.first == visit }?.second
-            val budget = PlanningBudget(planning.maxPlanningStates, checkCancelled)
-            val plan = if (degraded != null) null else try {
-                val continuationModel = officialShopContinuationModel(planning, state, config, checkCancelled = checkCancelled, budget = budget)
-                    ?: if (last && planning.remainingGraph == null) {
-                        // A final-boss-only preview can recover the fixed boss, block and clear score from its exam.
-                        val boss = planning.upcomingExams.firstOrNull { it.isFinalBoss }
-                        val fixedTicks = if (boss == null) 0L else (settings.bossPts.toLong() +
-                            settings.blockPts.getValue(5) + settings.areaClearPts.getValue(5)) *
-                            settings.scoreRates.getValue(planning.difficulty)
-                        val pass = if (boss == null) 1.0 else config.midRunBossWinProb
-                        val walletBattle = boss != null && planning.passEstimator != null &&
-                            roles.size >= 5 && (50003 in relicIds || 50009 in relicIds)
-                        val estimates = mutableMapOf<ShopExitState, Pair<Double, Boolean>>()
-                        val finish: (ShopExitState) -> ShopContinuation = { exit ->
-                            val points = (exit.scoreTicks + fixedTicks) / 100
-                            val (chance, modeled) = if (!walletBattle) pass to false else estimates.getOrPut(
-                                exit.copy(gold = exit.gold.coerceAtMost(BATTLE_MODEL_GOLD_CAP), scoreTicks = 0, concreteAssets = true)) {
-                                budget.reserve()
-                                planning.passEstimator!!.estimate(state.copy(ownedCharacterIds = exit.roles,
-                                    relicIds = exit.relics, markStacks = exit.marks, alphaRupee = exit.gold,
-                                    reviveAvailable = exit.reviveAvailable, checkCancelled = checkCancelled), boss!!)?.let { it.pPass to true } ?: (pass to false)
-                            }
-                            ShopContinuation(points * chance, if (points >= planning.targetScore) chance else 0.0,
-                                boss?.expectedTimeSec ?: 0.0, usedBattleModel = modeled)
-                        }
-                        val discountRelicOnly = setOf(40003)
-                        val canonShop: (ShopExitState) -> ShopExitState = { exit ->
-                            if (exit.concreteAssets || walletBattle) exit
-                            else exit.copy(roles = emptySet(), marks = emptyMap(),
-                                relics = if (40003 in exit.relics) discountRelicOnly else emptySet())
-                        }
-                        OfficialShopContinuationModel(
-                            evaluate = finish,
-                            support = ShopContinuationSupport(
-                                canonicalizeAnonymousShopState = canonShop,
-                                canonicalizeAnonymousExit = { exit ->
-                                    val base = canonShop(exit)
-                                    if (!walletBattle && !base.concreteAssets && base.gold != 0) base.copy(gold = 0) else base
-                                },
-                                affineAnonymousClearProb = if (!walletBattle && planning.targetScore <= 0L) { { pass } } else null,
-                                rolesMatterForConcreteExit = walletBattle, rolesMatterForAnonymousExit = walletBattle,
-                            ),
-                        )
-                    } else return LabyrinthShopDecision.Wait("等待当前商店的后续路线")
-                val estimator = planning.passEstimator
-                if (relicOffers.isNotEmpty() && estimator != null) {
-                    battlePoints = evaluateRelicChoices(state.copy(checkCancelled = checkCancelled), relicOffers.keys,
-                        planning.selectedExams, estimator, settings,
-                        relicMarks = relicOffers.mapNotNull { (id, mark) -> mark?.let { id to it } }.toMap(), shopCurve = { 0.0 })
-                        .associate { it.relicId to it.battleDeltaPts + it.markSynergyPts }
-                }
-                planGlobalShopVisit(affordable, initial, settings, planning.difficulty,
-                    { ShopDiscountModel(state.discount.enhanceNode21, 40003 in it.relics) },
-                    refreshModel, version, used, last, area, buttonEnabled, planning.targetScore, config,
-                    continuationModel.evaluate, continuationModel.support, checkCancelled = checkCancelled, budget = budget)
-            } catch (limit: OfficialRouteSolverBudgetExceededException) {
-                degraded = limit.degradation("区域${area}商店")
-                degradedVisit = visit to requireNotNull(degraded)
-                null
-            }
+        val progress = ShelfProgress()
+
+        fun decision(plan: GlobalShopPlan?, degraded: String? = null): LabyrinthShopDecision {
+            val battlePoints = progress.battlePoints
             val source = degraded ?: pathBSource(requireNotNull(plan).value.usedBattleModel)
             val reason = if (plan == null) "$source，按当前货架的收集与战斗收益选购"
+            else if (degraded != null) "$source，采用已算完的货架方案"
             else if (planning.targetScore > 0)
                 "整店与后续路线：达标概率 ${"%.1f".format(plan.value.hitProbability * 100)}%，预计 ${"%.1f".format(plan.value.timeSeconds)} 秒"
             else "整店与后续路线：预计结算 ${"%.1f".format(plan.value.expectedScore)} 分"
@@ -734,9 +744,129 @@ class LabyrinthShopPolicy(
                 }
             }
         }
-        if (slot != null) return slot.request(cacheKey, ::calculate)
-            ?: LabyrinthShopDecision.Wait("正在计算整店与后续路线", LabyrinthShopWaitKind.PLANNING)
-        return calculate().also { lastWholeShelf = cacheKey to it }
+        fun recover(failure: Throwable): LabyrinthShopDecision {
+            val reason = when (failure) {
+                is CancellationException, is VirtualMachineError -> throw failure
+                is OfficialRouteSolverBudgetExceededException -> failure.degradationReason
+                is TimeoutException -> "整店规划超时降级"
+                else -> "整店规划异常降级"
+            }
+            LabyrinthFourThreadRuntime.currentToken()?.checkpoint()
+            progress.failure = failure
+            val completed = if (failure is OfficialRouteSolverBudgetExceededException || failure is TimeoutException) progress.best else null
+            return decision(completed, reason).also { degradedVisit = visit to failure }
+        }
+
+        fun calculate(): LabyrinthShopDecision {
+            degradedVisit?.takeIf { it.first == visit }?.let { return recover(it.second) }
+            val last = planning.reachableShops.none { it.blockId != block } && planning.remainingShops <= 1 &&
+                graph?.nodes?.values.orEmpty().none {
+                    it.blockType == com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes.SHOP && it.blockId != block
+                }
+            val budget = shopBudget(planning, slot != null)
+            progress.budget = budget
+            val checkCancelled = budget.checkCancelled
+            val relicOffers = affordable.mapNotNull { item -> item.relicId?.let { it to item.markAward } }.toMap()
+            val refreshModel = if (area == 4) {
+                planning.openShop?.initialShelf?.let(planningPolicy::area4Stock)
+                    ?: area4Assortment?.takeIf { it.first == visit }?.second
+                    ?: planningPolicy.area4Stock(identifiedOffers).also { if (identifiedOffers.isNotEmpty()) area4Assortment = visit to it }
+            } else planning.regularShopShelfModel ?: ShopShelfModel.forOwnedRelics(relicIds)
+            val continuationModel = officialShopContinuationModel(planning, state, config, checkCancelled = checkCancelled, budget = budget)
+                ?: if (last && planning.remainingGraph == null) {
+                    // A final-boss-only preview can recover the fixed boss, block and clear score from its exam.
+                    val boss = planning.upcomingExams.firstOrNull { it.isFinalBoss }
+                    val fixedTicks = if (boss == null) 0L else (settings.bossPts.toLong() +
+                        settings.blockPts.getValue(5) + settings.areaClearPts.getValue(5)) *
+                        settings.scoreRates.getValue(planning.difficulty)
+                    val pass = if (boss == null) 1.0 else config.midRunBossWinProb
+                    val walletBattle = boss != null && planning.passEstimator != null &&
+                        roles.size >= 5 && (50003 in relicIds || 50009 in relicIds)
+                    val estimates = mutableMapOf<ShopExitState, Pair<Double, Boolean>>()
+                    val finish: (ShopExitState) -> ShopContinuation = { exit ->
+                        val points = (exit.scoreTicks + fixedTicks) / 100
+                        val (chance, modeled) = if (!walletBattle) pass to false else estimates.getOrPut(
+                            exit.copy(gold = exit.gold.coerceAtMost(BATTLE_MODEL_GOLD_CAP), scoreTicks = 0, concreteAssets = true)) {
+                            budget.reserveEstimate()
+                            planning.passEstimator!!.estimate(state.copy(ownedCharacterIds = exit.roles,
+                                relicIds = exit.relics, markStacks = exit.marks, alphaRupee = exit.gold,
+                                reviveAvailable = exit.reviveAvailable, checkCancelled = checkCancelled), boss!!)?.let { it.pPass to true } ?: (pass to false)
+                        }
+                        ShopContinuation(points * chance, if (points >= planning.targetScore) chance else 0.0,
+                            boss?.expectedTimeSec ?: 0.0, usedBattleModel = modeled)
+                    }
+                    val discountRelicOnly = setOf(40003)
+                    val canonShop: (ShopExitState) -> ShopExitState = { exit ->
+                        if (exit.concreteAssets || walletBattle) exit
+                        else exit.copy(roles = emptySet(), marks = emptyMap(),
+                            relics = if (40003 in exit.relics) discountRelicOnly else emptySet())
+                    }
+                    OfficialShopContinuationModel(
+                        evaluate = finish,
+                        support = ShopContinuationSupport(
+                            canonicalizeAnonymousShopState = canonShop,
+                            canonicalizeAnonymousExit = { exit ->
+                                val base = canonShop(exit)
+                                if (!walletBattle && !base.concreteAssets && base.gold != 0) base.copy(gold = 0) else base
+                            },
+                            affineAnonymousClearProb = if (!walletBattle && planning.targetScore <= 0L) { { pass } } else null,
+                            rolesMatterForConcreteExit = walletBattle, rolesMatterForAnonymousExit = walletBattle,
+                        ),
+                    )
+                } else return decision(null, "缺少后续路线降级")
+            val estimator = planning.passEstimator
+            if (relicOffers.isNotEmpty() && estimator != null) {
+                progress.battlePoints = evaluateRelicChoices(state.copy(checkCancelled = checkCancelled), relicOffers.keys,
+                    planning.selectedExams, budget.metered(estimator), settings,
+                    relicMarks = relicOffers.mapNotNull { (id, mark) -> mark?.let { id to it } }.toMap(), shopCurve = { 0.0 })
+                    .associate { it.relicId to it.battleDeltaPts + it.markSynergyPts }
+            }
+            val plan = planGlobalShopVisit(affordable, initial, settings, planning.difficulty,
+                { ShopDiscountModel(state.discount.enhanceNode21, 40003 in it.relics) },
+                refreshModel, version, used, last, area, canRefresh, planning.targetScore, config,
+                continuationModel.evaluate, continuationModel.support, checkCancelled = checkCancelled, budget = budget,
+                onBestPlan = { progress.best = it })
+            return decision(plan)
+        }
+        fun report(result: LabyrinthShopDecision) {
+            val (action, reason) = when (result) {
+                is LabyrinthShopDecision.BuyRelic -> "购买遗物 ${result.item.offerKey ?: result.item.slotId}" to result.relicDecision.reason
+                is LabyrinthShopDecision.BuyRoleImprint -> "购买印记 ${result.label}" to result.reason
+                is LabyrinthShopDecision.Refresh -> "刷新" to result.reason
+                is LabyrinthShopDecision.Close -> "退出" to result.reason
+                is LabyrinthShopDecision.Wait -> return
+            }
+            val stock = block to version
+            if (loggedStock != stock) {
+                loggedStock = stock
+                loggedActions.clear()
+            }
+            if (!loggedActions.add(action to result.planningSource)) return
+            val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - progress.submittedAt)
+            val budget = progress.budget
+            val summary = "区域${area}商店 访次=${version.visit} 耗时=${elapsed}ms 状态=${budget?.used ?: 0} " +
+                "模型估值=${budget?.estimates ?: 0} 动作=$action 原因=$reason"
+            if (result.planningSource?.contains("降级") == true) AppLogger.w("PathB", summary, progress.failure)
+            else AppLogger.i("PathB", summary)
+        }
+        // The first fresh frame after timeout may already have a different key. Recheck its local
+        // offers directly so that publishing another asynchronous fallback cannot renew the frame fence.
+        if (slot != null) {
+            requestedPlanningKey = cacheKey
+            val degraded = degradedVisit?.takeIf { it.first == visit }?.second
+            val result = if (degraded != null && slot.hasReady && !slot.isReadyFor(cacheKey)) {
+                slot.recheckFallback(cacheKey, degraded, ::report, ::recover)
+            } else slot.request(cacheKey, SHOP_PLANNING_TIMEOUT_MS, ::recover, ::report, ::calculate)
+            return result ?: LabyrinthShopDecision.Wait("正在计算整店与后续路线", LabyrinthShopWaitKind.PLANNING)
+        }
+        return try {
+            calculate()
+        } catch (failure: Throwable) {
+            recover(failure)
+        }.also {
+            lastWholeShelf = cacheKey to it
+            report(it)
+        }
     }
 
     // ===== Area 3/4/5 legacy purchase order =====
