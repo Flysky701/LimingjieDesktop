@@ -2,6 +2,7 @@ package com.landosol.toolbox.labyrinth.vision
 
 import com.landosol.toolbox.vision.PixelImage
 import com.landosol.toolbox.labyrinth.LabyrinthCharacterAttribute
+import com.landosol.toolbox.labyrinth.canonicalLabyrinthRoleId
 import kotlinx.serialization.Serializable
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -23,6 +24,16 @@ enum class LabyrinthBattleElementFilter(val label: String) {
     EFFECTIVE_EFFECT("有效效果"),
     UNKNOWN("未知"),
 }
+
+internal val LabyrinthBattleElementFilter.attribute: LabyrinthCharacterAttribute?
+    get() = when (this) {
+        LabyrinthBattleElementFilter.FIRE -> LabyrinthCharacterAttribute.FIRE
+        LabyrinthBattleElementFilter.WATER -> LabyrinthCharacterAttribute.WATER
+        LabyrinthBattleElementFilter.WIND -> LabyrinthCharacterAttribute.WIND
+        LabyrinthBattleElementFilter.LIGHT -> LabyrinthCharacterAttribute.LIGHT
+        LabyrinthBattleElementFilter.DARK -> LabyrinthCharacterAttribute.DARK
+        else -> null
+    }
 
 @Serializable
 data class LabyrinthBattleFilterObservation(
@@ -350,6 +361,7 @@ class LabyrinthBattleTeamRecognizer(
     fun recognize(
         frame: PixelImage,
         rosterCharacterIds: Set<String> = emptySet(),
+        committedBossCharacterIds: Set<String> = emptySet(),
     ): LabyrinthBattleTeamObservation {
         roster = rosterCharacterIds.takeIf(Set<String>::isNotEmpty)
         val bossIndex = detectBossTeamIndex(frame)
@@ -362,7 +374,7 @@ class LabyrinthBattleTeamRecognizer(
         val cached = stableObservation
         if (cached == null) {
             viewportRevision = 1L
-            return recognizeStable(frame, layout, signature)
+            return recognizeStable(frame, layout, signature).withoutCommittedBossCards(committedBossCharacterIds)
         }
         if (signature == stableSignature) {
             pendingSignature = null
@@ -387,7 +399,7 @@ class LabyrinthBattleTeamRecognizer(
                 viewportRevision = viewportRevision,
             )
             stableObservation = refreshed
-            return refreshed
+            return refreshed.withoutCommittedBossCards(committedBossCharacterIds)
         }
 
         if (pendingSignature == signature) {
@@ -400,7 +412,19 @@ class LabyrinthBattleTeamRecognizer(
         if (pendingStableFrames < requiredStableFrames) {
             return waitingForStability(layout)
         }
-        return recognizeStable(frame, layout, signature)
+        return recognizeStable(frame, layout, signature).withoutCommittedBossCards(committedBossCharacterIds)
+    }
+
+    private fun LabyrinthBattleTeamObservation.withoutCommittedBossCards(
+        committedIds: Set<String>,
+    ): LabyrinthBattleTeamObservation {
+        if ((bossTeamIndex ?: 1) <= 1 || committedIds.isEmpty()) return this
+        // Keep occupied portraits in the matcher so they can beat lookalikes, then withhold
+        // their cards from selection even when dimming lowered the best match below trust.
+        return copy(visibleCharacters = visibleCharacters.filterNot { match ->
+            val id = match.characterId ?: match.suspectedCharacterId
+            id != null && canonicalLabyrinthRoleId(id) in committedIds
+        })
     }
 
     private fun recognizeStable(
@@ -1030,6 +1054,7 @@ class LabyrinthBattleTeamRecognizer(
         return layout.visibleSlots.mapNotNull { slot ->
             observeSlot(frame, slot, selected = false, topRow = true, openingCard = openingCard,
                 viewport = layout.viewport, allowInitial1088GeometryRefinement = openingCard && openingGeometryRefinementMode,
+                filterAttribute = layout.currentFilter.attribute.takeUnless { openingCard },
                 cached = bySlot[slot.id])
         }
     }
@@ -1042,6 +1067,7 @@ class LabyrinthBattleTeamRecognizer(
         openingCard: Boolean,
         viewport: EntryReferenceRect,
         allowInitial1088GeometryRefinement: Boolean = false,
+        filterAttribute: LabyrinthCharacterAttribute? = null,
         cached: LabyrinthBattleCharacterMatch? = null,
     ): LabyrinthBattleCharacterMatch? {
         val screenRect = mapSlotRect(frame, slot) ?: return null
@@ -1088,11 +1114,8 @@ class LabyrinthBattleTeamRecognizer(
             width = (recognitionRect.width - ICON_CARD_HORIZONTAL_INSET).coerceAtLeast(16),
             height = (recognitionRect.width - ICON_CARD_HORIZONTAL_INSET).coerceAtLeast(16),
         )
-        var requiredAttribute = if (!selected && visibleRecognitionRect == recognitionRect) {
-            recognizeCardAttribute(frame, recognitionRect)
-        } else {
-            null
-        }
+        var badgeAttribute = recognitionRect
+            .takeIf { !selected && visibleRecognitionRect == it }?.let { recognizeCardAttribute(frame, it) }
         val visibleTopRatio =
             (visibleRecognitionRect.top - recognitionRect.top).toDouble() / recognitionRect.height.toDouble()
         val visibleHeightRatio = visibleRecognitionRect.height.toDouble() / recognitionRect.height.toDouble()
@@ -1147,7 +1170,7 @@ class LabyrinthBattleTeamRecognizer(
             // The right-most badge is the stable elemental attribute. It is not used as identity
             // by itself; it only removes known candidates of a different attribute. If the badge
             // is unclear this returns null and the matcher falls back to the full icon pack.
-            requiredAttribute = requiredAttribute,
+            requiredAttribute = filterAttribute ?: badgeAttribute,
             rosterCharacterIds = candidateRoster,
         )
         var originalMatchRoi = iconRect
@@ -1158,6 +1181,8 @@ class LabyrinthBattleTeamRecognizer(
                 width = (screenRect.width - ICON_CARD_HORIZONTAL_INSET).coerceAtLeast(16),
                 height = (screenRect.width - ICON_CARD_HORIZONTAL_INSET).coerceAtLeast(16),
             )
+            val detectedAttribute = screenRect
+                .takeIf { !selected && visibleScreenRect == it }?.let { recognizeCardAttribute(frame, it) }
             val detectedCharacter = iconMatcher.match(
                 frame = frame,
                 iconRect = detectedIconRect,
@@ -1174,9 +1199,7 @@ class LabyrinthBattleTeamRecognizer(
                         (visibleScreenRect.height.toDouble() / screenRect.height).coerceIn(0.0, 1.0)
                     } else 1.0,
                 ),
-                requiredAttribute = if (!selected && visibleScreenRect == screenRect) {
-                    recognizeCardAttribute(frame, screenRect)
-                } else null,
+                requiredAttribute = filterAttribute ?: detectedAttribute,
                 rosterCharacterIds = candidateRoster,
             )
             // A second attempt still has to pass the same confidence and different-role margin.
@@ -1184,9 +1207,7 @@ class LabyrinthBattleTeamRecognizer(
             if (detectedCharacter.trusted) {
                 character = detectedCharacter
                 originalMatchRoi = detectedIconRect
-                requiredAttribute = if (!selected && visibleScreenRect == screenRect) {
-                    recognizeCardAttribute(frame, screenRect)
-                } else null
+                badgeAttribute = detectedAttribute
             }
         }
         val beforeRefinement = character
@@ -1212,7 +1233,7 @@ class LabyrinthBattleTeamRecognizer(
                 iconRect = iconRect,
                 initial = character,
                 mask = characterMask,
-                requiredAttribute = requiredAttribute,
+                requiredAttribute = filterAttribute ?: badgeAttribute,
                 rosterCharacterIds = candidateRoster,
                 onCandidateMatch = refinementCrops?.let { crops ->
                     { rect: EntryPixelRect, match: LabyrinthCharacterIconMatch ->
@@ -1272,7 +1293,7 @@ class LabyrinthBattleTeamRecognizer(
             rivalMargin = character.rivalMargin,
             suspectedCharacterId = character.suspectedCharacterId,
             suspectedDisplayName = character.suspectedDisplayName,
-            detectedAttribute = requiredAttribute,
+            detectedAttribute = badgeAttribute,
             initial1088RefinementEvidence = initial1088Evidence,
             iconCandidates = character.candidates.take(3),
         )

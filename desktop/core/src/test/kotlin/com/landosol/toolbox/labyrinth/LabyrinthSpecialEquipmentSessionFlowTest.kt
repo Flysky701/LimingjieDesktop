@@ -795,6 +795,7 @@ class LabyrinthSpecialEquipmentSessionFlowTest {
         // 弹窗1 上「装备确定」连续两帧可点击 ⇒ 第二帧点它。
         assertTrue(flowFrame(session, teamPageFrame(mainDialogObservation(enabled = true)), 1_000L))
         assertTrue(flowFrame(session, teamPageFrame(mainDialogObservation(enabled = true)), 1_200L))
+        awaitActionLatch(session)
         assertEquals(LabyrinthSpecialEquipmentFlowStage.AWAIT_ACK_EQUIP, flowStage(session))
         // 回到编组页 ⇒ 本轮结束，且这一帧交还给既有路径（返回 false）。
         assertFalse(

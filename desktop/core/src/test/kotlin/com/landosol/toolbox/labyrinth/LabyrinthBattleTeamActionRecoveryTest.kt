@@ -5,12 +5,15 @@ import com.landosol.toolbox.automation.AutomationSessionId
 import com.landosol.toolbox.automation.AutomationSessionManager
 import com.landosol.toolbox.automation.SessionBoundActionExecutor
 import com.landosol.toolbox.automation.GAME_NOT_FOREGROUND_REASON
+import com.landosol.toolbox.automation.capture.CapturedFrame
+import com.landosol.toolbox.labyrinth.node.NodeTemplateSet
 import com.landosol.toolbox.labyrinth.vision.EntryAnchorId
 import com.landosol.toolbox.labyrinth.vision.EntryAnchorMatch
 import com.landosol.toolbox.labyrinth.vision.EntryPixelRect
 import com.landosol.toolbox.labyrinth.vision.LabyrinthAnchorScores
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleCharacterMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleElementFilter
+import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleFilterObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleScrollbarObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleTeamObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleTeamRecognitionState
@@ -19,7 +22,12 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthSpecialEquipmentObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthSpecialEquipmentStage
+import com.landosol.toolbox.vision.NativeBitmap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -47,6 +55,183 @@ class LabyrinthBattleTeamActionRecoveryTest {
     private val mainAutoRect = EntryPixelRect(995, 922, 387, 71)
 
     private val roleIds = (1..5).map { "r$it" }
+
+    @Test
+    fun `ignored character taps switch to a replacement after three attempts despite viewport revisions`() = runBlocking {
+        withSession(specialEquipment = false, roleCount = 6) { session, _ ->
+            val frame = teamFrame()
+            val observation = requireNotNull(frame.battleTeamSelection)
+            val original = observation.selectedCharacters.last()
+            val visible = original.copy(slotId = "available_row_2_1", selected = false)
+            val replacement = visible.copy(slotId = "available_row_2_2", characterId = "r6", displayName = "角色6")
+            fun frameAt(revision: Long) = frame.copy(battleTeamSelection = observation.copy(
+                selectedCharacters = observation.selectedCharacters.dropLast(1),
+                visibleCharacters = listOf(visible, replacement),
+                viewportRevision = revision,
+            ))
+
+            for (attempt in 0L..2L) {
+                val at = 1_000L + attempt * 5_000L
+                assertEquals("加入编组：角色5", feedFrame(session, frameAt(2 * attempt), at))
+                awaitActions(session)
+                assertNull(feedFrame(session, frameAt(2 * attempt + 1), at + 1_000L))
+            }
+            assertNull(feedFrame(session, frameAt(6), 16_000L))
+            assertTrue(session.state.value.message.orEmpty().contains("连续3次"))
+            assertEquals("加入编组：角色6", feedFrame(session, frameAt(7), 17_000L))
+            awaitActions(session)
+        }
+    }
+
+    @Test
+    fun `correcting same element misclicks preserves three attempt and editor timeout limits`() = runBlocking {
+        withSession(specialEquipment = false, roleCount = 7) { session, _ ->
+            val frame = teamFrame()
+            val observation = requireNotNull(frame.battleTeamSelection)
+            val selected = observation.selectedCharacters.dropLast(1)
+            val original = observation.selectedCharacters.last().copy(
+                slotId = "available_row_2_1", selected = false,
+            )
+            val replacement = original.copy(slotId = "available_row_2_2", characterId = "r6", displayName = "角色6")
+            val wrong = observation.selectedCharacters.last().copy(characterId = "r7", displayName = "角色7")
+            fun frameWith(members: List<LabyrinthBattleCharacterMatch>) = frame.copy(
+                battleTeamSelection = observation.copy(
+                    selectedCharacters = members,
+                    visibleCharacters = listOf(original, replacement),
+                ),
+            )
+            val empty = frameWith(selected)
+            val wrongSelected = frameWith(selected + wrong)
+
+            for (at in listOf(1_000L, 55_000L)) {
+                assertEquals("加入编组：角色5", feedFrame(session, empty, at))
+                awaitActions(session)
+                assertNull(feedFrame(session, wrongSelected, at + 1_000L))
+                assertEquals("取消编组：角色7", feedFrame(session, wrongSelected, at + 4_000L))
+                awaitActions(session)
+
+                // Losing another member still leaves the removal target in the selected strip.
+                assertNull(feedFrame(session, frameWith(selected.dropLast(1) + wrong), at + 4_050L))
+                assertNotNull(field(session, "pendingBattleCharacterToggle").get(session))
+                assertNull(feedFrame(session, empty, at + 4_100L))
+                assertNull(field(session, "pendingBattleCharacterToggle").get(session))
+            }
+
+            assertEquals("加入编组：角色5", feedFrame(session, empty, 110_000L))
+            awaitActions(session)
+            assertNull(feedFrame(session, wrongSelected, 111_000L))
+            assertNull(feedFrame(session, wrongSelected, 114_000L))
+            assertTrue(session.state.value.message.orEmpty().contains("连续3次"))
+            assertEquals("取消编组：角色7", feedFrame(session, wrongSelected, 115_000L))
+            awaitActions(session)
+            assertNull(feedFrame(session, empty, 115_100L))
+            assertEquals("加入编组：角色6", feedFrame(session, empty, 117_000L))
+            awaitActions(session)
+            assertNull(feedFrame(session, empty, 121_000L))
+            assertTrue(awaitStopped(session))
+            assertTrue(session.state.value.message.orEmpty().contains("120秒没有确认成员变化或切队"))
+        }
+    }
+
+    @Test
+    fun `slow character tap waits four seconds from completion and ignores older frames`() = runBlocking {
+        val firstTouchBegan = CompletableDeferred<Unit>()
+        val firstTouch = CompletableDeferred<AutomationBackendResult>()
+        val taps = AtomicInteger()
+        withSession(specialEquipment = false, backend = {
+            if (taps.incrementAndGet() == 1) {
+                firstTouchBegan.complete(Unit)
+                firstTouch.await()
+            } else {
+                AutomationBackendResult.Completed
+            }
+        }) { session, _ ->
+            val selectedFrame = teamFrame()
+            val observation = requireNotNull(selectedFrame.battleTeamSelection)
+            val original = observation.selectedCharacters.last().copy(slotId = "available_row_2_1", selected = false)
+            val empty = selectedFrame.copy(battleTeamSelection = observation.copy(
+                selectedCharacters = observation.selectedCharacters.dropLast(1),
+                visibleCharacters = listOf(original),
+            ))
+            assertEquals("加入编组：角色5", feedFrame(session, empty, 1_000L))
+            withTimeout(5_000L) { firstTouchBegan.await() }
+            frameClock(6_000L)
+            firstTouch.complete(AutomationBackendResult.Completed)
+            awaitActions(session)
+
+            assertNull(feedFrame(session, selectedFrame, 5_999L, clockAt = 6_100L))
+            assertNull(feedFrame(session, selectedFrame, 6_000L, clockAt = 6_100L))
+            assertNull(feedFrame(session, empty, 6_100L))
+            assertNull(feedFrame(session, empty, 9_999L))
+            assertEquals(1, taps.get())
+            assertEquals("加入编组：角色5", feedFrame(session, empty, 10_000L))
+            awaitActions(session)
+            assertEquals(2, taps.get())
+
+            assertNull(feedFrame(session, selectedFrame, 10_100L))
+            assertNull(field(session, "pendingBattleCharacterToggle").get(session))
+        }
+    }
+
+    @Test
+    fun `editor timeout excludes time spent waiting for game foreground`() = runBlocking {
+        val foreground = AtomicBoolean(true)
+        withSession(specialEquipment = false, foreground = foreground) { session, _ ->
+            val frame = teamFrame().copy(anchorMatches = emptyMap(), battleTeamSelection = null)
+            suspend fun feed(at: Long, clockAt: Long = at) {
+                frameClock(clockAt)
+                val capture = CapturedFrame(NativeBitmap.create(1920, 1080), at)
+                val processor: (CapturedFrame) -> LabyrinthEntryFrameResult = { frame }
+                suspendCoroutineUninterceptedOrReturn<Unit> { continuation ->
+                    invoke(session, "onFrame", sessionIdHolder, processor, capture, continuation)
+                }
+            }
+
+            feed(700L)
+            feed(1_000L)
+            assertEquals(1_000L, field(session, "battleTeamPageStallSince").getLong(session))
+            foreground.set(false)
+            feed(6_000L)
+            feed(130_900L)
+            assertTrue(session.state.value.message.orEmpty().contains("等待游戏切到前台"))
+
+            foreground.set(true)
+            val processed = session.state.value.frameCount
+            feed(6_000L, clockAt = 131_000L)
+            assertEquals(processed, session.state.value.frameCount)
+            feed(131_000L)
+            assertTrue(session.state.value.running)
+            feed(245_999L)
+            assertTrue(session.state.value.running)
+            feed(246_000L)
+            assertTrue(awaitStopped(session))
+            assertTrue(session.state.value.message.orEmpty().contains("120秒没有确认成员变化或切队"))
+        }
+    }
+
+    @Test
+    fun `changing viewport and repeated filter clicks cannot extend the editor progress timeout`() = runBlocking {
+        withSession(specialEquipment = false) { session, _ ->
+            val frame = teamFrame()
+            val observation = requireNotNull(frame.battleTeamSelection)
+            fun frameAt(revision: Long) = frame.copy(battleTeamSelection = observation.copy(
+                selectedCharacters = observation.selectedCharacters.dropLast(1),
+                currentFilter = LabyrinthBattleElementFilter.WATER,
+                filters = listOf(LabyrinthBattleFilterObservation(
+                    LabyrinthBattleElementFilter.LIGHT, EntryPixelRect(658, 140, 146, 80), 0.0, false,
+                )),
+                viewportRevision = revision,
+            ))
+
+            assertEquals("切换编组筛选：光", feedFrame(session, frameAt(1), 1_000L))
+            awaitActions(session)
+            assertEquals("切换编组筛选：光", feedFrame(session, frameAt(2), 119_000L))
+            awaitActions(session)
+            assertNull(feedFrame(session, frameAt(3), 121_000L))
+            assertTrue(awaitStopped(session))
+            assertTrue(session.state.value.message.orEmpty().contains("120秒没有确认成员变化或切队"))
+        }
+    }
 
     // ---- 共享动作节流：间隔之内的「战斗开始」必须被挡住 ----
 
@@ -299,6 +484,7 @@ class LabyrinthBattleTeamActionRecoveryTest {
         specialEquipment: Boolean = true,
         roleCount: Int = 5,
         vanguardIndices: Set<Int> = setOf(1),
+        foreground: AtomicBoolean? = null,
         backend: suspend () -> AutomationBackendResult = { AutomationBackendResult.Completed },
         body: suspend (LabyrinthEntryRecognitionSession, AutomationSessionManager) -> Unit,
     ) {
@@ -313,21 +499,33 @@ class LabyrinthBattleTeamActionRecoveryTest {
                 userScore = if (index <= 5) 80.0 else 75.0,
             )
         }
-        var fakeClock = 0L
+        val fakeClock = AtomicLong()
+        val route = foreground?.let {
+            LabyrinthRouteJson(
+                enterId = 1L, guildId = 8, difficulty = 2, attempt = 1, rerollUntilFound = false,
+                perfectStart = false, thirdBlockChoice = "ANY", area3BossIds = emptyList(),
+                area5BossIds = emptyList(), nodes = emptyList(),
+            )
+        }
         val session = LabyrinthEntryRecognitionSession(
             sessionManager = manager,
             captureActive = { true },
             processorFactory = { { error("测试不投喂截图帧") } },
             actionExecutor = SessionBoundActionExecutor(manager) { backend() },
             actionsAvailable = { true },
-            clock = { fakeClock },
+            actionTargetReady = { foreground?.get() ?: true },
+            routeLoader = route?.let { testRoute -> { testRoute } },
+            routeExecutionGate = route?.let { testRoute -> { LabyrinthExecutionGateResult.Allowed(testRoute, "离线路线测试") } },
+            nodeTemplateLoader = route?.let { { NodeTemplateSet(emptyMap()) } },
+            clock = fakeClock::get,
             battleTeamRecommendationPlanner = recommendationPlanner(profiles),
             battleTeamSelectionPlanner = LabyrinthBattleTeamSelectionPlanner(
                 profiles,
                 minimumCharacterConfidence = 0.0,
             ),
         )
-        assertTrue(session.startAutomation(accountId = 1L) is LabyrinthEntryRecognitionStartResult.Started)
+        val started = session.startAutomation(accountId = 1L)
+        assertTrue(started.toString(), started is LabyrinthEntryRecognitionStartResult.Started)
         try {
             val sessionId = requireNotNull(manager.current()).id
             set(session, "combatContext", LabyrinthCombatContext(LabyrinthCombatKind.NORMAL))
@@ -357,7 +555,7 @@ class LabyrinthBattleTeamActionRecoveryTest {
                     ),
                 )
             }
-            frameClock = { fakeClock = it }
+            frameClock = fakeClock::set
             sessionIdHolder = sessionId
             body(session, manager)
         } finally {
@@ -378,8 +576,9 @@ class LabyrinthBattleTeamActionRecoveryTest {
         session: LabyrinthEntryRecognitionSession,
         result: LabyrinthEntryFrameResult,
         now: Long,
+        clockAt: Long = now,
     ): String? {
-        frameClock(now)
+        frameClock(clockAt)
         setState(session) { it.copy(frameTrace = LabyrinthFrameTrace()) }
         invoke(
             session,

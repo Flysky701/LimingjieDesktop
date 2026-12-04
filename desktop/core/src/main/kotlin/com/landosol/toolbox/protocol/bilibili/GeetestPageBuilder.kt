@@ -29,7 +29,7 @@ object GeetestPageBuilder {
                   challenge: $challengeValue,
                   offline: false,
                   new_captcha: true,
-                  product: "bind",
+                  product: "float",
                   width: "100%"
                 }, function (captcha) {
                   captcha.appendTo("#captcha");
