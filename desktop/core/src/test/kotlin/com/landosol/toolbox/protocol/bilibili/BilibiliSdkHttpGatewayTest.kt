@@ -9,6 +9,7 @@ import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -64,12 +65,8 @@ class BilibiliSdkHttpGatewayTest {
     }
 
     @Test
-    fun `captcha initialization maps only provider challenge fields`() = runTest {
-        server.enqueue(
-            MockResponse().setBody(
-                fixture("bilibili/sdk_captcha_ready.json"),
-            ),
-        )
+    fun `captcha initialization accepts numeric and string types and defaults when absent`() = runTest {
+        val response = fixture("bilibili/sdk_captcha_ready.json")
         val gateway = BilibiliSdkHttpGateway(
             client = OkHttpClient.Builder().retryOnConnectionFailure(false).build(),
             endpoint = server.url("/"),
@@ -79,12 +76,18 @@ class BilibiliSdkHttpGatewayTest {
             epochSeconds = { 1234L },
         )
 
-        val result = gateway.startCaptcha()
-
-        assertTrue(result is SdkCaptchaResult.Ready)
-        result as SdkCaptchaResult.Ready
-        assertTrue(result.challenge.gt == "fixture-gt")
-        assertTrue(server.takeRequest().path.orEmpty().endsWith("/api/client/start_captcha"))
+        val cases = listOf(
+            response to "1",
+            response.replace("\"captcha_type\": 1", "\"captcha_type\": \"2\"") to "2",
+            response.replace("\"captcha_type\": 1,", "") to "1",
+        )
+        for ((body, expectedType) in cases) {
+            server.enqueue(MockResponse().setBody(body))
+            val result = gateway.startCaptcha() as SdkCaptchaResult.Ready
+            assertEquals("fixture-gt", result.challenge.gt)
+            assertEquals(expectedType, result.challenge.captchaType)
+            assertTrue(server.takeRequest().path.orEmpty().endsWith("/api/client/start_captcha"))
+        }
     }
 
     private fun fixture(path: String): String = checkNotNull(javaClass.classLoader?.getResource(path)) {

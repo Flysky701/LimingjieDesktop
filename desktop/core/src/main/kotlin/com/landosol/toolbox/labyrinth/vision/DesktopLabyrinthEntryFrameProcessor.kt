@@ -333,6 +333,7 @@ class DesktopLabyrinthEntryFrameProcessor private constructor(
             nodeScanRequested: () -> Boolean = { true },
             nodeScanConsumable: () -> Boolean = { true },
             rosterCharacterIds: () -> Set<String> = { emptySet() },
+            committedBossCharacterIds: () -> Set<String> = { emptySet() },
             readResultScore: Boolean = true,
             /**
              * Actual pixel size of the capture currently feeding this session.
@@ -367,6 +368,7 @@ class DesktopLabyrinthEntryFrameProcessor private constructor(
                     nodeScanRequested = nodeScanRequested,
                     nodeScanConsumable = nodeScanConsumable,
                     rosterCharacterIds = rosterCharacterIds,
+                    committedBossCharacterIds = committedBossCharacterIds,
                     allowInitial1088GeometryRefinement = allowInitial1088GeometryRefinement,
                     characterRecognizer = characterRecognizer,
                     battleTeamRecognizer = LabyrinthBattleTeamRecognizer(iconMatcher = characterIconMatcher),

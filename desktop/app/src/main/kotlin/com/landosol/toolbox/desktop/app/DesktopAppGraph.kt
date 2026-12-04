@@ -680,6 +680,7 @@ class DesktopAppGraph(
                         com.landosol.toolbox.labyrinth.LabyrinthBalancedVisionContext.current()?.rosterCharacterIds
                             ?: labyrinthEntryRecognitionSession.rosterCharacterIds()
                     },
+                    committedBossCharacterIds = labyrinthEntryRecognitionSession::committedBossCharacterIds,
                     readResultScore = false,
                     captureFrameSize = com.landosol.toolbox.automation.capture.CaptureStateRegistry::captureSize,
                     eventChoiceOverrides = labyrinthEntryRecognitionSession.eventChoiceOverridesSnapshot,

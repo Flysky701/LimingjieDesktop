@@ -230,14 +230,18 @@ class LabyrinthBattleTeamSelectionPlanTest {
 
     private val sessionId = AutomationSessionId(42L)
 
-    @Test fun `unknown attribute uses all tab and still allows trusted visible selection`() {
+    @Test fun `unknown attribute uses all tab before selecting a trusted match`() {
         val selector = LabyrinthBattleTeamSelectionPlanner(mapOf("A" to profile("A", LabyrinthCharacterAttribute.FIRE).copy(attribute = null)))
         val recommendation = recommendation("A")
         val visible = observation(currentFilter = LabyrinthBattleElementFilter.WATER, visible = listOf(match("A", "A")))
         val visiblePlan = selector.plan(sessionId, recommendation, visible)
         assertTrue(visiblePlan.readyToExecute)
-        assertEquals(LabyrinthBattleTeamExecutionKind.SELECT_CHARACTER,
+        assertEquals(LabyrinthBattleTeamExecutionKind.SELECT_FILTER,
             labyrinthBattleTeamExecutionStep(visiblePlan, sessionId, recommendation, visible, null, 1920, 1080)?.kind)
+        assertEquals(LabyrinthBattleElementFilter.ALL, visiblePlan.recommendedNextFilter)
+        val visibleOnAll = visible.copy(currentFilter = LabyrinthBattleElementFilter.ALL)
+        assertEquals(listOf("A"), selector.plan(sessionId, recommendation, visibleOnAll)
+            .visibleSelectTargets.map { it.characterId })
         val hidden = observation(currentFilter = LabyrinthBattleElementFilter.WATER, canScroll = true)
         val hiddenPlan = selector.plan(sessionId, recommendation, hidden)
         assertTrue(hiddenPlan.readyToExecute)
@@ -246,6 +250,39 @@ class LabyrinthBattleTeamSelectionPlanTest {
         val allPlan = selector.plan(sessionId, recommendation, all)
         assertTrue(allPlan.readyToExecute)
         assertTrue(allPlan.scrollRequired)
+    }
+
+    @Test fun `dark filter rejects a fire match from a clipped card without a badge`() {
+        val selector = planner(listOf("A"))
+        val recommendation = recommendation("A")
+        val dark = observation(
+            currentFilter = LabyrinthBattleElementFilter.DARK,
+            visible = listOf(match("available_row_2_1", "A").copy(
+                screenRect = EntryPixelRect(122, 570, 195, 176), detectedAttribute = null,
+            )),
+        )
+        val plan = selector.plan(sessionId, recommendation, dark)
+
+        assertTrue(plan.visibleSelectTargets.isEmpty())
+        assertEquals(listOf("A"), plan.notCurrentlyVisibleIds)
+        assertEquals(LabyrinthBattleElementFilter.FIRE, plan.recommendedNextFilter)
+        assertEquals(LabyrinthBattleTeamExecutionKind.SELECT_FILTER,
+            labyrinthBattleTeamExecutionStep(plan, sessionId, recommendation, dark, null, 1920, 1080)?.kind)
+    }
+
+    @Test fun `later Boss team blocks a stale recommendation containing a committed member`() {
+        val selector = planner(listOf("A", "B"))
+        val recommendation = recommendation("A", "B")
+        val bossTeamTwo = observation(visible = listOf(match("available_1", "A"), match("available_2", "B")))
+            .copy(bossTeamIndex = 2)
+        val committed = labyrinthBossTeamAdvanceDisposition(LabyrinthBossTeamMode.MULTI_TEAM, listOf("A"))
+
+        val plan = selector.plan(sessionId, recommendation, bossTeamTwo,
+            unavailableCharacterIds = committed.committedIds.toSet())
+
+        assertEquals(listOf("B"), plan.visibleSelectTargets.map { it.characterId })
+        assertTrue(plan.blockedReason.orEmpty().contains("本队不可用角色：A"))
+        assertNull(labyrinthBattleTeamExecutionStep(plan, sessionId, recommendation, bossTeamTwo, null, 1920, 1080))
     }
 
     @Test fun `ordinary and boss searches reverse gesture and keep overlapping pages`() {

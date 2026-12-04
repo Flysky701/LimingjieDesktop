@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth.vision
 
+import com.landosol.toolbox.labyrinth.LabyrinthCharacterAttribute
 import com.landosol.toolbox.vision.PixelImage
 import kotlin.math.roundToInt
 import org.junit.Assert.assertEquals
@@ -253,6 +254,45 @@ class LabyrinthBattleTeamRecognitionTest {
         assertTrue(matches.all { it.slotId.startsWith("available_row_1_") })
         assertTrue(matches.all { it.screenRect.top == 420 })
         assertTrue(matches.all { it.screenRect.height == CARD_SIZE })
+    }
+
+    @Test
+    fun `Boss second row excludes occupied and wrong element portraits even when clipped`() {
+        val portrait = PixelImage(128, 128, IntArray(128 * 128) { index ->
+            val x = index % 128 / 12
+            val y = index / 128 / 10
+            val red = 50 + (x * 37 + y * 19) % 150
+            val green = 50 + (x * 13 + y * 47) % 150
+            val blue = 50 + (x * 53 + y * 7) % 150
+            (0xff shl 24) or (red shl 16) or (green shl 8) or blue
+        })
+        val frame = openingFrameWithThumb(377, 660, intArrayOf(370, 570), rowColumnCounts = intArrayOf(8, 1))
+        fillRect(frame, 354, 158, 155, 42, 0xffffcf66.toInt())
+        fillRect(frame, 70, 280, 150, 66, 0xff4f9fe8.toInt())
+        val size = CARD_SIZE - 14
+        repeat(size) { y -> repeat(size) { x ->
+            frame.pixels[(576 + y) * frame.width + 128 + x] =
+                portrait[(x * 127.0 / (size - 1)).roundToInt(), (y * 127.0 / (size - 1)).roundToInt()]
+        } }
+        val recognizer = LabyrinthBattleTeamRecognizer(
+            listOf(LabyrinthBattleCharacterTemplate("fire", "火角色", "31", portrait, LabyrinthCharacterAttribute.FIRE)),
+            requiredStableFrames = 1,
+        )
+        val all = recognizer.recognize(frame)
+        assertEquals(2, all.bossTeamIndex)
+        val clipped = all.visibleCharacters.single { it.slotId.startsWith("available_row_2_") }
+        assertTrue("$clipped", clipped.screenRect.height < CARD_SIZE)
+        assertEquals("fire", clipped.suspectedCharacterId)
+
+        val occupied = recognizer.recognize(frame, committedBossCharacterIds = setOf("fire"))
+        assertTrue(occupied.visibleCharacters.none { it.slotId == clipped.slotId })
+
+        fillRect(frame, 70, 280, 150, 66, 0xfff4f4f4.toInt())
+        fillRect(frame, 804, 280, 146, 66, 0xff4f9fe8.toInt())
+        val dark = recognizer.recognize(frame)
+        assertEquals(LabyrinthBattleElementFilter.DARK, dark.currentFilter)
+        val filtered = dark.visibleCharacters.single { it.slotId == clipped.slotId }
+        assertEquals(null, filtered.suspectedCharacterId)
     }
 
     @Test

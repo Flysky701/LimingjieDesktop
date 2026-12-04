@@ -1,13 +1,16 @@
 package com.landosol.toolbox.protocol.bilibili
 
+import com.landosol.toolbox.core.logging.AppLogger
 import java.io.IOException
 import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.FormBody
@@ -29,12 +32,15 @@ class BilibiliSdkHttpGateway(
         credentials: SdkLoginCredentials,
         captcha: CaptchaSolution?,
     ): SdkLoginResult = withContext(dispatcher) {
+        var stage = "rsa"
         try {
             val rsa = post<RsaResponse>(RSA_PATH, requestProfile.rsaFields())
             if (rsa.code != SUCCESS || rsa.hash.isBlank() || rsa.rsaKey.isBlank()) {
                 return@withContext SdkLoginResult.ProtocolFailure("登录密钥协商失败")
             }
+            stage = "encrypt"
             val encryptedPassword = passwordEncryptor.encrypt(rsa.hash, credentials.password, rsa.rsaKey)
+            stage = "login"
             val response = post<LoginResponse>(
                 LOGIN_PATH,
                 requestProfile.loginFields(credentials, encryptedPassword, captcha),
@@ -48,6 +54,8 @@ class BilibiliSdkHttpGateway(
         } catch (failure: IOException) {
             SdkLoginResult.NetworkFailure("网络连接失败")
         } catch (failure: Throwable) {
+            if (failure is CancellationException) throw failure
+            AppLogger.w("BilibiliSdk", "B服 SDK 登录阶段 $stage 异常：${failure.javaClass.simpleName}")
             SdkLoginResult.ProtocolFailure("登录响应无法解析")
         }
     }
@@ -66,7 +74,7 @@ class BilibiliSdkHttpGateway(
                         gt = response.gt,
                         challenge = response.challenge,
                         gtUserId = response.gtUserId,
-                        captchaType = response.captchaType,
+                        captchaType = response.captchaTypeValue(),
                     ),
                 )
             } else {
@@ -75,6 +83,8 @@ class BilibiliSdkHttpGateway(
         } catch (failure: IOException) {
             SdkCaptchaResult.NetworkFailure("验证码初始化网络失败")
         } catch (failure: Throwable) {
+            if (failure is CancellationException) throw failure
+            AppLogger.w("BilibiliSdk", "B服 SDK startCaptcha 阶段异常：${failure.javaClass.simpleName}")
             SdkCaptchaResult.ProtocolFailure("验证码响应无法解析")
         }
     }
@@ -129,10 +139,12 @@ class BilibiliSdkHttpGateway(
         val gt: String = "",
         val challenge: String = "",
         @SerialName("gt_user_id") val gtUserId: String = "",
-        @SerialName("captcha_type") val captchaType: String = "1",
+        @SerialName("captcha_type") val captchaType: JsonElement? = null,
         val message: String? = null,
         @SerialName("server_message") val serverMessage: String? = null,
     ) {
+        fun captchaTypeValue(): String = (captchaType as? JsonPrimitive)?.contentOrNull ?: "1"
+
         fun safeMessage(): String = (message ?: serverMessage).orEmpty().take(MAX_MESSAGE_LENGTH)
     }
 

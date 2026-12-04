@@ -54,7 +54,7 @@ internal fun <T> ControlSessionPort.previewFrames(
 private suspend fun decodeControlPreview(image: JsonObject): ImageBitmap? = try {
     withContext(Dispatchers.Default) {
         val payload = (image["jpeg"] ?: image["png"])?.jsonPrimitive?.contentOrNull ?: return@withContext null
-        Image.makeFromEncoded(Base64.getDecoder().decode(payload)).toComposeImageBitmap()
+        Image.makeFromEncoded(Base64.getDecoder().decode(payload)).use { it.toComposeImageBitmap() }
     }
 } catch (cancelled: CancellationException) {
     throw cancelled

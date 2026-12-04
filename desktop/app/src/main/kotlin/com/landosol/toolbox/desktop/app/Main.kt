@@ -45,6 +45,7 @@ fun main(args: Array<String>) {
         lock = InstanceLock.acquire(root)
         settings = DesktopSettingsStore(root)
         AppLogger.initialize(root.resolve("logs"))
+        lifetime.monitorWindowsMemory("Supervisor")
         val host = runBlocking { SharedDataHost.start(legacy, startupUpdates = "--offline-startup" !in args) }.also { shared = it }
         val launcher = WorkerLauncher(lifetime, WorkerProcessContainment::own,
             extraEnvironment = mapOf(BATTLE_DEFAULT_DATA_DIR_ENV to legacy.toString()))

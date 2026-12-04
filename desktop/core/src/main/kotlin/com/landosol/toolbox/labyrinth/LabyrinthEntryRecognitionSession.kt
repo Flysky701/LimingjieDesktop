@@ -823,6 +823,9 @@ class LabyrinthEntryRecognitionSession(
         .map(LabyrinthJoinedCharacter::characterId)
         .toSet()
 
+    fun committedBossCharacterIds(): Set<String> =
+        synchronized(committedBattleCharacterIds) { committedBattleCharacterIds.toSet() }
+
     fun allowInitial1088GeometryRefinement(): Boolean = initial1088RefinementContext().allowed
 
     private fun initial1088RefinementContext(): LabyrinthInitial1088RefinementContext {
@@ -896,6 +899,20 @@ class LabyrinthEntryRecognitionSession(
     private var lastBattleTeamExecutionKey: String? = null
     @Volatile
     private var battleTeamExecutionAttempts = 0
+    private data class BattleTeamMembership(val bossTeamIndex: Int?, val count: Int, val ids: Set<String>?)
+    private data class PendingBattleCharacterToggle(
+        val step: LabyrinthBattleTeamExecutionStep,
+        val executedAt: Long,
+        val membershipBefore: BattleTeamMembership?,
+    )
+
+    private var battleTeamMembership: BattleTeamMembership? = null
+    private val battleCharacterToggleAttempts = mutableMapOf<String, Int>()
+    private val unexpectedBattleCharacterIds = mutableSetOf<String>()
+    @Volatile
+    private var pendingBattleCharacterToggle: PendingBattleCharacterToggle? = null
+    @Volatile
+    private var unavailableBattleCharacterIds = emptySet<String>()
     @Volatile
     private var battleTeamScrollActions = 0
     private val battleRosterSearch = LabyrinthBattleRosterSearch()
@@ -959,6 +976,8 @@ class LabyrinthEntryRecognitionSession(
      */
     @Volatile
     private var battleTeamPageStallSince = Long.MIN_VALUE
+    @Volatile
+    private var battleTeamForegroundPausedAt = Long.MIN_VALUE
     /**
      * 「特别装备」自动穿戴的本轮状态（纯状态机见 [labyrinthSpecialEquipmentDecision]）。
      *
@@ -1756,6 +1775,10 @@ class LabyrinthEntryRecognitionSession(
             }
         } else {
             balancedRequiredCapturedAfter = maxOf(balancedRequiredCapturedAfter, clock())
+            if (_state.value.paused) {
+                battleTeamPageStallSince = Long.MIN_VALUE
+                battleTeamForegroundPausedAt = Long.MIN_VALUE
+            }
         }
         synchronized(kernelRuntime) {
             kernelRuntime.emit(
@@ -2174,6 +2197,7 @@ class LabyrinthEntryRecognitionSession(
         }
         val sessionState = _state.value
         if (!sessionState.dryRun && !actionTargetReady()) {
+            pauseBattleTeamStallForForeground()
             val message = "等待游戏切到前台，自动会话保持运行"
             if (sessionState.message != message) {
                 _state.update { it.copy(message = message) }
@@ -2268,6 +2292,14 @@ class LabyrinthEntryRecognitionSession(
         if (activeSessionId != sessionId || timestampMillis <= shopRequiredCapturedAfter ||
             (balancedMode && (_state.value.paused || manualPauseRequested.get() || stopRequested.get() ||
                 balancedDetailEpoch != balancedSceneEpoch))) return
+        val foregroundPausedAt = battleTeamForegroundPausedAt
+        if (foregroundPausedAt != Long.MIN_VALUE) {
+            if (timestampMillis <= foregroundPausedAt) return
+            if (battleTeamPageStallSince != Long.MIN_VALUE) {
+                battleTeamPageStallSince += timestampMillis - foregroundPausedAt
+            }
+            battleTeamForegroundPausedAt = Long.MIN_VALUE
+        }
         if (!observeEquipmentLayer(result.specialEquipment?.stage, timestampMillis)) return
         if (result.observation.state != LabyrinthEntryPageState.NODE_SELECTION) resetNodeSelectionSteady()
         val processingShopVersion = shopEvidenceVersion
@@ -3707,6 +3739,7 @@ class LabyrinthEntryRecognitionSession(
             return
         }
         if (bossEditorTeamIndex == index) return
+        unavailableBattleCharacterIds = emptySet()
         val pending = pendingBossTeamAdvance
         if (bossEditorTeamIndex == null) {
             bossEditorBlocked = index != 1
@@ -3766,7 +3799,6 @@ class LabyrinthEntryRecognitionSession(
             lastBattleTeamRecommendationKey = null
             lastBattleTeamRecommendationLog = null
             lastBattleTeamSelectionPlanLog = null
-            battleTeamPageStallSince = Long.MIN_VALUE
             _state.value = _state.value.copy(
                 battleTeamRecommendation = null,
                 battleTeamRecommendationUnavailableReason = null,
@@ -4508,8 +4540,9 @@ class LabyrinthEntryRecognitionSession(
             .map(LabyrinthJoinedCharacter::characterId)
             .map(::canonicalLabyrinthRoleId)
             .distinct()
-        val usedCharacterIds = synchronized(committedBattleCharacterIds) { committedBattleCharacterIds.toSet() }
-        val eligibleCharacterIds = acquiredCharacterIds.filterNot(usedCharacterIds::contains)
+        val usedCharacterIds = committedBossCharacterIds()
+        val unresponsiveIds = unavailableBattleCharacterIds
+        val eligibleCharacterIds = acquiredCharacterIds.filterNot { it in usedCharacterIds || it in unresponsiveIds }
         val autoDowngradeBossMaxTeams = if (
             currentCombatContext?.kind == LabyrinthCombatKind.BOSS &&
             bossTeamMode == LabyrinthBossTeamMode.SINGLE_TEAM &&
@@ -4580,6 +4613,8 @@ class LabyrinthEntryRecognitionSession(
             append(synchronized(failedBattleTeamSignatures) { failedBattleTeamSignatures.sorted().joinToString(";") })
             append("|used=")
             append(usedCharacterIds.sorted().joinToString(","))
+            append("|unavailable=")
+            append(unresponsiveIds.sorted().joinToString(","))
         } to modelInputs.modelCacheKey
         if (
             cacheKey == lastBattleTeamRecommendationKey &&
@@ -4846,6 +4881,8 @@ class LabyrinthEntryRecognitionSession(
             recommendation = recommendation,
             observation = observation,
             exhaustedFilters = exhaustedBattleRosterFilters.toSet(),
+            unavailableCharacterIds = unavailableBattleCharacterIds + if ((observation.bossTeamIndex ?: 1) > 1)
+                committedBossCharacterIds() else emptySet(),
             // Reuse a confirmed full ordinary-battle team only when the saved switch is on.
             // Retries always return to recommendation-based selection.
             holdCurrentTeamRequested = labyrinthRequestsCurrentNormalBattleTeam(
@@ -5760,7 +5797,6 @@ class LabyrinthEntryRecognitionSession(
         }
         resetBattleWait()
         resetBattleTeamExecutionTracking()
-        battleTeamPageStallSince = Long.MIN_VALUE
         lastBattleTeamRecommendationKey = null
         lastBattleTeamRecommendationLog = null
         lastBattleTeamSelectionPlanLog = null
@@ -7079,23 +7115,105 @@ class LabyrinthEntryRecognitionSession(
         frameHeight: Int,
         timestampMillis: Long,
     ) {
-        val messageBefore = _state.value.message
-        planBattleTeamSelectionFrame(sessionId, result, frameWidth, frameHeight, timestampMillis)
-        val progressed = _state.value.frameTrace.actionLabel != null ||
-            _state.value.message != messageBefore
-        if (!progressed && battleTeamPageStallSince != Long.MIN_VALUE &&
-            timestampMillis - battleTeamPageStallSince >= POST_ENTRY_STALL_TIMEOUT_MILLIS
-        ) {
-            finishFromPlanner(
-                sessionId,
-                "队伍编组页连续${(timestampMillis - battleTeamPageStallSince) / 1000}秒没有派发任何编组动作：" +
-                    "${_state.value.message}；已停止并保留诊断状态",
-            )
+        if (activeSessionId != sessionId) return
+        battleTeamActionStopReason?.let {
+            finishFromPlanner(sessionId, it)
             return
         }
-        if (progressed || battleTeamPageStallSince == Long.MIN_VALUE) {
-            battleTeamPageStallSince = timestampMillis
+        if (!actionInFlight.get()) observeBattleTeamMembership(result.battleTeamSelection, timestampMillis)
+        if (battleTeamPageStallSince == Long.MIN_VALUE) battleTeamPageStallSince = timestampMillis
+        if (timestampMillis - battleTeamPageStallSince >= POST_ENTRY_STALL_TIMEOUT_MILLIS) {
+            stopStalledBattleTeam(sessionId,
+                "队伍编组页连续${(timestampMillis - battleTeamPageStallSince) / 1000}秒没有确认成员变化或切队；" +
+                    "${_state.value.battleTeamSelectionPlan?.blockedReason ?: _state.value.message}")
+            return
         }
+        if (actionInFlight.get()) return
+        if (pendingBattleCharacterToggle != null) {
+            if (result.battleTeamSelection?.recognitionState != LabyrinthBattleTeamRecognitionState.STABLE ||
+                waitForBattleCharacterToggle(sessionId, timestampMillis)) return
+        }
+        planBattleTeamSelectionFrame(sessionId, result, frameWidth, frameHeight, timestampMillis)
+    }
+
+    private fun observeBattleTeamMembership(observation: LabyrinthBattleTeamObservation?, timestampMillis: Long) {
+        if (observation?.recognitionState != LabyrinthBattleTeamRecognitionState.STABLE) return
+        if (combatContext?.kind == LabyrinthCombatKind.BOSS && observation.bossTeamIndex == null) return
+        val pending = pendingBattleCharacterToggle
+        if (pending != null && timestampMillis <= pending.executedAt) return
+
+        val members = observation.selectedCharacters
+        val knownIds = members.mapNotNull { match ->
+            match.characterId?.takeIf { match.trusted && match.confidence >= LABYRINTH_BATTLE_CHARACTER_SAFE_CONFIDENCE }
+                ?.let(::canonicalLabyrinthRoleId)
+        }.toSet()
+        val ids = knownIds.takeIf { it.size == members.size }
+        val previous = battleTeamMembership
+        battleTeamMembership = BattleTeamMembership(observation.bossTeamIndex, members.size, ids)
+        if (previous != null && previous.bossTeamIndex != observation.bossTeamIndex) {
+            battleCharacterToggleAttempts.clear()
+            unexpectedBattleCharacterIds.clear()
+            pendingBattleCharacterToggle = null
+            battleTeamPageStallSince = timestampMillis
+            return
+        }
+
+        val step = pending?.step ?: return
+        val targetId = step.targetCharacterId
+        val confirmed = when (step.kind) {
+            LabyrinthBattleTeamExecutionKind.SELECT_CHARACTER -> {
+                pending.membershipBefore?.ids?.let { before ->
+                    knownIds.filterTo(unexpectedBattleCharacterIds) { it != targetId && it !in before }
+                }
+                targetId != null && targetId in knownIds
+            }
+            LabyrinthBattleTeamExecutionKind.DESELECT_CHARACTER -> targetId != null && ids != null && targetId !in ids
+            LabyrinthBattleTeamExecutionKind.RESET_BOSS_DESELECT_CHARACTER ->
+                pending.membershipBefore?.let { members.size < it.count } == true
+            else -> false
+        }
+        if (confirmed) {
+            pendingBattleCharacterToggle = null
+            battleCharacterToggleAttempts.remove(step.key)
+            // Removing a member added by a misclick returns the team to where it was.
+            val wasUnexpected = targetId != null && unexpectedBattleCharacterIds.remove(targetId)
+            if (step.kind != LabyrinthBattleTeamExecutionKind.DESELECT_CHARACTER || !wasUnexpected) {
+                battleTeamPageStallSince = timestampMillis
+            }
+        }
+    }
+
+    private fun waitForBattleCharacterToggle(sessionId: AutomationSessionId, timestampMillis: Long): Boolean {
+        val pending = pendingBattleCharacterToggle ?: return false
+        if (timestampMillis <= pending.executedAt ||
+            timestampMillis - pending.executedAt < BATTLE_TEAM_CHARACTER_FEEDBACK_TIMEOUT_MILLIS) return true
+        pendingBattleCharacterToggle = null
+        val step = pending.step
+        val attempts = (battleCharacterToggleAttempts[step.key] ?: 0) + 1
+        battleCharacterToggleAttempts[step.key] = attempts
+        if (attempts < MAX_BATTLE_TEAM_STEP_ATTEMPTS) return false
+        val id = step.targetCharacterId
+        val reason = "队伍编组连续${attempts}次未确认成员变化（${step.label}）"
+        if (id == null || step.kind == LabyrinthBattleTeamExecutionKind.DESELECT_CHARACTER) {
+            stopStalledBattleTeam(sessionId, reason)
+        } else {
+            unavailableBattleCharacterIds += id
+            lastBattleTeamRecommendationKey = null
+            lastBattleTeamRecommendationLog = null
+            lastBattleTeamSelectionPlanLog = null
+            resetBattleTeamExecutionTracking()
+            if (balancedMode) battlePlanning.invalidate()
+            _state.value = _state.value.copy(battleTeamRecommendation = null, battleTeamSelectionPlan = null,
+                battleTeamRecommendationUnavailableReason = null, message = "$reason；已将角色标记为本队不可用并重新规划")
+            nodeLog("battle-team-toggle-unconfirmed character=$id attempts=$attempts", warning = true)
+        }
+        return true
+    }
+
+    private fun stopStalledBattleTeam(sessionId: AutomationSessionId, reason: String) {
+        val message = "$reason；已停止并保留编组页"
+        battleTeamActionStopReason = message
+        finishFromPlanner(sessionId, message)
     }
 
     private fun planBattleTeamSelectionFrame(
@@ -7185,6 +7303,15 @@ class LabyrinthEntryRecognitionSession(
             return
         }
         val exhaustedReason = battleFormationExhaustedReason
+        if (preparationStep == null && unavailableBattleCharacterIds.isNotEmpty()) {
+            val unavailableReason = exhaustedReason ?: _state.value.battleTeamRecommendationUnavailableReason
+                ?.takeIf { lastBattleTeamRecommendationKey != null }
+            if (unavailableReason != null) {
+                stopStalledBattleTeam(sessionId, "本队排除点击无反馈的角色后没有替代阵容" +
+                    "（${unavailableBattleCharacterIds.joinToString("、")}）：$unavailableReason")
+                return
+            }
+        }
         if (exhaustedReason != null && preparationStep == null) {
             if (!publishCurrentNormalTeamHold(sessionId, observation)) {
                 if (observation.recognitionState != LabyrinthBattleTeamRecognitionState.STABLE ||
@@ -7363,24 +7490,11 @@ class LabyrinthEntryRecognitionSession(
             lastBattleTeamExecutionKey = step.key
             battleTeamExecutionAttempts = 0
         }
-        val isCharacterToggle = step.kind == LabyrinthBattleTeamExecutionKind.SELECT_CHARACTER ||
-            step.kind == LabyrinthBattleTeamExecutionKind.DESELECT_CHARACTER ||
-            step.kind == LabyrinthBattleTeamExecutionKind.RESET_BOSS_DESELECT_CHARACTER
         val maximumAttempts = when {
-            isCharacterToggle -> 1
             step.kind == LabyrinthBattleTeamExecutionKind.SCROLL_CHARACTERS -> MAX_BATTLE_TEAM_SCROLL_ACTIONS
             else -> MAX_BATTLE_TEAM_STEP_ATTEMPTS
         }
-        if (battleTeamExecutionAttempts >= maximumAttempts) {
-            // Never blindly repeat a character toggle. If visual feedback is still absent after
-            // the grace period, discard the executable plan and let the next frame rebuild it
-            // from the current roster state instead of terminating automation.
-            if (
-                isCharacterToggle &&
-                timestampMillis - lastBattleTeamActionAt < BATTLE_TEAM_CHARACTER_FEEDBACK_TIMEOUT_MILLIS
-            ) {
-                return
-            }
+        if (!step.kind.isCharacterToggle && battleTeamExecutionAttempts >= maximumAttempts) {
             resetBattleTeamExecutionTracking()
             lastBattleTeamSelectionPlanLog = null
             _state.value = _state.value.copy(
@@ -7919,6 +8033,7 @@ class LabyrinthEntryRecognitionSession(
         val tabSwitch = labyrinthIsBossTabSwitch(step.kind)
         if (tabSwitch && pendingBattleTeamAction != null) { traceReject("boss-tab-awaiting-ack"); return }
         val currentResult = _state.value.lastResult
+        val membershipBefore = battleTeamMembership
         val sourceIndex = currentResult?.battleTeamSelection?.bossTeamIndex ?: bossEditorTeamIndex
         val expectedIndex = labyrinthBossTabTarget(step.kind, step.key, sourceIndex)
         if (tabSwitch && (sourceIndex == null || expectedIndex == null || sourceIndex == expectedIndex)) {
@@ -8020,6 +8135,9 @@ class LabyrinthEntryRecognitionSession(
             when (actionResult) {
                 is AutomationActionResult.Executed -> if (activeSessionId == sessionId) {
                     tabReceipt?.inputFinished(clock())
+                    if (step.kind.isCharacterToggle) {
+                        pendingBattleCharacterToggle = PendingBattleCharacterToggle(step, clock(), membershipBefore)
+                    }
                     if (step.kind == LabyrinthBattleTeamExecutionKind.SCROLL_CHARACTERS) {
                         val direction = step.scrollDirection
                         val originPosition = step.scrollOriginPosition
@@ -8184,6 +8302,16 @@ class LabyrinthEntryRecognitionSession(
         battleTeamExecutionAttempts = 0
         battleTeamScrollActions = 0
         lastBattleTeamActionAt = Long.MIN_VALUE
+    }
+
+    private fun resetBattleTeamMembershipTracking() {
+        battleTeamMembership = null
+        battleTeamPageStallSince = Long.MIN_VALUE
+        battleTeamForegroundPausedAt = Long.MIN_VALUE
+        battleCharacterToggleAttempts.clear()
+        unexpectedBattleCharacterIds.clear()
+        pendingBattleCharacterToggle = null
+        unavailableBattleCharacterIds = emptySet()
     }
 
 
@@ -8366,6 +8494,7 @@ class LabyrinthEntryRecognitionSession(
     }
 
     private fun resetBattleRetryTracking() {
+        resetBattleTeamMembershipTracking()
         clearPlannedBossModelTeams()
         battleFormationState.reset()
         battleFormationExhaustedReason = null
@@ -8808,6 +8937,7 @@ class LabyrinthEntryRecognitionSession(
                             lastBattleTeamRecommendationLog = null
                             lastBattleTeamSelectionPlanLog = null
                             resetBattleTeamExecutionTracking()
+                            resetBattleTeamMembershipTracking()
                             postEntryStableFrames = 0
                             postEntryAttempts = 0
                         }
@@ -10038,10 +10168,17 @@ class LabyrinthEntryRecognitionSession(
 
     private fun publishWaitingForGameForeground(sessionId: AutomationSessionId) {
         if (activeSessionId != sessionId || _state.value.paused || manualPauseRequested.get() || stopRequested.get()) return
+        pauseBattleTeamStallForForeground()
         val message = "游戏不在前台，保持会话并等待返回"
         if (_state.value.message != message) {
             _state.update { it.copy(message = message) }
             overlayCoordinator.update(sessionId, buildOverlayPresentation(sessionId))
+        }
+    }
+
+    private fun pauseBattleTeamStallForForeground() {
+        if (battleTeamPageStallSince != Long.MIN_VALUE && battleTeamForegroundPausedAt == Long.MIN_VALUE) {
+            battleTeamForegroundPausedAt = clock()
         }
     }
 

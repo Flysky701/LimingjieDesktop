@@ -10,6 +10,7 @@ import java.nio.FloatBuffer
 import java.nio.LongBuffer
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.*
 import kotlin.math.abs
 import kotlin.math.exp
@@ -88,11 +89,16 @@ internal class BattleOnnxBundle private constructor(
     private val bucketCalibration: BucketCalibration?,
     private val towerA: OrtSession,
     private val towerB: OrtSession,
+    private val noShrinkOptions: OrtSession.RunOptions,
+    private val shrinkOptions: OrtSession.RunOptions,
 ) : AutoCloseable {
     val towerAOutputs: Set<String> get() = towerA.outputNames
+    private var lastContextShrinkAt: Long? = null
+    private var lastScoreShrinkAt: Long? = null
 
     companion object {
         private val environment get() = DesktopOrtEnvironment.instance
+        private val shrinkIntervalNanos = TimeUnit.SECONDS.toNanos(30)
 
         fun catalogPath(directory: Path): Path {
             modelPath("limingjie.nn.catalog")?.let { return Path.of(it) }
@@ -143,10 +149,12 @@ internal class BattleOnnxBundle private constructor(
                 options.setMemoryPatternOptimization(false)
                 options.setIntraOpNumThreads(1)
                 options.setInterOpNumThreads(1)
+                options.addConfigEntry("session.intra_op.allow_spinning", "0")
+                options.addConfigEntry("session.inter_op.allow_spinning", "0")
                 val a = openTower("tower_a", options)
-                var b: OrtSession? = null
+                val opened = mutableListOf<AutoCloseable>(a)
                 try {
-                    b = openTower("tower_b", options)
+                    val b = openTower("tower_b", options).also { opened.add(it) }
                     val hasEnvTokensA = "env_tokens" in a.outputNames
                     val hasEnvMaskA = "env_mask" in a.outputNames
                     val hasEnvTokensB = "env_tokens" in b.inputNames
@@ -160,10 +168,18 @@ internal class BattleOnnxBundle private constructor(
                     if ("state_value" in a.outputNames) {
                         require(format == BATTLE_BUNDLE_FORMAT_V2) { "state_value output requires $BATTLE_BUNDLE_FORMAT_V2" }
                     }
-                    return BattleOnnxBundle(format, features, dModel, envSlots, bucketCalibration, a, b)
+                    val noShrink = OrtSession.RunOptions().also { opened.add(it) }
+                    val shrink = OrtSession.RunOptions().also { opened.add(it) }
+                    shrink.addRunConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0")
+                    return BattleOnnxBundle(format, features, dModel, envSlots, bucketCalibration, a, b, noShrink, shrink)
                 } catch (error: Throwable) {
-                    b?.close()
-                    a.close()
+                    for (resource in opened.asReversed()) {
+                        try {
+                            resource.close()
+                        } catch (closing: Throwable) {
+                            if (closing !== error) error.addSuppressed(closing)
+                        }
+                    }
                     throw error
                 }
             }
@@ -171,13 +187,17 @@ internal class BattleOnnxBundle private constructor(
     }
 
     /** Both native results and all inputs live through consume, including A's borrowed B inputs. */
-    fun <T> run(rows: List<Map<String, BattleFeature>>, consume: (OrtSession.Result, OrtSession.Result) -> T): T {
+    fun <T> run(
+        rows: List<Map<String, BattleFeature>>,
+        shrinkAfter: Boolean = false,
+        consume: (OrtSession.Result, OrtSession.Result) -> T,
+    ): T {
         require(rows.isNotEmpty())
         val names = towerA.inputNames + towerB.inputNames - towerA.outputNames
         return withInputs(names, { name -> tensor(rows.map { it.getValue(name) }) }) { inputs ->
-            towerA.run(towerA.inputNames.associateWith(inputs::getValue)).use { a ->
+            towerA.run(towerA.inputNames.associateWith(inputs::getValue), noShrinkOptions).use { a ->
                 val feed = towerB.inputNames.associateWith { name -> inputs[name] ?: a.get(name).get() as OnnxTensor }
-                towerB.run(feed).use { b -> consume(a, b) }
+                towerB.run(feed, if (shrinkAfter) shrinkOptions else noShrinkOptions).use { b -> consume(a, b) }
             }
         }
     }
@@ -185,7 +205,9 @@ internal class BattleOnnxBundle private constructor(
     fun encodeContext(context: BattleValueContext): EncodedBattleContext {
         val contextFeatures = features.contextRow(context)
         return withInputs(towerA.inputNames, { name -> tensor(listOf(contextFeatures.inputs.getValue(name))) }) { inputs ->
-            towerA.run(inputs).use { result ->
+            val options = if (canShrink(lastContextShrinkAt)) shrinkOptions else noShrinkOptions
+            towerA.run(inputs, options).use { result ->
+                if (options === shrinkOptions) lastContextShrinkAt = System.nanoTime()
                 val roster = result.floatOutput("roster_ctx", 1, features.rosterLength, dModel).copyValues()
                 val summary = result.floatOutput("context_summary", 1, dModel).copyValues()
                 val affinity = result.floatOutput("unit_affinity", 1, features.rosterLength)
@@ -216,18 +238,33 @@ internal class BattleOnnxBundle private constructor(
         context: BattleValueContext,
         candidates: List<List<Int>>,
         batchSize: Int = 64,
-    ): List<BattleValue> = candidates.chunked(batchSize).flatMap { teams ->
-        val rows = teams.map { features.teamRow(encoded.contextFeatures, it) }
-        val fastRows = rows.filterNotNull()
-        val scores = if (fastRows.isEmpty()) emptyList() else scoreBatch(encoded, fastRows)
-        val fastScores = scores.iterator()
-        teams.mapIndexed { index, team ->
-            val raw = if (rows[index] != null) fastScores.next() else predict(listOf(features.row(context, team))).single()
-            calibrate(raw, context.questId)
+    ): List<BattleValue> {
+        val batches = candidates.chunked(batchSize)
+        return batches.flatMapIndexed { batchIndex, teams ->
+            // Shrink at the tail of the scoring call and rate-limit across calls.
+            val shrink = batchIndex == batches.lastIndex && canShrink(lastScoreShrinkAt)
+            val rows = teams.map { features.teamRow(encoded.contextFeatures, it) }
+            val fastRows = rows.filterNotNull()
+            val scores = if (fastRows.isEmpty()) emptyList() else scoreBatch(encoded, fastRows, shrink)
+            val fastScores = scores.iterator()
+            teams.mapIndexed { index, team ->
+                val raw = if (rows[index] != null) fastScores.next() else {
+                    val shrinkFallback = shrink && fastRows.isEmpty() && index == teams.lastIndex
+                    predict(listOf(features.row(context, team)), shrinkAfter = shrinkFallback).single()
+                }
+                calibrate(raw, context.questId)
+            }.also { if (shrink) lastScoreShrinkAt = System.nanoTime() }
         }
     }
 
-    private fun scoreBatch(encoded: EncodedBattleContext, rows: List<Map<String, BattleFeature>>): List<BattleValue> =
+    private fun canShrink(lastAt: Long?): Boolean =
+        lastAt == null || System.nanoTime() - lastAt >= shrinkIntervalNanos
+
+    private fun scoreBatch(
+        encoded: EncodedBattleContext,
+        rows: List<Map<String, BattleFeature>>,
+        shrinkAfter: Boolean,
+    ): List<BattleValue> =
         withInputs(towerB.inputNames, { name ->
             when (name) {
                 "roster_ctx" -> repeatTensor(encoded.rosterCtx, rows.size, features.rosterLength, encoded.dModel)
@@ -237,7 +274,7 @@ internal class BattleOnnxBundle private constructor(
                 else -> tensor(rows.map { it.getValue(name) })
             }
         }) { inputs ->
-            towerB.run(inputs).use { readPredictions(it, rows.size) }
+            towerB.run(inputs, if (shrinkAfter) shrinkOptions else noShrinkOptions).use { readPredictions(it, rows.size) }
         }
 
     private inline fun <T> withInputs(
@@ -309,8 +346,8 @@ internal class BattleOnnxBundle private constructor(
     private fun FloatBuffer.copyValues(): FloatArray = FloatArray(remaining()).also { get(it) }
     private fun ByteBuffer.copyValues(): ByteArray = ByteArray(remaining()).also { get(it) }
 
-    fun predict(rows: List<Map<String, BattleFeature>>): List<BattleValue> =
-        if (rows.isEmpty()) emptyList() else run(rows) { _, b -> readPredictions(b, rows.size) }
+    fun predict(rows: List<Map<String, BattleFeature>>, shrinkAfter: Boolean = false): List<BattleValue> =
+        if (rows.isEmpty()) emptyList() else run(rows, shrinkAfter) { _, b -> readPredictions(b, rows.size) }
 
     private fun readPredictions(result: OrtSession.Result, batchSize: Int): List<BattleValue> {
         val probs = result.floatOutput("outcome_probs", batchSize, 3)
@@ -333,6 +370,10 @@ internal class BattleOnnxBundle private constructor(
     fun questCatalogMeta(questId: Int): BattleQuestCatalogMeta? = features.catalog.questMeta[questId]
 
     override fun close() {
-        try { towerB.close() } finally { towerA.close() }
+        try { shrinkOptions.close() } finally {
+            try { noShrinkOptions.close() } finally {
+                try { towerB.close() } finally { towerA.close() }
+            }
+        }
     }
 }

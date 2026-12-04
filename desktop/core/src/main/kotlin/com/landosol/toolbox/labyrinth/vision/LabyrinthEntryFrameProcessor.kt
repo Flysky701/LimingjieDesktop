@@ -494,6 +494,7 @@ class LabyrinthEntryFrameProcessor(
     private val nodeSearchHint: () -> NodeSearchHint? = { null },
     /** Roles this run has acquired; the only ones a team page can show. Empty means "unknown". */
     private val rosterCharacterIds: () -> Set<String> = { emptySet() },
+    private val committedBossCharacterIds: () -> Set<String> = { emptySet() },
     /**
      * Whether a map-node scan can be consumed right now. Before the route session exists the
      * session cannot bind or act on any classification, so the scan is pure waste; on a slow host
@@ -736,6 +737,7 @@ class LabyrinthEntryFrameProcessor(
                     battleTeamSelection = battleTeamRecognizer.recognize(
                         frame = frame,
                         rosterCharacterIds = rosterCharacterIds(),
+                        committedBossCharacterIds = committedBossCharacterIds(),
                     )
                 }
             } else if (

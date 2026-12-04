@@ -17,6 +17,7 @@ class GeetestPageBuilderTest {
         )
 
         assertTrue(html.contains("gt-value"))
+        assertTrue(html.contains("""product: "float""""))
         assertTrue(html.contains("\\u003c", ignoreCase = true))
         assertFalse(html.contains("</script><script>alert(1)</script>"))
         assertFalse(html.contains("password", ignoreCase = true))

@@ -1,6 +1,7 @@
 package com.landosol.toolbox.desktop.app.control
 
 import com.landosol.toolbox.desktop.app.DesktopAppGraph
+import com.landosol.toolbox.desktop.app.monitorWindowsMemory
 import com.landosol.toolbox.desktop.platform.DataDirectories
 import com.landosol.toolbox.desktop.platform.InstanceLock
 import com.landosol.toolbox.core.logging.AppLogger
@@ -17,6 +18,7 @@ internal suspend fun runWorkerMain(
     var lock: InstanceLock? = null
     var domain: GraphControlService? = null
     var loggerInitialized = false
+    var memoryMonitor: Job? = null
     val fatalHandled = AtomicBoolean(false)
     fun handleFatalError(failure: Throwable) {
         if (!fatalHandled.compareAndSet(false, true)) return
@@ -47,6 +49,7 @@ internal suspend fun runWorkerMain(
         DataDirectories.cleanTemporaryFiles(directory)
         AppLogger.initialize(directory.resolve("logs"))
         loggerInitialized = true
+        memoryMonitor = CoroutineScope(currentCoroutineContext() + Dispatchers.IO).monitorWindowsMemory("Worker")
         val shared = SharedDataClient(SharedDataEndpoint.fromEnvironment())
         val settings = shared.settings()
         if ("--device-boot-id" in args) {
@@ -79,6 +82,7 @@ internal suspend fun runWorkerMain(
         else onStartupError(LogRedactor.redact(message))
         1
     } finally {
+        memoryMonitor?.cancel()
         withContext(NonCancellable) { withTimeoutOrNull(8_000) { domain?.shutdown() } }
         lock?.close()
     }

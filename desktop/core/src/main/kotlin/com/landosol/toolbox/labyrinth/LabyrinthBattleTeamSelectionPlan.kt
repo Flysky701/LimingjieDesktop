@@ -10,6 +10,7 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleElementFilter
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleFilterObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleTeamObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleTeamRecognitionState
+import com.landosol.toolbox.labyrinth.vision.attribute
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 
@@ -91,18 +92,11 @@ internal fun labyrinthBossEditorPreparationDecision(
     }
 
     observation.selectedCharacters.firstOrNull()?.let { selected ->
-        // Current-member slots are compacted left after every deselection.  That means a
-        // successful tap on current_member_1 is commonly followed by the next member also
-        // occupying current_member_1, while the roster viewport revision stays unchanged.
-        // Include the authoritative member count so every successful removal produces a new
-        // execution key; otherwise the executor mistakes the next member for a retry of the
-        // previous toggle and eventually reports "no visual feedback".
-        val selectedMemberCount = observation.selectedCharacters.size
         return LabyrinthBossEditorPreparationDecision(
             stage = stage,
             step = LabyrinthBattleTeamExecutionStep(
                 kind = LabyrinthBattleTeamExecutionKind.RESET_BOSS_DESELECT_CHARACTER,
-                key = "boss-reset-deselect:$targetIndex:$selectedMemberCount:${selected.slotId}:${observation.viewportRevision}",
+                key = "boss-reset-deselect:$targetIndex:${observation.selectedCharacters.size}:${selected.slotId}",
                 label = "Boss预处理：清空队伍${targetIndex}成员",
                 action = tap(selected.screenRect),
             ),
@@ -357,7 +351,13 @@ data class LabyrinthBattleTeamExecutionStep(
     val confirmedTeamIds: List<String> = emptyList(),
     val scrollDirection: LabyrinthBattleRosterScrollDirection? = null,
     val scrollOriginPosition: Double? = null,
+    val targetCharacterId: String? = null,
 )
+
+internal val LabyrinthBattleTeamExecutionKind.isCharacterToggle: Boolean
+    get() = this == LabyrinthBattleTeamExecutionKind.SELECT_CHARACTER ||
+        this == LabyrinthBattleTeamExecutionKind.DESELECT_CHARACTER ||
+        this == LabyrinthBattleTeamExecutionKind.RESET_BOSS_DESELECT_CHARACTER
 
 /** Converts one still-valid visual plan into exactly one guarded input action. */
 fun labyrinthBattleTeamExecutionStep(
@@ -404,17 +404,19 @@ fun labyrinthBattleTeamExecutionStep(
     plan.visibleDeselectTargets.firstOrNull()?.let { target ->
         return LabyrinthBattleTeamExecutionStep(
             kind = LabyrinthBattleTeamExecutionKind.DESELECT_CHARACTER,
-            key = "deselect:${target.characterId}:${target.slotId}:${plan.viewportRevision}",
+            key = "deselect:${observation.bossTeamIndex}:${target.characterId}",
             label = "取消编组：${target.displayName}",
             action = tap(target.screenRect),
+            targetCharacterId = target.characterId,
         )
     }
     plan.visibleSelectTargets.firstOrNull()?.let { target ->
         return LabyrinthBattleTeamExecutionStep(
             kind = LabyrinthBattleTeamExecutionKind.SELECT_CHARACTER,
-            key = "select:${target.characterId}:${target.slotId}:${plan.viewportRevision}",
+            key = "select:${observation.bossTeamIndex}:${target.characterId}",
             label = "加入编组：${target.displayName}",
             action = tap(target.screenRect),
+            targetCharacterId = target.characterId,
         )
     }
     plan.recommendedFilterTarget
@@ -608,6 +610,7 @@ class LabyrinthBattleTeamSelectionPlanner(
         observation: LabyrinthBattleTeamObservation,
         exhaustedFilters: Set<LabyrinthBattleElementFilter> = emptySet(),
         holdCurrentTeamRequested: Boolean = false,
+        unavailableCharacterIds: Set<String> = emptySet(),
     ): LabyrinthBattleTeamSelectionPlan {
         // The current-member strip is authoritative. Favourite stars and bright portrait art can
         // resemble the large yellow roster checkmark, so roster-card marker guesses must never
@@ -657,9 +660,12 @@ class LabyrinthBattleTeamSelectionPlanner(
         val notCurrentlyVisibleIds = mutableListOf<String>()
 
         needSelectIds.forEach { id ->
-            val candidates = visibleByCanonicalId[id].orEmpty()
-            val best = candidates.maxByOrNull(LabyrinthBattleCharacterMatch::confidence)
+            val filterAttribute = observation.currentFilter.attribute
+            val best = visibleByCanonicalId[id].orEmpty()
+                .takeIf { filterAttribute == null || filterAttribute == profiles[id]?.attribute }
+                ?.maxByOrNull(LabyrinthBattleCharacterMatch::confidence)
             when {
+                id in unavailableCharacterIds -> Unit
                 best == null -> notCurrentlyVisibleIds += id
                 best.confidence < minimumCharacterConfidence -> unsafeMatches += best.toUnsafeMatch(
                     kind = LabyrinthBattleTeamSelectionTargetKind.SELECT,
@@ -719,6 +725,8 @@ class LabyrinthBattleTeamSelectionPlanner(
 
         val blockReasons = buildList {
             if (recommendation == null && !holdCurrentTeam) add("现队不满足沿用条件，等待可用推荐")
+            val unavailable = recommendedIds.filter(unavailableCharacterIds::contains)
+            if (unavailable.isNotEmpty()) add("本队不可用角色：${unavailable.joinToString("、")}")
             if (observation.recognitionState == LabyrinthBattleTeamRecognitionState.WAITING_FOR_STABILITY) {
                 add("角色列表变化中，等待稳定")
             }
