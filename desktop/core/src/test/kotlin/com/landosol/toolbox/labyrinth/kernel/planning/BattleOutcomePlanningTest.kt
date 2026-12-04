@@ -12,6 +12,8 @@ import com.landosol.toolbox.labyrinth.kernel.strategy.EvaluatedTeam
 import com.landosol.toolbox.labyrinth.kernel.strategy.ModelGuidedBattleTeamSearcher
 import com.landosol.toolbox.labyrinth.kernel.strategy.OrderedBattlePackEvaluator
 import com.landosol.toolbox.labyrinth.kernel.strategy.buildBattleValueContext
+import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes
+import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -119,6 +121,68 @@ class BattleOutcomePlanningTest {
     @Test fun planningAndLivePackingPreferPassRateOutsideBand() = checkPackChoice(close = false)
 
     @Test fun planningAndLivePackingExplainOneTeamBossKillInsideBand() = checkPackChoice(close = true)
+
+    @Test fun routeStateUsesBothHeadsWithoutScoringTeamsAndFullEstimateDiscountsUncertainty() {
+        val roster = (6001..6006).associate { id -> id.toString() to LabyrinthRoleProfile(id.toString(), id.toString()) }
+        val owned = state.copy(ownedCharacterIds = roster.keys)
+        val ordinary = boss.copy(isBoss = false, maxTeams = 1, limitSeconds = 60.0)
+        var timer: Double? = .75
+        var scored = 0
+        val model = object : ContextualBattleValueEstimator {
+            override fun stateValue(context: BattleValueContext) = .80
+            override fun stateValueRemTime(context: BattleValueContext) = timer
+            override fun estimateWithSource(context: BattleValueContext, candidates: List<List<Int>>): BattleValueEstimate {
+                scored += candidates.size
+                val value = team(0, .90, .50).value.copy(pWinEpistemicStd = .08)
+                return BattleValueEstimate(candidates.map { value }, BattleValueSource.MODEL)
+            }
+        }
+        val estimator = ModelBattlePassEstimator(model, roster, requireLeadVanguard = false)
+        val fast = requireNotNull(estimator.estimateRouteState(owned, ordinary))
+        assertEquals(0, scored)
+        assertTrue(fast.selectedTeams.isEmpty())
+        assertEquals(.80, fast.pPass, 0.0)
+        assertEquals(.75, fast.predictedWinRemRatio!!, 0.0)
+        val win = fast.outcomes.single { it.result == BattleOutcomeResult.WIN }
+        assertEquals(45.0, win.gameRemainingSec!!, 0.0)
+        assertEquals(450, win.goldEstimate)
+        assertEquals(14.0, win.realElapsedSec, 0.0)
+        assertNull(estimator.estimateRouteState(owned, boss))
+        assertNull(estimator.estimateRouteState(owned, ordinary.copy(isEx = true)))
+        timer = null
+        assertNull(estimator.estimateRouteState(owned, ordinary))
+        val full = requireNotNull(estimator.estimate(owned.copy(ownedCharacterIds = roster.keys - "6006"), ordinary))
+        assertEquals(1, scored)
+        assertEquals(.87, full.pPass, 1e-12)
+        assertEquals(.50, full.predictedWinRemRatio!!, 0.0)
+    }
+
+    @Test fun routeScoresTheOnlyFiveUnitTeamWithTheFullModel() {
+        val roster = (6001..6005).associate { id -> id.toString() to LabyrinthRoleProfile(id.toString(), id.toString()) }
+        val owned = state.copy(ownedCharacterIds = roster.keys, enhanceNodeIds = emptySet())
+        val candidate = roster.keys.map { it.toInt() * 100 + 1 }
+        val scored = mutableListOf<List<Int>>()
+        val model = object : ContextualBattleValueEstimator {
+            override fun stateValue(context: BattleValueContext) = error("Unexpected route state win estimate")
+            override fun stateValueRemTime(context: BattleValueContext) = error("Unexpected route state time estimate")
+            override fun estimateWithSource(context: BattleValueContext, candidates: List<List<Int>>): BattleValueEstimate {
+                scored += candidates
+                return BattleValueEstimate(candidates.map { team(0, .20, .40).value }, BattleValueSource.MODEL)
+            }
+        }
+        val estimator = ModelBattlePassEstimator(model, roster, requireLeadVanguard = false)
+        val ordinary = boss.copy(isBoss = false, maxTeams = 1)
+        assertNull(estimator.estimateRouteState(owned, ordinary))
+        assertNull(estimator.estimateRouteState(owned.copy(ownedCharacterIds = roster.keys - "6005"), ordinary))
+
+        val node = LabyrinthMapNode(ordinary.area, 1, 1, 1L, LabyrinthNodeTypes.NORMAL_BATTLE,
+            ordinary.questId, emptyList(), true)
+        val result = evaluateOfficialScoreRoute(listOf(node).toPlanningRouteGraph(), owned.difficulty,
+            planningState = owned, passEstimator = estimator)
+        assertTrue(result.usedModel)
+        assertEquals(listOf(candidate), scored)
+        assertEquals(.20, result.dp.clearProb, 1e-12)
+    }
 
     private fun checkPackChoice(close: Boolean) {
         val roster = (6001..6010).map { LabyrinthRoleProfile(it.toString(), it.toString(), position = it) }

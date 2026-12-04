@@ -63,7 +63,7 @@ internal class ModelGuidedBattleTeamSearcher(
         val evaluator = OrderedBattlePackEvaluator(exam, EnhancementEffects(valueContext.enhanceNodeIds, valueContext.relicIds),
             startingTeamIndex = valueContext.startingTeamIndex)
         val teamPriority = compareByDescending<EvaluatedTeam> { it.utility }
-            .thenByDescending { it.value.pWin }
+            .thenByDescending { it.value.conservativeWinProbability() }
             .thenByDescending { it.value.damageMean }
             .thenByDescending { it.value.winRemTime }
             .then(battleTeamIdOrder)
@@ -73,6 +73,8 @@ internal class ModelGuidedBattleTeamSearcher(
             .thenBy { eligibleByUnitId.getValue(it).characterId }
         val affinities = estimator.unitAffinities(valueContext).orEmpty()
         val affinityOrder = compareByDescending<Int> { affinities[it] ?: Double.NEGATIVE_INFINITY }.thenBy { it }
+        val speedAffinities = estimator.unitSpeedAffinities(valueContext).orEmpty()
+        val speedOrder = compareByDescending<Int> { speedAffinities.getValue(it) }.then(affinityOrder)
         val talentByUnitId = valueContext.ownedUnits.associate { it.unitId to it.talentId }
         val canonicalOwnedByChar = valueContext.ownedUnits.associate {
             canonicalLabyrinthRoleId(it.profile.characterId) to it.unitId
@@ -95,6 +97,7 @@ internal class ModelGuidedBattleTeamSearcher(
         ): Outcome.Fallback? {
             val byPosition = availableIds.sortedWith(positionOrder)
             val byAffinity = availableIds.sortedWith(affinityOrder)
+            val bySpeed = availableIds.filter { it in speedAffinities }.sortedWith(speedOrder)
             val byRuleScore = byAffinity.sortedByDescending {
                 val profile = eligibleByUnitId.getValue(it)
                 profile.effectiveUserScore ?: maxOf(profile.physicalDamagePotential ?: 0.0, profile.magicDamagePotential ?: 0.0)
@@ -204,6 +207,16 @@ internal class ModelGuidedBattleTeamSearcher(
                 if (evaluated.isEmpty()) return null
             }
 
+            if (bySpeed.isNotEmpty() && evaluated.size < MAX_CANDIDATES) {
+                val anchor = evaluated.values.minWith(teamPriority).unitIds
+                val speedSeeds = sequence {
+                    yield(bySpeed.take(teamSize))
+                    yield((bySpeed.take(2) + byAffinity).distinct().take(teamSize))
+                    yieldAll(swaps(anchor, bySpeed, 1))
+                }
+                evaluate(speedSeeds, minOf(8, MAX_CANDIDATES - evaluated.size))?.let { return it }
+            }
+
             for (round in 0 until SEARCH_ROUNDS) {
                 val remaining = MAX_CANDIDATES - evaluated.size
                 if (remaining == 0) break
@@ -229,6 +242,11 @@ internal class ModelGuidedBattleTeamSearcher(
                 val stillRemaining = MAX_CANDIDATES - evaluated.size
                 if (stillRemaining == 0) break
                 val normalBudget = maxOf(1, (roundBudget - (evaluated.size - before)).coerceAtLeast(1))
+                val speedBudget = minOf(stillRemaining, normalBudget) / 8
+                val beforeSpeed = evaluated.size
+                if (bySpeed.isNotEmpty() && speedBudget > 0) {
+                    evaluate(beam.asSequence().flatMap { swaps(it.unitIds, bySpeed, 1) }, speedBudget)?.let { return it }
+                }
                 val neighbors = sequence {
                     val streams = ArrayDeque(beam.flatMap { team ->
                         (1..2).map { swaps(team.unitIds, byAffinity, it).iterator() }
@@ -241,7 +259,7 @@ internal class ModelGuidedBattleTeamSearcher(
                         }
                     }
                 }
-                evaluate(neighbors, minOf(stillRemaining, normalBudget))?.let { return it }
+                evaluate(neighbors, minOf(stillRemaining, normalBudget) - (evaluated.size - beforeSpeed))?.let { return it }
                 if (evaluated.size == before) break
             }
             return null
@@ -257,19 +275,20 @@ internal class ModelGuidedBattleTeamSearcher(
         val rawLeadSolo = bossSoloEstimate?.selectedTeams?.single()?.let(evaluated::getValue) ?: ranked.first()
         val fullTeamSlots = eligibleByUnitId.size / TEAM_SIZE
         val autoDowngraded = requestedBossTeamCount == 1 && autoDowngradeBossMaxTeams > 1 &&
-            rawLeadSolo.value.pWin < valueContext.strategyStyle.bossSoloMinPWin && fullTeamSlots >= 2
+            rawLeadSolo.value.conservativeWinProbability() < valueContext.strategyStyle.bossSoloMinPWin && fullTeamSlots >= 2
         val effectiveTeamCount = minOf(
             if (autoDowngraded) autoDowngradeBossMaxTeams else requestedBossTeamCount,
             fullTeamSlots,
         )
         val leadSolo = if (effectiveTeamCount == 1 && failedUnitIdSets.isNotEmpty() && maxFailedOverlap(rawLeadSolo.unitIds) >= 4) {
             val bestDiverse = ranked.firstOrNull { maxFailedOverlap(it.unitIds) <= 3 }
+            val leadProbability = rawLeadSolo.value.conservativeWinProbability()
             val acceptDiverse = bestDiverse != null && when {
                 failedUnitIdSets.size >= 2 ->
-                    bestDiverse.value.pWin >= BattleConfidenceTier.MARGINAL_THRESHOLD ||
-                        rawLeadSolo.value.pWin - bestDiverse.value.pWin <= 0.20
+                    bestDiverse.value.conservativeWinProbability() >= BattleConfidenceTier.MARGINAL_THRESHOLD ||
+                        leadProbability - bestDiverse.value.conservativeWinProbability() <= 0.20
                 else ->
-                    rawLeadSolo.value.pWin - bestDiverse.value.pWin <= 0.08
+                    leadProbability - bestDiverse.value.conservativeWinProbability() <= 0.08
             }
             if (acceptDiverse) requireNotNull(bestDiverse) else rawLeadSolo
         } else {
@@ -293,7 +312,7 @@ internal class ModelGuidedBattleTeamSearcher(
         val packing = estimate.selectedTeams.map { evaluated[it] ?: supplements.getValue(it) }
         val joint = estimate.pPass.takeIf { packing.size >= 2 }
         val lead = packing.first().value
-        val effectiveProb = joint ?: lead.pWin
+        val effectiveProb = estimate.pPass
         val tier = BattleConfidenceTier.classify(effectiveProb)
         val ruleValues = mutableListOf<BattleValue>()
         if (ruleSeeds.isNotEmpty()) {
@@ -332,6 +351,10 @@ internal class ModelGuidedBattleTeamSearcher(
                 expectedGold = estimate.expectedGold.takeIf { estimate.outcomes.all { outcome -> outcome.goldEstimate != null } },
                 expectedRealTimeSec = estimate.expectedRealTimeSec,
                 rankingReason = estimate.selectionReason ?: evaluator.reason(estimate),
+                conservativePWin = lead.pWinEpistemicStd?.let { lead.conservativeWinProbability() },
+                pWinEpistemicStd = lead.pWinEpistemicStd,
+                winRemTimeStd = lead.winRemTimeStd,
+                clusterWinProbs = lead.clusterWinProbs,
             ),
         ))
     }
@@ -358,7 +381,8 @@ internal class ModelGuidedBattleTeamSearcher(
         evaluator: OrderedBattlePackEvaluator, maxTeams: Int, leads: Map<List<Int>, EvaluatedTeam>,
         supplements: Map<List<Int>, EvaluatedTeam> = emptyMap(),
     ): PassEstimate {
-        val byPass = compareByDescending<EvaluatedTeam> { it.value.pWin }.thenByDescending { it.utility }.then(battleTeamIdOrder)
+        val byPass = compareByDescending<EvaluatedTeam> { it.value.conservativeWinProbability() }
+            .thenByDescending { it.utility }.then(battleTeamIdOrder)
         val byDamage = compareByDescending<EvaluatedTeam> { it.value.damageMean }.then(byPass)
         fun shortlist(pool: Collection<EvaluatedTeam>) =
             pool.sortedWith(byPass).take(PACK_POOL_LIMIT) + pool.sortedWith(byDamage).take(PACK_POOL_LIMIT)

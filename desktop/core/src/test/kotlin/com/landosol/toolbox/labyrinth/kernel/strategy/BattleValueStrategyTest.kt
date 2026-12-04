@@ -178,6 +178,67 @@ class BattleValueStrategyTest {
         assertEquals(slowIds, pick(LabyrinthBattleModelStyle.BALANCED, 0.95, 0.89, revive = true, boss = true))
     }
 
+    @Test fun speedAffinityAddsAValidatedFastTeamWithoutDisplacingHighWinSeeds() {
+        val roster = modelRoster(20)
+        val context = modelContext(roster)
+        val ids = context.ownedUnits.map { it.unitId }
+        val slow = ids.take(5)
+        val fast = listOf(6, 8, 12, 16, 19).map(ids::get)
+        val speed = ids.associateWith { if (it in fast) 2.0 else 0.0 }
+        fun search(withSpeed: Boolean, fastWin: Double): Pair<List<Int>, List<List<Int>>> {
+            val model = ModelEstimator(
+                winRemTime = { if (it == fast) 0.90 else 0.10 },
+                speedAffinities = speed.takeIf { withSpeed },
+            ) {
+                when (it) {
+                    slow -> 0.96
+                    fast -> fastWin
+                    else -> 0.10
+                }
+            }
+            val result = requireNotNull(ModelGuidedBattleTeamSearcher(model, optimizer = null).search(
+                context, roster, emptyList(), emptySet(), 1, supplementLead = false,
+            ))
+            return result.teams.single().map { requireNotNull(labyrinthCharacterIdToUnitId(it.characterId)) }.sorted() to
+                model.batches.flatten()
+        }
+        val (vanilla, vanillaCandidates) = search(false, 0.95)
+        val (speedLead, speedCandidates) = search(true, 0.95)
+        assertEquals(slow, vanilla)
+        assertFalse(fast in vanillaCandidates)
+        assertEquals(fast, speedLead)
+        assertTrue(slow in speedCandidates && fast in speedCandidates)
+        assertEquals(slow, search(true, 0.75).first)
+    }
+
+    @Test fun epistemicSpreadLowersOnlyUncertainWinEstimatesAndChangesTeamOrder() {
+        val uncertain = BattleValue(.80, 0.0, .20, 0.0, 0.0, .5)
+        assertEquals(.80, uncertain.conservativeWinProbability(), 0.0)
+        assertEquals(.80, uncertain.copy(pWinEpistemicStd = .02).conservativeWinProbability(), 0.0)
+        assertEquals(.77, uncertain.copy(pWinEpistemicStd = .08).conservativeWinProbability(), 1e-12)
+        assertEquals(.75, uncertain.copy(pWinEpistemicStd = .50).conservativeWinProbability(), 1e-12)
+
+        val roster = modelRoster(6)
+        val context = modelContext(roster)
+        val ids = context.ownedUnits.map { it.unitId }
+        val confidentTeam = ids.take(5)
+        val uncertainTeam = ids.takeLast(5)
+        val estimator = ModelEstimator(winRemTime = { .5 }, epistemicStd = { if (it == uncertainTeam) .12 else .01 }) {
+            when (it) {
+                confidentTeam -> .78
+                uncertainTeam -> .80
+                else -> .10
+            }
+        }
+        val result = requireNotNull(ModelGuidedBattleTeamSearcher(estimator, optimizer = null).search(
+            context, roster, emptyList(), emptySet(), 1, supplementLead = false,
+        ))
+        assertEquals(roster.take(5).map { it.characterId }, result.assessment.plannedTeams.single())
+        assertEquals(.01, result.assessment.pWinEpistemicStd)
+        assertEquals(.78, result.assessment.conservativePWin)
+        assertEquals(BattleConfidenceTier.SAFE, result.assessment.tier)
+    }
+
     @Test fun lowSingleBossWinAutomaticallyPlansThreeTeams() {
         val roster = modelRoster(15)
         val valueContext = modelContext(roster).copy(isBossBattle = true)
@@ -617,6 +678,8 @@ class BattleValueStrategyTest {
         private val fallbackReason: String? = null,
         private val damageMean: ((List<Int>) -> Double)? = null,
         private val winRemTime: ((List<Int>) -> Double)? = null,
+        private val speedAffinities: Map<Int, Double>? = null,
+        private val epistemicStd: ((List<Int>) -> Double)? = null,
         private val probability: (List<Int>) -> Double,
     ) : ContextualBattleValueEstimator {
         val batches = mutableListOf<List<List<Int>>>()
@@ -625,12 +688,15 @@ class BattleValueStrategyTest {
         override fun unitAffinities(context: BattleValueContext): Map<Int, Double> =
             context.ownedUnits.associate { it.unitId to -it.unitId.toDouble() }
 
+        override fun unitSpeedAffinities(context: BattleValueContext) = speedAffinities
+
         override fun estimateWithSource(context: BattleValueContext, candidates: List<List<Int>>): BattleValueEstimate {
             batches.add(candidates)
             questIds.add(context.questId)
             val values = candidates.map { team ->
                 val win = probability(team)
-                BattleValue(win, 0.0, 1.0 - win, damageMean?.invoke(team) ?: win, 0.0, winRemTime?.invoke(team) ?: win)
+                BattleValue(win, 0.0, 1.0 - win, damageMean?.invoke(team) ?: win, 0.0, winRemTime?.invoke(team) ?: win,
+                    pWinEpistemicStd = epistemicStd?.invoke(team))
             }
             val source = sourceForBatch(batches.size)
             return BattleValueEstimate(values, source, fallbackReason.takeIf { source == BattleValueSource.RULE })

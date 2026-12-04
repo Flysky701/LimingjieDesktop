@@ -267,7 +267,8 @@ class BattleOnnxGoldenTest {
         val manifest = directory.resolve("manifest.json")
         val timestamp = Files.getLastModifiedTime(manifest)
         val initial = Files.readString(manifest)
-        val edited = initial.replaceFirst("m2b_r1", "m2b_r2")
+        val ablation = manifest.readObject().string("ablation_mode")
+        val edited = initial.replaceFirst("\"$ablation\"", "\"_${ablation.drop(1)}\"")
         assertNotEquals(initial, edited)
         assertEquals(initial.length, edited.length)
         val warnings = mutableListOf<String>()
@@ -304,8 +305,8 @@ class BattleOnnxGoldenTest {
 
     private fun realBundleDirectory(): Path {
         val path = modelPath("limingjie.nn.bundle")?.let(Path::of)
-        assumeTrue("Set limingjie.nn.bundle to an exported bundle", path != null && Files.isDirectory(path))
-        return requireNotNull(path)
+        assumeTrue("Set limingjie.nn.bundle to an exported bundle", path != null)
+        return requireNotNull(path).also { assertTrue("Bundle directory does not exist: $it", Files.isDirectory(it)) }
     }
 
     private fun goldenSample(directory: Path): JsonObject =
@@ -320,13 +321,15 @@ class BattleOnnxGoldenTest {
         listOf(value.size) + (value.firstOrNull()?.let(::dimensions) ?: emptyList())
     } else emptyList()
 
-    private fun compare(label: String, expected: List<Double>, actual: List<Double>) {
+    private fun compare(label: String, expected: List<Double>, actual: List<Double>): Double {
         assertEquals(label, expected.size, actual.size)
         val error = expected.indices.maxOfOrNull { abs(expected[it] - actual[it]) } ?: 0.0
         assertTrue("$label max_abs_diff=$error", error < 1e-4)
+        return error
     }
 
-    private fun BattleValue.numbers() = listOf(pWin, pTimeout, pWipe, damageMean, damageLogStd, winRemTime)
+    private fun BattleValue.numbers() = listOf(pWin, pTimeout, pWipe, damageMean, damageLogStd, winRemTime) +
+        listOfNotNull(winRemTimeStd, pWinEpistemicStd) + clusterWinProbs
 
     private fun fixtureFeatures(base: BattleFeaturizer, case: JsonObject): BattleFeaturizer {
         val overrides = case.getValue("overrides").jsonObject
@@ -338,7 +341,7 @@ class BattleOnnxGoldenTest {
         }
         val quests = base.catalog.quests.toMutableMap()
         overrides["synthetic_quest"]?.jsonObject?.let { quests[it.int("quest_id")] = it.ints("enemy_ids") }
-        return BattleFeaturizer(base.catalog.copy(units = units, quests = quests), base.rosterLength, base.relicLength)
+        return BattleFeaturizer(base.catalog.copy(units = units, quests = quests), base.rosterLength, base.relicLength, base.relicFeatDim)
     }
 
     private fun context(sample: JsonObject, catalog: BattleFeatureCatalog): BattleValueContext {
@@ -355,7 +358,12 @@ class BattleOnnxGoldenTest {
         val directory = realBundleDirectory()
         BattleOnnxBundle.load(directory).use { bundle ->
             val cases = directory.resolve("golden_io.json").readObject().getValue("cases").jsonArray.map { it.jsonObject }
-            assertTrue(cases.isNotEmpty())
+            val v3 = bundle.format == BATTLE_BUNDLE_FORMAT_V3
+            assertEquals(if (v3) 7 else 6, cases.size)
+            val catalog = bundle.features.catalog
+            assertEquals(if (v3) 2 else 1, catalog.schemaVersion)
+            assertEquals(if (v3) listOf(49, 14, 24) else listOf(27, 11, 0),
+                listOf(catalog.unitFeatureNames.size, catalog.enemyFeatureNames.size, catalog.relicFeatureNames.size))
             val rows = cases.map { case ->
                 val features = fixtureFeatures(bundle.features, case)
                 val sample = case.getValue("sample").jsonObject
@@ -371,9 +379,25 @@ class BattleOnnxGoldenTest {
                 }
                 row
             }
+            if (v3) {
+                val emptyRelics = rows.first().getValue("relic_feats")
+                assertEquals(OnnxJavaType.FLOAT, emptyRelics.type)
+                assertEquals(listOf(32, 24), emptyRelics.shape)
+                assertTrue(emptyRelics.values.all { it == 0.0 })
+                val before = context(cases.first().getValue("sample").jsonObject, catalog)
+                val relicId = catalog.relics.keys.first()
+                val partial = bundle.features.contextRow(before.copy(relicIds = listOf(relicId, Int.MAX_VALUE)))
+                    .inputs.getValue("relic_feats")
+                assertEquals(catalog.relics.getValue(relicId).features, partial.values.take(24))
+                assertTrue(partial.values.drop(24).all { it == 0.0 })
+            }
+            var maxTowerError = 0.0
             bundle.run(rows) { a, b ->
-                fun compareTower(name: String, result: OrtSession.Result) {
+                fun compareTower(name: String, result: OrtSession.Result, outputCount: Int) {
                     val expected = cases.map { it.getValue(name).jsonObject.getValue("outputs").jsonObject }
+                    val outputNames = result.map { it.key }.toSet()
+                    assertEquals(name, outputCount, outputNames.size)
+                    expected.forEach { assertEquals(name, outputNames, it.keys) }
                     for ((key, value) in result) {
                         val tensor = value as OnnxTensor
                         assertEquals(key, listOf(rows.size) + dimensions(expected.first().getValue(key)).drop(1),
@@ -389,19 +413,26 @@ class BattleOnnxGoldenTest {
                             }
                             else -> error("Unexpected output tensor type for $name/$key: ${tensor.info.type}")
                         }
-                        compare("$name/$key", expected.flatMap { numbers(it.getValue(key)) }, actual)
+                        maxTowerError = maxOf(maxTowerError, compare("$name/$key", expected.flatMap { numbers(it.getValue(key)) }, actual))
                     }
                 }
-                compareTower("tower_a", a)
-                compareTower("tower_b", b)
+                compareTower("tower_a", a, when (bundle.format) {
+                    BATTLE_BUNDLE_FORMAT_V1 -> 3
+                    BATTLE_BUNDLE_FORMAT_V2 -> 6
+                    else -> 8
+                })
+                compareTower("tower_b", b, if (v3) 7 else 4)
             }
+            println("${directory.fileName}: ${cases.size} golden cases, max_abs_diff=$maxTowerError")
             for ((case, row) in cases.zip(rows)) {
                 val expected = case.getValue("tower_b").jsonObject.getValue("outputs").jsonObject
                 val v = bundle.predict(listOf(row)).single()
                 compare(case.string("name"), numbers(expected.getValue("outcome_probs")) +
                     numbers(expected.getValue("damage_mean")) + ln(numbers(expected.getValue("damage_std")).single()) +
-                    numbers(expected.getValue("win_rem_time")),
-                    listOf(v.pWin, v.pTimeout, v.pWipe, v.damageMean, v.damageLogStd, v.winRemTime))
+                    numbers(expected.getValue("win_rem_time")) +
+                    listOf("win_rem_time_std", "p_win_epistemic_std", "cluster_win_probs").flatMap { key ->
+                        expected[key]?.let(::numbers).orEmpty()
+                    }, v.numbers())
             }
             val sample = cases.first().getValue("sample").jsonObject
             val ctx = context(sample, bundle.features.catalog)
@@ -415,8 +446,25 @@ class BattleOnnxGoldenTest {
                 val estimator = owner.select(true, LabyrinthBattleValueEstimator { _, teams -> teams.map { ruleValue } }) as ContextualBattleValueEstimator
                 compare("desktop estimator", bundle.calibrate(bundle.predict(listOf(rows.first())).single(), ctx.questId).numbers(),
                     estimator.estimate(ctx, listOf(team)).single().numbers())
-                cases.first().getValue("tower_a").jsonObject.getValue("outputs").jsonObject["state_value"]?.let { expectedSv ->
+                val outputs = cases.first().getValue("tower_a").jsonObject.getValue("outputs").jsonObject
+                outputs["state_value"]?.let { expectedSv ->
                     compare("desktop state_value", numbers(expectedSv), listOf(requireNotNull(estimator.stateValue(ctx))))
+                }
+                if (v3) {
+                    val expectedSpeed = numbers(outputs.getValue("unit_affinity_speed"))
+                    val goldenRoster = rows.first().getValue("roster_unit_ids").values.map(Double::toInt)
+                    val speedByCatalogIndex = goldenRoster.zip(expectedSpeed).toMap()
+                    val speed = requireNotNull(estimator.unitSpeedAffinities(ctx))
+                    val ownedIds = ctx.ownedUnits.map { it.unitId }.toSet()
+                    assertEquals(ownedIds, speed.keys)
+                    compare("desktop unit_affinity_speed", ownedIds.map { speedByCatalogIndex.getValue(catalog.unitIndex.getValue(it)) },
+                        ownedIds.map(speed::getValue))
+                    compare("desktop state_value_rem_time", numbers(outputs.getValue("state_value_rem_time")),
+                        listOf(requireNotNull(estimator.stateValueRemTime(ctx))))
+                    assertEquals(1, owner.towerAInvocations)
+                } else {
+                    assertNull(estimator.unitSpeedAffinities(ctx))
+                    assertNull(estimator.stateValueRemTime(ctx))
                 }
                 // A stale wave cannot be interpreted using this frozen catalog.
                 assertEquals(listOf(ruleValue), estimator.estimate(ctx.copy(enemyIds = listOf(-1)), listOf(team)))
@@ -429,7 +477,6 @@ class BattleOnnxGoldenTest {
         val directory = realBundleDirectory()
         BattleOnnxBundle.load(directory).use { bundle ->
             val cases = directory.resolve("golden_io.json").readObject().getValue("cases").jsonArray.map { it.jsonObject }
-            assertEquals(6, cases.size)
             for (case in cases) {
                 val sample = case.getValue("sample").jsonObject
                 val ctx = context(sample, bundle.features.catalog)
@@ -538,7 +585,7 @@ class BattleOnnxGoldenTest {
         val assessment = requireNotNull(recommendation.modelAssessment)
         assertTrue(assessment.evaluatedCandidates > 1)
         assertTrue(listOf(assessment.pWin, assessment.damageMean, assessment.winRemTime).all { it in 0.0..1.0 })
-        assertEquals(BattleConfidenceTier.classify(assessment.pWin), assessment.tier)
+        assertEquals(BattleConfidenceTier.classify(assessment.conservativePWin ?: assessment.pWin), assessment.tier)
         assertEquals(4, owner.towerAInvocations)
     }
 }

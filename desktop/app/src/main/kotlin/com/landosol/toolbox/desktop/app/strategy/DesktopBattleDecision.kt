@@ -5,6 +5,7 @@ import com.landosol.toolbox.labyrinth.LabyrinthCombatContext
 import com.landosol.toolbox.labyrinth.LabyrinthCombatKind
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleModelDecisionStatus
 import com.landosol.toolbox.labyrinth.summary
+import java.util.Locale
 
 internal fun battleDecisionPrefix(combat: LabyrinthCombatContext?, questId: Int? = null): String {
     val battle = when (combat?.kind) {
@@ -25,6 +26,15 @@ internal fun LabyrinthBattleTeamRecommendation.desktopDecisionText(combat: Labyr
         else -> "规则编组"
     }
     val assessment = modelAssessment?.summary(plannedBossTeamCount)
+    fun percent(value: Double) = String.format(Locale.ROOT, "%.1f%%", value * 100.0)
+    val diagnostics = modelAssessment?.let { model ->
+        listOfNotNull(
+            model.pWinEpistemicStd?.let { "胜率认知标准差 ${percent(it)}" },
+            model.conservativePWin?.let { "保守胜率 ${percent(it)}" },
+            model.winRemTimeStd?.let { "剩余时间比标准差 ${percent(it)}" },
+            model.clusterWinProbs.takeIf { it.isNotEmpty() }?.joinToString(" / ", "普通战各簇胜率 ", transform = ::percent),
+        )
+    }.orEmpty()
     val explanation = listOfNotNull(
         assessment,
         when {
@@ -34,7 +44,7 @@ internal fun LabyrinthBattleTeamRecommendation.desktopDecisionText(combat: Labyr
                 "普通战无questId，按规则编组"
             else -> trace.detail ?: trace.status.label
         },
-    ).joinToString(" · ")
+    ).plus(diagnostics).joinToString(" · ")
     val team = members.joinToString("、") { it.displayName }
     return "${battleDecisionPrefix(combat, trace?.questId)} $source" +
         explanation.takeIf(String::isNotBlank)?.let { "（$it）" }.orEmpty() + "：$team"

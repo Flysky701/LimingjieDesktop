@@ -46,7 +46,10 @@ private fun StringBuilder.appendCanonical(value: JsonElement) {
 
 internal data class CatalogUnit(val width: Int, val attackType: Int, val talent: Int, val role: Int,
     val defense: Double, val magicDefense: Double, val features: List<Double>)
-internal data class CatalogRelic(val pdef: Double, val mdef: Double, val gold: Boolean, val owned: Boolean, val amp: Double)
+internal data class CatalogRelic(
+    val pdef: Double, val mdef: Double, val gold: Boolean, val owned: Boolean, val amp: Double,
+    val features: List<Double>,
+)
 
 internal data class BattleFeatureCatalog(
     val units: Map<Int, CatalogUnit>, val enemies: Map<Int, List<Double>>, val quests: Map<Int, List<Int>>,
@@ -54,10 +57,12 @@ internal data class BattleFeatureCatalog(
     val unitIndex: Map<Int, Int>, val enemyIndex: Map<Int, Int>, val questIndex: Map<Int, Int>, val relicIndex: Map<Int, Int>,
     val dbVersion: String = "",
     val questMeta: Map<Int, BattleQuestCatalogMeta> = emptyMap(),
+    val schemaVersion: Int,
+    val unitFeatureNames: List<String>,
+    val enemyFeatureNames: List<String>,
+    val relicFeatureNames: List<String>,
 ) {
     companion object {
-        const val UNIT_FEATURES = 27
-        const val ENEMY_FEATURES = 11
         const val GLOBAL_FEATURES = 41
         const val SYNERGY_FEATURES = 17
         private val panels = listOf("hp", "atk", "magic_str", "def", "magic_def", "dodge", "life_steal",
@@ -70,12 +75,26 @@ internal data class BattleFeatureCatalog(
             val canonical = buildString { appendCanonical(JsonObject(root + ("catalog_sha256" to JsonPrimitive("")))) }
             require(sha256(canonical.toByteArray(Charsets.UTF_8)) == expectedHash &&
                 root.string("catalog_sha256") == expectedHash) { "catalog SHA-256 mismatch" }
+            val schemaVersion = root.int("schema_version")
+            require(schemaVersion in 1..2) { "Unsupported catalog schema_version $schemaVersion" }
+            val legacy = schemaVersion == 1
+            fun featureNames(key: String, size: Int): List<String> {
+                val names = if (size == 0 && key !in root) emptyList() else root.getValue(key).jsonArray.map {
+                    require(it.jsonPrimitive.isString) { "Invalid $key" }
+                    it.jsonPrimitive.content
+                }
+                require(names.size == size && names.distinct().size == size && names.none(String::isBlank)) { "Invalid $key" }
+                return names
+            }
+            val unitNames = featureNames("unit_feat_names", if (legacy) 27 else 49)
+            val enemyNames = featureNames("enemy_feat_names", if (legacy) 11 else 14)
+            val relicNames = featureNames("relic_feat_names", if (legacy) 0 else 24)
             fun entries(key: String) = root.getValue(key).jsonObject.entries.associate { (id, v) -> id.toInt() to v.jsonObject }
             fun indices(ids: Set<Int>) = ids.sorted().mapIndexed { i, id -> id to i + 1 }.toMap()
             val units = entries("units").mapValues { (_, u) ->
                 val width = u.int("search_area_width")
                 val attack = u.int("atk_type")
-                val feats = u.staticFeatures(UNIT_FEATURES) {
+                val feats = u.staticFeatures(unitNames.size, allowEmpty = legacy) ?: recoveredLegacyFeatures(legacy) {
                     listOf(width / 1000.0, (attack == 1).numeric(), (attack == 2).numeric()) +
                         listOf("has_6star", "has_ue1", "has_ue2", "has_labyrinth_replace").map { u.flag(it).numeric() } +
                         panels.map { ln1p(u.number("panel_$it").coerceAtLeast(0.0)) } +
@@ -85,7 +104,7 @@ internal data class BattleFeatureCatalog(
                     u.number("panel_magic_def"), feats)
             }
             val enemies = entries("enemies").mapValues { (_, e) ->
-                e.staticFeatures(ENEMY_FEATURES) {
+                e.staticFeatures(enemyNames.size, allowEmpty = legacy) ?: recoveredLegacyFeatures(legacy) {
                     listOf(e.int("level") / 100.0) +
                         listOf("hp", "atk", "magic_str", "physical_def", "magic_def", "dodge", "accuracy")
                             .map { ln1p(e.number(it).coerceAtLeast(0.0)) } +
@@ -104,13 +123,23 @@ internal data class BattleFeatureCatalog(
             }.toMap()
             val relics = entries("relics").mapValues { (_, r) ->
                 CatalogRelic(r.number("front_pdef_to_atk_mult"), r.number("front_mdef_to_atk_mult"),
-                    r.flag("gold_scaling"), r.flag("owned_unit_scaling"), r.number("element_bonus_amp"))
+                    r.flag("gold_scaling"), r.flag("owned_unit_scaling"), r.number("element_bonus_amp"),
+                    if (legacy) emptyList() else requireNotNull(r.staticFeatures(relicNames.size)) { "Missing relic static_feats" })
             }
             return BattleFeatureCatalog(units, enemies, quests, relics, root.int("max_area"), root.int("max_difficulty"),
-                indices(units.keys), indices(enemies.keys), indices(quests.keys), indices(relics.keys), dbVersion, questMeta)
+                indices(units.keys), indices(enemies.keys), indices(quests.keys), indices(relics.keys), dbVersion, questMeta,
+                schemaVersion, unitNames, enemyNames, relicNames)
         }
 
-        private fun JsonObject.staticFeatures(size: Int, fallback: () -> List<Double>): List<Double> =
-            get("static_feats")?.jsonArray?.takeIf { it.size == size }?.map { it.jsonPrimitive.double } ?: fallback()
+        private fun JsonObject.staticFeatures(size: Int, allowEmpty: Boolean = false): List<Double>? =
+            get("static_feats")?.jsonArray?.takeUnless { allowEmpty && it.isEmpty() }
+                ?.map { it.jsonPrimitive.double }?.also {
+                    require(it.size == size && it.all(Double::isFinite)) { "Invalid static_feats of width $size" }
+                }
+
+        private inline fun recoveredLegacyFeatures(legacy: Boolean, compute: () -> List<Double>): List<Double> {
+            require(legacy) { "Missing catalog static_feats" }
+            return compute()
+        }
     }
 }
