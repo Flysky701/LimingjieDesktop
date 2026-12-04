@@ -5,7 +5,7 @@ import org.junit.Test
 
 class AppVersionTest {
     @Test fun `the shipped version is the one this branch declares`() {
-        assertEquals("2.1.1-beta.3", AppVersion.name)
+        assertEquals("2.1.1-beta.4", AppVersion.name)
         assertEquals(20101, AppVersion.code)
     }
 
