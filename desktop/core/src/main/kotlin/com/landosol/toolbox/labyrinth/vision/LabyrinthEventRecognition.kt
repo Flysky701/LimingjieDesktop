@@ -88,6 +88,7 @@ data class LabyrinthEventOcrDiagnostics(
     val rivalMargin: Double? = null,
     val stableFrames: Int = 0,
     val trusted: Boolean = false,
+    val reuseRejectReason: String? = null,
 )
 
 /** Logical arena identity: reward/area identity is deliberately not claimed by title OCR. */

@@ -234,6 +234,30 @@ class ControlSessionUi(val port:ControlSessionPort,previous:ControlSessionUi?=nu
     }
     inner class StrategyView {
         val library=field("strategyLibrary"){it.model("strategyLibrary",StrategyLibrary())}
+        private fun readGlobalRules(snapshot: ControlUiSnapshot): LabyrinthGlobalRules = when {
+            snapshot.document["globalRules"]?.takeUnless { it is JsonNull } != null ->
+                snapshot.model("globalRules", LabyrinthGlobalRules())
+            snapshot.document["strategyLibrary"]?.takeUnless { it is JsonNull } != null ->
+                snapshot.model("strategyLibrary", StrategyLibrary()).effectiveGlobalRules
+            else -> LabyrinthGlobalRules()
+        }
+        val globalRules: StateFlow<LabyrinthGlobalRules> = models
+            .map { it.document["globalRules"] to it.document["strategyLibrary"] }
+            .distinctUntilChanged()
+            .map { (rawGlobal, rawLibrary) ->
+                readGlobalRules(ControlUiSnapshot(JsonObject(buildMap {
+                    rawGlobal?.let { put("globalRules", it) }
+                    rawLibrary?.let { put("strategyLibrary", it) }
+                })))
+            }
+            .stateIn(scope, SharingStarted.Eagerly, readGlobalRules(models.value))
+        suspend fun saveGlobalRules(value: LabyrinthGlobalRules) {
+            request(ControlOps.GLOBAL_RULES_SAVE, controlArgs("value" to ControlModelCodec.encode(value)))
+            awaitSnapshot { snapshot ->
+                ("globalRules" in snapshot.document && snapshot.model("globalRules", LabyrinthGlobalRules()) == value) ||
+                    ("strategyLibrary" in snapshot.document && snapshot.model("strategyLibrary", StrategyLibrary()).effectiveGlobalRules == value)
+            }
+        }
         suspend fun add(name:String,note:String="",settings:LabyrinthStrategySettings=LabyrinthStrategySettings()):String {
             val id=request(ControlOps.STRATEGY_ADD,buildJsonObject{put("name",name);put("note",note);put("value",ControlModelCodec.encode(settings))}).getValue("id").jsonPrimitive.content
             awaitSnapshot{it.model("strategyLibrary",StrategyLibrary()).profiles.any{p->p.id==id}}

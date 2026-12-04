@@ -16,14 +16,21 @@ data class LabyrinthConfigImportPlan(
     val selected: Set<LabyrinthConfigModule>,
     val targetAccountId: Long?,
     val expected: LabyrinthConfigurationValues,
+    val preserveGlobalRules: Boolean = false,
 ) {
     val clearsPersonalScores: Boolean get() = LabyrinthConfigModule.PERSONAL_SCORES in selected && configuration.personalScores.isNullOrEmpty()
     val clearScoresWarning: String get() = "将清除 ${expected.strategy.personalRoleScores.size} 项自定义评分，恢复使用原评分"
 
     fun changeSummary(roleNames: Map<String, String> = emptyMap()): List<String> = buildList {
-        val next = configuration.replacement(expected, selected, targetAccountId, confirmEmptyScores = true)
+        val next = configuration.replacement(
+            current = expected,
+            selected = selected,
+            targetAccountId = targetAccountId,
+            confirmEmptyScores = true,
+            preserveGlobalRules = preserveGlobalRules,
+        )
         if (LabyrinthConfigModule.STRATEGY in selected) {
-            add("全局策略（所有账号）")
+            add(if (preserveGlobalRules) "普通规则（不影响本机全局规则）" else "全局策略（所有账号）")
             addChanges(strategyFields(expected.strategy), strategyFields(next.strategy), roleNames)
         }
         if (LabyrinthConfigModule.PERSONAL_SCORES in selected) {

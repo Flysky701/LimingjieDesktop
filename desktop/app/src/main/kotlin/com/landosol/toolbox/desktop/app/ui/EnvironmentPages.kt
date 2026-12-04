@@ -371,11 +371,11 @@ internal fun DiagnosticsPage(graph: ControlSessionUi, targetLabel: String? = nul
     var logQuery by remember { mutableStateOf("") }
 
     LaunchedEffect(graph, revision, connection, visible) {
-        if (visible && connection == WorkerConnectionStatus.CONNECTED) {
-            try { lines = graph.log.load() }
-            catch (cancelled: CancellationException) { throw cancelled }
-            catch (failure: Exception) { actions.message = failure.message ?: "读取日志失败" }
-        }
+        if (!visible || connection != WorkerConnectionStatus.CONNECTED) return@LaunchedEffect
+        delay(250)
+        try { lines = graph.log.load() }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (failure: Exception) { actions.message = failure.message ?: "读取日志失败" }
     }
     LaunchedEffect(graph, connection, visible) {
         if (visible && connection == WorkerConnectionStatus.CONNECTED) {

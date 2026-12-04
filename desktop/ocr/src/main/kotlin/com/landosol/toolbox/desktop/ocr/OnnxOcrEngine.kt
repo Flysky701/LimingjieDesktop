@@ -18,6 +18,8 @@ class OnnxOcrEngine internal constructor(
 ) : OcrEngine {
     constructor() : this(::OnnxBackend, { text, error -> Logger.getLogger(OnnxOcrEngine::class.java.name).log(Level.WARNING, text, error) })
 
+    constructor(warn: (String, Throwable?) -> Unit) : this(::OnnxBackend, warn)
+
     private val state = MutableStateFlow<OcrEngineStatus>(OcrEngineStatus.NotLoaded)
     override val status = state.asStateFlow()
     private val queue = ArrayBlockingQueue<Request>(64)

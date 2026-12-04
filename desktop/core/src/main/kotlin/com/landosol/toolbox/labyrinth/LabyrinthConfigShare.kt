@@ -49,6 +49,7 @@ data class LabyrinthSharedConfiguration(
         selected: Set<LabyrinthConfigModule>,
         targetAccountId: Long?,
         confirmEmptyScores: Boolean,
+        preserveGlobalRules: Boolean = false,
     ): LabyrinthConfigurationValues {
         require(selected.isNotEmpty() && modules.containsAll(selected)) { "请选择分享码中包含的模块" }
         if (LabyrinthConfigModule.PERSONAL_SCORES in selected && personalScores.isNullOrEmpty()) {
@@ -56,8 +57,10 @@ data class LabyrinthSharedConfiguration(
         }
         val scores = if (LabyrinthConfigModule.PERSONAL_SCORES in selected) personalScores!!
             else current.strategy.personalRoleScores
-        val nextStrategy = (if (LabyrinthConfigModule.STRATEGY in selected) strategy!! else current.strategy)
-            .copy(personalRoleScores = scores)
+        val importedStrategy = if (LabyrinthConfigModule.STRATEGY in selected) {
+            if (preserveGlobalRules) strategy!!.withGlobalRules(current.strategy.extractGlobalRules()) else strategy!!
+        } else current.strategy
+        val nextStrategy = importedStrategy.copy(personalRoleScores = scores)
         val nextRerolls = if (LabyrinthConfigModule.REROLL in selected) {
             require(targetAccountId != null && targetAccountId > 0) { "请选择本机目标账号" }
             current.rerolls + (targetAccountId to reroll!!)
@@ -65,9 +68,11 @@ data class LabyrinthSharedConfiguration(
         return LabyrinthConfigurationValues(nextStrategy, nextRerolls)
     }
 
-    fun unknownRoleIds(known: Set<String>): Set<String> = buildSet {
+    fun unknownRoleIds(known: Set<String>, includeGlobalRules: Boolean = true): Set<String> = buildSet {
         addAll(personalScores.orEmpty().keys)
-        strategy?.openingRosters?.values?.forEach { slots -> slots.forEach(::addAll) }
+        if (includeGlobalRules) {
+            strategy?.openingRosters?.values?.forEach { slots -> slots.forEach(::addAll) }
+        }
     } - known
 }
 

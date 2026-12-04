@@ -40,7 +40,13 @@ class DesktopLabyrinthConfigurationStore(private val decodeLegacyLibrary: (JsonE
             val undo = values.undoImport?.let {
                 StrategyImportUndo(profile.id, listOf(profile.copy(settings = it.strategy)), it.rerolls)
             }
-            return StrategyLibrary(profile.id, listOf(profile), values.rerolls, undoImport = undo)
+            return StrategyLibrary(
+                activeId = profile.id,
+                profiles = listOf(profile),
+                rerolls = values.rerolls,
+                undoImport = undo,
+                globalRules = values.strategy.extractGlobalRules(),
+            )
         }
 
         return AtomicConfigStore(
@@ -48,7 +54,8 @@ class DesktopLabyrinthConfigurationStore(private val decodeLegacyLibrary: (JsonE
             schemaVersion = 3, validate = StrategyLibrary::validate, onRecovered = onRecovered,
             legacyFormat = LegacyConfigFormat("version") { version, document ->
                 val library = decodeLegacyLibrary(requireNotNull(document["library"]))
-                if (version == 1) library.copy(rerolls = legacySnapshot()?.rerolls ?: legacyRerolls()) else library
+                val upgraded = if (version == 1) library.copy(rerolls = legacySnapshot()?.rerolls ?: legacyRerolls()) else library
+                upgraded.migrateGlobalRulesIfNeeded()
             },
         )
     }

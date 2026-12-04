@@ -49,7 +49,11 @@ class BilibiliNativeLoginCoordinator(
     suspend fun completeCaptcha(accountId: Long, proof: CaptchaProof): NativeLoginResult = mutex.withLock {
         val attempt = pending[accountId]
             ?: return@withLock NativeLoginResult.Failure(LoginFailureKind.InvalidState, "登录验证已失效，请重新开始")
-        if (proof.validate.isBlank() || proof.validate.length > MAX_CAPTCHA_TOKEN_LENGTH) {
+        if (proof.validate.isBlank() ||
+            proof.validate.length > MAX_CAPTCHA_TOKEN_LENGTH ||
+            (proof.challenge?.length ?: 0) > MAX_CAPTCHA_TOKEN_LENGTH ||
+            (proof.seccode?.length ?: 0) > MAX_CAPTCHA_TOKEN_LENGTH
+        ) {
             return@withLock NativeLoginResult.Failure(LoginFailureKind.InvalidState, "验证码结果无效")
         }
         when (attempt) {
@@ -73,9 +77,11 @@ class BilibiliNativeLoginCoordinator(
             }
             is PendingCaptcha.GameRisk -> {
                 val solution = CaptchaSolution(
-                    challenge = attempt.challenge.challenge,
+                    challenge = proof.challenge?.takeIf { it.isNotBlank() } ?: attempt.challenge.challenge,
                     gtUserId = attempt.challenge.gtUserId,
                     validate = proof.validate,
+                    seccode = proof.seccode?.takeIf { it.isNotBlank() } ?: "${proof.validate}|jordan",
+                    captchaType = attempt.challenge.captchaType.ifBlank { "1" },
                 )
                 pending.remove(accountId)
                 loginGame(attempt.material, attempt.session, solution)
@@ -126,11 +132,11 @@ class BilibiliNativeLoginCoordinator(
             NativeLoginResult.Success(result.profile)
         }
         GameLoginResult.RiskRequired -> requestGameCaptcha(material, session)
-        is GameLoginResult.SessionRejected -> failure(LoginFailureKind.Rejected, result.message, material)
-        is GameLoginResult.Rejected -> failure(LoginFailureKind.Rejected, result.message, material)
-        is GameLoginResult.Maintenance -> failure(LoginFailureKind.Rejected, result.message, material)
-        is GameLoginResult.NetworkFailure -> failure(LoginFailureKind.Network, result.message, material)
-        is GameLoginResult.ProtocolFailure -> failure(LoginFailureKind.Protocol, result.message, material)
+        is GameLoginResult.SessionRejected -> failure(LoginFailureKind.Rejected, result.message, material, session)
+        is GameLoginResult.Rejected -> failure(LoginFailureKind.Rejected, result.message, material, session)
+        is GameLoginResult.Maintenance -> failure(LoginFailureKind.Rejected, result.message, material, session)
+        is GameLoginResult.NetworkFailure -> failure(LoginFailureKind.Network, result.message, material, session)
+        is GameLoginResult.ProtocolFailure -> failure(LoginFailureKind.Protocol, result.message, material, session)
     }
 
     private suspend fun requestGameCaptcha(
@@ -142,6 +148,7 @@ class BilibiliNativeLoginCoordinator(
                 LoginFailureKind.Rejected,
                 "游戏服要求风险验证，渠道服凭据模式无法完成，请在游戏内完成验证后重试",
                 material,
+                session,
             )
         }
         return when (val captcha = sdkGateway.startCaptcha()) {
@@ -149,9 +156,9 @@ class BilibiliNativeLoginCoordinator(
                 pending[material.accountId] = PendingCaptcha.GameRisk(material, session, captcha.challenge)
                 NativeLoginResult.CaptchaRequired(captcha.challenge)
             }
-            is SdkCaptchaResult.NetworkFailure -> failure(LoginFailureKind.Network, captcha.message, material)
-            is SdkCaptchaResult.ProtocolFailure -> failure(LoginFailureKind.Protocol, captcha.message, material)
-            is SdkCaptchaResult.Rejected -> failure(LoginFailureKind.Rejected, captcha.message, material)
+            is SdkCaptchaResult.NetworkFailure -> failure(LoginFailureKind.Network, captcha.message, material, session)
+            is SdkCaptchaResult.ProtocolFailure -> failure(LoginFailureKind.Protocol, captcha.message, material, session)
+            is SdkCaptchaResult.Rejected -> failure(LoginFailureKind.Rejected, captcha.message, material, session)
         }
     }
 
@@ -159,14 +166,20 @@ class BilibiliNativeLoginCoordinator(
         kind: LoginFailureKind,
         message: String,
         material: AccountLoginMaterial,
-    ): NativeLoginResult.Failure = NativeLoginResult.Failure(
-        kind,
-        message
-            .replace(material.loginId, "<redacted>")
-            .replace(material.password, "<redacted>")
-            .ifBlank { "登录失败" }
-            .take(MAX_MESSAGE_LENGTH),
-    )
+        session: SdkSession? = null,
+    ): NativeLoginResult.Failure {
+        var sanitized = message
+        if (material.loginId.isNotBlank()) sanitized = sanitized.replace(material.loginId, "<redacted>")
+        if (material.password.isNotBlank()) sanitized = sanitized.replace(material.password, "<redacted>")
+        val accessKey = session?.accessKey
+        if (!accessKey.isNullOrBlank()) sanitized = sanitized.replace(accessKey, "<redacted>")
+        return NativeLoginResult.Failure(
+            kind,
+            sanitized
+                .ifBlank { "登录失败" }
+                .take(MAX_MESSAGE_LENGTH),
+        )
+    }
 
     private sealed interface PendingCaptcha {
         val material: AccountLoginMaterial

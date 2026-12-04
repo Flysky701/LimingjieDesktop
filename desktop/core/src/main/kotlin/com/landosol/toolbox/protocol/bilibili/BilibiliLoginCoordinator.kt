@@ -39,13 +39,19 @@ class BilibiliLoginCoordinator(
                 LoginFailureKind.InvalidState,
                 "登录验证已失效，请重新开始",
             )
-        if (proof.validate.isBlank() || proof.validate.length > MAX_CAPTCHA_TOKEN_LENGTH) {
+        if (proof.validate.isBlank() ||
+            proof.validate.length > MAX_CAPTCHA_TOKEN_LENGTH ||
+            (proof.challenge?.length ?: 0) > MAX_CAPTCHA_TOKEN_LENGTH ||
+            (proof.seccode?.length ?: 0) > MAX_CAPTCHA_TOKEN_LENGTH
+        ) {
             return@withLock AccountLoginResult.Failure(LoginFailureKind.InvalidState, "验证码结果无效")
         }
         val solution = CaptchaSolution(
-            challenge = attempt.challenge.challenge,
+            challenge = proof.challenge?.takeIf { it.isNotBlank() } ?: attempt.challenge.challenge,
             gtUserId = attempt.challenge.gtUserId,
             validate = proof.validate,
+            seccode = proof.seccode?.takeIf { it.isNotBlank() } ?: "${proof.validate}|jordan",
+            captchaType = attempt.challenge.captchaType.ifBlank { "1" },
         )
         when (val result = gateway.login(attempt.material.toCredentials(), solution)) {
             is SdkLoginResult.Success -> {

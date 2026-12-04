@@ -19,8 +19,8 @@ data class BilibiliSdkRequestProfile(
         this["gt_user_id"] = captcha?.gtUserId.orEmpty()
         this["challenge"] = captcha?.challenge.orEmpty()
         this["validate"] = captcha?.validate.orEmpty()
-        this["seccode"] = captcha?.let { "${it.validate}|jordan" }.orEmpty()
-        this["captcha_type"] = "1"
+        this["seccode"] = captcha?.seccode.orEmpty()
+        this["captcha_type"] = captcha?.captchaType?.ifBlank { "1" } ?: "1"
     }
 
     companion object {

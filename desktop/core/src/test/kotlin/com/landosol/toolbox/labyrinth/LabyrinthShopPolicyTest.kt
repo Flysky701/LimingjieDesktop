@@ -20,10 +20,14 @@ class LabyrinthShopPolicyTest {
     }
 
     @Test fun `refresh preference supports disabling or starting earlier`() {
-        // refreshEnabled still governs the generic (non-area-3/4/5) path; the explicit area
-        // branches own their refresh rules.
-        assertTrue(LabyrinthShopPolicy(refreshEnabled = false).decide(6, disabledRow(), emptyList(),
-            refreshAvailable = true, coinBalance = 999999) is LabyrinthShopDecision.Close)
+        for (area in listOf(3, 4, 5, 6)) {
+            assertTrue(
+                "refreshEnabled=false must block area $area",
+                LabyrinthShopPolicy(refreshEnabled = false, finalArea = 1).decide(
+                    area, disabledRow(), emptyList(), refreshAvailable = true, coinBalance = 999999,
+                ) is LabyrinthShopDecision.Close,
+            )
+        }
         assertTrue(LabyrinthShopPolicy(refreshEnabled = true).decide(6, disabledRow(), emptyList(),
             refreshAvailable = true, coinBalance = 999999) is LabyrinthShopDecision.Refresh)
         val early = LabyrinthShopPolicy(finalArea = 2)
@@ -32,6 +36,8 @@ class LabyrinthShopPolicyTest {
         assertTrue(policy.decide(2, disabledRow(), emptyList(), refreshAvailable = true, coinBalance = 999999) is LabyrinthShopDecision.Close)
         assertTrue(policy.decide(3, emptyList(), emptyList(), refreshAvailable = true,
             relicPurchasesInCycle = 3, coinBalance = 999999) is LabyrinthShopDecision.Refresh)
+        assertTrue(LabyrinthShopPolicy(finalArea = 4).decide(3, emptyList(), emptyList(), refreshAvailable = true,
+            relicPurchasesInCycle = 3, coinBalance = 999999) is LabyrinthShopDecision.Close)
         assertTrue(policy.decide(null, emptyList(), emptyList(), refreshAvailable = true, coinBalance = 999999) is LabyrinthShopDecision.Close)
     }
 
@@ -227,31 +233,23 @@ class LabyrinthShopPolicyTest {
 
     @Test
     fun `depleted row follows every configured starting area except the area four saving stop`() {
-        // finalArea still gates the generic path (areas 1/2). Areas 3 and 5 have their own
-        // explicit rules and refresh regardless of the configured starting area.
-        for (start in 1..2) {
-            for (area in 1..2) {
+        for (start in 1..5) {
+            for (area in intArrayOf(1, 2, 3, 5)) {
                 val decision = LabyrinthShopPolicy(finalArea = start).decide(
                     area, disabledRow(), emptyList(), refreshAvailable = true, coinBalance = 999999)
                 val expectRefresh = area >= start
                 assertEquals("start=$start area=$area: $decision", expectRefresh, decision is LabyrinthShopDecision.Refresh)
             }
-        }
-        for (start in 1..5) {
-            for (area in intArrayOf(3, 5)) {
-                val decision = LabyrinthShopPolicy(finalArea = start).decide(
-                    area, disabledRow(), emptyList(), refreshAvailable = true, coinBalance = 999999)
-                assertTrue("start=$start area=$area: $decision", decision is LabyrinthShopDecision.Refresh)
-            }
-            // Area 4 keeps its 8,000-coin saving stop: an equal balance closes immediately and a
-            // refill whose fee would cross the line is refused.
+            // Area 4 keeps its 8,000-coin saving stop AND honors refreshFromArea: an equal balance
+            // closes immediately, a refill whose fee would cross the line is refused, and above the
+            // line it refreshes only when start <= 4.
             val policy = LabyrinthShopPolicy(finalArea = start)
             assertTrue("start=$start area=4 saving line", policy.decide(
                 4, disabledRow(), emptyList(), refreshAvailable = true, coinBalance = 8_000) is LabyrinthShopDecision.Close)
             assertTrue("start=$start area=4 refill fee", policy.decide(
                 4, disabledRow(), emptyList(), refreshAvailable = true, coinBalance = 8_300) is LabyrinthShopDecision.Close)
-            assertTrue("start=$start area=4 above line", policy.decide(
-                4, disabledRow(), emptyList(), refreshAvailable = true, coinBalance = 8_301) is LabyrinthShopDecision.Refresh)
+            val aboveLine = policy.decide(4, disabledRow(), emptyList(), refreshAvailable = true, coinBalance = 8_301)
+            assertEquals("start=$start area=4 above line: $aboveLine", start <= 4, aboveLine is LabyrinthShopDecision.Refresh)
             // Area 4 never buys a relic: at the saving line the visit closes before any purchase.
             assertTrue("start=$start area=4 buy", policy.decide(
                 4, listOf(item("relic", "会心", 1, true)), emptyList(),
@@ -470,15 +468,20 @@ class LabyrinthShopPolicyTest {
 
     @Test
     fun `area four never buys even a safely recognized relic`() {
-        val decision = LabyrinthShopPolicy().decide(
+        val decision = LabyrinthShopPolicy(finalArea = 4).decide(
             currentArea = 4,
             items = listOf(item("r1", "会心", 1, recognized = true)),
             acquired = emptyList(),
             refreshAvailable = true, coinBalance = 999999)
-        // Area 4 has no relic purchase branch; above the saving line it spends a refill instead.
+        // Area 4 has no relic purchase branch; above the saving line it spends a refill only when allowed.
         assertTrue("area 4 must not buy: $decision", decision !is LabyrinthShopDecision.BuyRelic)
-        assertTrue("area 4 refills: $decision", decision is LabyrinthShopDecision.Refresh)
+        assertTrue("area 4 refills when refreshFromArea<=4: $decision", decision is LabyrinthShopDecision.Refresh)
         assertTrue(LabyrinthShopPolicy().decide(
+            currentArea = 4,
+            items = listOf(item("r1", "会心", 1, recognized = true)),
+            acquired = emptyList(),
+            refreshAvailable = true, coinBalance = 999999) is LabyrinthShopDecision.Close)
+        assertTrue(LabyrinthShopPolicy(finalArea = 4).decide(
             currentArea = 4,
             items = listOf(item("r1", "会心", 1, recognized = true)),
             acquired = emptyList(),

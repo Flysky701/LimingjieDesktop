@@ -15,7 +15,12 @@ import com.landosol.toolbox.desktop.app.control.ControlSessionUi
 import com.landosol.toolbox.labyrinth.*
 
 @Composable internal fun ConfigurationShareDialog(
-    graph: ControlSessionUi, library: StrategyLibrary, profile: StrategyProfile, code: String?, onClose: () -> Unit,
+    graph: ControlSessionUi,
+    library: StrategyLibrary,
+    profile: StrategyProfile,
+    code: String?,
+    onImported: (String) -> Unit = {},
+    onClose: () -> Unit,
 ) {
     val baseline = remember { library }
     val configuration = remember(code) { code?.let(LabyrinthConfigShareCodec::decode) }
@@ -30,19 +35,24 @@ import com.landosol.toolbox.labyrinth.*
     val validAccount = accountId?.takeIf { id -> accounts.accounts.any { it.id == id } }
     val needsAccount = LabyrinthConfigModule.REROLL in modules
     val ready = modules.isNotEmpty() && (!needsAccount || validAccount != null)
-    val plan = if (configuration != null && ready) LabyrinthConfigImportPlan(configuration, modules, validAccount,
-        baseline.configurationFor(selectedProfile.id)) else null
+    val plan = if (configuration != null && ready) LabyrinthConfigImportPlan(
+        configuration = configuration,
+        selected = modules,
+        targetAccountId = validAccount,
+        expected = baseline.configurationFor(selectedProfile.id),
+        preserveGlobalRules = true,
+    ) else null
     val stale = library.revision != baseline.revision
     AlertDialog(onDismissRequest = { if (!actions.working) onClose() }, modifier = Modifier.widthIn(min = 560.dp, max = 720.dp),
         title = { Text(if (code == null) "分享配置" else "导入预览") },
         text = { Column(Modifier.heightIn(max = 560.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (configuration == null) Text("选择要分享的内容。分享码可在桌面端与 Android 端互通。")
-            else Text("确认目标和变更后，替换所选模块。当前运行中的任务继续使用启动时的配置。")
-            if (code == null) Text("策略：${profile.name}", style = MaterialTheme.typography.titleSmall)
+            if (configuration == null) Text("选择要分享的内容。分享码可在桌面端与旧版本互通。")
+            else Text("确认目标和变更后，仅替换所选普通规则模块；本机「全局规则」不受导入影响。当前运行中的任务继续使用启动时的配置。")
+            if (code == null) Text("普通规则方案：${profile.name}", style = MaterialTheme.typography.titleSmall)
             else {
                 var choosing by remember { mutableStateOf(false) }
                 Box {
-                    OutlinedButton(onClick = { choosing = true }, shape = MaterialTheme.shapes.small) { Text("目标策略：${selectedProfile.name}") }
+                    OutlinedButton(onClick = { choosing = true }, shape = MaterialTheme.shapes.small) { Text("目标普通规则：${selectedProfile.name}") }
                     DropdownMenu(choosing, { choosing = false }) {
                         baseline.profiles.forEach { value -> DropdownMenuItem(text = { Text(value.name) },
                             onClick = { targetProfile = value.id; choosing = false; confirmEmpty = false }) }
@@ -55,7 +65,13 @@ import com.landosol.toolbox.labyrinth.*
                     Checkbox(checked = module in modules, onCheckedChange = { checked ->
                         modules = if (checked) modules + module else modules - module; confirmEmpty = false
                     }, enabled = !actions.working)
-                    Text(if (module == LabyrinthConfigModule.STRATEGY) "策略与开局编组" else module.label)
+                    Text(
+                        when {
+                            module != LabyrinthConfigModule.STRATEGY -> module.label
+                            configuration == null -> "普通规则（导出时合并当前全局规则以兼容旧版）"
+                            else -> "普通规则（不影响本机全局规则）"
+                        },
+                    )
                 }
             }
             if (needsAccount) {
@@ -63,19 +79,19 @@ import com.landosol.toolbox.labyrinth.*
                 if (validAccount == null) Text("请选择刷开局设置所属的本机账号", color = MaterialTheme.colorScheme.error)
             }
             if (configuration == null) {
-                Text("只包含策略偏好、角色评分和所选账号的刷取条件。", style = MaterialTheme.typography.bodySmall, color = Muted)
+                Text("导出时会自动合并当前本机「全局规则」以生成旧版本可完整导入的分享码；新版导入时仅更新「普通规则」，不会覆盖对方的本机「全局规则」。", style = MaterialTheme.typography.bodySmall, color = Muted)
             } else if (plan != null) {
                 HorizontalDivider()
                 Text("将发生的变化", style = MaterialTheme.typography.titleSmall)
                 plan.changeSummary(catalog.associate { it.id to it.name }).forEach { line ->
                     Text(when (line) {
-                        "全局策略（所有账号）" -> "策略：${selectedProfile.name}"
-                        "个人评分（所有账号）" -> "所选策略的个人评分"
+                        "全局策略（所有账号）", "普通规则（不影响本机全局规则）" -> "普通规则：${selectedProfile.name}（本机「全局规则」不受导入影响）"
+                        "个人评分（所有账号）" -> "所选普通规则方案的个人评分"
                         else -> line
                     }, style = MaterialTheme.typography.bodySmall)
                 }
                 if (catalog.isNotEmpty()) {
-                    val unknown = configuration.unknownRoleIds(catalog.map { it.id }.toSet())
+                    val unknown = configuration.unknownRoleIds(catalog.map { it.id }.toSet(), includeGlobalRules = false)
                     if (unknown.isNotEmpty()) Text("包含 ${unknown.size} 个本机资料中未找到的角色编号，将保留其配置。", style = MaterialTheme.typography.bodySmall)
                 }
                 if (plan.clearsPersonalScores) Row(verticalAlignment = Alignment.CenterVertically) {
@@ -91,9 +107,10 @@ import com.landosol.toolbox.labyrinth.*
                 if (code == null) {
                     val values = baseline.configurationFor(selectedProfile.id)
                     copyText(LabyrinthConfigShareCodec.encode(LabyrinthConfigShareCodec.create(values, modules, validAccount, AppVersion.display, System.currentTimeMillis())))
-                    actions.message = "分享码已复制。"
+                    actions.message = "分享码已复制（已合并当前全局规则以兼容旧版）。"
                 } else {
                     graph.labyrinthStrategySettings.importConfiguration(code, modules, targetProfile, validAccount, confirmEmpty, baseline.revision)
+                    onImported("已导入到「${selectedProfile.name}」；本机「全局规则」不受导入影响。")
                     onClose()
                 }
             } }) { Text(if (code == null) "复制分享码" else "确认导入") } },

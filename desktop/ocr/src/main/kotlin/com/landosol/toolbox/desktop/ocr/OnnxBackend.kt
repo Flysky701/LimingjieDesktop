@@ -6,7 +6,6 @@ import ai.onnxruntime.OrtSession
 import java.nio.FloatBuffer
 import java.nio.file.Files
 import java.nio.file.Path
-import java.util.logging.Logger
 import kotlin.math.max
 import kotlin.math.min
 
@@ -24,7 +23,10 @@ object DesktopOrtEnvironment {
 }
 
 /** Native model ownership and inference, confined to the engine's single worker thread. */
-internal class OnnxBackend : OcrBackend {
+internal class OnnxBackend(
+    private val debug: (String) -> Unit,
+) : OcrBackend {
+    constructor() : this({})
     private val environment = DesktopOrtEnvironment.instance
     private val detection: OrtSession
     private val recognition: OrtSession
@@ -102,7 +104,7 @@ internal class OnnxBackend : OcrBackend {
         // and wide single-line crops (coin balances, role names, shop/refresh labels), while keeping
         // large multi-line crops on detection only and solid images empty.
         if (recognized.isEmpty() && (compactCrop || singleLineWideCrop)) {
-            Logger.getLogger(OnnxOcrEngine::class.java.name).fine("OCR 单行区域整图识别：${image.width}×${image.height}")
+            debug("OCR 单行区域整图识别：${image.width}×${image.height}")
             val direct = recognizeLine(image, shrinkAfter = shrinkAfter).first
             if (direct.isNotBlank()) return direct
             // FB-14: contextual pixels at an ROI edge can suppress the detector. Only after
@@ -121,7 +123,7 @@ internal class OnnxBackend : OcrBackend {
         repeat(image.height) { y ->
             image.pixels.copyInto(pixels, (y + margin) * width + margin, y * image.width, (y + 1) * image.width)
         }
-        Logger.getLogger(OnnxOcrEngine::class.java.name).fine("OCR 单行区域补边检测：${image.width}×${image.height}，边距 $margin")
+        debug("OCR 单行区域补边检测：${image.width}×${image.height}，边距 $margin")
         return OcrPostprocessing.join(recognizeBoxes(OcrImage(width, height, pixels), shrinkAfter = shrinkAfter))
     }
 

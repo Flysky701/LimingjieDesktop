@@ -2,8 +2,11 @@ package com.landosol.toolbox.desktop.app.control
 
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.UUID
@@ -13,6 +16,41 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.serialization.json.*
+
+private const val WORKER_CONSOLE_MAX_BYTES = 2L * 1024L * 1024L
+private const val WORKER_CONSOLE_KEEP_BYTES = 512L * 1024L
+
+internal fun trimWorkerConsoleLog(
+    path: Path,
+    maxBytes: Long = WORKER_CONSOLE_MAX_BYTES,
+    keepBytes: Long = WORKER_CONSOLE_KEEP_BYTES,
+) {
+    runCatching {
+        if (!Files.isRegularFile(path)) return
+        val size = Files.size(path)
+        if (size <= maxBytes) return
+        val toRead = keepBytes.coerceIn(0L, size).toInt()
+        val tail = ByteArray(toRead)
+        if (toRead > 0) {
+            FileChannel.open(path, StandardOpenOption.READ).use { channel ->
+                channel.position(size - toRead)
+                val buffer = ByteBuffer.wrap(tail)
+                while (buffer.hasRemaining() && channel.read(buffer) > 0) {
+                    // Read full tail slice.
+                }
+            }
+        }
+        var offset = 0
+        val newline = tail.indexOf('\n'.code.toByte())
+        if (newline >= 0 && newline + 1 < tail.size) {
+            offset = newline + 1
+        } else {
+            while (offset < tail.size && (tail[offset].toInt() and 0xC0) == 0x80) offset++
+        }
+        val kept = if (offset == 0) tail else tail.copyOfRange(offset, tail.size)
+        Files.write(path, kept, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)
+    }
+}
 
 internal suspend fun awaitWorkerReply(op: String, reply: Deferred<JsonObject>): JsonObject =
     // Connecting has bounded boot/ADB steps and may copy several large APKs. Keep the
@@ -90,11 +128,14 @@ private class ProcessWorkerLink(
 
     private val launchJob = work.launch(Dispatchers.IO) {
         try {
-            Files.createDirectories(directory.resolve("logs"))
+            val logsDir = directory.resolve("logs")
+            Files.createDirectories(logsDir)
+            val consoleLog = logsDir.resolve("worker-console.log")
+            trimWorkerConsoleLog(consoleLog)
             val token = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32).also(SecureRandom()::nextBytes))
             val listener = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).also { server = it; it.soTimeout = 60_000 }
             val builder = ProcessBuilder(command + listOf("--worker", "--instance-id", instanceId, "--worker-run-id", workerRunId, "--instance-name", label, "--data-dir", directory.toString()) + extraArguments)
-                .redirectOutput(ProcessBuilder.Redirect.appendTo(directory.resolve("logs/worker-console.log").toFile()))
+                .redirectOutput(ProcessBuilder.Redirect.appendTo(consoleLog.toFile()))
                 .redirectErrorStream(true)
             extraEnvironment.forEach { (key, value) -> builder.environment().putIfAbsent(key, value) }
             builder.environment()[WorkerProtocol.TOKEN_ENV] = token

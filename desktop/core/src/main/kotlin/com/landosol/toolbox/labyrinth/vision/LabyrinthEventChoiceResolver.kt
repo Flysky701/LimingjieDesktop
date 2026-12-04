@@ -142,7 +142,13 @@ class LabyrinthEventChoiceResolver(
                     button.top + button.height / 2 in slot.top until slot.top + slot.height
             }
         } == true
-        val currentTitleFingerprint = (if (singleChoiceAnchored) 1 else completeLayoutCount)
+        val titleLayoutCount = when {
+            singleChoiceAnchored -> 1
+            completeLayoutCount != null -> completeLayoutCount
+            result.observation.state == LabyrinthEntryPageState.EVENT_CHOICE -> 3
+            else -> null
+        }
+        val currentTitleFingerprint = titleLayoutCount
             ?.let { layoutMapper.titleBounds(it, bitmap.width, bitmap.height) }
             ?.let { titleTextSignature(bitmap, it) }
         val previousTitle = visibleTitleFingerprint
@@ -195,12 +201,24 @@ class LabyrinthEventChoiceResolver(
         val titleMatch = if (customTitleScope) {
             lookup.text?.let { recognizer.recognizeCustomTitle(it, customTitleEvents) }
         } else null
+        // Anchor title similarity to the immutable page baseline so two frames each within <=2 bits
+        // of the baseline cannot falsely reject each other via triangle-inequality drift (3..4 bits).
+        val baselineTitle = visibleTitleFingerprint
+        val sameBaselineTitle = lookup.diagnostics.status == "HIT" &&
+            baselineTitle != null &&
+            currentTitleFingerprint != null &&
+            lookup.requestTitleFingerprint != null &&
+            LabyrinthEventOcrCache.isSimilarTitleFingerprint(lookup.requestTitleFingerprint, baselineTitle) &&
+            LabyrinthEventOcrCache.isSimilarTitleFingerprint(currentTitleFingerprint, baselineTitle)
+        val sameEventTitle = lookup.sameEventTitle || sameBaselineTitle
+        val sameSingleChoiceTitle = lookup.sameSingleChoiceTitle ||
+            (sameBaselineTitle && singleChoiceAnchored && lookup.requestSingleChoiceAnchored)
         // Full-crop OCR tolerates animated Chibi/background jitter within cache HIT (<=8-bit dHash)
         // whenever the event title signature matches. A single centered button also overlaps the
         // three-choice calibration; blue scenery in side slots must not invalidate a sole choice.
         val fullOcrReusable = !titleOnly && (
-            lookup.sameEventTitle ||
-                lookup.sameSingleChoiceTitle ||
+            sameEventTitle ||
+                sameSingleChoiceTitle ||
                 (currentTitleFingerprint == null && lookup.sameInput)
         )
         val catalogMatch = if (fullOcrReusable) lookup.text?.let { text ->
@@ -208,28 +226,52 @@ class LabyrinthEventChoiceResolver(
                 lastFullMatch = text to it
             }
         } else null
-        val sameSingleChoice = lookup.sameSingleChoiceTitle && catalogMatch?.trusted == true &&
+        val sameSingleChoice = sameSingleChoiceTitle && catalogMatch?.trusted == true &&
             catalogMatch.event?.id in recognizer.uniqueSingleChoiceIds
         val matchedEvent = catalogMatch?.event
+        val matchedLayoutSupported = matchedEvent != null &&
+            matchedEvent.choices.size >= 2 &&
+            confidencesByOptionCount[matchedEvent.choices.size]?.let { scores ->
+                scores.size == matchedEvent.choices.size &&
+                    scores.all { it >= MINIMUM_EVENT_BUTTON_CANDIDATE }
+            } == true
         val fullLayoutConsistent = when {
             titleOnly -> false
+            lookup.sameInput -> true
             sameSingleChoice -> true
             matchedEvent == null -> true
             // Single-choice events must prove the centered anchor (or exact frame match)
             // rather than bypassing singleChoiceAnchored via completeLayoutCount == 1.
-            matchedEvent.choices.size == 1 -> lookup.sameInput
-            completeLayoutCount != null -> matchedEvent.choices.size == completeLayoutCount
-            else -> lookup.sameInput
+            matchedEvent.choices.size == 1 -> sameSingleChoiceTitle
+            completeLayoutCount != null -> matchedEvent.choices.size == completeLayoutCount || matchedLayoutSupported
+            else -> result.observation.state == LabyrinthEntryPageState.EVENT_CHOICE &&
+                sameEventTitle && catalogMatch?.trusted == true
         }
-        val observedText = lookup.text.takeIf {
-            val inputAccepted = if (titleOnly) {
-                lookup.sameInput || lookup.sameEventTitle
-            } else {
-                fullOcrReusable && fullLayoutConsistent
+        val titleInputAccepted = titleOnly && (lookup.sameInput || sameEventTitle)
+        val inputAccepted = if (titleOnly) titleInputAccepted else (fullOcrReusable && fullLayoutConsistent)
+        val scopedReuseAccepted = canReuseLabyrinthEventOcrText(
+            lookup = lookup,
+            customTitleScope = customTitleScope,
+            currentTitleFingerprint = currentTitleFingerprint,
+            titleMatch = titleMatch,
+            titleBaselineMatched = sameBaselineTitle,
+        )
+        val observedText = lookup.text.takeIf { inputAccepted && scopedReuseAccepted }
+        val reuseRejectReason = if (lookup.text != null && observedText == null) {
+            when {
+                titleOnly && !titleInputAccepted -> "TITLE_FINGERPRINT_MISMATCH"
+                titleOnly && !scopedReuseAccepted -> "CUSTOM_TITLE_REUSE_BLOCKED"
+                !titleOnly && !fullOcrReusable ->
+                    if (currentTitleFingerprint == null) "MISSING_TITLE_FINGERPRINT" else "EVENT_TITLE_MISMATCH"
+                !titleOnly && !fullLayoutConsistent -> when {
+                    matchedEvent?.choices?.size == 1 -> "SINGLE_CHOICE_ANCHOR_REQUIRED"
+                    completeLayoutCount == null -> "INCOMPLETE_LAYOUT_UNTRUSTED"
+                    else -> "LAYOUT_COUNT_MISMATCH:${matchedEvent?.choices?.size}vs$completeLayoutCount"
+                }
+                !scopedReuseAccepted -> "SCOPED_REUSE_BLOCKED"
+                else -> "REUSE_REJECTED"
             }
-            inputAccepted &&
-                canReuseLabyrinthEventOcrText(lookup, customTitleScope, currentTitleFingerprint, titleMatch)
-        }
+        } else null
         if (observedText == null) {
             // Failed/empty/expired title probes have a bounded exit to full OCR.
             val completedWithoutText = lookup.diagnostics.pendingRequestId == null &&
@@ -269,6 +311,9 @@ class LabyrinthEventChoiceResolver(
             return result.copy(eventOcrDiagnostics = diagnostic.copy(
                 status = if (titleOnly) "TITLE_WAITING_OCR" else "WAITING_OCR",
                 requestScheduled = scheduled,
+                reuseRejectReason = reuseRejectReason,
+                candidateEventId = if (reuseRejectReason != null) (titleMatch ?: catalogMatch)?.event?.id else null,
+                rawText = if (reuseRejectReason != null) lookup.text?.take(MAX_DIAGNOSTIC_TEXT_LENGTH) else null,
             ))
         }
 
@@ -317,8 +362,13 @@ class LabyrinthEventChoiceResolver(
             ))
         }
         unknownPageId = null
-        if (match.trusted) observeOcr(event.id, if (sameSingleChoice) 1 else completeLayoutCount, lookup)
-        else stableFrames = 0
+        if (match.trusted) {
+            observeOcr(
+                event.id,
+                if (sameSingleChoice || (event.choices.size == 1 && singleChoiceAnchored)) 1 else completeLayoutCount,
+                lookup,
+            )
+        } else stableFrames = 0
         val orderedChoices = event.choices.sortedBy { it.slot }
         val buttonRects = layoutMapper.buttonRects(orderedChoices.size, bitmap.width, bitmap.height)
         if (buttonRects.size != orderedChoices.size) return result.copy(eventOcrDiagnostics = diagnostic.copy(
@@ -592,16 +642,33 @@ internal fun canReuseLabyrinthEventOcrText(
     customTitleScope: Boolean,
     currentTitleFingerprint: Long?,
     titleMatch: LabyrinthEventTextMatch?,
+    titleBaselineMatched: Boolean = false,
 ): Boolean {
     if (lookup.text == null) return false
     if (!customTitleScope) return true
+    if (lookup.diagnostics.status != "HIT") return false
+    val requestTitle = lookup.requestTitleFingerprint
+    val titleSimilar = titleBaselineMatched || (
+        requestTitle != null && currentTitleFingerprint != null &&
+            LabyrinthEventOcrCache.isSimilarTitleFingerprint(requestTitle, currentTitleFingerprint)
+        )
+    val distance = lookup.diagnostics.fingerprintDistance ?: return false
     val scopedMatch = titleMatch?.trusted == true &&
         titleMatch.event?.id in ANIMATED_CUSTOM_TITLE_EVENT_IDS
-    if (!scopedMatch) return lookup.diagnostics.fingerprintDistance == 0
-    // With identical title hashes, the existing XOR distance is exactly the crop dHash distance.
-    // HIT already enforces the original crop geometry, lifetime and <=8-bit similarity policy.
-    return lookup.diagnostics.status == "HIT" && currentTitleFingerprint != null &&
-        lookup.requestTitleFingerprint == currentTitleFingerprint
+    if (scopedMatch) {
+        // HIT enforces crop geometry, lifetime, and <=8-bit crop similarity;
+        // title similarity tolerates <=2-bit title-pill noise while rejecting distinct titles.
+        return titleSimilar
+    }
+    // Non-animated custom titles and non-custom 2-choice events (which must reach TITLE_FALLBACK)
+    // tolerate <=2-bit title-signature noise (or <=4 bits when anchored to the same page baseline)
+    // while still rejecting wider crop jitter.
+    val maxTitleDistance = if (titleBaselineMatched) {
+        LabyrinthEventOcrCache.MAX_TITLE_FINGERPRINT_DISTANCE * 2
+    } else {
+        LabyrinthEventOcrCache.MAX_TITLE_FINGERPRINT_DISTANCE
+    }
+    return distance == 0 || (titleSimilar && distance <= maxTitleDistance)
 }
 
 private val ANIMATED_CUSTOM_TITLE_EVENT_IDS = setOf(LabyrinthArenaEvent.ID, "2316", "3316")

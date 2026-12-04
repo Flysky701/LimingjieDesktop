@@ -144,4 +144,49 @@ class StrategyShareCodecTest {
         assertEquals(LabyrinthStrategySettings().eventChoiceOverrides, legacy.eventChoiceOverrides)
         assertEquals(settings.openingRosters, legacy.openingRosters)
     }
+
+    @Test fun exportMergesCurrentGlobalRulesWhileImportNeverOverwritesLocalGlobalRules() = runBlocking {
+        val root = directory.root.toPath()
+        val store = DesktopStrategyStore(root, { LabyrinthStrategySettings(playerWeight = 64) }, {})
+        val localGlobal = LabyrinthGlobalRules(
+            bossTeamMode = LabyrinthBossTeamMode.SINGLE_TEAM,
+            refreshShop = false,
+            refreshFromArea = 3,
+            specialEquipmentMode = LabyrinthSpecialEquipmentMode.AUTO_EQUIP,
+            specialEquipmentKinds = setOf(LabyrinthCombatKind.EX),
+            responseIntervalMillis = RESPONSE_INTERVAL_STANDARD,
+        )
+        store.saveGlobalRules(localGlobal)
+
+        // Export merges profile's normal rules with current global rules for both LMJ1: and LABY1.
+        val activeProfile = store.library.value.active
+        val lmj1Code = StrategyShareCodec.encode(activeProfile, store.globalRules.value)
+        val lmj1Decoded = StrategyShareCodec.decode(lmj1Code)
+        assertEquals(64, lmj1Decoded.settings.playerWeight)
+        assertEquals(localGlobal, lmj1Decoded.settings.extractGlobalRules())
+
+        val exportValues = store.library.value.configurationFor(activeProfile.id)
+        val laby1Code = LabyrinthConfigShareCodec.encode(
+            LabyrinthConfigShareCodec.create(exportValues, setOf(LabyrinthConfigModule.STRATEGY), null, "test", 1L),
+        )
+        val laby1Decoded = LabyrinthConfigShareCodec.decode(laby1Code)
+        assertEquals(64, laby1Decoded.strategy!!.playerWeight)
+        assertEquals(localGlobal, laby1Decoded.strategy!!.extractGlobalRules())
+
+        // Importing an external LMJ1: code with conflicting global rules strips them on profile add and keeps local global rules.
+        val externalSettings = LabyrinthStrategySettings(
+            playerWeight = 25,
+            bossTeamMode = LabyrinthBossTeamMode.MULTI_TEAM,
+            refreshShop = true,
+            refreshFromArea = 5,
+            specialEquipmentMode = LabyrinthSpecialEquipmentMode.OFF,
+            responseIntervalMillis = RESPONSE_INTERVAL_FAST,
+        )
+        val externalLmj1 = StrategyShareCodec.decode(StrategyShareCodec.encode(StrategyProfile("ext", "他人策略", settings = externalSettings)))
+        val importedId = store.add(externalLmj1.name, externalLmj1.note, externalLmj1.settings.withNormalRulesOnly())
+        store.activate(importedId)
+        assertEquals(localGlobal, store.globalRules.value)
+        assertEquals(25, store.state.value.playerWeight)
+        assertEquals(localGlobal, store.state.value.extractGlobalRules())
+    }
 }

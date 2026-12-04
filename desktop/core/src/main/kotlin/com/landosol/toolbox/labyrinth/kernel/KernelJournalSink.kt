@@ -4,7 +4,9 @@ import com.landosol.toolbox.core.logging.LogRedactor
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.FileSystemException
 import java.nio.file.Files
+import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import kotlinx.serialization.Serializable
@@ -27,7 +29,13 @@ data class LoadedKernelJournal(val snapshot: KernelJournalSnapshot, val events: 
 
 private val journalJson = Json { encodeDefaults = true }
 
-class KernelJournalSink(private val journalDir: File) : KernelEventSink, AutoCloseable {
+class KernelJournalSink(
+    private val journalDir: File,
+    private val maxRetainedSessions: Int = DEFAULT_MAX_RETAINED_SESSIONS,
+) : KernelEventSink, AutoCloseable {
+    init {
+        require(maxRetainedSessions > 0) { "maxRetainedSessions must be positive" }
+    }
     private class Session(
         val traceId: String,
         val directory: File,
@@ -66,6 +74,8 @@ class KernelJournalSink(private val journalDir: File) : KernelEventSink, AutoClo
         val dir = sessionDirFor(journalDir, traceId)
         require(!Files.isSymbolicLink(dir.toPath())) { "Unexpected journal directory link" }
         Files.createDirectories(dir.toPath())
+        cleanupOrphanedTempSnapshots(dir)
+        pruneOldSessions(activeDir = dir)
         val eventsFile = dir.resolve("events.ndjson")
         val snapshotFile = dir.resolve("snapshot.json")
         val safeTrace = LogRedactor.redact(traceId)
@@ -85,14 +95,69 @@ class KernelJournalSink(private val journalDir: File) : KernelEventSink, AutoClo
         val tmp = Files.createTempFile(dir.toPath(), "snapshot-", ".tmp")
         try {
             Files.write(tmp, journalJson.encodeToString(snapshot).toByteArray(Charsets.UTF_8))
-            try {
-                Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING)
-            }
+            moveWithRetry(tmp, target)
         } finally {
             Files.deleteIfExists(tmp)
         }
+    }
+
+    private fun moveWithRetry(source: Path, target: Path) {
+        var atomic = true
+        var attempt = 0
+        while (true) {
+            try {
+                if (atomic) {
+                    Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                } else {
+                    Files.move(source, target, StandardCopyOption.REPLACE_EXISTING)
+                }
+                return
+            } catch (_: AtomicMoveNotSupportedException) {
+                if (!atomic) throw UnsupportedOperationException("Snapshot move failed")
+                atomic = false
+            } catch (failure: FileSystemException) {
+                attempt++
+                if (attempt >= MOVE_RETRY_ATTEMPTS) throw failure
+                Thread.sleep(MOVE_RETRY_DELAY_MILLIS)
+            }
+        }
+    }
+
+    private fun cleanupOrphanedTempSnapshots(dir: File) {
+        dir.listFiles().orEmpty()
+            .filter { it.isFile && it.name.startsWith("snapshot-") && it.name.endsWith(".tmp") }
+            .forEach { tmp -> runCatching { Files.deleteIfExists(tmp.toPath()) } }
+    }
+
+    private fun pruneOldSessions(activeDir: File) {
+        val activeCanonical = activeDir.toPath().toAbsolutePath().normalize()
+        val directories = journalDir.listFiles().orEmpty()
+            .filter { it.isDirectory && !Files.isSymbolicLink(it.toPath()) }
+            .sortedWith(
+                compareByDescending<File> { sessionLastModifiedMillis(it) }
+                    .thenByDescending { it.name },
+            )
+        if (directories.size <= maxRetainedSessions) return
+        val kept = HashSet<Path>(maxRetainedSessions + 1)
+        kept.add(activeCanonical)
+        for (candidate in directories) {
+            val normalized = candidate.toPath().toAbsolutePath().normalize()
+            if (kept.size < maxRetainedSessions) {
+                kept.add(normalized)
+            } else if (normalized !in kept) {
+                runCatching { candidate.deleteRecursively() }
+            }
+        }
+    }
+
+    private fun sessionLastModifiedMillis(dir: File): Long {
+        val snapshot = dir.resolve("snapshot.json")
+        val events = dir.resolve("events.ndjson")
+        return maxOf(
+            if (snapshot.isFile) snapshot.lastModified() else 0L,
+            if (events.isFile) events.lastModified() else 0L,
+            dir.lastModified(),
+        )
     }
 
     @Synchronized override fun close() {
@@ -102,6 +167,9 @@ class KernelJournalSink(private val journalDir: File) : KernelEventSink, AutoClo
     }
 
     companion object {
+        const val DEFAULT_MAX_RETAINED_SESSIONS = 64
+        private const val MOVE_RETRY_ATTEMPTS = 5
+        private const val MOVE_RETRY_DELAY_MILLIS = 100L
         private val reserved = Regex("(?i)^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\\..*)?$")
 
         fun safeTraceId(traceId: String): String {

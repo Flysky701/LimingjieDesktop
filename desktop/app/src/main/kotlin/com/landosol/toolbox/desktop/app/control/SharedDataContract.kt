@@ -3,6 +3,7 @@ package com.landosol.toolbox.desktop.app.control
 import com.landosol.toolbox.desktop.app.adapters.storage.DesktopRunRecord
 import com.landosol.toolbox.desktop.app.adapters.storage.DesktopPreferences
 import com.landosol.toolbox.desktop.platform.DesktopSettings
+import com.landosol.toolbox.labyrinth.LabyrinthGlobalRules
 import com.landosol.toolbox.labyrinth.LabyrinthRerollSettings
 import com.landosol.toolbox.labyrinth.LabyrinthStrategySettings
 import kotlinx.serialization.Serializable
@@ -40,6 +41,7 @@ data class SharedTaskData(
     val authenticatedUid: Long? = null,
     val taskDefaults: DesktopPreferences = DesktopPreferences(),
     val strategyIdentity: com.landosol.toolbox.desktop.app.adapters.storage.StrategyIdentity? = null,
+    val globalRules: LabyrinthGlobalRules? = null,
 ) {
     override fun toString() = "SharedTaskData(accountId=${account.id}, strategyRevision=$strategyRevision, credentials=REDACTED)"
 }

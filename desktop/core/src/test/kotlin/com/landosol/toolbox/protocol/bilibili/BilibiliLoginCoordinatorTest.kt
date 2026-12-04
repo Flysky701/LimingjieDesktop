@@ -52,6 +52,35 @@ class BilibiliLoginCoordinatorTest {
         assertEquals(AccountLoginResult.Failure(LoginFailureKind.InvalidState, "登录验证已失效，请重新开始"), result)
     }
 
+    @Test
+    fun `structured geetest proof propagates challenge seccode and captcha type`() = runTest {
+        val gateway = FakeGateway(
+            loginResults = ArrayDeque(
+                listOf(
+                    SdkLoginResult.CaptchaRequired,
+                    SdkLoginResult.Success(SdkSession("uid-2", "access-key-2")),
+                ),
+            ),
+            captchaResult = SdkCaptchaResult.Ready(
+                CaptchaChallenge("gt", "initial-challenge", "gt-user", "2"),
+            ),
+        )
+        val coordinator = BilibiliLoginCoordinator(gateway, InMemorySdkSessionStore(), clock = { 100L })
+        val material = AccountLoginMaterial(9L, "credential-key", "login", "password", GameServer.CN_BILIBILI)
+
+        assertTrue(coordinator.start(material) is AccountLoginResult.CaptchaRequired)
+        val proof = CaptchaProof.parse(
+            """{"geetest_challenge":"solved-challenge","geetest_validate":"val-99","geetest_seccode":"val-99|custom"}""",
+        )
+        val completed = coordinator.completeCaptcha(9L, proof)
+
+        assertEquals(AccountLoginResult.Success("uid-2"), completed)
+        assertEquals("solved-challenge", gateway.lastCaptchaSolution?.challenge)
+        assertEquals("val-99", gateway.lastCaptchaSolution?.validate)
+        assertEquals("val-99|custom", gateway.lastCaptchaSolution?.seccode)
+        assertEquals("2", gateway.lastCaptchaSolution?.captchaType)
+    }
+
     private class FakeGateway(
         private val loginResults: ArrayDeque<SdkLoginResult>,
         private val captchaResult: SdkCaptchaResult,

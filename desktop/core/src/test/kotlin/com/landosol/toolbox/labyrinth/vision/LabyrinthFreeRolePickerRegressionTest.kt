@@ -1,5 +1,8 @@
 package com.landosol.toolbox.labyrinth.vision
 
+import com.landosol.toolbox.automation.AutomationSessionId
+import com.landosol.toolbox.labyrinth.LabyrinthBattleRosterSearch
+import com.landosol.toolbox.labyrinth.LabyrinthBattleRosterSearchDecision
 import com.landosol.toolbox.vision.PixelImage
 import com.landosol.toolbox.gamedata.GameIconPackDocument
 import java.io.File
@@ -120,6 +123,38 @@ class LabyrinthFreeRolePickerRegressionTest {
             assertEquals(enabled, actual.trusted)
             assertEquals(if (enabled) "1088" else null, actual.characterId)
         }
+    }
+
+    @Test fun `opening picker recognizes active attribute filter tab without stalling roster search`() {
+        val frame = readImage(File(root, "desktop/core/src/test/resources/labyrinth/opening-dawn-star-1088-20261107.jpg"))
+        val observed = LabyrinthBattleTeamRecognizer(requiredStableFrames = 1).recognizeOpening(frame)
+        assertEquals(LabyrinthBattleElementFilter.ALL, observed.currentFilter)
+        assertEquals(
+            listOf(
+                LabyrinthBattleElementFilter.ALL,
+                LabyrinthBattleElementFilter.FIRE,
+                LabyrinthBattleElementFilter.WATER,
+                LabyrinthBattleElementFilter.WIND,
+                LabyrinthBattleElementFilter.LIGHT,
+                LabyrinthBattleElementFilter.DARK,
+            ),
+            observed.filters.map(LabyrinthBattleFilterObservation::filter),
+        )
+        val selected = observed.filters.single { it.selected }
+        assertEquals(LabyrinthBattleElementFilter.ALL, selected.filter)
+        assertTrue("ALL filter score=${selected.selectionScore}", selected.selectionScore >= 0.70)
+        assertTrue(observed.filters.filterNot { it.selected }.all { it.selectionScore < 0.35 })
+        val decision = LabyrinthBattleRosterSearch().observe(
+            AutomationSessionId(1L),
+            observed,
+            listOf("9999"),
+            1_000L,
+        )
+        assertTrue(
+            "recognized opening filter must advance roster search instead of stalling, actual=$decision",
+            decision == LabyrinthBattleRosterSearchDecision.TO_TOP ||
+                decision == LabyrinthBattleRosterSearchDecision.NEXT_PAGE,
+        )
     }
 
     private fun withCachedRefinementEvidence(value: LabyrinthBattleTeamObservation) = value.copy(

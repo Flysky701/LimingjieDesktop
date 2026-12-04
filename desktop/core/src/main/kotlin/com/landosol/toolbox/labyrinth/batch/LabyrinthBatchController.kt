@@ -1,6 +1,12 @@
 package com.landosol.toolbox.labyrinth.batch
 
 import kotlinx.serialization.Serializable
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -92,6 +98,8 @@ class LabyrinthBatchController(
     },
 ) {
     private val mutex = Mutex()
+    @Volatile
+    private var activeRerollJob: Job? = null
     private val _state = MutableStateFlow<LabyrinthBatchCheckpoint?>(null)
     val state: StateFlow<LabyrinthBatchCheckpoint?> = _state.asStateFlow()
 
@@ -219,26 +227,35 @@ class LabyrinthBatchController(
         }
     }
 
-    suspend fun pause(reason: String) = mutex.withLock {
-        val current = _state.value ?: return@withLock
-        if (current.stage !in ACTIVE_STAGES) return@withLock
-        if (current.stage == LabyrinthBatchStage.RUNNING_LABYRINTH) ports.stopRun(reason)
-        persist(current.copy(stage = LabyrinthBatchStage.PAUSED, message = reason, updatedAt = clock()))
+    suspend fun pause(reason: String) {
+        activeRerollJob?.cancel()
+        mutex.withLock {
+            val current = _state.value ?: return@withLock
+            if (current.stage !in ACTIVE_STAGES) return@withLock
+            if (current.stage == LabyrinthBatchStage.RUNNING_LABYRINTH) ports.stopRun(reason)
+            persist(current.copy(stage = LabyrinthBatchStage.PAUSED, message = reason, updatedAt = clock()))
+        }
     }
 
-    suspend fun stop(reason: String) = mutex.withLock {
-        val current = _state.value ?: return@withLock
-        if (current.stage == LabyrinthBatchStage.RUNNING_LABYRINTH) ports.stopRun(reason)
-        halt(current, LabyrinthBatchHaltReason.USER_STOPPED, reason)
+    suspend fun stop(reason: String) {
+        activeRerollJob?.cancel()
+        mutex.withLock {
+            val current = _state.value ?: return@withLock
+            if (current.stage == LabyrinthBatchStage.RUNNING_LABYRINTH) ports.stopRun(reason)
+            halt(current, LabyrinthBatchHaltReason.USER_STOPPED, reason)
+        }
     }
 
     /** External safety signal (capture revoked, accessibility gone). Never widens actions. */
-    suspend fun haltForEnvironment(reason: LabyrinthBatchHaltReason, message: String) = mutex.withLock {
-        val current = _state.value ?: return@withLock
-        if (current.stage !in ACTIVE_STAGES) return@withLock
-        if (current.stage == LabyrinthBatchStage.RUNNING_LABYRINTH) ports.stopRun(message)
-        _haltReason.value = reason
-        persist(current.copy(stage = LabyrinthBatchStage.PAUSED, message = message, updatedAt = clock()))
+    suspend fun haltForEnvironment(reason: LabyrinthBatchHaltReason, message: String) {
+        activeRerollJob?.cancel()
+        mutex.withLock {
+            val current = _state.value ?: return@withLock
+            if (current.stage !in ACTIVE_STAGES) return@withLock
+            if (current.stage == LabyrinthBatchStage.RUNNING_LABYRINTH) ports.stopRun(message)
+            _haltReason.value = reason
+            persist(current.copy(stage = LabyrinthBatchStage.PAUSED, message = message, updatedAt = clock()))
+        }
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -264,7 +281,20 @@ class LabyrinthBatchController(
             updatedAt = clock(),
         )
         persist(checkpoint)
-        val reroll = ports.reroll(checkpoint.accountId, goal.guildId, checkpoint.currentDifficulty)
+        val reroll = try {
+            coroutineScope {
+                val job = async { ports.reroll(checkpoint.accountId, goal.guildId, checkpoint.currentDifficulty) }
+                activeRerollJob = job
+                try {
+                    job.await()
+                } finally {
+                    if (activeRerollJob === job) activeRerollJob = null
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            return
+        }
         checkpoint = when (reroll) {
             is LabyrinthBatchRerollResult.Failure -> {
                 halt(checkpoint, LabyrinthBatchHaltReason.REROLL_FAILED, reroll.message)

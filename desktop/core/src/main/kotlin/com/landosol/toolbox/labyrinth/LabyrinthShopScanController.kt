@@ -16,7 +16,7 @@ internal class LabyrinthShopScanController {
     sealed interface Step {
         data class Evaluate(val complete: Boolean, val skipUnresolved: Boolean = false) : Step
         data class Swipe(val up: Boolean) : Step
-        data class Reposition(val up: Boolean) : Step
+        data class Reposition(val up: Boolean, val ratio: Float = DEFAULT_REPOSITION_RATIO) : Step
         data class Reacquire(val reason: String) : Step
         data class Wait(val reason: String) : Step
         data class Stop(val reason: String) : Step
@@ -43,6 +43,7 @@ internal class LabyrinthShopScanController {
     private var noMotionDown = 0
     private var directionalSteps = 0
     private var alignmentAttempts = 0
+    private var seekTargetKey: String? = null
     private var topCovered = false
     private var bottomCovered = false
     private val completedViews = linkedSetOf<ViewKey>()
@@ -62,6 +63,17 @@ internal class LabyrinthShopScanController {
     @Synchronized fun reset(capturedAfter: Long = Long.MIN_VALUE) {
         clearCoverage()
         invalidateView(capturedAfter)
+    }
+
+    /** Start another top-to-bottom scan pass from the already-read top viewport. */
+    @Synchronized fun beginNextPass() {
+        phase = Phase.BROWSE
+        topCovered = false
+        bottomCovered = false
+        completedViews.clear()
+        directionalSteps = 0
+        alignmentAttempts = 0
+        seekTargetKey = null
     }
 
     @Synchronized fun observe(
@@ -157,9 +169,15 @@ internal class LabyrinthShopScanController {
         lastReadView = key; lastReadSemantic = semantic
         pendingSlots = emptyList()
         lastWasTop = atTop(shop)
+        if (phase != Phase.COMPLETE) {
+            alignmentAttempts = 0
+        } else if (seekTargetKey != null && seekTargetKey in currentOffers) {
+            alignmentAttempts = 0
+            seekTargetKey = null
+        }
         if (phase == Phase.RETURN_TOP) {
             phase = if (topCovered && bottomCovered) Phase.COMPLETE else Phase.BROWSE
-            directionalSteps = 0; viewStartedAt = now
+            directionalSteps = 0; alignmentAttempts = 0; seekTargetKey = null; viewStartedAt = now
         }
         return Step.Evaluate(
             complete,
@@ -190,7 +208,7 @@ internal class LabyrinthShopScanController {
                     if (wholeShelf && !hasContinuousRows(shop)) return fail("整店货架存在未覆盖的商品行")
                     bottomCovered = true
                     phase = if (atTop(shop) && topCovered) Phase.COMPLETE else Phase.RETURN_TOP
-                    directionalSteps = 0; viewStartedAt = now
+                    directionalSteps = 0; alignmentAttempts = 0; seekTargetKey = null; viewStartedAt = now
                     Step.Wait("底部可见商品已读取且无合规购买项，结束本轮搜索并复核")
                 } else swipe(true)
             }
@@ -247,16 +265,24 @@ internal class LabyrinthShopScanController {
     @Synchronized fun seek(key: String, shop: LabyrinthShopObservation): Step {
         val targetSlot = shelf.entries.firstOrNull { it.value.item.offerKey == key }
             ?: return Step.Reacquire("商品位置已过期，重新扫描整店")
+        if (seekTargetKey != key) {
+            seekTargetKey = key
+            alignmentAttempts = 0
+        }
         val offer = targetSlot.value
         val position = shop.viewport?.position
         val target = offer.position
         if (position == null) locatedView?.let { return swipe(up = targetSlot.key.row > it.row) }
         if (target != null && position == target) return fail("已回到商品视口，但当前画面没有匹配的完整商品")
-        return if (position != null && target != null && abs(target - position) < 350) {
+        val delta = if (position != null && target != null) abs(target - position) else null
+        return if (delta != null && delta < SEEK_REPOSITION_MAX_DELTA) {
             if (alignmentAttempts >= MAX_ALIGNMENT_ATTEMPTS) fail("未能对齐目标商品")
-            else Step.Reposition(up = target > position)
+            else Step.Reposition(up = target!! > position!!, ratio = seekRepositionRatio(delta))
         } else swipe(up = if (position != null && target != null) target > position else atTop(shop) || !offer.atTop)
     }
+
+    private fun seekRepositionRatio(delta: Int): Float =
+        (delta / 1000f * 1.45f + 0.08f).coerceIn(MIN_SEEK_REPOSITION_RATIO, MAX_SEEK_REPOSITION_RATIO)
 
     private fun hasContinuousRows(shop: LabyrinthShopObservation): Boolean {
         val rows = shelf.keys.groupBy(Slot::row)
@@ -406,12 +432,12 @@ internal class LabyrinthShopScanController {
         generation++; phase = Phase.BROWSE; pending = null; requiredAfter = capturedAfter
         lastCapturedAt = Long.MIN_VALUE; lastFreshAt = Long.MIN_VALUE
         lastReadView = null; lastReadSemantic = null; lastWasTop = false
-        noMotionUp = 0; noMotionDown = 0; directionalSteps = 0; alignmentAttempts = 0; failure = null
+        noMotionUp = 0; noMotionDown = 0; directionalSteps = 0; alignmentAttempts = 0; seekTargetKey = null; failure = null
         clearStability()
     }
     private fun clearCoverage() {
         topCovered = false; bottomCovered = false; completedViews.clear()
-        revision++; shelf.clear(); currentOffers = emptyMap(); topY = null; locatedView = null
+        revision++; shelf.clear(); currentOffers = emptyMap(); topY = null; locatedView = null; seekTargetKey = null
     }
     @Synchronized fun atTop(shop: LabyrinthShopObservation) = shop.viewport?.atTop == true || noMotionDown >= 2
     private fun atBottom(shop: LabyrinthShopObservation): Boolean {
@@ -430,5 +456,9 @@ internal class LabyrinthShopScanController {
         private const val ALIGN_WAIT = 1_500L
         private const val MAX_ALIGNMENT_ATTEMPTS = 2
         private const val ACTION_TIMEOUT = 8_000L
+        private const val SEEK_REPOSITION_MAX_DELTA = 350
+        const val DEFAULT_REPOSITION_RATIO = 0.15f
+        private const val MIN_SEEK_REPOSITION_RATIO = 0.20f
+        private const val MAX_SEEK_REPOSITION_RATIO = 0.60f
     }
 }

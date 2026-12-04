@@ -22,5 +22,10 @@ class GeetestPageBuilderTest {
         assertFalse(html.contains("</script><script>alert(1)</script>"))
         assertFalse(html.contains("password", ignoreCase = true))
         assertTrue(html.contains("AndroidCaptcha.onSolved"))
+        assertTrue(html.contains("onerror=\"window.__gtLoadFailed=true;\""))
+        assertTrue(html.contains("typeof initGeetest !== \"function\""))
+        assertTrue(html.contains("geetest_challenge"))
+        assertTrue(html.contains("geetest_validate"))
+        assertTrue(html.contains("geetest_seccode"))
     }
 }

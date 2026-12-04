@@ -3,6 +3,7 @@ package com.landosol.toolbox.desktop.app
 import com.landosol.toolbox.core.AppContext
 import com.landosol.toolbox.core.MonotonicClock
 import com.landosol.toolbox.core.logging.AppLogger
+import com.landosol.toolbox.core.logging.CrashLogWriter
 import java.nio.file.Files
 import java.nio.file.Path
 import com.landosol.toolbox.AppVersion
@@ -90,6 +91,7 @@ import com.landosol.toolbox.protocol.bilibili.InMemoryGameSessionRegistry
 import com.landosol.toolbox.security.EncryptedCredentialStore
 import com.landosol.toolbox.security.EncryptedSdkSessionStore
 import com.landosol.toolbox.labyrinth.LabyrinthEntryRecognitionSession
+import com.landosol.toolbox.labyrinth.LabyrinthEntryRecognitionStatus
 import com.landosol.toolbox.labyrinth.debug.LabyrinthDiagnosticsRecorder
 import com.landosol.toolbox.labyrinth.kernel.KernelRuntime
 import com.landosol.toolbox.labyrinth.LabyrinthEntryRecognitionStartResult
@@ -134,9 +136,16 @@ class DesktopAppGraph(
     val notices = noticeState.asStateFlow()
     fun addNotice(message: String) { noticeState.update { it + message }; log.add(message, true) }
     fun dismissNotices() { noticeState.value = emptyList() }
+    val logsDirectory: Path = if (dataOnly) {
+        val runTabsLogs = dataDirectory.resolveSibling(dataDirectory.fileName.toString() + "-run-tabs").resolve("logs")
+        if (Files.isDirectory(runTabsLogs)) runTabsLogs else dataDirectory.resolve("logs")
+    } else {
+        dataDirectory.resolve("logs")
+    }
     private val failures = CoroutineExceptionHandler { _, failure ->
         val fatal = try {
             AppLogger.e("DesktopTask", "后台任务异常", failure)
+            CrashLogWriter.write(logsDirectory, "DesktopTask", failure)
             log.add("任务发生异常：${failure.message ?: failure.javaClass.simpleName}。请查看诊断日志。", true)
             if (!closed) stopAll("后台任务异常，已停止当前任务")
             failure as? VirtualMachineError
@@ -178,7 +187,7 @@ class DesktopAppGraph(
         onEvent = { log.add(it, domain = "Device") },
         onLost = { reason -> AppLogger.w("Device", reason); stopAll(reason) }))
         .let { if (dataOnly) DiscoveryOnlyDevice(it) else it }
-    val ocr: OcrEngine = if (dataOnly) DataOnlyOcr() else OnnxOcrEngine()
+    val ocr: OcrEngine = if (dataOnly) DataOnlyOcr() else OnnxOcrEngine(warn = { text, error -> AppLogger.w("OcrEngine", text, error) })
     private val scoreSidecar = if (dataOnly) null else RunScoreSidecar(
         save = { id, score -> if (runHistory.supplementScore(id, score)) log.add("本局分数已补记：$score", kind = UserLogKind.KEY) },
         notice = { log.add(it) },
@@ -274,7 +283,8 @@ class DesktopAppGraph(
         withContext(Dispatchers.Main) {
             if (labyrinthController.uiState.value.rerollSettings() != snapshot.reroll) labyrinthController.saveSettings(snapshot.reroll)
         }
-        labyrinthStrategySettings.save(snapshot.strategy)
+        val effectiveStrategy = snapshot.globalRules?.let { snapshot.strategy.withGlobalRules(it) } ?: snapshot.strategy
+        labyrinthStrategySettings.save(effectiveStrategy)
         sharedStrategyIdentity = snapshot.strategyIdentity
         strategyRevisionState.value = snapshot.strategyRevision
         return snapshot
@@ -371,7 +381,16 @@ class DesktopAppGraph(
 
     data class ReplayExportStats(val episodes: Int, val battleSamples: Int)
 
-    private val replayExport = DesktopReplayExportService(dataDirectory, { database.labyrinthRouteDao() }, log)
+    private val replayExport = DesktopReplayExportService(
+        dataDirectory = dataDirectory,
+        routeDao = { database.labyrinthRouteDao() },
+        log = log,
+        sessionsDirectory = if (dataOnly) {
+            dataDirectory.resolveSibling(dataDirectory.fileName.toString() + "-run-tabs").resolve("sessions")
+        } else {
+            null
+        },
+    )
 
     suspend fun replayStats(): ReplayExportStats = replayExport.replayStats().let {
         ReplayExportStats(it.episodes, it.battleSamples)
@@ -391,7 +410,7 @@ class DesktopAppGraph(
     }
     private val installedServices = DesktopServices(ocrPort, WindowsSecretProtector(), identityStore, captchaHost, AppLogger::snapshot)
     init {
-        AppLogger.initialize(dataDirectory.resolve("logs"))
+        if (!dataOnly) AppLogger.initialize(dataDirectory.resolve("logs"))
         DesktopBindings.install(installedServices)
     }
 
@@ -421,8 +440,20 @@ class DesktopAppGraph(
                 when { capture is CaptureState.Running -> PowerMode.VISUAL; state.isWorking -> PowerMode.NETWORK; else -> PowerMode.IDLE }
             }.distinctUntilChanged().collect { power.setMode(it) }
         }
-        autoRunScope.launch { labyrinthController.uiState.collect { state -> (state.progress ?: state.message)?.let { log.add(it) } } }
-        autoRunScope.launch { automationOverlayCoordinator.state.collect { it?.let { log.add("${it.status} ${it.detail.orEmpty()}") } } }
+        autoRunScope.launch {
+            labyrinthController.uiState
+                .mapNotNull { it.progress ?: it.message }
+                .distinctUntilChanged()
+                .collect { log.add(it) }
+        }
+        autoRunScope.launch {
+            automationOverlayCoordinator.state
+                .map { presentation -> presentation?.let { Triple(it.sessionId, it.status, it.paused) } }
+                .distinctUntilChanged()
+                .collect { transition ->
+                    if (transition != null) log.add(transition.second)
+                }
+        }
         if (startupUpdates) databaseUpdateScope.launch {
             when (val result = labyrinthCnDatabaseRepository.updateIfNeeded()) {
                 is LabyrinthCnDatabaseUpdateResult.UpToDate ->
@@ -457,6 +488,37 @@ class DesktopAppGraph(
         }
         autoRunScope.launch {
             PathBDecisionLogObserver(log, APP_LOG_TAG).observe(labyrinthEntryRecognitionSession.state)
+        }
+        autoRunScope.launch {
+            var lastPage: LabyrinthEntryPageState? = null
+            var lastActionCount = -1
+            var lastMessage: String? = null
+            labyrinthEntryRecognitionSession.state.collect { state ->
+                val page = state.lastResult?.observation?.state
+                if (state.running && page != null && page != lastPage) {
+                    lastPage = page
+                    log.add("页面切换：${page.name}")
+                } else if (!state.running) {
+                    lastPage = null
+                }
+                if (state.actionCount > 0 && state.actionCount != lastActionCount) {
+                    lastActionCount = state.actionCount
+                    val label = state.lastActionLabel?.takeIf { it.isNotBlank() }
+                    if (label != null) log.add("执行操作：$label")
+                } else if (state.actionCount == 0) {
+                    lastActionCount = 0
+                }
+                val message = state.message?.takeIf { it.isNotBlank() }
+                if (message != null && message != lastMessage) {
+                    lastMessage = message
+                    val isError = state.status == LabyrinthEntryRecognitionStatus.ERROR
+                    if (isError || state.status == LabyrinthEntryRecognitionStatus.STOPPED) {
+                        log.add(message, error = isError)
+                    }
+                } else if (message == null) {
+                    lastMessage = null
+                }
+            }
         }
     }
 
@@ -527,9 +589,10 @@ class DesktopAppGraph(
     @Volatile private var taskStrategy: com.landosol.toolbox.desktop.app.adapters.storage.StrategyProfile? = null
     val taskStrategyIdentity get() = taskStrategy?.identity
     private fun freezeTaskStrategy() {
-        val active = labyrinthStrategySettings.library.value.active
-        taskStrategy = if (sharedData == null) active else sharedStrategyIdentity?.let {
-            active.copy(id = it.id, name = it.name, revision = it.revision)
+        val library = labyrinthStrategySettings.library.value
+        val composed = library.active.copy(settings = library.effectiveActiveSettings)
+        taskStrategy = if (sharedData == null) composed else sharedStrategyIdentity?.let {
+            composed.copy(id = it.id, name = it.name, revision = it.revision)
         }
     }
     suspend fun loadLabyrinthRoleRatings(): List<com.landosol.toolbox.labyrinth.LabyrinthRoleRatingItem> =
@@ -750,6 +813,16 @@ class DesktopAppGraph(
                     else state.runId?.let { "run:$it" } ?: "recognition:${state.sessionId}"
                 scoreSidecar?.observe(recordId, result.observation.state, frame.bitmap, frame.timestampMillis)
                 diagnosticsRecorder.publish(
+                    bitmap = frame.bitmap,
+                    state = state,
+                    result = result,
+                    presentation = presentation,
+                    nowMillis = frame.timestampMillis,
+                )
+            },
+            incidentCapture = { reason, frame, state, result, presentation ->
+                diagnosticsRecorder.captureIncident(
+                    reason = reason,
                     bitmap = frame.bitmap,
                     state = state,
                     result = result,
@@ -1050,6 +1123,16 @@ class DesktopAppGraph(
             channelPrompts = channelLoginPromptAssistant("LabyrinthReset"),
             debugFramePublisher = { frame, resetState, result, presentation ->
                 diagnosticsRecorder.publishReset(frame.bitmap, resetState, result, presentation, frame.timestampMillis)
+            },
+            incidentCapture = { reason, frame, resetState, result, presentation ->
+                diagnosticsRecorder.captureResetIncident(
+                    reason = reason,
+                    bitmap = frame.bitmap,
+                    state = resetState,
+                    result = result,
+                    presentation = presentation,
+                    nowMillis = frame.timestampMillis,
+                )
             },
         )
     }

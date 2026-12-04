@@ -11,7 +11,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LabyrinthShopFlowPolicyTest {
-    private val policy = LabyrinthShopPolicy()
+    private val policy = LabyrinthShopPolicy(finalArea = 3)
     private val rect = EntryPixelRect(0, 0, 10, 10)
 
     @Test fun `priority scan blocks imprints and refresh while area four preserves immediate saving stop`() {

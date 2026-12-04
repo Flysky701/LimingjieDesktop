@@ -19,6 +19,8 @@ import com.landosol.toolbox.desktop.app.ui.theme.DesktopTheme
 import com.landosol.toolbox.desktop.app.ui.theme.NativeWindowTheme
 import com.landosol.toolbox.desktop.platform.*
 import com.landosol.toolbox.core.logging.AppLogger
+import com.landosol.toolbox.core.logging.CrashLogWriter
+import java.nio.file.Path
 import java.awt.Dimension
 import java.awt.GraphicsEnvironment
 import javax.swing.JOptionPane
@@ -36,12 +38,14 @@ fun main(args: Array<String>) {
     val lifetime = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     var lock: InstanceLock? = null
     var shared: SharedDataHost? = null
+    var crashLogDir: Path? = null
     lateinit var settings: DesktopSettingsStore
     val model = try {
         val legacy = DataDirectories.resolve(args).toAbsolutePath().normalize()
         // Runtime caches remain outside D5 data and the preserved D6 profile catalog.
         val root = legacy.resolveSibling(legacy.fileName.toString() + "-run-tabs")
         DataDirectories.ensureWritable(root)
+        crashLogDir = root.resolve("logs")
         lock = InstanceLock.acquire(root)
         settings = DesktopSettingsStore(root)
         AppLogger.initialize(root.resolve("logs"))
@@ -51,6 +55,7 @@ fun main(args: Array<String>) {
             extraEnvironment = mapOf(BATTLE_DEFAULT_DATA_DIR_ENV to legacy.toString()))
         SharedSupervisorModel(host.control, host.endpoint, launcher, root, lifetime)
     } catch (failure: Exception) {
+        crashLogDir?.let { CrashLogWriter.write(it, "SupervisorStartup", failure) }
         runBlocking { shared?.shutdown() }
         lock?.close(); lifetime.cancel()
         JOptionPane.showMessageDialog(null, failure.message ?: "启动失败", "黎明界助手", JOptionPane.ERROR_MESSAGE)
@@ -64,6 +69,7 @@ fun main(args: Array<String>) {
     }, "control-shutdown"))
     Thread.setDefaultUncaughtExceptionHandler { thread, failure ->
         AppLogger.e("Supervisor", "线程 ${thread.name} 未处理异常", failure)
+        crashLogDir?.let { CrashLogWriter.write(it, "Supervisor:${thread.name}", failure) }
         lifetime.launch { model.stopAll(); model.reportError("界面发生异常，已请求停止全部设备任务。请查看日志。") }
     }
     lifetime.launch { runCatching { model.restore() }.onFailure { model.reportError(it.message ?: "设备列表恢复失败") } }

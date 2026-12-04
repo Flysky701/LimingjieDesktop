@@ -46,7 +46,7 @@ class BilibiliNativeLoginCoordinatorTest {
         val store = InMemorySdkSessionStore().apply {
             save(material.credentialKey, SdkSession("uid", "access"))
         }
-        val challenge = CaptchaChallenge("gt", "challenge", "gt-user", "1")
+        val challenge = CaptchaChallenge("gt", "challenge", "gt-user", "2")
         val sdkGateway = FakeSdkGateway(
             captchaResults = ArrayDeque(listOf(SdkCaptchaResult.Ready(challenge))),
         )
@@ -67,12 +67,17 @@ class BilibiliNativeLoginCoordinatorTest {
         )
 
         val first = coordinator.start(material)
-        val second = coordinator.completeCaptcha(material.accountId, CaptchaProof("human-validate"))
+        val second = coordinator.completeCaptcha(
+            material.accountId,
+            CaptchaProof(validate = "human-validate", challenge = "risk-challenge", seccode = "human-validate|sec"),
+        )
 
         assertEquals(NativeLoginResult.CaptchaRequired(challenge), first)
         assertTrue(second is NativeLoginResult.Success)
         assertEquals("human-validate", gameGateway.lastCaptcha?.validate)
-        assertEquals("challenge", gameGateway.lastCaptcha?.challenge)
+        assertEquals("risk-challenge", gameGateway.lastCaptcha?.challenge)
+        assertEquals("human-validate|sec", gameGateway.lastCaptcha?.seccode)
+        assertEquals("2", gameGateway.lastCaptcha?.captchaType)
     }
 
     @Test
@@ -114,6 +119,34 @@ class BilibiliNativeLoginCoordinatorTest {
 
         assertTrue(result is NativeLoginResult.Failure)
         assertEquals(LoginFailureKind.Rejected, (result as NativeLoginResult.Failure).kind)
+    }
+
+    @Test
+    fun `game login failure redacts sdk accessKey even when distinct from password`() = runTest {
+        val store = InMemorySdkSessionStore().apply {
+            save(material.credentialKey, SdkSession("sdk-uid", "secret-sdk-access-key"))
+        }
+        val gameGateway = FakeGameGateway(
+            results = ArrayDeque(
+                listOf(GameLoginResult.Rejected("网关拒绝 secret-sdk-access-key for login-id with password")),
+            ),
+        )
+        val coordinator = BilibiliNativeLoginCoordinator(
+            sdkCoordinatorProvider = { BilibiliLoginCoordinator(FakeSdkGateway(), store) },
+            sdkGatewayProvider = { FakeSdkGateway() },
+            sessionStore = store,
+            gameGatewayFor = { gameGateway },
+            gameSessionRegistry = InMemoryGameSessionRegistry(),
+        )
+
+        val result = coordinator.start(material)
+
+        assertTrue(result is NativeLoginResult.Failure)
+        val message = (result as NativeLoginResult.Failure).message
+        assertTrue(message.contains("<redacted>"))
+        assertTrue(!message.contains("secret-sdk-access-key"))
+        assertTrue(!message.contains("login-id"))
+        assertTrue(!message.contains("password"))
     }
 
     private class FakeSdkGateway(

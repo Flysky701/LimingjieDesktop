@@ -100,6 +100,7 @@ internal fun RunConsole(
         val compact = maxWidth < 1120.dp
         Row(Modifier.fillMaxSize().padding(if (compact) 12.dp else 14.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Message(actions.message, onDismiss = { actions.message = null })
                 if (!s.busy) {
                     RunTaskSetup(
                         configuration, selected, select, setup, standaloneGuild, selectGuild,
@@ -896,11 +897,12 @@ internal fun LogPanel(
     val keyLines by graph.log.keyLines.collectAsState()
     val revision by graph.log.revision.collectAsState()
     val connection by graph.port.connection.collectAsState()
+    val visible = LocalControlVisible.current
     var filter by remember { mutableStateOf("关键") }
     var query by remember { mutableStateOf("") }
     var fullLines by remember(filter, graph, connection) { mutableStateOf<List<UserLogLine>?>(null) }
-    LaunchedEffect(filter, graph, revision, connection) {
-        if (filter != "全部" || connection != WorkerConnectionStatus.CONNECTED) return@LaunchedEffect
+    LaunchedEffect(filter, graph, revision, connection, visible) {
+        if (!visible || filter != "全部" || connection != WorkerConnectionStatus.CONNECTED) return@LaunchedEffect
         delay(150)
         try {
             fullLines = graph.log.load()
@@ -934,10 +936,16 @@ internal fun LogPanel(
                     }
                 }
                 TextButton(
-                    onClick = { actions.run { copyText(graph.log.text(graph.log.load())) } },
+                    onClick = {
+                        actions.run {
+                            copyText(graph.log.text(graph.log.load()))
+                            actions.message = "已复制全部日志"
+                        }
+                    },
                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                 ) { Text("复制全部", style = MaterialTheme.typography.labelSmall) }
             }
+            Message(actions.message, onDismiss = { actions.message = null })
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 listOf("关键", "全部", "警告与错误").forEach { label ->
                     FilterChip(selected = filter == label, onClick = { filter = label }, label = { Text(label, style = MaterialTheme.typography.bodySmall) })

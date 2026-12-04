@@ -1,6 +1,7 @@
 package com.landosol.toolbox.protocol.bilibili
 
 import java.security.SecureRandom
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -65,6 +66,45 @@ class BilibiliGameProtocolGatewayTest {
 
         assertEquals(GameLoginResult.RiskRequired, result)
         assertEquals(3, server.requestCount)
+    }
+
+    @Test
+    fun `sdk login payload propagates captcha type and seccode and rethrows cancellation`() = runTest {
+        server.dispatcher = protocolDispatcher(risk = false)
+        val result = gateway().loginAndLoadProfile(
+            sdkSession = SdkSession("sdk-uid", "sdk-access"),
+            deviceSeed = "login-id",
+            captcha = CaptchaSolution(
+                challenge = "risk-c",
+                gtUserId = "gt-u",
+                validate = "risk-v",
+                seccode = "risk-v|sec",
+                captchaType = "2",
+            ),
+        )
+        assertTrue(result is GameLoginResult.Success)
+        server.takeRequest()
+        server.takeRequest()
+        val loginRequest = server.takeRequest()
+        val loginPayload = codec.decode(crypto.decryptRequestForTest(loginRequest.body.readByteArray())) as Map<*, *>
+        assertEquals("risk-c", loginPayload["challenge"])
+        assertEquals("risk-v", loginPayload["validate"])
+        assertEquals("risk-v|sec", loginPayload["seccode"])
+        assertEquals("2", loginPayload["captcha_type"])
+
+        val cancellingGateway = BilibiliGameProtocolGateway(
+            client = okhttp3.OkHttpClient.Builder()
+                .addInterceptor { throw CancellationException("cancelled") }
+                .build(),
+            bootstrapEndpoint = server.url("/"),
+            profile = GameProtocolProfile(appVersion = "11.4.0", headers = mapOf("APP-VER" to "11.4.0")),
+            codec = codec,
+            crypto = crypto,
+        )
+        val caught = runCatching {
+            cancellingGateway.loginAndLoadProfile(SdkSession("sdk-uid", "sdk-access"), "login-id")
+        }.exceptionOrNull()
+        assertTrue("Expected CancellationException to rethrow, got $caught", caught is CancellationException)
     }
 
     private fun gateway() = BilibiliGameProtocolGateway(

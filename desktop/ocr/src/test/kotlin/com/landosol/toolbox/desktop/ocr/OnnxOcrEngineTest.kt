@@ -139,6 +139,16 @@ class OnnxOcrEngineTest {
         }
     }
 
+    @Test fun `public warn constructor routes warnings to injected callback`() {
+        val warnings = mutableListOf<Pair<String, Throwable?>>()
+        OnnxOcrEngine(warn = { message, error -> warnings += message to error }).use { engine ->
+            engine.submit(0, 0, IntArray(0)) { error("callback-warn-sentinel") }
+        }
+        assertEquals(1, warnings.size)
+        assertTrue(warnings.single().first.contains("回调失败"))
+        assertEquals("callback-warn-sentinel", warnings.single().second?.message)
+    }
+
     @Test fun `warmUp loads real packaged models and recognizes a blank image as empty`() {
         OnnxOcrEngine().use { engine ->
             engine.warmUp()

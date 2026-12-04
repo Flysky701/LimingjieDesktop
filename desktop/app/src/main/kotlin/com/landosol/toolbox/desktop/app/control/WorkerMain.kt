@@ -5,7 +5,9 @@ import com.landosol.toolbox.desktop.app.monitorWindowsMemory
 import com.landosol.toolbox.desktop.platform.DataDirectories
 import com.landosol.toolbox.desktop.platform.InstanceLock
 import com.landosol.toolbox.core.logging.AppLogger
+import com.landosol.toolbox.core.logging.CrashLogWriter
 import com.landosol.toolbox.core.logging.LogRedactor
+import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.*
 
@@ -17,11 +19,13 @@ internal suspend fun runWorkerMain(
 ): Int {
     var lock: InstanceLock? = null
     var domain: GraphControlService? = null
+    var logsDirectory: Path? = null
     var loggerInitialized = false
     var memoryMonitor: Job? = null
     val fatalHandled = AtomicBoolean(false)
     fun handleFatalError(failure: Throwable) {
         if (!fatalHandled.compareAndSet(false, true)) return
+        logsDirectory?.let { CrashLogWriter.write(it, "WorkerFatal", failure) }
         if (loggerInitialized) {
             try { AppLogger.e("Worker", "实例进程发生严重错误", failure) } catch (_: Throwable) {}
         } else {
@@ -45,6 +49,7 @@ internal suspend fun runWorkerMain(
         require(port in 1..65535 && token.length >= 32) { "总控连接参数无效" }
         val directory = DataDirectories.resolve(args)
         DataDirectories.ensureWritable(directory)
+        logsDirectory = directory.resolve("logs")
         lock = InstanceLock.acquire(directory)
         DataDirectories.cleanTemporaryFiles(directory)
         AppLogger.initialize(directory.resolve("logs"))
@@ -61,10 +66,11 @@ internal suspend fun runWorkerMain(
         val service = GraphControlService(graph, id, label).also { domain = it }
         graph.settings.save(settings.copy(lastDevice = ""))
         graph.refreshBattleModelStatus()
-        Thread.setDefaultUncaughtExceptionHandler { _, failure ->
+        Thread.setDefaultUncaughtExceptionHandler { thread, failure ->
             if (failure is VirtualMachineError) {
                 handleFatalError(failure)
             } else {
+                logsDirectory?.let { CrashLogWriter.write(it, "Worker:${thread.name}", failure) }
                 AppLogger.e("Worker", "实例进程发生异常", failure)
                 service.revokeActions("实例发生异常，任务已停止")
             }
@@ -77,8 +83,9 @@ internal suspend fun runWorkerMain(
         handleFatalError(fatal)
         1
     } catch (failure: Exception) {
+        logsDirectory?.let { CrashLogWriter.write(it, "WorkerMain", failure) }
         val message = "实例启动或运行失败：${failure.message ?: failure.javaClass.simpleName}"
-        if (loggerInitialized) AppLogger.e("Worker", message)
+        if (loggerInitialized) AppLogger.e("Worker", message, failure)
         else onStartupError(LogRedactor.redact(message))
         1
     } finally {

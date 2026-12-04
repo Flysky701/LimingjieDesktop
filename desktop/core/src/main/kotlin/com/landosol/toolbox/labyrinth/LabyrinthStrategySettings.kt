@@ -197,6 +197,45 @@ data class LabyrinthStrategySettings(
     fun withFrontlineSurvivalMode(mode: LabyrinthFrontlineSurvivalMode): LabyrinthStrategySettings =
         copy(frontlineSurvivalMode = mode, frontlineSurvivalGateEnabled = mode.requiresFrontlineSurvivalGate)
 
+    /** 提取当前配置中属于「全局规则」的字段。 */
+    fun extractGlobalRules(): LabyrinthGlobalRules = LabyrinthGlobalRules(
+        openingRosters = openingRosters,
+        bossTeamMode = bossTeamMode,
+        singleBossFallbackToMultiAfterThreeFailures = singleBossFallbackToMultiAfterThreeFailures,
+        singleBossRetryCountBeforeMulti = singleBossRetryCountBeforeMulti,
+        normalBattleSkipTeamSelectionEnabled = normalBattleSkipTeamSelectionEnabled,
+        rerollAfterThreeBattleFailures = rerollAfterThreeBattleFailures,
+        buyRelics = buyRelics,
+        refreshShop = refreshShop,
+        refreshFromArea = refreshFromArea,
+        eventCustomizationEnabled = eventCustomizationEnabled,
+        eventChoiceOverrides = eventChoiceOverrides,
+        specialEquipmentMode = specialEquipmentMode,
+        specialEquipmentKinds = specialEquipmentKinds,
+        responseIntervalMillis = responseIntervalMillis,
+    )
+
+    /** 以指定的「全局规则」覆盖本配置中的全局字段，保留所有「普通规则」字段。 */
+    fun withGlobalRules(globalRules: LabyrinthGlobalRules): LabyrinthStrategySettings = copy(
+        openingRosters = globalRules.openingRosters,
+        bossTeamMode = globalRules.bossTeamMode,
+        singleBossFallbackToMultiAfterThreeFailures = globalRules.singleBossFallbackToMultiAfterThreeFailures,
+        singleBossRetryCountBeforeMulti = globalRules.singleBossRetryCountBeforeMulti,
+        normalBattleSkipTeamSelectionEnabled = globalRules.normalBattleSkipTeamSelectionEnabled,
+        rerollAfterThreeBattleFailures = globalRules.rerollAfterThreeBattleFailures,
+        buyRelics = globalRules.buyRelics,
+        refreshShop = globalRules.refreshShop,
+        refreshFromArea = globalRules.refreshFromArea,
+        eventCustomizationEnabled = globalRules.eventCustomizationEnabled,
+        eventChoiceOverrides = globalRules.eventChoiceOverrides,
+        specialEquipmentMode = globalRules.specialEquipmentMode,
+        specialEquipmentKinds = globalRules.specialEquipmentKinds,
+        responseIntervalMillis = globalRules.responseIntervalMillis,
+    )
+
+    /** 剥离全局字段并恢复其默认占位，只保留「普通规则」字段（供普通规则导入隔离）。 */
+    fun withNormalRulesOnly(): LabyrinthStrategySettings = withGlobalRules(LabyrinthGlobalRules())
+
     /** 始终以默认分支补齐旧配置，再由用户保存的同名分支覆盖；供设置界面展示。 */
     fun configuredEventChoiceOverrides(): Map<String, String> =
         DEFAULT_EVENT_CHOICE_OVERRIDES + eventChoiceOverrides

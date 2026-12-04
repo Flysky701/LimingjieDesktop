@@ -4,6 +4,7 @@ import com.landosol.toolbox.desktop.platform.BrowserLauncher
 import com.landosol.toolbox.desktop.shared.CaptchaHost
 import com.landosol.toolbox.desktop.shared.CaptchaSession
 import com.landosol.toolbox.protocol.bilibili.CaptchaChallenge
+import com.landosol.toolbox.protocol.bilibili.CaptchaProof
 import com.landosol.toolbox.protocol.bilibili.GeetestPageBuilder
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
@@ -50,14 +51,14 @@ class LoopbackCaptchaHost(
         val head = original.indexOf("<head>")
         check(head >= 0) { "验证页面结构已变化，无法插入桌面回传接口" }
         val bridge = """
-            <script>window.AndroidCaptcha={onSolved:function(v){fetch('$path/solved',{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},body:String(v)});},onError:function(m){fetch('$path/error',{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},body:String(m)});}};</script>
+            <script>(function(){function setStatus(t){var e=document.getElementById('status');if(e)e.textContent=t;}function post(url,body,okText,failPrefix){fetch(url,{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},body:String(body)}).then(function(r){if(r.ok){if(okText)setStatus(okText);}else{setStatus(failPrefix+'（HTTP '+r.status+'），请返回助手重新打开验证链接');}}).catch(function(){setStatus(failPrefix+'（网络或本地代理异常），请检查本机 127.0.0.1 代理设置后重试');});}window.AndroidCaptcha={onSolved:function(v){post('$path/solved',v,'验证已提交，请返回助手继续登录（可关闭此页）','验证结果回传失败');},onError:function(m){post('$path/error',m,null,'验证错误上报失败');}};})();</script>
         """.trimIndent()
         val page = original.substring(0, head + 6) + bridge + original.substring(head + 6)
         val session = Session(path, page.toByteArray(Charsets.UTF_8), onSolved, onError)
         sessions[path] = session
         session.timeout = timer.schedule({
             if (sessions.remove(path, session)) {
-                callbacks.launch { onError("验证已超时，请重新发起登录") }
+                callbacks.launch { onError(TIMEOUT_MESSAGE) }
             }
         }, sessionTimeoutMillis, TimeUnit.MILLISECONDS)
         return session
@@ -87,15 +88,21 @@ class LoopbackCaptchaHost(
             if (declaredLength != null && declaredLength > MAX_BODY_BYTES) { respond(exchange, 413, "Payload too large"); return }
             val body = exchange.requestBody.readNBytes(MAX_BODY_BYTES + 1)
             if (body.size > MAX_BODY_BYTES) { respond(exchange, 413, "Payload too large"); return }
+            val text = body.toString(Charsets.UTF_8)
+            if (action == "error") {
+                respond(exchange, 200, "OK")
+                callbacks.launch { session.onError(text.take(120)) }
+                return
+            }
+            if (text.isBlank() || text.length > MAX_SOLVED_CHARS || CaptchaProof.parse(text).validate.isBlank()) {
+                respond(exchange, 200, "OK")
+                callbacks.launch { session.onError("验证组件返回了无效结果") }
+                return
+            }
             if (!sessions.remove(sessionPath, session)) { respond(exchange, 404, "Not found"); return }
             session.timeout?.cancel(false)
-            val text = body.toString(Charsets.UTF_8)
             respond(exchange, 200, "OK")
-            callbacks.launch {
-                if (action == "error") session.onError(text.take(120))
-                else if (text.isBlank() || text.length > 4096) session.onError("验证组件返回了无效结果")
-                else session.onSolved(text)
-            }
+            callbacks.launch { session.onSolved(text) }
         }
     }
 
@@ -124,5 +131,9 @@ class LoopbackCaptchaHost(
         override fun close() { sessions.remove(path, this); timeout?.cancel(false) }
     }
 
-    companion object { private const val MAX_BODY_BYTES = 8 * 1024 }
+    companion object {
+        private const val MAX_BODY_BYTES = 8 * 1024
+        private const val MAX_SOLVED_CHARS = 4096
+        const val TIMEOUT_MESSAGE = "验证已超时，请重新发起登录"
+    }
 }

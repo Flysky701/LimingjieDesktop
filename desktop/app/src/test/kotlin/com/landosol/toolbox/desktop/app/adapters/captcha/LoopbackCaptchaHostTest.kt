@@ -65,13 +65,31 @@ class LoopbackCaptchaHostTest {
     @Test fun invalidValidateAndErrorTruncationUseErrorCallback() {
         LoopbackCaptchaHost().use { host ->
             val latch = CountDownLatch(1); var message = ""
-            val session = host.open(challenge, { fail("unexpected solved") }, { message = it; latch.countDown() })
+            val solved = CountDownLatch(1); var solvedPayload = ""
+            val session = host.open(
+                challenge,
+                { solvedPayload = it; solved.countDown() },
+                { message = it; latch.countDown() },
+            )
+            val page = request(session.url)
+            assertTrue(page.body.contains(".then("))
+            assertTrue(page.body.contains(".catch("))
             assertEquals(200, request(session.url + "/solved", "POST", " ", origin = origin(session.url)).status)
             assertTrue(latch.await(3, TimeUnit.SECONDS)); assertEquals("验证组件返回了无效结果", message)
+            // Transient /error or empty /solved must NOT delete the session so same-tab retry still succeeds.
             val errors = CountDownLatch(1)
-            val second = host.open(challenge, { fail("unexpected solved") }, { message = it; errors.countDown() })
-            request(second.url + "/error", "POST", "a".repeat(300), origin = origin(second.url))
+            val second = host.open(
+                challenge,
+                { solvedPayload = it; solved.countDown() },
+                { message = it; errors.countDown() },
+            )
+            assertEquals(200, request(second.url + "/error", "POST", "a".repeat(300), origin = origin(second.url)).status)
             assertTrue(errors.await(3, TimeUnit.SECONDS)); assertEquals(120, message.length)
+            val jsonPayload = """{"geetest_challenge":"c2","geetest_validate":"v2","geetest_seccode":"v2|jordan"}"""
+            assertEquals(200, request(second.url + "/solved", "POST", jsonPayload, origin = origin(second.url)).status)
+            assertTrue(solved.await(3, TimeUnit.SECONDS))
+            assertEquals(jsonPayload, solvedPayload)
+            assertEquals(404, request(second.url + "/solved", "POST", jsonPayload, origin = origin(second.url)).status)
         }
     }
 

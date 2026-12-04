@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth.kernel
 
+import com.landosol.toolbox.core.logging.AppLogger
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -41,8 +42,11 @@ class KernelEventLog(val maxCapacity: Int = 2_000) : KernelEventSink {
                 sink.append(event)
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
-                sinkFailureCount++
+            } catch (failure: Exception) {
+                val failures = ++sinkFailureCount
+                if (failures == 1L || failures % SINK_FAILURE_LOG_INTERVAL == 0L) {
+                    AppLogger.w("KernelEventLog", "内核事件持久化失败（累计 $failures 次）", failure)
+                }
             }
         }
     }
@@ -79,4 +83,8 @@ class KernelEventLog(val maxCapacity: Int = 2_000) : KernelEventSink {
 
     @Synchronized fun snapshot() = KernelLogSnapshot(summary(), recent())
     fun toNdjson() = recent().joinToString("\n") { Json.encodeToString<KernelEvent>(it) }
+
+    private companion object {
+        const val SINK_FAILURE_LOG_INTERVAL = 100L
+    }
 }

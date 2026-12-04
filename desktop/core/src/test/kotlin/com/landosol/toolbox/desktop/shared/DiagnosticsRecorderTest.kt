@@ -7,21 +7,33 @@ import com.landosol.toolbox.automation.session.GameSessionResetState
 import com.landosol.toolbox.automation.session.GameSessionResetStatus
 import com.landosol.toolbox.core.logging.AppLogger
 import com.landosol.toolbox.labyrinth.LabyrinthEntryRecognitionSessionState
+import com.landosol.toolbox.labyrinth.LabyrinthFrameTiming
+import com.landosol.toolbox.labyrinth.LabyrinthFrameTrace
 import com.landosol.toolbox.labyrinth.debug.LabyrinthDiagnosticsRecorder
 import com.landosol.toolbox.labyrinth.kernel.CustomPayload
 import com.landosol.toolbox.labyrinth.kernel.KernelDomain
 import com.landosol.toolbox.labyrinth.kernel.KernelEventEnvelope
 import com.landosol.toolbox.labyrinth.kernel.KernelEventLog
+import com.landosol.toolbox.labyrinth.node.NodeMatchResult
+import com.landosol.toolbox.labyrinth.node.NodePositionConflict
+import com.landosol.toolbox.labyrinth.vision.EntryPixelRect
 import com.landosol.toolbox.labyrinth.vision.LabyrinthAnchorScores
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryFrameResult
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
+import com.landosol.toolbox.labyrinth.vision.LabyrinthEventOcrDiagnostics
 import com.landosol.toolbox.labyrinth.vision.LabyrinthFastFrameObservation
+import com.landosol.toolbox.labyrinth.vision.LabyrinthShopCategoryState
+import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemMatch
+import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemStatus
+import com.landosol.toolbox.labyrinth.vision.LabyrinthShopObservation
+import com.landosol.toolbox.automation.capture.FrameQueueSnapshot
 import com.landosol.toolbox.vision.NativeBitmap
 import java.util.zip.ZipInputStream
 import javax.imageio.ImageIO
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
@@ -143,6 +155,145 @@ class DiagnosticsRecorderTest {
                 assertEquals(1601L, latest.getValue("fastObservation").jsonObject.getValue("timestamp").jsonPrimitive.long)
                 assertEquals(0, recorder.incidentCount())
                 assertFalse(entries.keys.any { it.endsWith(".jpg") })
+            } finally {
+                bitmap.recycle()
+            }
+        }
+    }
+
+    @Test fun autoIncidentsMatchRuntimeStallsAndNormalizeDynamicCooldownKeys() {
+        LabyrinthDiagnosticsRecorder(processLogSource = { ByteArray(0) }).use { recorder ->
+            val bitmap = NativeBitmap.create(4, 4)
+            try {
+                // L1: real stall/timeout messages trigger auto incident capture.
+                val eventObs = LabyrinthEntryPageObservation(
+                    LabyrinthEntryPageState.EVENT_CHOICE, 0.9, emptyMap(), LabyrinthAnchorScores(emptyMap()),
+                )
+                val eventResult = LabyrinthEntryFrameResult(eventObs, emptyList(), 10L)
+                recorder.publish(
+                    bitmap,
+                    LabyrinthEntryRecognitionSessionState(frameCount = 1, message = "事件页连续120秒无进展，已停止"),
+                    eventResult,
+                    presentation,
+                    nowMillis = 1_000L,
+                )
+                assertEquals(1, recorder.incidentCount())
+
+                // L3: changing numeric milliseconds in actionRejectReason still respect 5s cooldown.
+                val conflict = NodePositionConflict(101L, 1, 2, 0, 0, 0.5)
+                val conflictBindings = NodeMatchResult(
+                    currentNodeId = 100L, currentNodeType = 1, nextNode = null,
+                    visibleNodes = emptyList(), conflicts = listOf(conflict), isComplete = false,
+                )
+                recorder.publish(
+                    bitmap,
+                    LabyrinthEntryRecognitionSessionState(
+                        frameCount = 2,
+                        nodeBindings = conflictBindings,
+                        frameTrace = LabyrinthFrameTrace(actionRejectReason = "node-cooldown:4780ms"),
+                    ),
+                    result,
+                    presentation,
+                    nowMillis = 2_000L,
+                )
+                recorder.publish(
+                    bitmap,
+                    LabyrinthEntryRecognitionSessionState(
+                        frameCount = 3,
+                        nodeBindings = conflictBindings,
+                        frameTrace = LabyrinthFrameTrace(actionRejectReason = "node-cooldown:4512ms"),
+                    ),
+                    result,
+                    presentation,
+                    nowMillis = 2_500L,
+                )
+                assertEquals(2, recorder.incidentCount())
+
+                // L3: fluctuating exhausted shop item count still respects 5s cooldown.
+                fun shopResult(exhaustedCount: Int) = LabyrinthEntryFrameResult(
+                    observation = LabyrinthEntryPageObservation(
+                        LabyrinthEntryPageState.SHOP, 0.9, emptyMap(), LabyrinthAnchorScores(emptyMap()),
+                    ),
+                    matchedFeatures = emptyList(),
+                    elapsedMillis = 5L,
+                    shopObservation = LabyrinthShopObservation(
+                        items = (1..exhaustedCount).map { idx ->
+                            LabyrinthShopItemMatch(
+                                slotId = "slot-$idx",
+                                screenRect = EntryPixelRect(0, 0, 10, 10),
+                                buyButtonRect = EntryPixelRect(0, 0, 5, 5),
+                                buyButtonScore = 0.8,
+                                status = LabyrinthShopItemStatus.AVAILABLE,
+                                categoryState = LabyrinthShopCategoryState.EXHAUSTED,
+                            )
+                        },
+                    ),
+                )
+                recorder.publish(bitmap, LabyrinthEntryRecognitionSessionState(frameCount = 4), shopResult(1), presentation, nowMillis = 8_000L)
+                recorder.publish(bitmap, LabyrinthEntryRecognitionSessionState(frameCount = 5), shopResult(2), presentation, nowMillis = 9_000L)
+                assertEquals(3, recorder.incidentCount())
+
+                // L1: explicit reset incident captures PNG + reset metadata and suppresses same-frame auto duplicate.
+                val resetState = GameSessionResetState(
+                    status = GameSessionResetStatus.ERROR,
+                    sessionId = sessionId,
+                    stage = GameSessionResetStage.FAILED,
+                    frameCount = 9,
+                    message = "会话重置超时",
+                )
+                recorder.captureResetIncident("会话重置超时", bitmap, resetState, result, presentation, nowMillis = 20_000L)
+                recorder.publishReset(bitmap, resetState, result, presentation, nowMillis = 20_000L)
+                assertEquals(4, recorder.incidentCount())
+            } finally {
+                bitmap.recycle()
+            }
+        }
+    }
+
+    @Test fun serializesEventOcrTitleFingerprintReuseRejectReasonAndFastTimingFields() {
+        LabyrinthDiagnosticsRecorder(processLogSource = { ByteArray(0) }).use { recorder ->
+            val bitmap = NativeBitmap.create(4, 4)
+            try {
+                val frameResult = LabyrinthEntryFrameResult(
+                    observation = LabyrinthEntryPageObservation(
+                        LabyrinthEntryPageState.EVENT_CHOICE, 0.95, emptyMap(), LabyrinthAnchorScores(emptyMap()),
+                    ),
+                    matchedFeatures = emptyList(),
+                    elapsedMillis = 12L,
+                    eventOcrDiagnostics = LabyrinthEventOcrDiagnostics(
+                        status = "WAITING_OCR",
+                        fingerprint = "fp-full",
+                        titleFingerprint = "fp-title-abcd",
+                        reuseRejectReason = "title_drift_3bits",
+                    ),
+                )
+                val timing = LabyrinthFrameTiming(
+                    frameSequence = 42L,
+                    captureConvertMillis = 3L,
+                    captureToWorkerMillis = 4L,
+                    queueWaitMillis = 2L,
+                    visionMillis = 12L,
+                    sessionHandlingMillis = 1L,
+                    responseIntervalMillis = 300L,
+                    queue = FrameQueueSnapshot(1, 1, 0, 0, 0),
+                    nodeScanHoldReason = null,
+                    fastVisionMillis = 7L,
+                    fastReusedInDetail = true,
+                )
+                recorder.publish(
+                    bitmap,
+                    LabyrinthEntryRecognitionSessionState(sessionId = sessionId, frameTiming = timing),
+                    frameResult,
+                    presentation,
+                    nowMillis = 500L,
+                )
+                val latest = export(recorder).json("latest-snapshot.json")
+                val eventOcr = latest.getValue("eventOcr").jsonObject
+                assertEquals("fp-title-abcd", eventOcr.getValue("titleFingerprint").jsonPrimitive.content)
+                assertEquals("title_drift_3bits", eventOcr.getValue("reuseRejectReason").jsonPrimitive.content)
+                val frameTiming = latest.getValue("frameTiming").jsonObject
+                assertEquals(7L, frameTiming.getValue("fastVisionMillis").jsonPrimitive.long)
+                assertTrue(frameTiming.getValue("fastReusedInDetail").jsonPrimitive.boolean)
             } finally {
                 bitmap.recycle()
             }

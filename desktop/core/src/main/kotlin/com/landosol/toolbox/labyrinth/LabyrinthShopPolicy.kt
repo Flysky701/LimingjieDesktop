@@ -305,9 +305,9 @@ class LabyrinthShopPolicy(
             return LabyrinthShopDecision.Close(explanation, planningSource = source)
         }
 
-        if (currentArea == 3) return decideArea3(items, acquired, calibratedStacks, refreshAvailable, lockedFocus, refreshAvailabilityKnown, refreshesUsedInVisit, coinBalance, stockScanComplete, allowSecondaryPurchases, planningContext, acquiredCharacterIds)
-        if (currentArea == 4) return decideArea4(items, acquired, calibratedStacks, refreshAvailable, lockedFocus, refreshAvailabilityKnown, refreshesUsedInVisit, coinBalance, stockScanComplete, allowSecondaryPurchases)
-        if (currentArea == 5) return decideArea5(items, acquired, calibratedStacks, refreshAvailable, lockedFocus, refreshAvailabilityKnown, refreshesUsedInVisit, coinBalance, stockScanComplete, allowSecondaryPurchases, allowClearancePurchases, planningContext, acquiredCharacterIds)
+        if (currentArea == 3) return decideArea3(items, acquired, calibratedStacks, refreshAllowed, refreshAvailable, lockedFocus, refreshAvailabilityKnown, refreshesUsedInVisit, coinBalance, stockScanComplete, allowSecondaryPurchases, planningContext, acquiredCharacterIds)
+        if (currentArea == 4) return decideArea4(items, acquired, calibratedStacks, refreshAllowed, refreshAvailable, lockedFocus, refreshAvailabilityKnown, refreshesUsedInVisit, coinBalance, stockScanComplete, allowSecondaryPurchases)
+        if (currentArea == 5) return decideArea5(items, acquired, calibratedStacks, refreshAllowed, refreshAvailable, lockedFocus, refreshAvailabilityKnown, refreshesUsedInVisit, coinBalance, stockScanComplete, allowSecondaryPurchases, allowClearancePurchases, planningContext, acquiredCharacterIds)
         // See [clearanceArea]: a dark refill button in area 5 unlocks the clearance ladder at the
         // end of this function, and suspends the "still reading / ambiguous / unknown" waits so a
         // row that never resolves cannot park the visit for ever.
@@ -745,6 +745,7 @@ class LabyrinthShopPolicy(
         items: List<LabyrinthShopItemMatch>,
         acquired: List<LabyrinthObservedRelic>,
         calibratedStacks: Map<LabyrinthRelicMark, Int>,
+        refreshAllowed: Boolean,
         refreshAvailable: Boolean,
         lockedFocus: LabyrinthRelicMark?,
         refreshAvailabilityKnown: Boolean,
@@ -774,7 +775,7 @@ class LabyrinthShopPolicy(
         }
         waitForUnresolved(items)?.let { return it }
         if (!stockScanComplete) return scanWait()
-        if (refreshesUsedInVisit < 2) {
+        if (refreshAllowed && refreshesUsedInVisit < 2) {
             val cost = if (refreshesUsedInVisit == 0) 300 else 600
             if (refreshesUsedInVisit == 1 && coinBalance < 1769) {
                 return LabyrinthShopDecision.Close("3图第二次刷新前余额<1769，退出商店")
@@ -791,6 +792,7 @@ class LabyrinthShopPolicy(
         items: List<LabyrinthShopItemMatch>,
         acquired: List<LabyrinthObservedRelic>,
         calibratedStacks: Map<LabyrinthRelicMark, Int>,
+        refreshAllowed: Boolean,
         refreshAvailable: Boolean,
         lockedFocus: LabyrinthRelicMark?,
         refreshAvailabilityKnown: Boolean,
@@ -808,7 +810,7 @@ class LabyrinthShopPolicy(
         }
         waitForUnresolved(items)?.let { return it }
         if (!stockScanComplete) return scanWait()
-        if (refreshesUsedInVisit < 2) {
+        if (refreshAllowed && refreshesUsedInVisit < 2) {
             val cost = if (refreshesUsedInVisit == 0) 300 else 600
             if (coinBalance - cost <= savingBalance)
                 return LabyrinthShopDecision.Close("4图刷新后余额≤" + savingBalance + "，不刷新，停手退出商店")
@@ -829,6 +831,7 @@ class LabyrinthShopPolicy(
         items: List<LabyrinthShopItemMatch>,
         acquired: List<LabyrinthObservedRelic>,
         calibratedStacks: Map<LabyrinthRelicMark, Int>,
+        refreshAllowed: Boolean,
         refreshAvailable: Boolean,
         lockedFocus: LabyrinthRelicMark?,
         refreshAvailabilityKnown: Boolean,
@@ -852,34 +855,36 @@ class LabyrinthShopPolicy(
         randomImprint?.let { item ->
             return LabyrinthShopDecision.BuyRoleImprint(item, item.roleImprintLabel ?: "职能印记", "5图购买随机角色印记")
         }
-        if (refreshesUsedInVisit == 0) {
-            if (coinBalance >= ROUND1_STAR2_MIN_BALANCE) {
+        if (allowClearancePurchases) {
+            if (refreshesUsedInVisit == 0) {
+                if (coinBalance >= ROUND1_STAR2_MIN_BALANCE) {
+                    buyBestRelic(items, setOf(2), acquired, calibratedStacks, 5, lockedFocus, planningContext, acquiredCharacterIds)?.let { return it }
+                }
+                if (coinBalance >= ROUND1_STAR3_MIN_BALANCE) {
+                    buyBestRelic(items, setOf(3), acquired, calibratedStacks, 5, lockedFocus, planningContext, acquiredCharacterIds)?.let { return it }
+                }
+            } else if (refreshesUsedInVisit == 1) {
+                if (coinBalance >= ROUND2_STAR2_MIN_BALANCE) {
+                    buyBestRelic(items, setOf(2), acquired, calibratedStacks, 5, lockedFocus, planningContext, acquiredCharacterIds)?.let { return it }
+                }
+                if (coinBalance >= ROUND2_STAR3_MIN_BALANCE) {
+                    buyBestRelic(items, setOf(3), acquired, calibratedStacks, 5, lockedFocus, planningContext, acquiredCharacterIds)?.let { return it }
+                }
+            } else {
                 buyBestRelic(items, setOf(2), acquired, calibratedStacks, 5, lockedFocus, planningContext, acquiredCharacterIds)?.let { return it }
-            }
-            if (coinBalance >= ROUND1_STAR3_MIN_BALANCE) {
                 buyBestRelic(items, setOf(3), acquired, calibratedStacks, 5, lockedFocus, planningContext, acquiredCharacterIds)?.let { return it }
-            }
-        } else if (refreshesUsedInVisit == 1) {
-            if (coinBalance >= ROUND2_STAR2_MIN_BALANCE) {
-                buyBestRelic(items, setOf(2), acquired, calibratedStacks, 5, lockedFocus, planningContext, acquiredCharacterIds)?.let { return it }
-            }
-            if (coinBalance >= ROUND2_STAR3_MIN_BALANCE) {
-                buyBestRelic(items, setOf(3), acquired, calibratedStacks, 5, lockedFocus, planningContext, acquiredCharacterIds)?.let { return it }
-            }
-        } else if (allowClearancePurchases) {
-            buyBestRelic(items, setOf(2), acquired, calibratedStacks, 5, lockedFocus, planningContext, acquiredCharacterIds)?.let { return it }
-            buyBestRelic(items, setOf(3), acquired, calibratedStacks, 5, lockedFocus, planningContext, acquiredCharacterIds)?.let { return it }
-            bestChoiceImprint(items)?.let { item ->
-                return LabyrinthShopDecision.BuyRoleImprint(
-                    item = item,
-                    label = item.roleImprintLabel ?: "职能印记",
-                    reason = "5图刷新用尽，用剩余金币购买自选印记",
-                )
+                bestChoiceImprint(items)?.let { item ->
+                    return LabyrinthShopDecision.BuyRoleImprint(
+                        item = item,
+                        label = item.roleImprintLabel ?: "职能印记",
+                        reason = "5图刷新用尽，用剩余金币购买自选印记",
+                    )
+                }
             }
         }
         waitForUnresolved(items)?.let { return it }
         if (!stockScanComplete) return scanWait()
-        if (refreshesUsedInVisit < 2) {
+        if (refreshAllowed && refreshesUsedInVisit < 2) {
             val cost = if (refreshesUsedInVisit == 0) 300 else 600
             val minCheapestOffer = planningContext?.let {
                 ShopDiscountModel(it.enhanceNode21, 40003 in it.observedRelicIds).price(1200)

@@ -1,6 +1,7 @@
 package com.landosol.toolbox.desktop.app.control
 
 import com.landosol.toolbox.core.logging.AppLogger
+import com.landosol.toolbox.core.logging.LogRedactor
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -103,7 +104,10 @@ internal suspend fun runWorkerTransport(
                                     stop("实例工作发生严重错误，任务已停止")
                                     throw fatal
                                 } catch (failure: Exception) {
-                                    wireMessage("reply", profileId, runId) { put("requestId", requestId); put("error", failure.message ?: "操作失败") }
+                                    wireMessage("reply", profileId, runId) {
+                                        put("requestId", requestId)
+                                        put("error", LogRedactor.redact(failure.message ?: "操作失败"))
+                                    }
                                 }
                                 completion.complete(reply)
                                 runCatching { wire.write(reply) }.onFailure { stop("总控连接已断开") }

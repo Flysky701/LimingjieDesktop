@@ -65,6 +65,8 @@ class LabyrinthDiagnosticsRecorder(
     private var incidentTotalBytes = 0L
     private var lastAutoIncidentKey: String? = null
     private var lastAutoIncidentAt = Long.MIN_VALUE
+    private var lastExplicitIncidentAt = Long.MIN_VALUE
+    private var lastExplicitIncidentFrameCount = Long.MIN_VALUE
 
     fun attachKernelEventSource(source: KernelEventLog?) = synchronized(lock) {
         if (!closed) kernelSource = source
@@ -106,6 +108,23 @@ class LabyrinthDiagnosticsRecorder(
         presentation: AutomationOverlayPresentation,
         nowMillis: Long = System.currentTimeMillis(),
     ) {
+        val (session, reset) = resetSessionSnapshot(state)
+        publishFrame(bitmap, session, result, presentation, nowMillis, reset)
+    }
+
+    fun captureResetIncident(
+        reason: String,
+        bitmap: NativeBitmap,
+        state: GameSessionResetState,
+        result: LabyrinthEntryFrameResult,
+        presentation: AutomationOverlayPresentation,
+        nowMillis: Long = System.currentTimeMillis(),
+    ) {
+        val (session, reset) = resetSessionSnapshot(state)
+        captureIncidentInternal(reason, bitmap, session, result, presentation, nowMillis, reset)
+    }
+
+    private fun resetSessionSnapshot(state: GameSessionResetState): Pair<LabyrinthEntryRecognitionSessionState, JsonObject> {
         val status = when (state.status) {
             GameSessionResetStatus.IDLE -> LabyrinthEntryRecognitionStatus.IDLE
             GameSessionResetStatus.RUNNING -> LabyrinthEntryRecognitionStatus.RUNNING
@@ -125,7 +144,7 @@ class LabyrinthDiagnosticsRecorder(
             put("stage", state.stage.name)
             put("lastBlock", state.lastBlock.name)
         }
-        publishFrame(bitmap, session, result, presentation, nowMillis, reset)
+        return session to reset
     }
 
     private fun publishFrame(
@@ -140,7 +159,11 @@ class LabyrinthDiagnosticsRecorder(
         detectAutoIncidentReason(state, result)?.let { (reasonKey, reasonLabel) ->
             val shouldCapture = synchronized(lock) {
                 if (closed) return
-                if (lastAutoIncidentKey == reasonKey && nowMillis - lastAutoIncidentAt < INCIDENT_COOLDOWN_MILLIS) {
+                val alreadyExplicit = lastExplicitIncidentAt == nowMillis &&
+                    lastExplicitIncidentFrameCount == state.frameCount
+                if (alreadyExplicit) {
+                    false
+                } else if (lastAutoIncidentKey == reasonKey && nowMillis - lastAutoIncidentAt < INCIDENT_COOLDOWN_MILLIS) {
                     false
                 } else {
                     lastAutoIncidentKey = reasonKey
@@ -165,7 +188,24 @@ class LabyrinthDiagnosticsRecorder(
         presentation: AutomationOverlayPresentation,
         nowMillis: Long = System.currentTimeMillis(),
     ) {
-        storeIncident(reason, bitmap, buildJson(state, result, presentation, nowMillis), nowMillis)
+        captureIncidentInternal(reason, bitmap, state, result, presentation, nowMillis, reset = null)
+    }
+
+    private fun captureIncidentInternal(
+        reason: String,
+        bitmap: NativeBitmap,
+        state: LabyrinthEntryRecognitionSessionState,
+        result: LabyrinthEntryFrameResult,
+        presentation: AutomationOverlayPresentation,
+        nowMillis: Long,
+        reset: JsonObject?,
+    ) {
+        synchronized(lock) {
+            if (closed) return
+            lastExplicitIncidentAt = nowMillis
+            lastExplicitIncidentFrameCount = state.frameCount
+        }
+        storeIncident(reason, bitmap, buildJson(state, result, presentation, nowMillis, reset), nowMillis)
     }
 
     private fun storeIncident(reason: String, bitmap: NativeBitmap, snapshot: JsonObject, nowMillis: Long) {
@@ -207,23 +247,39 @@ class LabyrinthDiagnosticsRecorder(
     ): Pair<String, String>? {
         val page = result.observation.state.name
         val reject = state.frameTrace.actionRejectReason
+        val message = state.message.orEmpty()
         return when {
             state.status == LabyrinthEntryRecognitionStatus.ERROR ->
-                "error:$page:${state.message.orEmpty()}" to "session_error"
+                "error:$page:${normalizeReasonKeySegment(message)}" to "session_error"
             state.nodeBindings?.conflicts?.isNotEmpty() == true || reject?.contains("conflict") == true ->
-                "conflict:${state.nodeBindings?.nextNode?.blockId}:${reject.orEmpty()}" to "node_conflict"
-            reject?.contains("timeout") == true || state.message?.contains("超时") == true ->
-                "timeout:$page:${reject.orEmpty()}" to "action_timeout"
+                "conflict:${state.nodeBindings?.nextNode?.blockId}:${normalizeReasonKeySegment(reject)}" to "node_conflict"
+            isStallOrTimeoutIncident(reject, message) ->
+                "timeout:$page:${normalizeReasonKeySegment(reject ?: message)}" to "action_timeout"
             result.battleFailure != null ->
                 "battle_failed:${result.battleFailure.layout.name}" to "battle_failed"
             else -> {
                 val exhausted = result.shopObservation?.items.orEmpty().count {
                     it.categoryState == LabyrinthShopCategoryState.EXHAUSTED
                 }
-                if (exhausted > 0) "shop_exhausted:$exhausted" to "shop_ocr_exhausted" else null
+                if (exhausted > 0) "shop_exhausted" to "shop_ocr_exhausted" else null
             }
         }
     }
+
+    private fun isStallOrTimeoutIncident(reject: String?, message: String): Boolean {
+        if (reject?.contains("timeout", ignoreCase = true) == true) return true
+        if (message.isBlank()) return false
+        return message.contains("超时") ||
+            message.contains("超过限定时间") ||
+            message.contains("未在限定时间内") ||
+            message.contains("没有确认成员变化") ||
+            STALL_NO_PROGRESS_PATTERN.containsMatchIn(message) ||
+            ACTION_NO_RETURN_PATTERN.containsMatchIn(message) ||
+            DIALOG_NOT_CLOSED_PATTERN.containsMatchIn(message)
+    }
+
+    private fun normalizeReasonKeySegment(raw: String?): String =
+        raw.orEmpty().trim().replace(DYNAMIC_NUMBER_PATTERN, "#").take(64)
 
     fun exportDiagnosticZip(): ByteArray {
         val snapshot = synchronized(lock) {
@@ -364,6 +420,8 @@ class LabyrinthDiagnosticsRecorder(
             put("nodeScanQueryTimestampMillis", timing.nodeScanQueryTimestampMillis)
             put("nodeScanTimeBasis", if (timing.nodeScanQueryTimestampMillis != null) "captured_frame_timestamp" else null)
             put("discardedRoleDecisionResults", timing.discardedRoleDecisionResults)
+            put("fastVisionMillis", timing.fastVisionMillis)
+            put("fastReusedInDetail", timing.fastReusedInDetail)
             put("roleRound", timing.roleRound?.let { r -> buildJsonObject {
                 put("generation", r.generation); put("phase", r.phase)
                 put("selectedId", r.selectedId); put("token", r.token)
@@ -402,6 +460,8 @@ class LabyrinthDiagnosticsRecorder(
                 put("status", diagnostic.status)
                 put("crop", rectJson(diagnostic.cropRect))
                 put("fingerprint", diagnostic.fingerprint)
+                put("titleFingerprint", diagnostic.titleFingerprint)
+                put("reuseRejectReason", diagnostic.reuseRejectReason)
                 put("completeLayoutCount", diagnostic.completeLayoutCount)
                 put("buttonConfidencesByOptionCount", buildJsonObject {
                     diagnostic.buttonConfidencesByOptionCount.forEach { (count, scores) ->
@@ -893,5 +953,9 @@ class LabyrinthDiagnosticsRecorder(
         const val MAX_INCIDENT_COUNT = 10
         const val MAX_INCIDENT_BYTES = 30L * 1024 * 1024
         const val INCIDENT_COOLDOWN_MILLIS = 5_000L
+        val DYNAMIC_NUMBER_PATTERN = Regex("\\d+")
+        val STALL_NO_PROGRESS_PATTERN = Regex("连续\\d+秒无进展")
+        val ACTION_NO_RETURN_PATTERN = Regex("超过\\d+秒未返回")
+        val DIALOG_NOT_CLOSED_PATTERN = Regex("持续\\d+秒未关闭")
     }
 }

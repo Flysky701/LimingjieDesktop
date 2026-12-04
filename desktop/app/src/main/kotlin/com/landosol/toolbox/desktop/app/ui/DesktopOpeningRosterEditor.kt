@@ -26,6 +26,7 @@ internal fun DesktopOpeningRosterEditor(
     rosters: Map<Int, List<List<String>>>,
     onChange: (Int, List<List<String>>?) -> Unit,
     onClose: () -> Unit,
+    backLabel: String = "返回全局规则",
 ) {
     val catalog by graph.ux.catalog.collectAsState()
     val catalogById = remember(catalog) { catalog.associateBy { it.id } }
@@ -54,7 +55,7 @@ internal fun DesktopOpeningRosterEditor(
                 TextButton(onClick = onClose) {
                     Symbol("arrow_back", modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("返回策略编辑")
+                    Text(backLabel)
                 }
             }
         }

@@ -17,6 +17,7 @@ internal class LabyrinthEventOcrCache {
         val diagnostics: LabyrinthEventOcrCacheDiagnostics,
         /** Comes from the request that produced cached text, never from the current lookup. */
         val requestTitleFingerprint: Long? = null,
+        val requestSingleChoiceAnchored: Boolean = false,
         val sameInput: Boolean = false,
         val sameEventTitle: Boolean = false,
         val sameSingleChoiceTitle: Boolean = false,
@@ -71,6 +72,7 @@ internal class LabyrinthEventOcrCache {
             lastResultStatus = lastCompletion?.status,
             cacheLifetimeMillis = CACHE_LIFETIME_MILLIS,
         ), requestTitleFingerprint = source?.titleFingerprint,
+            requestSingleChoiceAnchored = source?.singleChoiceAnchored == true,
             sameInput = status == "HIT" && source == key,
             sameEventTitle = sameTitle,
             sameSingleChoiceTitle = sameTitle &&

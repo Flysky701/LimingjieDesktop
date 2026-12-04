@@ -1,6 +1,9 @@
 package com.landosol.toolbox.protocol.bilibili
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 
 class SdkLoginCredentials(
     val loginId: String,
@@ -17,12 +20,44 @@ data class CaptchaChallenge(
     val captchaType: String,
 )
 
-data class CaptchaProof(val validate: String)
+data class CaptchaProof(
+    val validate: String,
+    val challenge: String? = null,
+    val seccode: String? = null,
+) {
+    companion object {
+        /**
+         * Accepts either the structured Geetest payload JSON
+         * (`{"geetest_challenge":...,"geetest_validate":...,"geetest_seccode":...}`)
+         * or a legacy plain validate string.
+         */
+        fun parse(raw: String): CaptchaProof {
+            val trimmed = raw.trim()
+            if (trimmed.startsWith("{")) {
+                val parsed = runCatching { Json.parseToJsonElement(trimmed).jsonObject }.getOrNull()
+                if (parsed != null) {
+                    fun stringField(vararg names: String): String? = names.firstNotNullOfOrNull { name ->
+                        (parsed[name] as? JsonPrimitive)?.takeIf { it.isString }
+                            ?.content?.trim()?.takeIf { it.isNotEmpty() }
+                    }
+                    return CaptchaProof(
+                        validate = stringField("geetest_validate", "validate").orEmpty(),
+                        challenge = stringField("geetest_challenge", "challenge"),
+                        seccode = stringField("geetest_seccode", "seccode"),
+                    )
+                }
+            }
+            return CaptchaProof(validate = trimmed)
+        }
+    }
+}
 
 data class CaptchaSolution(
     val challenge: String,
     val gtUserId: String,
     val validate: String,
+    val seccode: String = "$validate|jordan",
+    val captchaType: String = "1",
 )
 
 class SdkSession(

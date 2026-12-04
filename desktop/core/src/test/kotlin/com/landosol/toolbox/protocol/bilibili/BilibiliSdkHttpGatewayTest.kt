@@ -90,6 +90,26 @@ class BilibiliSdkHttpGatewayTest {
         }
     }
 
+    @Test
+    fun `login fields propagate captcha type challenge and seccode from solution`() {
+        val fields = BilibiliSdkRequestProfile.fixture().loginFields(
+            credentials = SdkLoginCredentials("u", "p"),
+            encryptedPassword = "enc",
+            captcha = CaptchaSolution(
+                challenge = "solved-c",
+                gtUserId = "gt-u",
+                validate = "val-1",
+                seccode = "val-1|alt",
+                captchaType = "2",
+            ),
+        )
+        assertEquals("solved-c", fields["challenge"])
+        assertEquals("gt-u", fields["gt_user_id"])
+        assertEquals("val-1", fields["validate"])
+        assertEquals("val-1|alt", fields["seccode"])
+        assertEquals("2", fields["captcha_type"])
+    }
+
     private fun fixture(path: String): String = checkNotNull(javaClass.classLoader?.getResource(path)) {
         "Missing fixture $path"
     }.readText()

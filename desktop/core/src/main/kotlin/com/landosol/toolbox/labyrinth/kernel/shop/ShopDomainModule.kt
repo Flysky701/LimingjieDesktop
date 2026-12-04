@@ -33,7 +33,9 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryFrameResult
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState.*
 import com.landosol.toolbox.labyrinth.vision.LabyrinthRelicMatch
+import com.landosol.toolbox.labyrinth.vision.LabyrinthShopCategoryState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopDialogState
+import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemKind
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemVisibility
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopObservation
@@ -166,6 +168,10 @@ class ShopDomainModule internal constructor(
     private var lastReceipt: KernelEvent? = null
     private var lastActionDispatchedAt = Long.MIN_VALUE
     private var purchaseStartedBeforeDispatch = Long.MIN_VALUE
+    private enum class LegacyScanPass { PRIORITY, SECONDARY, CLEARANCE }
+    private var legacyScanPass = LegacyScanPass.PRIORITY
+    private var sawSecondaryInScan = false
+    private var sawClearanceInScan = false
     private var observedIdentityGate: LabyrinthRelicIdentityGate? = null
     private var permitParent: KernelEvent? = null
     private var permitKey: ShopActionKey? = null
@@ -275,6 +281,7 @@ class ShopDomainModule internal constructor(
     internal fun resetShopScrollState(capturedAfter: Long = Long.MIN_VALUE) = synchronized(runtime) {
         revoke("shop_scan_reset")
         shopScan.reset(capturedAfter)
+        resetLegacyScanPasses()
         shopCoinUnconfirmedSince = Long.MIN_VALUE
         observedAlphaCoin = null
         scrollStage = null
@@ -284,6 +291,12 @@ class ShopDomainModule internal constructor(
         revoke("shop_stock_compacted")
         shopRefreshTransaction.stockCompacted()
         shopScan.purchased(at)
+    }
+
+    private fun resetLegacyScanPasses() {
+        legacyScanPass = LegacyScanPass.PRIORITY
+        sawSecondaryInScan = false
+        sawClearanceInScan = false
     }
 
     internal fun authorize(
@@ -496,6 +509,10 @@ class ShopDomainModule internal constructor(
         val coins = shop.coinBalance?.takeIf { shop.coinBalanceConfirmed } ?: observedAlphaCoin.takeUnless { global }
         if (global && policy.purchasesEnabled && coins == null) return@synchronized LabyrinthShopDecision.Wait(
             "等待金币识别两次一致后重试", LabyrinthShopWaitKind.COINS)
+        val singlePage = shop.viewport?.let { it.atTop && it.atBottom } == true
+        val legacyMultiPass = !global && (area == 3 || area == 5) && !singlePage
+        val allowSecondary = !legacyMultiPass || legacyScanPass != LegacyScanPass.PRIORITY
+        val allowClearance = !legacyMultiPass || legacyScanPass == LegacyScanPass.CLEARANCE
         val refreshReady = anchorRect(result, EntryAnchorId.SHOP_REFRESH_BUTTON) != null
         val decision = policy.decide(
             currentArea = area,
@@ -505,7 +522,7 @@ class ShopDomainModule internal constructor(
             relicPurchasesInCycle = relicPurchasesThisCycle, refreshesUsedInVisit = refreshesUsedInVisit,
             coinBalance = coins,
             stockScanComplete = !scannedArea || scanComplete,
-            allowSecondaryPurchases = true, allowClearancePurchases = true,
+            allowSecondaryPurchases = allowSecondary, allowClearancePurchases = allowClearance,
             notifyObserver = notifyObserver,
             planningContext = inputs?.first, acquiredCharacterIds = inputs?.second.orEmpty(),
             stockVersion = shopRefreshTransaction.stockVersion,
@@ -564,10 +581,64 @@ class ShopDomainModule internal constructor(
         if ((area == 3 || area == 4 || area == 5) && !(decision is LabyrinthShopDecision.Close && decision.immediate)) {
             val wasComplete = shopScan.complete
             val step = shopScan.observe(shop, now, capturedAt, currentArea = area, aggregate = planning != null)
-            if (step !is Step.Evaluate) return scan(step)
-            if (planning != null || step.complete != wasComplete) {
+            if (step !is Step.Evaluate) {
+                if (step is Step.Reacquire) resetLegacyScanPasses()
+                return scan(step)
+            }
+            var scanDone = step.complete
+            var decisionFresh = false
+            val legacyMultiPass = planning == null && (area == 3 || area == 5) &&
+                shop.viewport?.let { it.atTop && it.atBottom } != true
+            if (legacyMultiPass) {
+                noteLegacyScanCandidates(
+                    area = area,
+                    shop = shop,
+                    acquired = acquired,
+                    coins = shop.coinBalance?.takeIf { shop.coinBalanceConfirmed } ?: observedAlphaCoin,
+                )
+                val readyToAdvancePass = scanDone && (!wasComplete || (
+                    decision !is LabyrinthShopDecision.BuyRelic &&
+                        decision !is LabyrinthShopDecision.BuyRoleImprint &&
+                        !(decision is LabyrinthShopDecision.Wait && decision.kind == LabyrinthShopWaitKind.ITEMS)
+                    ))
+                if (readyToAdvancePass) {
+                    val nextPass = when (legacyScanPass) {
+                        LegacyScanPass.PRIORITY -> when {
+                            sawSecondaryInScan -> LegacyScanPass.SECONDARY
+                            area == 5 && sawClearanceInScan -> LegacyScanPass.CLEARANCE
+                            else -> null
+                        }
+                        LegacyScanPass.SECONDARY -> if (area == 5 && sawClearanceInScan) LegacyScanPass.CLEARANCE else null
+                        LegacyScanPass.CLEARANCE -> null
+                    }
+                    if (nextPass != null) {
+                        legacyScanPass = nextPass
+                        if (nextPass == LegacyScanPass.SECONDARY) sawSecondaryInScan = false
+                        if (nextPass == LegacyScanPass.CLEARANCE) sawClearanceInScan = false
+                        val unlocked = requireNotNull(currentShopDecision(
+                            result, policy, area, acquired, stacks, observedAlphaCoin, scanComplete = false,
+                            notifyObserver = false, inputs = inputs,
+                        ))
+                        if (unlocked is LabyrinthShopDecision.Wait && unlocked.kind == LabyrinthShopWaitKind.SCAN) {
+                            shopScan.beginNextPass()
+                            return scan(shopScan.advance(shop, now))
+                        }
+                        decision = unlocked
+                        scanDone = false
+                        decisionFresh = true
+                    } else if (legacyScanPass != LegacyScanPass.CLEARANCE) {
+                        legacyScanPass = LegacyScanPass.CLEARANCE
+                        decision = requireNotNull(currentShopDecision(
+                            result, policy, area, acquired, stacks, observedAlphaCoin, scanComplete = true,
+                            notifyObserver = false, inputs = inputs,
+                        ))
+                        decisionFresh = true
+                    }
+                }
+            }
+            if (!decisionFresh && (planning != null || scanDone != wasComplete)) {
                 decision = requireNotNull(currentShopDecision(
-                    result, policy, area, acquired, stacks, observedAlphaCoin, step.complete, notifyObserver = false,
+                    result, policy, area, acquired, stacks, observedAlphaCoin, scanDone, notifyObserver = false,
                     inputs = inputs,
                 ))
             }
@@ -888,6 +959,62 @@ class ShopDomainModule internal constructor(
             choiceImprintRolePending = false
             choiceImprintPool = emptySet()
             preferredImprintCharacterId = null
+        }
+    }
+
+    internal fun clearPreferredImprintCharacter() {
+        synchronized(runtime) {
+            preferredImprintCharacterId = null
+        }
+    }
+
+    private fun noteLegacyScanCandidates(
+        area: Int?,
+        shop: LabyrinthShopObservation,
+        acquired: List<LabyrinthObservedRelic>,
+        coins: Int?,
+    ) {
+        val full = shop.items.filter {
+            it.visibility == LabyrinthShopItemVisibility.FULL && it.purchasable &&
+                it.categoryState == LabyrinthShopCategoryState.READY
+        }
+        if (full.any {
+                it.kind == LabyrinthShopItemKind.ROLE_IMPRINT && !it.choiceRoleImprint &&
+                    !it.roleImprintLabel.isNullOrBlank()
+            }) {
+            val imprintAllowed = when (area) {
+                3 -> coins != null && when (refreshesUsedInVisit) {
+                    0 -> coins >= 7_620
+                    1 -> coins >= 3_510
+                    else -> true
+                }
+                5 -> true
+                else -> false
+            }
+            if (imprintAllowed) sawSecondaryInScan = true
+        }
+        if (area == 5 && coins != null) {
+            val ownedIds = acquired.mapNotNullTo(hashSetOf()) { it.relicId }
+            val hasRarity2 = full.any {
+                val relic = it.relicMatch
+                it.kind != LabyrinthShopItemKind.ROLE_IMPRINT && relic != null && relic.recognized &&
+                    relic.rarity == 2 && relic.relicId !in ownedIds
+            }
+            val hasRarity3 = full.any {
+                val relic = it.relicMatch
+                it.kind != LabyrinthShopItemKind.ROLE_IMPRINT && relic != null && relic.recognized &&
+                    relic.rarity == 3 && relic.relicId !in ownedIds
+            }
+            val hasChoiceImprint = full.any {
+                it.kind == LabyrinthShopItemKind.ROLE_IMPRINT && it.choiceRoleImprint &&
+                    !it.roleImprintLabel.isNullOrBlank()
+            }
+            val clearanceBuyable = when (refreshesUsedInVisit) {
+                0 -> (hasRarity2 && coins >= 15_000) || (hasRarity3 && coins >= 17_000)
+                1 -> (hasRarity2 && coins >= 12_320) || (hasRarity3 && coins >= 14_520)
+                else -> hasRarity2 || hasRarity3 || hasChoiceImprint
+            }
+            if (clearanceBuyable) sawClearanceInScan = true
         }
     }
 

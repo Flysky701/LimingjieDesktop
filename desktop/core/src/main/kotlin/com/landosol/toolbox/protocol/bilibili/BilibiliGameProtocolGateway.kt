@@ -3,6 +3,7 @@ package com.landosol.toolbox.protocol.bilibili
 import java.io.IOException
 import java.security.MessageDigest
 import java.security.SecureRandom
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
@@ -53,8 +54,8 @@ class BilibiliGameProtocolGateway(
                     "channel_id" to "1",
                     "challenge" to captcha?.challenge,
                     "validate" to captcha?.validate,
-                    "seccode" to captcha?.let { "${it.validate}|jordan" },
-                    "captcha_type" to captcha?.let { "1" },
+                    "seccode" to captcha?.seccode,
+                    "captcha_type" to captcha?.captchaType?.ifBlank { "1" },
                     "image_token" to if (captcha == null) null else "",
                     "captcha_code" to if (captcha == null) null else "",
                 ),
@@ -97,6 +98,7 @@ class BilibiliGameProtocolGateway(
         } catch (failure: IOException) {
             GameLoginResult.NetworkFailure("游戏服务器网络请求失败")
         } catch (failure: Throwable) {
+            if (failure is CancellationException || failure is Error) throw failure
             GameLoginResult.ProtocolFailure(
                 failure.message.orEmpty().ifBlank { "游戏服务器响应无法解析" }.take(MAX_MESSAGE_LENGTH),
             )
@@ -215,6 +217,7 @@ class BilibiliGameProtocolGateway(
                         if (detail.isBlank()) "游戏服务器网络请求失败" else "游戏服务器网络请求失败：$detail",
                     )
                 } catch (failure: Throwable) {
+                    if (failure is CancellationException || failure is Error) throw failure
                     GameSessionResult.ProtocolFailure(
                         failure.message.orEmpty().ifBlank { "游戏服务器响应无法解析" }.take(MAX_MESSAGE_LENGTH),
                     )

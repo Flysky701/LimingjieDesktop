@@ -54,6 +54,10 @@ object StrategyShareCodec {
         return PREFIX + Base64.getUrlEncoder().withoutPadding().encodeToString(output.toByteArray())
     }
 
+    /** Export a normal-rule profile merged with current global rules so older versions import a complete config. */
+    fun encode(profile: StrategyProfile, globalRules: LabyrinthGlobalRules): String =
+        encode(profile.copy(settings = profile.settings.withGlobalRules(globalRules)))
+
     fun decode(code: String): StrategyProfile {
         require(code.length <= MAX_BYTES * 2) { "分享码过长" }
         val text = code.trim()
@@ -94,8 +98,15 @@ class DesktopStrategyStore private constructor(
     constructor(context: AppContext, transient: Boolean, notice: (String) -> Unit) :
         this(strategyFiles.create(context, transient) { notice("配置损坏，原文件已备份为 ${it.fileName}") })
 
+    init {
+        if (store.state.value.globalRules == null) {
+            store.update { it.migrateGlobalRulesIfNeeded() }
+        }
+    }
+
     val library = store.state
-    val state = library.select { it.active.settings }
+    val globalRules = library.select { it.effectiveGlobalRules }
+    val state = library.select { it.effectiveActiveSettings }
 
     private suspend fun change(keepUndo: Boolean = false, update: (StrategyLibrary) -> StrategyLibrary) {
         withContext(Dispatchers.IO) {
@@ -116,9 +127,21 @@ class DesktopStrategyStore private constructor(
         profileId: String, accountId: Long?, confirmEmptyScores: Boolean, expectedRevision: Long,
     ) = change(keepUndo = true) { value ->
         check(value.revision == expectedRevision) { "配置已变化，请重新预览后导入" }
-        val next = configuration.replacement(value.configurationFor(profileId), modules, accountId, confirmEmptyScores)
-        value.copy(profiles = value.profiles.map { if (it.id == profileId) it.copy(settings = next.strategy, revision = it.revision + 1) else it },
-            rerolls = next.rerolls, undoImport = StrategyImportUndo(value.activeId, value.profiles, value.rerolls))
+        val next = configuration.replacement(
+            current = value.configurationFor(profileId),
+            selected = modules,
+            targetAccountId = accountId,
+            confirmEmptyScores = confirmEmptyScores,
+            preserveGlobalRules = true,
+        )
+        value.copy(
+            profiles = value.profiles.map {
+                if (it.id == profileId) it.copy(settings = next.strategy.withNormalRulesOnly(), revision = it.revision + 1) else it
+            },
+            rerolls = next.rerolls,
+            globalRules = value.effectiveGlobalRules,
+            undoImport = StrategyImportUndo(value.activeId, value.profiles, value.rerolls),
+        )
     }
 
     suspend fun undoImport(expectedRevision: Long) = change { value ->
@@ -127,20 +150,31 @@ class DesktopStrategyStore private constructor(
         // Preserve monotonically increasing profile revisions so editors opened before import cannot overwrite an undo.
         value.copy(activeId = undo.activeId, profiles = undo.profiles.map { old ->
             old.copy(revision = maxOf(old.revision, value.profiles.first { it.id == old.id }.revision) + 1)
-        }, rerolls = undo.rerolls)
+        }, rerolls = undo.rerolls, globalRules = value.effectiveGlobalRules)
     }
 
     suspend fun save(settings: LabyrinthStrategySettings) = change { value ->
-        value.copy(profiles = value.profiles.map { if (it.id == value.activeId)
-            it.copy(settings = settings, revision = it.revision + if (it.settings == settings) 0 else 1) else it })
+        value.copy(
+            profiles = value.profiles.map { if (it.id == value.activeId)
+                it.copy(settings = settings, revision = it.revision + if (it.settings == settings) 0 else 1) else it },
+            globalRules = settings.extractGlobalRules(),
+        )
+    }
+
+    suspend fun saveGlobalRules(rules: LabyrinthGlobalRules) = change { value ->
+        rules.validationError()?.let { throw IllegalArgumentException(it) }
+        value.copy(globalRules = rules)
     }
 
     suspend fun edit(id: String, revision: Long, name: String, note: String, settings: LabyrinthStrategySettings) = change { value ->
         val old = value.profiles.firstOrNull { it.id == id } ?: error("策略已删除，请重新打开")
         check(old.revision == revision) { "策略已被修改，请重新打开后编辑" }
         require(value.profiles.none { it.id != id && it.name == name.trim() }) { "已有同名策略" }
-        value.copy(profiles = value.profiles.map { if (it.id == id) old.copy(name = name.trim(), note = note.trim(),
-            settings = settings, revision = old.revision + 1) else it })
+        value.copy(
+            profiles = value.profiles.map { if (it.id == id) old.copy(name = name.trim(), note = note.trim(),
+                settings = settings, revision = old.revision + 1) else it },
+            globalRules = value.effectiveGlobalRules,
+        )
     }
 
     suspend fun add(name: String, note: String = "", settings: LabyrinthStrategySettings = LabyrinthStrategySettings()): String {
@@ -149,13 +183,17 @@ class DesktopStrategyStore private constructor(
             val base = name.trim().take(60)
             var unique = base; var suffix = 2
             while (value.profiles.any { it.name == unique }) { unique = "${base.take(50)} ($suffix)"; suffix++ }
-            value.copy(profiles = value.profiles + StrategyProfile(id, unique, note.trim(), settings = settings))
+            value.copy(
+                profiles = value.profiles + StrategyProfile(id, unique, note.trim(), settings = settings),
+                globalRules = value.effectiveGlobalRules,
+            )
         }
         return id
     }
 
     suspend fun activate(id: String) = change { value ->
-        require(value.profiles.any { it.id == id }) { "策略不存在" }; value.copy(activeId = id)
+        require(value.profiles.any { it.id == id }) { "策略不存在" }
+        value.copy(activeId = id, globalRules = value.effectiveGlobalRules)
     }
 
     suspend fun delete(id: String) = change { value ->
@@ -163,6 +201,6 @@ class DesktopStrategyStore private constructor(
         require(value.profiles.any { it.id == id }) { "策略不存在" }
         // Keep the immediately preceding library for recovery of a mistaken deletion.
         store.file?.let { AtomicFiles.write(it.resolveSibling("strategies.before-delete.json"), Files.readAllBytes(it)) }
-        value.copy(profiles = value.profiles.filterNot { it.id == id })
+        value.copy(profiles = value.profiles.filterNot { it.id == id }, globalRules = value.effectiveGlobalRules)
     }
 }

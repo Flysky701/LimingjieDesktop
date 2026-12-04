@@ -401,6 +401,83 @@ class LabyrinthShopScanControllerTest {
         assertFalse(stuck.controller.complete)
     }
 
+    @Test fun alignmentBudgetResetsAcrossViewsAndShortSeekUsesProportionalTravel() {
+        fun rowView(
+            items: List<LabyrinthShopItemMatch>,
+            top: Boolean,
+            bottom: Boolean,
+            position: Int,
+            scrollOffset: Double,
+            fingerprint: Long,
+        ) = LabyrinthShopObservation(
+            items = items.mapIndexed { column, item ->
+                val rect = EntryPixelRect(column * 500, 500, 200, 50)
+                item.copy(slotId = "shop_item_" + (column + 1), screenRect = rect, buyButtonRect = rect)
+            },
+            coinBalance = 9_500,
+            coinBalanceConfirmed = true,
+            rowPitchPixels = 381,
+            visualFingerprint = fingerprint,
+            viewport = LabyrinthShopViewport(top, bottom, position, scrollOffset),
+        )
+        val top = rowView(listOf(relicItem("11001"), relicItem("11002"), relicItem("11003")),
+            top = true, bottom = false, position = 0, scrollOffset = 0.0, fingerprint = 101)
+        val middle = rowView(listOf(relicItem("21001", rarity = 2), relicItem("21002", rarity = 2), relicItem("21003", rarity = 2)),
+            top = false, bottom = false, position = 500, scrollOffset = 381.0, fingerprint = 102)
+        val bottom = rowView(List(3) { item() },
+            top = false, bottom = true, position = 1000, scrollOffset = 762.0, fingerprint = 103)
+
+        val driver = Driver(aggregate = true)
+        assertFalse((driver.stable(top, 4) as LabyrinthShopScanController.Step.Evaluate).complete)
+        assertSwipe(driver.controller.advance(top, driver.now), true)
+        // Jumping straight to row 2 before row 1 is known triggers alignment nudges during BROWSE.
+        val firstAlign = driver.swipe(true, top, bottom, 4) as LabyrinthShopScanController.Step.Reposition
+        assertFalse(firstAlign.up)
+        val secondAlign = driver.reposition(false, bottom, bottom.copy(visualFingerprint = 104), 4) as LabyrinthShopScanController.Step.Reposition
+        assertFalse(secondAlign.up)
+        val resolvedMiddle = driver.reposition(false, bottom.copy(visualFingerprint = 104), middle, 4) as LabyrinthShopScanController.Step.Evaluate
+        assertFalse(resolvedMiddle.complete)
+        assertEquals("resolving a view must reset alignmentAttempts", "0", driver.controller.diagnostics()["alignmentAttempts"])
+
+        assertSwipe(driver.controller.advance(middle, driver.now), true)
+        assertFalse((driver.swipe(true, middle, bottom, 4) as LabyrinthShopScanController.Step.Evaluate).complete)
+        assertTrue(driver.controller.advance(bottom, driver.now) is LabyrinthShopScanController.Step.Wait)
+        assertEquals(LabyrinthShopScanController.Phase.RETURN_TOP, driver.controller.phase)
+        assertSwipe(driver.next(bottom, 4), false)
+        assertTrue((driver.swipe(false, bottom, top, 4) as LabyrinthShopScanController.Step.Evaluate).complete)
+
+        val stock = driver.controller.wholeShelfItems(top)
+        assertEquals(9, stock.size)
+        val middleKey1 = requireNotNull(stock[3].offerKey)
+        val middleKey2 = requireNotNull(stock[4].offerKey)
+
+        assertSwipe(driver.controller.seek(middleKey1, top), true)
+        val overshot = bottom.copy(viewport = LabyrinthShopViewport(false, false, 800, 762.0), visualFingerprint = 105)
+        assertTrue((driver.swipe(true, top, overshot, 4) as LabyrinthShopScanController.Step.Evaluate).complete)
+        val shortSeek = driver.controller.seek(middleKey1, overshot) as LabyrinthShopScanController.Step.Reposition
+        assertFalse(shortSeek.up)
+        assertTrue("3-row short reposition must scale above default nudge, actual=${shortSeek.ratio}", shortSeek.ratio >= 0.40f)
+
+        val closer = bottom.copy(viewport = LabyrinthShopViewport(false, false, 680, 762.0), visualFingerprint = 106)
+        assertTrue((driver.reposition(false, overshot, closer, 4) as LabyrinthShopScanController.Step.Evaluate).complete)
+        val smallerSeek = driver.controller.seek(middleKey1, closer) as LabyrinthShopScanController.Step.Reposition
+        assertFalse(smallerSeek.up)
+        assertTrue("smaller delta should produce smaller proportional ratio: ${smallerSeek.ratio} vs ${shortSeek.ratio}",
+            smallerSeek.ratio in 0.25f..shortSeek.ratio)
+
+        // Switching to a different seek target resets alignmentAttempts.
+        assertTrue(driver.controller.seek(middleKey2, closer) is LabyrinthShopScanController.Step.Reposition)
+        assertEquals("0", driver.controller.diagnostics()["alignmentAttempts"])
+        // Two failed alignment attempts for the same target still stop cleanly.
+        val stuck1 = closer.copy(visualFingerprint = 107)
+        val stuck2 = closer.copy(visualFingerprint = 108)
+        driver.reposition(false, closer, stuck1, 4)
+        assertTrue(driver.controller.seek(middleKey2, stuck1) is LabyrinthShopScanController.Step.Reposition)
+        driver.reposition(false, stuck1, stuck2, 4)
+        val stopped = driver.controller.seek(middleKey2, stuck2) as LabyrinthShopScanController.Step.Stop
+        assertEquals("未能对齐目标商品", stopped.reason)
+    }
+
     private fun assertSwipe(step: LabyrinthShopScanController.Step, up: Boolean) {
         assertTrue("expected swipe up=" + up + ", actual=" + step, step is LabyrinthShopScanController.Step.Swipe)
         assertEquals(up, (step as LabyrinthShopScanController.Step.Swipe).up)
@@ -415,6 +492,13 @@ class LabyrinthShopScanControllerTest {
         fun stable(shop: LabyrinthShopObservation, area: Int? = null): LabyrinthShopScanController.Step { next(shop, area); return next(shop, area) }
         fun swipe(up: Boolean, before: LabyrinthShopObservation, after: LabyrinthShopObservation, area: Int? = null): LabyrinthShopScanController.Step {
             val id = controller.submitSwipe(up, before, now)
+            val completedAt = now + 100
+            assertTrue(controller.swipeExecuted(id, completedAt))
+            now = completedAt + LabyrinthShopScanController.SETTLE_MILLIS
+            return stable(after, area)
+        }
+        fun reposition(up: Boolean, before: LabyrinthShopObservation, after: LabyrinthShopObservation, area: Int? = null): LabyrinthShopScanController.Step {
+            val id = controller.submitSwipe(up, before, now, alignment = true)
             val completedAt = now + 100
             assertTrue(controller.swipeExecuted(id, completedAt))
             now = completedAt + LabyrinthShopScanController.SETTLE_MILLIS

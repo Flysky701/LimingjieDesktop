@@ -2,8 +2,10 @@ package com.landosol.toolbox.desktop.app.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -23,15 +25,18 @@ import java.awt.Toolkit
 import java.awt.datatransfer.DataFlavor
 
 private enum class StrategySection(val label: String) {
-    NN("NN 专属策略"),
-    REGULAR("常规策略方案"),
+    NN("NN 规则"),
+    REGULAR("普通规则"),
+    GLOBAL("全局规则"),
 }
 
 @Composable
 internal fun StrategiesPage(graph: ControlSessionUi) {
     val library by graph.labyrinthStrategySettings.library.collectAsState()
+    val globalRules by graph.labyrinthStrategySettings.globalRules.collectAsState()
     val desktopSettings by graph.settings.state.collectAsState()
     val actions = rememberActions(graph)
+    val navigation = LocalNavigationGuard.current
     var section by remember {
         mutableStateOf(
             if (desktopSettings.battleOnnxEnabled || desktopSettings.pathBPlanningEnabled) {
@@ -43,13 +48,14 @@ internal fun StrategiesPage(graph: ControlSessionUi) {
     }
     var editing by remember { mutableStateOf<StrategyProfile?>(null) }
     var editorDirty by remember { mutableStateOf(false) }
+    var globalDirty by remember { mutableStateOf(false) }
     var ratings by remember { mutableStateOf<StrategyProfile?>(null) }
     var naming by remember { mutableStateOf<StrategyProfile?>(null) }
     var creating by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<StrategyProfile?>(null) }
     var sharing by remember { mutableStateOf<StrategyProfile?>(null) }
     var importCode by remember { mutableStateOf<String?>(null) }
-    ReportControlDirty("strategy", editorDirty || naming != null || creating)
+    ReportControlDirty("strategy", editorDirty || globalDirty || naming != null || creating)
     ratings?.let { profile -> RoleRatingsPage(graph, profile) { ratings = null }; return }
     editing?.let { profile ->
         DesktopStrategyEditor(
@@ -61,7 +67,7 @@ internal fun StrategiesPage(graph: ControlSessionUi) {
             onSave = { value ->
                 actions.run {
                     editing = graph.labyrinthStrategySettings.edit(profile, value)
-                    actions.message = "已保存，下次任务使用这套配置。"
+                    actions.message = "已保存，下次任务使用这套普通规则。"
                 }
             },
             onOpenRatings = {
@@ -73,128 +79,188 @@ internal fun StrategiesPage(graph: ControlSessionUi) {
         return
     }
 
-    PageBody("策略", "所有设备共用 · 保存及切换后，下次任务生效") {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            StrategySection.entries.forEach { tab ->
-                FilterChip(
-                    selected = section == tab,
-                    onClick = { section = tab },
-                    label = { Text(tab.label) },
-                )
+    Column(Modifier.fillMaxSize()) {
+        Column(
+            Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = 20.dp, bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column {
+                Text("策略", style = MaterialTheme.typography.titleLarge)
+                Text("所有设备共用 · 保存及切换后，下次任务生效", color = Muted, style = MaterialTheme.typography.bodySmall)
             }
-        }
-        if (section == StrategySection.NN) {
-            BattleValueModelPanel(graph)
-            BattleModelStylePanel(graph)
-        } else {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("常规策略方案", style = MaterialTheme.typography.titleMedium)
-                Text("${library.profiles.size} 套", color = Muted, style = MaterialTheme.typography.bodySmall)
-                Spacer(Modifier.weight(1f))
-                OutlinedButton(
-                    onClick = {
-                        actions.run {
-                            val clipboard = Toolkit.getDefaultToolkit().systemClipboard
-                            check(clipboard.isDataFlavorAvailable(DataFlavor.stringFlavor)) { "请先复制完整的配置分享码" }
-                            val code = clipboard.getData(DataFlavor.stringFlavor) as String
-                            if (code.trim().startsWith("LMJ1:")) {
-                                graph.labyrinthStrategySettings.importCode(code)
-                                actions.message = "已导入为新策略，可编辑后启用。"
-                            } else {
-                                LabyrinthConfigShareCodec.decode(code)
-                                importCode = code
-                            }
-                        }
-                    },
-                    shape = MaterialTheme.shapes.small,
-                    enabled = !actions.working,
-                ) { Text("导入配置") }
-                Button(onClick = { creating = true }, shape = MaterialTheme.shapes.small, enabled = !actions.working) { Text("新建策略") }
-            }
-            Message(actions.message, onDismiss = { actions.message = null })
-            if (library.undoImport != null) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("可撤销最近一次配置导入", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = Muted)
-                    TextButton(
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                StrategySection.entries.forEach { tab ->
+                    FilterChip(
+                        selected = section == tab,
                         onClick = {
-                            actions.run {
-                                graph.labyrinthStrategySettings.undoImport(library.revision)
-                                actions.message = "已恢复导入前的配置。"
+                            if (section != tab) {
+                                navigation.request {
+                                    actions.message = null
+                                    section = tab
+                                }
                             }
                         },
-                        enabled = !actions.working,
-                    ) { Text("撤销导入") }
+                        label = { Text(tab.label) },
+                    )
                 }
             }
-            library.profiles.sortedByDescending { it.id == library.activeId }.forEach { profile ->
-                key(profile.id) {
-                    val active = profile.id == library.activeId
-                    var menu by remember { mutableStateOf(false) }
-                    Surface(
-                        shape = MaterialTheme.shapes.medium,
-                        border = BorderStroke(1.dp, if (active) Accent.copy(alpha = .5f) else Line),
-                        color = MaterialTheme.colorScheme.surface,
+        }
+        HorizontalDivider(color = Line)
+
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            when (section) {
+                StrategySection.NN -> {
+                    Column(
+                        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
-                        Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Text(profile.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                if (active) StatusBadge("当前启用", tone = StatusTone.OK, showDot = true)
-                                Text("修订 ${profile.revision}", style = MaterialTheme.typography.bodySmall, color = Muted)
-                                Box {
-                                    TextButton(onClick = { menu = true }, enabled = !actions.working) { Text("更多 ⋯") }
-                                    DropdownMenu(menu, onDismissRequest = { menu = false }) {
-                                        DropdownMenuItem(text = { Text("名称与备注") }, onClick = { menu = false; naming = profile })
-                                        DropdownMenuItem(
-                                            text = { Text("创建副本") },
-                                            onClick = {
-                                                menu = false
-                                                actions.run {
-                                                    graph.labyrinthStrategySettings.add("${profile.name.take(55)} 副本", profile.note, profile.settings)
-                                                    actions.message = "副本已创建，可编辑后启用。"
-                                                }
-                                            },
-                                        )
-                                        DropdownMenuItem(text = { Text("分享配置") }, onClick = { menu = false; sharing = profile })
-                                        HorizontalDivider()
-                                        DropdownMenuItem(
-                                            text = { Text("删除", color = if (active) Muted else MaterialTheme.colorScheme.error) },
-                                            enabled = !active,
-                                            onClick = { menu = false; deleting = profile },
-                                        )
+                        BattleValueModelPanel(graph)
+                        BattleModelStylePanel(graph)
+                    }
+                }
+
+                StrategySection.REGULAR -> {
+                    Column(
+                        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("普通规则", style = MaterialTheme.typography.titleMedium)
+                                    Text("${library.profiles.size} 套", color = Muted, style = MaterialTheme.typography.bodySmall)
+                                }
+                                Text(
+                                    "未启用 NN / Path B 时生效，或作为普通战与模型回退时的兜底规则；切换方案不影响「全局规则」。",
+                                    color = Muted,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    actions.run {
+                                        val clipboard = Toolkit.getDefaultToolkit().systemClipboard
+                                        check(clipboard.isDataFlavorAvailable(DataFlavor.stringFlavor)) { "请先复制完整的配置分享码" }
+                                        val code = clipboard.getData(DataFlavor.stringFlavor) as String
+                                        if (code.trim().startsWith("LMJ1:")) {
+                                            graph.labyrinthStrategySettings.importCode(code)
+                                            actions.message = "已导入为新的普通规则方案，可编辑后启用；本机「全局规则」不受导入影响。"
+                                        } else {
+                                            LabyrinthConfigShareCodec.decode(code)
+                                            importCode = code
+                                        }
                                     }
-                                }
+                                },
+                                shape = MaterialTheme.shapes.small,
+                                enabled = !actions.working,
+                            ) { Text("导入配置") }
+                            Button(onClick = { creating = true }, shape = MaterialTheme.shapes.small, enabled = !actions.working) { Text("新建策略") }
+                        }
+                        Message(actions.message, onDismiss = { actions.message = null })
+                        if (library.undoImport != null) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("可撤销最近一次配置导入（仅恢复普通规则与刷开局设置）", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = Muted)
+                                TextButton(
+                                    onClick = {
+                                        actions.run {
+                                            graph.labyrinthStrategySettings.undoImport(library.revision)
+                                            actions.message = "已恢复导入前的配置。"
+                                        }
+                                    },
+                                    enabled = !actions.working,
+                                ) { Text("撤销导入") }
                             }
-                            Text(strategySummary(profile.settings), color = Muted, style = MaterialTheme.typography.bodySmall)
-                            if (profile.note.isNotBlank()) {
-                                Text(profile.note, style = MaterialTheme.typography.bodySmall, color = Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            }
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Button(onClick = { actions.message = null; editing = profile }, enabled = !actions.working, shape = MaterialTheme.shapes.small) {
-                                    Text("编辑策略")
-                                }
-                                OutlinedButton(onClick = { ratings = profile }, enabled = !actions.working, shape = MaterialTheme.shapes.small) {
-                                    Text("个人评分 · ${profile.settings.personalRoleScores.size}")
-                                }
-                                Spacer(Modifier.weight(1f))
-                                if (!active) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            actions.run {
-                                                graph.labyrinthStrategySettings.activate(profile.id)
-                                                actions.message = "已启用“${profile.name}”。"
+                        }
+                        library.profiles.sortedByDescending { it.id == library.activeId }.forEach { profile ->
+                            key(profile.id) {
+                                val active = profile.id == library.activeId
+                                var menu by remember { mutableStateOf(false) }
+                                Surface(
+                                    shape = MaterialTheme.shapes.medium,
+                                    border = BorderStroke(1.dp, if (active) Accent.copy(alpha = .5f) else Line),
+                                    color = MaterialTheme.colorScheme.surface,
+                                ) {
+                                    Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            Text(profile.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                            if (active) StatusBadge("当前启用", tone = StatusTone.OK, showDot = true)
+                                            Text("修订 ${profile.revision}", style = MaterialTheme.typography.bodySmall, color = Muted)
+                                            Box {
+                                                TextButton(onClick = { menu = true }, enabled = !actions.working) { Text("更多 ⋯") }
+                                                DropdownMenu(menu, onDismissRequest = { menu = false }) {
+                                                    DropdownMenuItem(text = { Text("名称与备注") }, onClick = { menu = false; naming = profile })
+                                                    DropdownMenuItem(
+                                                        text = { Text("创建副本") },
+                                                        onClick = {
+                                                            menu = false
+                                                            actions.run {
+                                                                graph.labyrinthStrategySettings.add("${profile.name.take(55)} 副本", profile.note, profile.settings)
+                                                                actions.message = "副本已创建，可编辑后启用。"
+                                                            }
+                                                        },
+                                                    )
+                                                    DropdownMenuItem(text = { Text("分享配置") }, onClick = { menu = false; sharing = profile })
+                                                    HorizontalDivider()
+                                                    DropdownMenuItem(
+                                                        text = { Text("删除", color = if (active) Muted else MaterialTheme.colorScheme.error) },
+                                                        enabled = !active,
+                                                        onClick = { menu = false; deleting = profile },
+                                                    )
+                                                }
                                             }
-                                        },
-                                        enabled = !actions.working,
-                                        shape = MaterialTheme.shapes.small,
-                                    ) { Text("启用此策略") }
+                                        }
+                                        Text(strategySummary(profile.settings), color = Muted, style = MaterialTheme.typography.bodySmall)
+                                        if (profile.note.isNotBlank()) {
+                                            Text(profile.note, style = MaterialTheme.typography.bodySmall, color = Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        }
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            Button(onClick = { actions.message = null; editing = profile }, enabled = !actions.working, shape = MaterialTheme.shapes.small) {
+                                                Text("编辑策略")
+                                            }
+                                            OutlinedButton(onClick = { ratings = profile }, enabled = !actions.working, shape = MaterialTheme.shapes.small) {
+                                                Text("个人评分 · ${profile.settings.personalRoleScores.size}")
+                                            }
+                                            Spacer(Modifier.weight(1f))
+                                            if (!active) {
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        actions.run {
+                                                            graph.labyrinthStrategySettings.activate(profile.id)
+                                                            actions.message = "已启用普通规则“${profile.name}”（本机「全局规则」保持不变）。"
+                                                        }
+                                                    },
+                                                    enabled = !actions.working,
+                                                    shape = MaterialTheme.shapes.small,
+                                                ) { Text("启用此策略") }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
+
+                StrategySection.GLOBAL -> {
+                    DesktopGlobalRulesEditor(
+                        graph = graph,
+                        saved = globalRules,
+                        saving = actions.working,
+                        message = actions.message,
+                        onDismissMessage = { actions.message = null },
+                        onDirtyChange = { globalDirty = it },
+                        onSave = { value ->
+                            actions.run {
+                                graph.labyrinthStrategySettings.saveGlobalRules(value)
+                                actions.message = "全局规则已保存，所有设备下次任务生效。"
+                            }
+                        },
+                    )
+                }
             }
         }
     }
+
     if (creating || naming != null) {
         val profile = naming
         var name by remember(profile?.id) { mutableStateOf(profile?.name.orEmpty()) }
@@ -202,7 +268,7 @@ internal fun StrategiesPage(graph: ControlSessionUi) {
         if (LocalControlVisible.current) {
             AlertDialog(
                 onDismissRequest = { if (!actions.working) { creating = false; naming = null } },
-                title = { Text(if (profile == null) "新建策略" else "名称与备注") },
+                title = { Text(if (profile == null) "新建普通规则方案" else "名称与备注") },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         OutlinedTextField(name, { if (it.length <= 60) name = it }, label = { Text("名称") }, singleLine = true)
@@ -266,29 +332,21 @@ internal fun StrategiesPage(graph: ControlSessionUi) {
     if (LocalControlVisible.current && (sharing != null || importCode != null)) {
         ConfigurationShareDialog(
             graph, library, sharing ?: library.active, importCode,
+            onImported = { msg -> actions.message = msg },
             onClose = { sharing = null; importCode = null },
         )
     }
 }
 
-private fun strategySummary(settings: LabyrinthStrategySettings): String {
-    val shop = when {
-        !settings.buyRelics -> "商店跳过"
-        settings.refreshShop -> "商店${settings.refreshFromArea}区起刷新"
-        else -> "商店不刷新"
-    }
-    val equip = if (settings.specialEquipmentMode == LabyrinthSpecialEquipmentMode.AUTO_EQUIP) "特装自动" else "特装关"
-    return listOf(
-        "玩家评分 ${settings.playerWeight}%",
-        "前排：${settings.effectiveFrontlineSurvivalMode.label}",
-        if (settings.bossTeamMode == LabyrinthBossTeamMode.MULTI_TEAM) "Boss 多队" else "Boss 单队",
-        shop,
-        equip,
-        "${settings.responseIntervalMillis}ms",
-        "开局 ${settings.openingRosters.size} 个自定义",
-        if (settings.eventCustomizationEnabled) "事件自定义开" else "事件自动",
-    ).joinToString(" · ")
-}
+private fun strategySummary(settings: LabyrinthStrategySettings): String = listOf(
+    "玩家评分 ${settings.playerWeight}%",
+    "前排：${settings.effectiveFrontlineSurvivalMode.label}",
+    if (settings.attributePairingBonusEnabled) "属性增伤开" else "属性增伤关",
+    if (settings.preferPureBossDamageSystem) "Boss 纯伤偏好" else "Boss 自由混编",
+    "二/三队 ${settings.secondTeamWeight}%/${settings.thirdTeamWeight}%",
+    "遗物目标 ${settings.baselineTarget} 层",
+    "胜率估值 ${settings.normalWinRate}%/${settings.extremeWinRate}%",
+).joinToString(" · ")
 
 @Composable
 private fun BattleModelStylePanel(graph: ControlSessionUi) {
@@ -329,7 +387,7 @@ private fun BattleModelStylePanel(graph: ControlSessionUi) {
             }
             HorizontalDivider(color = Line)
             Text(
-                "分工说明：EX / Boss 战由 ONNX 模型决策，角色 / 遗物 / 商店 / 事件由 Path B 估值；普通战、开局选人、商店刷新开关、事件自定义、特装及模型关闭或回退时沿用「常规策略方案」。",
+                "分工说明：本页仅在开启 ONNX / Path B 时生效——EX / Boss 战由 ONNX 模型决策，角色 / 遗物 / 商店 / 事件由 Path B 估值；普通战及模型关闭或回退时沿用「普通规则」；开局选人、Boss 编组与重试、商店开关与刷新起始区、事件自定义、特装及响应速度统一由「全局规则」控制。",
                 style = MaterialTheme.typography.bodySmall,
                 color = Muted,
             )
@@ -391,7 +449,7 @@ private fun BattleValueModelPanel(graph: ControlSessionUi) {
                             showDot = battleModel.health == BattleModelHealth.READY || battleModel.health == BattleModelHealth.LOADED,
                         )
                     }
-                    Text("全局决策引擎 · 更改开关或模型目录后下局生效", style = MaterialTheme.typography.bodySmall, color = Muted)
+                    Text("NN 规则 · 开启 ONNX 或 Path B 时生效，更改开关或模型目录后下局生效", style = MaterialTheme.typography.bodySmall, color = Muted)
                 }
                 OutlinedButton(
                     onClick = { modelActions.run { modelActions.message = graph.messageRequest(ControlOps.BATTLE_MODEL_CHECK) } },
@@ -417,7 +475,7 @@ private fun BattleValueModelPanel(graph: ControlSessionUi) {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)) {
                     BattleEngineSwitchRow(
                         label = "使用本地 ONNX 战斗选队模型",
-                        detail = "EX / Boss 战斗生效；关闭时使用规则编组",
+                        detail = "EX / Boss 战斗生效；关闭时使用「普通规则」编组",
                         checked = saved.battleOnnxEnabled,
                         enabled = !modelActions.working,
                     ) { enabled ->
@@ -426,7 +484,7 @@ private fun BattleValueModelPanel(graph: ControlSessionUi) {
                     HorizontalDivider(color = Line)
                     BattleEngineSwitchRow(
                         label = "启用 Path B 全局收益规划",
-                        detail = "角色 / 遗物 / 商店 / 事件生效；搭配 ONNX 战斗模型按官方分与 Boss 通率估值，模型关闭时使用官方分与规则兜底",
+                        detail = "角色 / 遗物 / 商店 / 事件生效；搭配 ONNX 战斗模型按官方分与 Boss 通率估值，模型关闭时使用官方分与「普通规则」兜底",
                         checked = saved.pathBPlanningEnabled,
                         enabled = !modelActions.working,
                     ) { enabled ->

@@ -36,7 +36,7 @@ class SharedDataHost private constructor(
     private val writes = Mutex()
     private val shutdownLock = Mutex()
     @Volatile private var closed = false
-    private var lastStrategy = graph.labyrinthStrategySettings.library.value.active
+    private var lastStrategy = graph.labyrinthStrategySettings.library.value.let { it.active to it.effectiveGlobalRules }
     private var revision = System.currentTimeMillis()
     private val verifiedFile = graph.dataDirectory.resolve("shared/verified-uids.json")
     private val verifiedUids = if (Files.exists(verifiedFile)) runCatching {
@@ -110,7 +110,7 @@ class SharedDataHost private constructor(
     }
 
     private fun strategyRevision(): Long {
-        val current = graph.labyrinthStrategySettings.library.value.active
+        val current = graph.labyrinthStrategySettings.library.value.let { it.active to it.effectiveGlobalRules }
         if (current != lastStrategy) { lastStrategy = current; revision = maxOf(revision + 1, System.currentTimeMillis()) }
         return revision
     }
@@ -131,13 +131,15 @@ class SharedDataHost private constructor(
                 val id = id()
                 val account = graph.database.accountDao().getById(id) ?: error("共享账号不存在，请重新绑定")
                 val material = graph.accountRepository.loadLoginMaterial(id)
-                val strategy = graph.labyrinthStrategySettings.state.value
+                val library = graph.labyrinthStrategySettings.library.value
+                val globalRules = library.effectiveGlobalRules
+                val strategy = library.effectiveActiveSettings
                 val value = SharedTaskData(SharedAccountMetadata(id, account.alias, account.serverId, account.gameUid, account.updatedAt),
                     material.loginId, material.password, graph.labyrinthStrategySettings.load(id),
                     strategy, strategyRevision(), graph.settings.state.value,
                     (verifiedUids[id.toString()] as? JsonObject)?.takeIf { it["serverId"]?.jsonPrimitive?.content == account.serverId }
                         ?.get("uid")?.jsonPrimitive?.longOrNull, graph.ux.preferences.state.value,
-                    graph.labyrinthStrategySettings.library.value.active.identity)
+                    library.active.identity, globalRules)
                 return buildJsonObject { put("value", ControlModelCodec.encode(value)) }
             }
             "runtime.settings" -> return buildJsonObject { put("value", ControlModelCodec.encode(graph.settings.state.value)) }

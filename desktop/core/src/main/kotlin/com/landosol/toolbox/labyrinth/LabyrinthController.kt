@@ -22,6 +22,8 @@ import com.landosol.toolbox.protocol.labyrinth.BilibiliLabyrinthApi
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthFailureKind
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthOperationResult
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -122,6 +124,12 @@ private data class LabyrinthChromeState(
 private enum class PendingLoginAction {
     START,
     CHECK_STATUS,
+    BATCH,
+}
+
+private sealed interface BatchCaptchaOutcome {
+    data object Solved : BatchCaptchaOutcome
+    data class Aborted(val message: String) : BatchCaptchaOutcome
 }
 
 /**
@@ -258,7 +266,7 @@ class LabyrinthController(
     /** Synchronous task admission state; observable UI projections may lag one dispatcher turn. */
     val isBusy: Boolean get() = chrome.value.isWorking || chrome.value.captcha != null
     val blocksConfigurationTransfer: Boolean get() = chrome.value.isWorking || chrome.value.captcha != null ||
-        startRequested || frozenStart != null || runningJob?.isCompleted == false
+        batchCaptchaWaiter != null || startRequested || frozenStart != null || runningJob?.isCompleted == false
     val configurationAccountId: Long? get() = settingsAccountId
     fun importedDifficultyError(accountId: Long, difficulty: Int): String? =
         if (settingsAccountId == accountId && chrome.value.maxUnlockedDifficulty?.let { difficulty > it } == true) {
@@ -279,8 +287,16 @@ class LabyrinthController(
         }
     private var pendingLoginAction: PendingLoginAction? = null
     @Volatile
+    private var batchCaptchaWaiter: CompletableDeferred<BatchCaptchaOutcome>? = null
+    @Volatile
     private var explicitlyReadInitialOpening:
         com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpening? = null
+
+    private fun resolveBatchCaptcha(outcome: BatchCaptchaOutcome) {
+        val waiter = batchCaptchaWaiter
+        batchCaptchaWaiter = null
+        waiter?.complete(outcome)
+    }
 
     init {
         scope.launch {
@@ -290,6 +306,7 @@ class LabyrinthController(
                 if (selectedAccountId != settingsAccountId) {
                     runningJob?.cancelAndJoin()
                     chrome.value.captcha?.let { loginCoordinator.cancel(it.accountId) }
+                    resolveBatchCaptcha(BatchCaptchaOutcome.Aborted("当前账号已切换"))
                     frozenStart = null
                     startRequested = false
                     pendingLoginAction = null
@@ -559,8 +576,33 @@ class LabyrinthController(
             beforeRerollLogin(account.id, false)?.let { reason -> return failure(reason) }
             var sessionResets = 0
             while (true) {
-                val session = ensureGameSession(account, PendingLoginAction.START)
-                    ?: return failure(chrome.value.message ?: "无法登录游戏服")
+                val session = ensureGameSession(account, PendingLoginAction.BATCH)
+                if (session == null) {
+                    if (chrome.value.captcha != null) {
+                        val waiter = CompletableDeferred<BatchCaptchaOutcome>()
+                        batchCaptchaWaiter = waiter
+                        // Keep the batch suspended in REROLLING while exposing the captcha dialog
+                        // (GraphControlService opens it only when !isWorking && captcha != null).
+                        chrome.update {
+                            it.copy(isWorking = false, progress = "登录需要人工验证，完成后自动继续批量刷取")
+                        }
+                        val outcome = try {
+                            waiter.await()
+                        } finally {
+                            if (batchCaptchaWaiter === waiter) batchCaptchaWaiter = null
+                        }
+                        when (outcome) {
+                            BatchCaptchaOutcome.Solved -> {
+                                chrome.update {
+                                    it.copy(isWorking = true, message = null, progress = "验证已通过，正在继续批量刷取 $guildId")
+                                }
+                                continue
+                            }
+                            is BatchCaptchaOutcome.Aborted -> return failure(outcome.message)
+                        }
+                    }
+                    return failure(chrome.value.message ?: "无法登录游戏服")
+                }
                 val workflow = LabyrinthRerollWorkflow(
                     api = BilibiliLabyrinthApi(session),
                     routeStore = RoomLabyrinthRouteStore(database),
@@ -597,6 +639,12 @@ class LabyrinthController(
                 }
             }
         } catch (cancelled: CancellationException) {
+            val pendingAccountId = chrome.value.captcha?.accountId
+            if (pendingLoginAction == PendingLoginAction.BATCH) pendingLoginAction = null
+            if (pendingAccountId == account.id) {
+                chrome.update { it.copy(captcha = null) }
+                withContext(NonCancellable) { runCatching { loginCoordinator.cancel(account.id) } }
+            }
             throw cancelled
         } catch (fatal: Error) {
             try { AppLogger.e("Labyrinth", "批量刷取开局发生严重错误", fatal) } catch (_: Throwable) {}
@@ -682,7 +730,8 @@ class LabyrinthController(
             chrome.update { it.copy(isWorking = false, message = "账号已切换，本次启动已取消") }
             return false
         }
-        runningJob = scope.launch {
+        val rerollJob = scope.launch(start = CoroutineStart.LAZY) {
+            val currentJob = coroutineContext[Job]
             chrome.update { it.copy(isWorking = true, message = null, routeBlockIds = emptyList()) }
             try {
                 beforeRerollLogin(account.id, config.abandonExisting)?.let { reason ->
@@ -762,10 +811,12 @@ class LabyrinthController(
                     withContext(NonCancellable) { runCatching { afterStandaloneReroll(account.id) } }
                 }
                 if (chrome.value.captcha == null) frozenStart = null
-                runningJob = null
+                if (runningJob === currentJob) runningJob = null
                 cancellationMessage = null
             }
         }
+        runningJob = rerollJob
+        rerollJob.start()
         return true
     }
 
@@ -786,7 +837,8 @@ class LabyrinthController(
         // authorization before touching the network so failures cannot leave it reusable.
         explicitlyReadInitialOpening = null
         chrome.update { it.copy(isWorking = true, message = null, progress = "读取黎明界状态") }
-        runningJob = scope.launch {
+        val statusJob = scope.launch(start = CoroutineStart.LAZY) {
+            val currentJob = coroutineContext[Job]
             chrome.update {
                 it.copy(
                     isWorking = true,
@@ -1067,9 +1119,11 @@ class LabyrinthController(
                     runCatching { refreshCheckpoint(account.id, preserveExplicitReadOutcome = true) }
                 }
                 chrome.update { it.copy(isWorking = false, progress = null) }
-                runningJob = null
+                if (runningJob === currentJob) runningJob = null
             }
         }
+        runningJob = statusJob
+        statusJob.start()
     }
 
     fun submitCaptcha(validate: String) {
@@ -1082,20 +1136,25 @@ class LabyrinthController(
         if (chrome.value.isWorking) return
         val loginAction = pendingLoginAction
         chrome.update { it.copy(isWorking = true, message = null) }
-        runningJob = scope.launch {
+        val captchaJob = scope.launch(start = CoroutineStart.LAZY) {
+            val currentJob = coroutineContext[Job]
             chrome.update { it.copy(isWorking = true, message = null) }
             try {
-                when (val result = loginCoordinator.completeCaptcha(captcha.accountId, CaptchaProof(validate))) {
+                when (val result = loginCoordinator.completeCaptcha(captcha.accountId, CaptchaProof.parse(validate))) {
                     is NativeLoginResult.Success -> {
                         accountRepository.updateGameUid(captcha.accountId, result.profile.viewerId.toString())
                         val action = pendingLoginAction
                         pendingLoginAction = null
+                        if (runningJob === currentJob) runningJob = null
                         chrome.update { it.copy(isWorking = false, captcha = null) }
                         when (action) {
-                            PendingLoginAction.START -> requestFrozenStart()
+                            PendingLoginAction.START -> scope.launch {
+                                if (settingsAccountId == captcha.accountId) requestFrozenStart()
+                            }
                             PendingLoginAction.CHECK_STATUS -> scope.launch {
                                 if (settingsAccountId == captcha.accountId) checkStatus()
                             }
+                            PendingLoginAction.BATCH -> resolveBatchCaptcha(BatchCaptchaOutcome.Solved)
                             null -> Unit
                         }
                     }
@@ -1127,6 +1186,9 @@ class LabyrinthController(
                                 },
                             )
                         }
+                        if (loginAction == PendingLoginAction.BATCH) {
+                            resolveBatchCaptcha(BatchCaptchaOutcome.Aborted(result.message))
+                        }
                     }
                 }
             } catch (cancelled: CancellationException) {
@@ -1147,9 +1209,15 @@ class LabyrinthController(
                         },
                     )
                 }
+                if (loginAction == PendingLoginAction.BATCH) {
+                    resolveBatchCaptcha(BatchCaptchaOutcome.Aborted("登录验证已取消"))
+                }
                 throw cancelled
             } catch (fatal: Error) {
                 try { AppLogger.e("Labyrinth", "登录验证发生严重错误", fatal) } catch (_: Throwable) {}
+                if (loginAction == PendingLoginAction.BATCH) {
+                    resolveBatchCaptcha(BatchCaptchaOutcome.Aborted("登录验证发生严重错误"))
+                }
                 throw fatal
             } catch (failure: Exception) {
                 frozenStart = null
@@ -1172,16 +1240,49 @@ class LabyrinthController(
                         },
                     )
                 }
+                if (loginAction == PendingLoginAction.BATCH) {
+                    resolveBatchCaptcha(BatchCaptchaOutcome.Aborted(detail))
+                }
             } finally {
-                runningJob = null
+                if (runningJob === currentJob) runningJob = null
             }
         }
+        runningJob = captchaJob
+        captchaJob.start()
     }
 
-    fun reportCaptchaError(message: String) {
-        chrome.update { current ->
-            current.copy(captcha = current.captcha?.copy(error = message.take(120)))
+    fun reportCaptchaError(message: String, terminal: Boolean = false) {
+        if (!terminal) {
+            chrome.update { current ->
+                current.copy(captcha = current.captcha?.copy(error = message.take(120)))
+            }
+            return
         }
+        val accountId = chrome.value.captcha?.accountId
+        val loginAction = pendingLoginAction
+        val detail = message.ifBlank { "验证已超时，请重新发起登录" }.take(120)
+        frozenStart = null
+        startRequested = false
+        pendingLoginAction = null
+        chrome.update { current ->
+            current.copy(
+                captcha = null,
+                isWorking = false,
+                message = detail,
+                currentOpeningReadStatus = if (loginAction == PendingLoginAction.CHECK_STATUS) {
+                    LabyrinthCurrentOpeningReadStatus.FAILED
+                } else {
+                    current.currentOpeningReadStatus
+                },
+                currentOpeningReadMessage = if (loginAction == PendingLoginAction.CHECK_STATUS) {
+                    detail
+                } else {
+                    current.currentOpeningReadMessage
+                },
+            )
+        }
+        resolveBatchCaptcha(BatchCaptchaOutcome.Aborted(detail))
+        if (accountId != null) scope.launch { loginCoordinator.cancel(accountId) }
     }
 
     fun cancelCaptcha() {
@@ -1190,35 +1291,30 @@ class LabyrinthController(
         frozenStart = null
         startRequested = false
         pendingLoginAction = null
-        scope.launch {
-            loginCoordinator.cancel(accountId)
-            if (settingsAccountId == accountId) {
-                pendingLoginAction = null
-                chrome.update {
-                    it.copy(
-                        captcha = null,
-                        isWorking = false,
-                        message = "已取消本次登录验证",
-                        currentOpeningReadStatus = if (loginAction == PendingLoginAction.CHECK_STATUS) {
-                            LabyrinthCurrentOpeningReadStatus.CANCELLED
-                        } else {
-                            it.currentOpeningReadStatus
-                        },
-                        currentOpeningReadMessage = if (loginAction == PendingLoginAction.CHECK_STATUS) {
-                            "登录验证已取消，尚未读取当前开局"
-                        } else {
-                            it.currentOpeningReadMessage
-                        },
-                    )
-                }
-            }
+        chrome.update {
+            it.copy(
+                captcha = null,
+                isWorking = false,
+                message = "已取消本次登录验证",
+                currentOpeningReadStatus = if (loginAction == PendingLoginAction.CHECK_STATUS) {
+                    LabyrinthCurrentOpeningReadStatus.CANCELLED
+                } else {
+                    it.currentOpeningReadStatus
+                },
+                currentOpeningReadMessage = if (loginAction == PendingLoginAction.CHECK_STATUS) {
+                    "登录验证已取消，尚未读取当前开局"
+                } else {
+                    it.currentOpeningReadMessage
+                },
+            )
         }
+        resolveBatchCaptcha(BatchCaptchaOutcome.Aborted("已取消本次登录验证"))
+        scope.launch { loginCoordinator.cancel(accountId) }
     }
 
     fun stop() {
         startRequested = false
         frozenStart = null
-        pendingLoginAction = null
         explicitlyReadInitialOpening = null
         val stoppedJob = runningJob
         stoppedJob?.cancel()
@@ -1227,6 +1323,7 @@ class LabyrinthController(
         // cancelCaptcha must read pendingLoginAction before it is cleared, otherwise a stopped
         // CHECK_STATUS captcha remains displayed forever as "waiting for verification".
         if (chrome.value.captcha != null) cancelCaptcha() else pendingLoginAction = null
+        resolveBatchCaptcha(BatchCaptchaOutcome.Aborted(cancellationMessage ?: "用户停止任务"))
     }
 
     fun stopWithReason(message: String) {

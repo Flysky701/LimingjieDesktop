@@ -76,6 +76,86 @@ class SharedDataIntegrationTest {
         } finally { host.shutdown() }
     }
 
+    @Test fun globalRulesSaveSyncsViaSharedDataBumpsRevisionAndIsolatesProfileSwitchAndImport() = runBlocking {
+        val customGlobal = LabyrinthGlobalRules(
+            bossTeamMode = LabyrinthBossTeamMode.SINGLE_TEAM,
+            singleBossRetryCountBeforeMulti = 4,
+            buyRelics = true,
+            refreshShop = false,
+            refreshFromArea = 2,
+            specialEquipmentMode = LabyrinthSpecialEquipmentMode.AUTO_EQUIP,
+            specialEquipmentKinds = setOf(LabyrinthCombatKind.BOSS),
+            responseIntervalMillis = RESPONSE_INTERVAL_STANDARD,
+        )
+        val host = SharedDataHost.start(directory.root.toPath().resolve("global-rules-authority"), startupUpdates = false)
+        val hostAuthorityId = host.endpoint.authorityId
+        val (accountId, afterImport) = try {
+            val port = host.control
+            port.request(ControlOps.ACCOUNT_NEW)
+            val editor = AccountEditorState(alias = "global-synthetic", loginId = "synthetic-login", password = "unused-shared-secret",
+                server = GameServer.CN_BILIBILI, gameUid = "88888")
+            port.request(ControlOps.ACCOUNT_SAVE, controlArgs("editor" to ControlModelCodec.encode(editor)))
+            val id = withTimeout(10_000) {
+                port.snapshots.first { raw -> raw["accounts"]?.let { ControlModelCodec.decode<AccountUiState>(it).accounts.isNotEmpty() } == true }
+            }.getValue("accounts").let { ControlModelCodec.decode<AccountUiState>(it).accounts.single().id }
+
+            val client = SharedDataClient(host.endpoint)
+            val before = client.taskData(id)
+
+            port.request(ControlOps.GLOBAL_RULES_SAVE, controlArgs("value" to ControlModelCodec.encode(customGlobal)))
+            val afterGlobal = client.taskData(id)
+            assertEquals(customGlobal, afterGlobal.globalRules)
+            assertEquals(customGlobal, afterGlobal.strategy.extractGlobalRules())
+            assertTrue(afterGlobal.strategyRevision > before.strategyRevision)
+
+            // Adding and activating a normal-rule profile must preserve saved global rules in composed taskData.
+            val secondId = port.request(ControlOps.STRATEGY_ADD, buildJsonObject {
+                put("name", "普通规则 B")
+                put("value", ControlModelCodec.encode(LabyrinthStrategySettings(playerWeight = 42)))
+            }).getValue("id").jsonPrimitive.content
+            port.request(ControlOps.STRATEGY_ACTIVATE, buildJsonObject { put("id", secondId) })
+            val afterSwitch = client.taskData(id)
+            assertEquals(42, afterSwitch.strategy.playerWeight)
+            assertEquals(customGlobal, afterSwitch.globalRules)
+            assertEquals(customGlobal, afterSwitch.strategy.extractGlobalRules())
+
+            // Importing an LMJ1: code with different global rules must not overwrite host global rules.
+            val lmj1 = StrategyShareCodec.encode(StrategyProfile("ext", "导入普通方案", settings = LabyrinthStrategySettings(
+                playerWeight = 31, bossTeamMode = LabyrinthBossTeamMode.MULTI_TEAM, refreshShop = true, responseIntervalMillis = RESPONSE_INTERVAL_FAST,
+            )))
+            val importedId = port.request(ControlOps.STRATEGY_IMPORT, buildJsonObject { put("code", lmj1) }).getValue("id").jsonPrimitive.content
+            port.request(ControlOps.STRATEGY_ACTIVATE, buildJsonObject { put("id", importedId) })
+            val importedSnapshot = client.taskData(id)
+            assertEquals(31, importedSnapshot.strategy.playerWeight)
+            assertEquals(customGlobal, importedSnapshot.globalRules)
+            assertEquals(customGlobal, importedSnapshot.strategy.extractGlobalRules())
+            id to importedSnapshot
+        } finally { host.shutdown() }
+
+        // Host has shut down and released per-JVM DesktopBindings; replay its SharedTaskData into a worker graph.
+        val replayedSharedData = object : SharedDataAccess {
+            override val authorityId = hostAuthorityId
+            override suspend fun taskData(accountId: Long) = afterImport
+            override suspend fun settings() = afterImport.settings
+            override suspend fun updateGameUid(accountId: Long, uid: String) = Unit
+            override suspend fun saveReroll(accountId: Long, value: LabyrinthRerollSettings) = Unit
+            override suspend fun putRecord(sessionId: String, deviceName: String, accountId: Long?, record: DesktopRunRecord) = Unit
+        }
+        val workerGraph = DesktopAppGraph(directory.root.toPath().resolve("global-rules-worker"),
+            suppliedDevice = UiTestNoIoDevice(), startupUpdates = false, sharedData = replayedSharedData)
+        val leaseRoot = directory.root.toPath().resolve("global-rules-leases")
+        val workerService = GraphControlService(workerGraph, "worker-1", "设备 1", UserResourceLeases(leaseRoot), leaseRoot)
+        try {
+            assertTrue(runCatching {
+                workerService.execute(ControlOps.GLOBAL_RULES_SAVE, controlArgs("value" to ControlModelCodec.encode(LabyrinthGlobalRules())))
+            }.isFailure)
+            workerGraph.prepareSharedAccount(accountId)
+            assertEquals(31, workerGraph.labyrinthStrategySettings.state.value.playerWeight)
+            assertEquals(customGlobal, workerGraph.labyrinthStrategySettings.globalRules.value)
+            assertEquals(customGlobal, workerGraph.labyrinthStrategySettings.state.value.extractGlobalRules())
+        } finally { workerService.shutdown() }
+    }
+
     @Test fun runtimeUsesMemoryCredentialsAndFreezesStrategyUntilItsNextNormalStart() = runBlocking {
         val shared = SyntheticSharedData()
         val requests = Channel<Unit>(Channel.UNLIMITED)

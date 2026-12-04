@@ -290,7 +290,7 @@ fun SharedRunTabsApp(
                             }
                             visited.forEach { target ->
                                 key(target) {
-                                    val visible = page == target
+                                    val visible = windowVisible && page == target
                                     val navigation = remember { NavigationGuard() }
                                     CompositionLocalProvider(
                                         LocalControlVisible provides visible,

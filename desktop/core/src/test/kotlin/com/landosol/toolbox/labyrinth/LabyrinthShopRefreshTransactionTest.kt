@@ -145,7 +145,7 @@ class LabyrinthShopRefreshTransactionTest {
     }
 
     @Test fun `area four pending random imprint waits only above 8000 and area three five gates stay intact`() {
-        val policy = LabyrinthShopPolicy()
+        val policy = LabyrinthShopPolicy(finalArea = 3)
         val pending = imprint().copy(roleImprintLabel = null, imprintLabelPending = true)
         val saving = decide(policy, 4, listOf(pending), 8_000)
         assertTrue(saving is LabyrinthShopDecision.Close && saving.immediate)

@@ -2,6 +2,15 @@ package com.landosol.toolbox.core.logging
 
 import java.io.RandomAccessFile
 import java.nio.file.Files
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
+import kotlinx.serialization.json.put
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -26,6 +35,69 @@ class UnifiedLoggingTest {
         val result = LogRedactor.redact(input.joinToString("\n"))
         assertEquals(expected.joinToString("\n"), result)
         assertEquals(result, LogRedactor.redact(result))
+    }
+
+    @Test fun redactsBilibiliFieldsCompoundKeysEscapedJsonAndPreservesBenignWords() {
+        val text = listOf(
+            "pwd=secret-pwd",
+            "validate=gt-val-123",
+            "seccode=gt-val-123|jordan",
+            "SESSDATA=sdata-xyz",
+            "bili_jct=jct-xyz",
+            "sid=sid-xyz",
+            "X-Limingjie-Shared-Token: shared-secret-token",
+            "Set-Cookie: SESSDATA=abc; bili_jct=def",
+            "sdk_access_key=sdk-ak-999",
+            """{\"password\":\"escaped-pw\",\"secret\":\"a\\\"b\",\"other\":\"keep\"}""",
+            "outside=1 invalidated=true consider=2 bossId=101 side=left",
+        ).joinToString("\n")
+        val redacted = LogRedactor.redact(text)
+        val lines = redacted.lines()
+        assertEquals("pwd=<redacted>", lines[0])
+        assertEquals("validate=<redacted>", lines[1])
+        assertEquals("seccode=<redacted>", lines[2])
+        assertEquals("SESSDATA=<redacted>", lines[3])
+        assertEquals("bili_jct=<redacted>", lines[4])
+        assertEquals("sid=<redacted>", lines[5])
+        assertEquals("X-Limingjie-Shared-Token: <redacted>", lines[6])
+        assertEquals("Set-Cookie: <redacted>", lines[7])
+        assertEquals("sdk_access_key=<redacted>", lines[8])
+        assertEquals("""{\"password\":\"<redacted>\",\"secret\":\"<redacted>\",\"other\":\"keep\"}""", lines[9])
+        assertEquals("outside=1 invalidated=true consider=2 bossId=101 side=left", lines[10])
+        assertEquals(redacted, LogRedactor.redact(redacted))
+    }
+
+    @Test fun redactsCompoundJsonKeysArraysAndNumericSecretsWhilePreservingBenignTokenCounter() {
+        val payload = buildJsonObject {
+            put("Set-Cookie", JsonArray(listOf(JsonPrimitive("SESSDATA=abc"), JsonPrimitive("bili_jct=def"))))
+            put("X-Limingjie-Shared-Token", "shared-tok")
+            put("sdk_access_key", "ak-1")
+            put("gameSessionKey", "sk-1")
+            put("login_id", 13800138000L)
+            put("pwd", 654321L)
+            put("sid", 987654L)
+            put("token", "string-token-secret")
+            put("routePreviewKey", "preview-key-keep")
+            put("replayRunKey", "run-key-keep")
+            put("bossId", 101L)
+            put("roleRound", buildJsonObject {
+                put("generation", 2L)
+                put("token", 42L)
+            })
+        }
+        val safe = LogRedactor.redactJson(payload).jsonObject
+        assertEquals(listOf("<redacted>", "<redacted>"), safe.getValue("Set-Cookie").jsonArray.map { it.jsonPrimitive.content })
+        assertEquals("<redacted>", safe.getValue("X-Limingjie-Shared-Token").jsonPrimitive.content)
+        assertEquals("<redacted>", safe.getValue("sdk_access_key").jsonPrimitive.content)
+        assertEquals("<redacted>", safe.getValue("gameSessionKey").jsonPrimitive.content)
+        assertEquals("<redacted>", safe.getValue("login_id").jsonPrimitive.content)
+        assertEquals("<redacted>", safe.getValue("pwd").jsonPrimitive.content)
+        assertEquals("<redacted>", safe.getValue("sid").jsonPrimitive.content)
+        assertEquals("<redacted>", safe.getValue("token").jsonPrimitive.content)
+        assertEquals("preview-key-keep", safe.getValue("routePreviewKey").jsonPrimitive.content)
+        assertEquals("run-key-keep", safe.getValue("replayRunKey").jsonPrimitive.content)
+        assertEquals(101L, safe.getValue("bossId").jsonPrimitive.long)
+        assertEquals(42L, safe.getValue("roleRound").jsonObject.getValue("token").jsonPrimitive.long)
     }
 
     @Test fun rollsBeforeTheFileLimitAndKeepsFiveRedactedBackups() {

@@ -1781,6 +1781,15 @@ class LabyrinthBattleTeamRecognizer(
             FilterDefinition(LabyrinthBattleElementFilter.DARK, EntryReferenceRect(804, 140, 146, 80)),
             FilterDefinition(LabyrinthBattleElementFilter.EFFECTIVE_EFFECT, EntryReferenceRect(950, 140, 160, 80)),
         )
+        // Opening / free-role picker has six wider attribute tabs (no 有效效果 tab) in the y=188..246 band.
+        val OPENING_FILTERS = listOf(
+            FilterDefinition(LabyrinthBattleElementFilter.ALL, EntryReferenceRect(96, 188, 207, 58)),
+            FilterDefinition(LabyrinthBattleElementFilter.FIRE, EntryReferenceRect(303, 188, 207, 58)),
+            FilterDefinition(LabyrinthBattleElementFilter.WATER, EntryReferenceRect(510, 188, 207, 58)),
+            FilterDefinition(LabyrinthBattleElementFilter.WIND, EntryReferenceRect(717, 188, 207, 58)),
+            FilterDefinition(LabyrinthBattleElementFilter.LIGHT, EntryReferenceRect(924, 188, 207, 58)),
+            FilterDefinition(LabyrinthBattleElementFilter.DARK, EntryReferenceRect(1131, 188, 207, 58)),
+        )
         val PRIMARY_SLOT_LAYOUTS = listOf(
             listOf(
                 Slot("available_1", EntryReferenceRect(122, 243, 195, 195)),
@@ -1899,6 +1908,7 @@ class LabyrinthBattleTeamRecognizer(
             // Opening cards have a name/rank strip above the portrait. The generic battle edge
             // scan locks onto that strip about 24 px before the actual square card frame.
             secondaryRowTopAdjustment = 24,
+            filters = OPENING_FILTERS,
         )
         const val FILTER_SELECTED_MIN_SCORE = 0.35
         const val CARD_PRESENCE_MIN_SCORE = 0.055

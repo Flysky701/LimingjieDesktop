@@ -34,6 +34,7 @@ object ControlOps {
     const val ACCOUNT_DELETE="account.delete" // id:Long (UI has already shown deletion confirmation)
     const val ACCOUNT_DISMISS="account.dismiss"
     const val STRATEGY_SAVE="strategy.save" // value:LabyrinthStrategySettings
+    const val GLOBAL_RULES_SAVE="globalRules.save" // value:LabyrinthGlobalRules
     const val STRATEGY_ADD="strategy.add"
     const val STRATEGY_EDIT="strategy.edit"
     const val STRATEGY_ACTIVATE="strategy.activate"

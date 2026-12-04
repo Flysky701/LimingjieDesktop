@@ -68,8 +68,9 @@ class DesktopConfigurationMigrationTest {
         val old = buildJsonObject { put("version", 2); put("library", ControlModelCodec.encode(library)) }
         Files.writeString(settings.resolve("strategies.json"), old.toString())
         val store = DesktopStrategyStore(root, { error("unexpected migration") }, {}, legacyRerolls = { error("unexpected migration") })
-        assertEquals(library, store.library.value)
-        assertEquals(library, DesktopStrategyStore(root, { error("already migrated") }, {}).library.value)
+        val expected = library.copy(globalRules = other.settings.extractGlobalRules())
+        assertEquals(expected, store.library.value)
+        assertEquals(expected, DesktopStrategyStore(root, { error("already migrated") }, {}).library.value)
     }
 
     @Test fun legacyEntryArrayMapsSurviveStrategyLibraryMigration() {
@@ -84,8 +85,9 @@ class DesktopConfigurationMigrationTest {
         assertEquals(8, previous.rerolls.getValue(18L).guildId)
 
         val store = DesktopStrategyStore(root, { LabyrinthStrategySettings() }, {})
-        assertEquals(previous, store.library.value)
-        assertEquals(previous, DesktopStrategyStore(root, { error("already migrated") }, {}).library.value)
+        val expected = previous.copy(globalRules = previous.active.settings.extractGlobalRules())
+        assertEquals(expected, store.library.value)
+        assertEquals(expected, DesktopStrategyStore(root, { error("already migrated") }, {}).library.value)
     }
 
     @Test fun legacyLabyrinthSnapshotTakesPrecedenceAndRetainsUndo() = runBlocking {
@@ -149,13 +151,15 @@ class DesktopConfigurationMigrationTest {
         val baseline = store.library.value
         val card = LabyrinthCustomEventCatalog.cards.first()
         val shared = LabyrinthSharedConfiguration("test", 1,
-            strategy = originalSettings.copy(eventCustomizationEnabled = true,
+            strategy = originalSettings.copy(playerWeight = 41, eventCustomizationEnabled = true,
                 eventChoiceOverrides = mapOf(card.runtimeName to card.choices.last().runtimeName), personalRoleScores = emptyMap()),
             personalScores = emptyMap(), reroll = LabyrinthRerollSettings(guildId = 10))
         val modules = setOf(LabyrinthConfigModule.STRATEGY, LabyrinthConfigModule.REROLL)
         store.importConfiguration(shared, modules, baseline.activeId, 7, false, baseline.revision)
         assertEquals(originalSettings.personalRoleScores, store.state.value.personalRoleScores)
-        assertTrue(store.state.value.eventCustomizationEnabled)
+        assertEquals(41, store.state.value.playerWeight)
+        assertFalse(store.state.value.eventCustomizationEnabled)
+        assertEquals(baseline.effectiveGlobalRules, store.globalRules.value)
         assertEquals(10, store.load(7).guildId)
         assertEquals(9, store.load(9).guildId)
         assertEquals(originalSettings, baseline.active.settings)
@@ -167,6 +171,7 @@ class DesktopConfigurationMigrationTest {
         store = DesktopStrategyStore(root, { error("must load") }, {})
         store.undoImport(store.library.value.revision)
         assertEquals(originalSettings, store.state.value)
+        assertEquals(baseline.effectiveGlobalRules, store.globalRules.value)
         assertEquals(baseline.rerolls, store.library.value.rerolls)
         assertTrue(store.library.value.active.revision > imported.active.revision)
         assertNull(store.library.value.undoImport)
@@ -185,5 +190,65 @@ class DesktopConfigurationMigrationTest {
         } }
         assertEquals(beforeFailure, store.library.value)
         assertEquals(saved, Files.readString(file.resolveSibling("retained.json")))
+    }
+
+    @Test fun preSplitV3LibraryMigratesGlobalRulesOnceFromActiveProfileAndSurvivesProfileSwitch() = runBlocking {
+        val root = directory.root.toPath()
+        val file = Files.createDirectories(root.resolve("settings")).resolve("strategies.json")
+        val card = LabyrinthCustomEventCatalog.cards.first()
+        val activeSettings = LabyrinthStrategySettings(
+            playerWeight = 82,
+            bossTeamMode = LabyrinthBossTeamMode.SINGLE_TEAM,
+            singleBossRetryCountBeforeMulti = 4,
+            normalBattleSkipTeamSelectionEnabled = true,
+            buyRelics = true,
+            refreshShop = false,
+            refreshFromArea = 2,
+            eventCustomizationEnabled = true,
+            eventChoiceOverrides = LabyrinthStrategySettings.DEFAULT_EVENT_CHOICE_OVERRIDES +
+                (card.runtimeName to card.choices.last().runtimeName),
+            openingRosters = mapOf(1 to listOf(listOf("100101"), listOf("100201"), listOf("100301"))),
+            specialEquipmentMode = LabyrinthSpecialEquipmentMode.AUTO_EQUIP,
+            specialEquipmentKinds = setOf(LabyrinthCombatKind.BOSS),
+            responseIntervalMillis = RESPONSE_INTERVAL_STANDARD,
+        )
+        val inactiveSettings = LabyrinthStrategySettings(playerWeight = 35, bossTeamMode = LabyrinthBossTeamMode.MULTI_TEAM)
+        val legacyV3 = StrategyLibrary(
+            activeId = "active-p",
+            profiles = listOf(
+                StrategyProfile("active-p", "旧启用策略", revision = 3, settings = activeSettings),
+                StrategyProfile("other-p", "备选策略", revision = 2, settings = inactiveSettings),
+            ),
+            revision = 9,
+            globalRules = null,
+        )
+        val rawData = JsonObject(Json { encodeDefaults = true }.encodeToJsonElement(
+            com.landosol.toolbox.labyrinth.config.StrategyLibrary.serializer(), legacyV3,
+        ).jsonObject - "globalRules")
+        val envelope = buildJsonObject {
+            put("schemaVersion", 3)
+            put("version", 3)
+            put("data", rawData)
+        }
+        Files.writeString(file, envelope.toString())
+
+        val store = DesktopStrategyStore(root, { error("must load existing v3") }, {})
+        val migratedGlobal = activeSettings.extractGlobalRules()
+        assertEquals(migratedGlobal, store.library.value.globalRules)
+        assertEquals(migratedGlobal, store.globalRules.value)
+        assertEquals(activeSettings, store.state.value)
+
+        // Switching normal-rule profile must NEVER overwrite migrated global rules.
+        store.activate("other-p")
+        assertEquals(migratedGlobal, store.globalRules.value)
+        assertEquals(inactiveSettings.withGlobalRules(migratedGlobal), store.state.value)
+
+        // Editing global rules independently persists atomically across reloads.
+        val updatedGlobal = migratedGlobal.copy(refreshShop = true, refreshFromArea = 4)
+        store.saveGlobalRules(updatedGlobal)
+        val reloaded = DesktopStrategyStore(root, { error("must not re-migrate") }, {})
+        assertEquals(updatedGlobal, reloaded.globalRules.value)
+        assertEquals("other-p", reloaded.library.value.activeId)
+        assertEquals(inactiveSettings.withGlobalRules(updatedGlobal), reloaded.state.value)
     }
 }

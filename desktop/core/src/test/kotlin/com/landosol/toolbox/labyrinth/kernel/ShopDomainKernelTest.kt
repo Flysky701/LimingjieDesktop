@@ -3,9 +3,11 @@ package com.landosol.toolbox.labyrinth.kernel
 import com.landosol.toolbox.automation.AutomationAction
 import com.landosol.toolbox.automation.AutomationBackendResult
 import com.landosol.toolbox.automation.AutomationSessionManager
+import com.landosol.toolbox.automation.GAME_NOT_FOREGROUND_REASON
 import com.landosol.toolbox.automation.SessionBoundActionExecutor
 import com.landosol.toolbox.labyrinth.LabyrinthEntryRecognitionSession
 import com.landosol.toolbox.labyrinth.LabyrinthEntryRecognitionStartResult
+import com.landosol.toolbox.labyrinth.LabyrinthEntryRecognitionStatus
 import com.landosol.toolbox.labyrinth.LabyrinthExecutionGateResult
 import com.landosol.toolbox.labyrinth.LabyrinthNodeJson
 import com.landosol.toolbox.labyrinth.LabyrinthRouteJson
@@ -34,6 +36,7 @@ import com.landosol.toolbox.labyrinth.kernel.planning.ShopItemKind
 import com.landosol.toolbox.labyrinth.kernel.planning.ShopShelfModel
 import com.landosol.toolbox.labyrinth.kernel.shop.ShopDomainModule
 import com.landosol.toolbox.labyrinth.kernel.shop.ShopPlanOutcome
+import com.landosol.toolbox.labyrinth.kernel.shop.ShopVisitProgress
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes
 import com.landosol.toolbox.labyrinth.node.NodeTemplateSet
 import com.landosol.toolbox.labyrinth.vision.EntryAnchorId
@@ -866,6 +869,136 @@ class ShopDomainKernelTest {
         f.runtime.resetSession("new-shop-run")
         assertWait(f.plan(stock, 1_100L), "复核待购买遗物身份")
         f.plan(stock, 1_200L).expectAction(SHOP_BUY_RELIC)
+    }
+
+    @Test fun legacyMultiPageShopCompletesPriorityPassesBeforeLowerTierGoods() {
+        fun page(vararg items: LabyrinthShopItemMatch, top: Boolean, coins: Int, visual: Long) =
+            shelf(*items, coins = coins, visual = visual).let { frame ->
+                frame.copy(shopObservation = requireNotNull(frame.shopObservation).copy(
+                    viewport = LabyrinthShopViewport(atTop = top, atBottom = !top, position = if (top) 0 else 1000),
+                ))
+            }
+        fun swipe(f: Fixture, from: LabyrinthEntryFrameResult, outcome: ShopPlanOutcome, up: Boolean, at: Long) {
+            assertNull(outcome.permitToken)
+            assertEquals(LabyrinthShopScanController.Step.Swipe(up), outcome.scanStep)
+            val id = f.module.shopScan.submitSwipe(up, requireNotNull(from.shopObservation), at)
+            assertTrue(f.module.shopScan.swipeExecuted(id, at))
+        }
+
+        // Area 5 Round 3 (2 refreshes used): Row 1 ★2 relic must not be bought before Row 2 random imprint.
+        val area5 = Fixture(area = 5)
+        area5.module.restoreVisit(
+            ShopVisitProgress(
+                purchases = 0, refreshes = 2, purchaseId = null, imprint = null,
+                purchaseStartedAt = Long.MIN_VALUE, purchaseCounted = false, choiceImprintPending = false,
+                refreshStartedAt = Long.MIN_VALUE, refreshConfirmedAt = Long.MIN_VALUE, focus = null,
+                closedFrames = 0, closedAt = Long.MIN_VALUE,
+            ),
+        )
+        val star2Relic = relic("star2-top")
+        val randomImprint = imprintItem().copy(roleImprintLabel = "攻击型职能印记", choiceRoleImprint = false)
+        val top5 = page(relicItem(star2Relic), top = true, coins = 2_000, visual = 101L)
+        val bottom5 = page(randomImprint, top = false, coins = 2_000, visual = 102L)
+        // Pass 0 (PRIORITY): scans Row 1 -> Row 2 -> Row 1 without buying ★2 or random imprint early.
+        assertWait(area5.plan(top5, 1_000L), "画面稳定")
+        swipe(area5, top5, area5.plan(top5, 1_100L), up = true, at = 1_100L)
+        assertWait(area5.plan(bottom5, 1_900L), "画面稳定")
+        assertWait(area5.plan(bottom5, 2_000L), "底部可见商品")
+        swipe(area5, bottom5, area5.plan(bottom5, 2_100L), up = false, at = 2_100L)
+        assertWait(area5.plan(top5, 2_900L), "画面稳定")
+        // Pass 0 ends at top -> advances to Pass 1 (SECONDARY) and swipes down to Row 2's random imprint.
+        swipe(area5, top5, area5.plan(top5, 3_000L), up = true, at = 3_000L)
+        assertWait(area5.plan(bottom5, 3_800L), "画面稳定")
+        val buyImprint = area5.plan(bottom5, 3_900L).expectAction(SHOP_BUY_IMPRINT)
+        area5.perform(buyImprint, 3_900L)
+        area5.perform(area5.plan(confirmation(null), 4_000L).expectAction(SHOP_CONFIRM_IMPRINT), 4_000L)
+        area5.perform(area5.plan(frame(SHOP_PURCHASE_COMPLETE), 4_100L).expectAction(SHOP_CLOSE_PURCHASE_COMPLETE), 4_100L)
+        // Row 2 sold out -> returns to Row 1 -> advances to CLEARANCE and buys Row 1 ★2 relic.
+        val bottomSold = page(top = false, coins = 1_220, visual = 103L)
+        val topAfter = page(relicItem(star2Relic), top = true, coins = 1_220, visual = 104L)
+        assertWait(area5.plan(bottomSold, 4_900L), "画面稳定")
+        assertWait(area5.plan(bottomSold, 5_000L), "底部可见商品")
+        swipe(area5, bottomSold, area5.plan(bottomSold, 5_100L), up = false, at = 5_100L)
+        assertWait(area5.plan(topAfter, 5_900L), "画面稳定")
+        area5.plan(topAfter, 6_000L).expectAction(SHOP_BUY_RELIC)
+
+        // Area 3 Round 0: Row 1 random imprint must not be bought before Row 2 ★1 relic.
+        val area3 = Fixture(area = 3)
+        val star1Relic = relic("star1-bottom").copy(rarity = 1)
+        val top3 = page(randomImprint, top = true, coins = 10_000, visual = 201L)
+        val bottom3 = page(relicItem(star1Relic), top = false, coins = 10_000, visual = 202L)
+        assertWait(area3.plan(top3, 1_000L), "画面稳定")
+        swipe(area3, top3, area3.plan(top3, 1_100L), up = true, at = 1_100L)
+        assertWait(area3.plan(bottom3, 1_900L), "画面稳定")
+        area3.plan(bottom3, 2_000L).expectAction(SHOP_BUY_RELIC)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun transientForegroundRejectionDuringShopScanRetriesWithoutStopping() = runTest {
+        val node = LabyrinthNodeJson(5, 1, 1, 50101L, LabyrinthNodeTypes.SHOP, null, emptyList(), false)
+        val route = LabyrinthRouteJson(1, 1, 1, 1, false, false, "fixture", emptyList(), emptyList(),
+            listOf(node), allNodes = listOf(node), currentBlockId = node.blockId)
+        val manager = AutomationSessionManager()
+        var now = 1_000L
+        var rejectedOnce = false
+        val inputs = mutableListOf<AutomationAction>()
+        val session = LabyrinthEntryRecognitionSession(manager, captureActive = { true },
+            processorFactory = { { error("replay supplies shop observations") } }, actionScope = this, clock = { now },
+            routeLoader = { route }, routeExecutionGate = { LabyrinthExecutionGateResult.Allowed(route, "offline") },
+            nodeTemplateLoader = { NodeTemplateSet(emptyMap()) },
+            actionExecutor = SessionBoundActionExecutor(manager) { action ->
+                if (!rejectedOnce) {
+                    rejectedOnce = true
+                    AutomationBackendResult.Rejected(GAME_NOT_FOREGROUND_REASON)
+                } else {
+                    inputs += action
+                    AutomationBackendResult.Completed
+                }
+            })
+        val process = session.javaClass.declaredMethods.single {
+            it.name.startsWith("processFrameResult-") && it.parameterCount == 6
+        }.apply { isAccessible = true }
+        suspend fun feed(result: LabyrinthEntryFrameResult, advance: Long = 2_000L) {
+            now += advance
+            suspendCoroutineUninterceptedOrReturn<Unit> { continuation ->
+                try {
+                    process.invoke(session, requireNotNull(session.state.value.sessionId).value, result,
+                        WIDTH, HEIGHT, now, continuation)
+                } catch (failure: InvocationTargetException) { throw failure.targetException }
+            }
+            runCurrent()
+        }
+        val stock = shelf()
+        val top = stock.copy(shopObservation = requireNotNull(stock.shopObservation).copy(viewport = LabyrinthShopViewport(true, false, 0)))
+        val bottom = stock.copy(shopObservation = requireNotNull(stock.shopObservation).copy(viewport = LabyrinthShopViewport(false, true, 1000),
+            visualFingerprint = 82L))
+        val runtime = session.kernelRuntime
+        try {
+            assertTrue(session.startAutomation(1L) is LabyrinthEntryRecognitionStartResult.Started)
+            session.javaClass.getDeclaredField("entryPhaseComplete").apply { isAccessible = true }.setBoolean(session, true)
+            runCurrent()
+
+            // First swipe is transiently rejected because the game lost foreground.
+            repeat(3) { feed(top) }
+            assertTrue(rejectedOnce)
+            assertTrue(inputs.isEmpty())
+            assertEquals(LabyrinthEntryRecognitionStatus.RUNNING, session.state.value.status)
+            assertTrue(session.state.value.message.orEmpty().contains("游戏不在前台"))
+
+            // Once foreground returns, scan retries cleanly and completes the refresh without stopping.
+            repeat(2) { feed(top) }
+            assertEquals(1, inputs.size)
+            assertTrue((inputs.single() as AutomationAction.Swipe).let { it.start.y > it.end.y })
+            repeat(3) { feed(bottom) }
+            assertEquals(2, inputs.size)
+            repeat(2) { feed(top) }
+            assertEquals(3, inputs.size)
+            assertEquals(LabyrinthEntryRecognitionStatus.RUNNING, session.state.value.status)
+            assertEquals(SHOP_REFRESH.name,
+                (runtime.log.filter(KernelDomain.SHOP, K.ACTION_RECEIPT_OBSERVED).last().payload as ActionReceiptPayload).choiceId)
+        } finally {
+            session.stop()
+        }
     }
 
     private class Fixture(var area: Int = 1, private val policy: LabyrinthShopPolicy = LabyrinthShopPolicy()) {

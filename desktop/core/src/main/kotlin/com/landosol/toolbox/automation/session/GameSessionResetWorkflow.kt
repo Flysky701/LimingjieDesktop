@@ -34,6 +34,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import com.landosol.toolbox.core.logging.AppLogger
+import com.landosol.toolbox.vision.NativeBitmap
 
 enum class GameSessionResetStatus { IDLE, RUNNING, STOPPED, ERROR }
 
@@ -150,10 +151,18 @@ class GameSessionResetWorkflow(
     private val actionScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
     private val configurationGate: com.landosol.toolbox.automation.TaskConfigurationGate = com.landosol.toolbox.automation.TaskConfigurationGate(),
     private val debugLog: (String) -> Unit = { AppLogger.d(LOG_TAG, it) },
+    private val incidentCapture: ((String, CapturedFrame, GameSessionResetState, LabyrinthEntryFrameResult, AutomationOverlayPresentation) -> Unit)? = null,
 ) {
     private val mutex = Mutex()
     private val frameProcessorMutex = Mutex()
     private val inFlight = AtomicBoolean(false)
+    private val lastFrameLock = Any()
+    private data class RetainedResetFrame(
+        val sessionId: AutomationSessionId,
+        val frame: CapturedFrame,
+        val result: LabyrinthEntryFrameResult,
+    )
+    private var retainedFrame: RetainedResetFrame? = null
     private val _state = MutableStateFlow(GameSessionResetState())
     val state: StateFlow<GameSessionResetState> = _state.asStateFlow()
 
@@ -712,6 +721,7 @@ class GameSessionResetWorkflow(
                 debugFramePublisher?.let { publish ->
                     runCatching { publish(frame, _state.value, result, buildOverlayPresentation(sessionId)) }
                 }
+                retainLastFrameForIncident(sessionId, frame, result)
                 handleObservation(
                     sessionId = sessionId,
                     result = result,
@@ -972,6 +982,25 @@ class GameSessionResetWorkflow(
         message: String,
     ): Boolean {
         if (activeSessionId != sessionId) return false
+        val retained = takeRetainedFrame()
+        try {
+            val capture = incidentCapture
+            if (status == GameSessionResetStatus.ERROR && capture != null &&
+                retained != null && retained.sessionId == sessionId && !retained.frame.bitmap.isRecycled
+            ) {
+                val terminalState = _state.value.copy(
+                    status = status,
+                    stage = terminalStage,
+                    message = message,
+                )
+                val presentation = buildOverlayPresentation(sessionId)
+                runCatching {
+                    capture(message, retained.frame, terminalState, retained.result, presentation)
+                }
+            }
+        } finally {
+            retained?.let { recycle(it.frame) }
+        }
         activeSessionId = null
         resetFlowJob = null
         pauseStartedAt = Long.MIN_VALUE
@@ -992,6 +1021,37 @@ class GameSessionResetWorkflow(
             )
         }
         return stopped
+    }
+
+    private fun retainLastFrameForIncident(
+        sessionId: AutomationSessionId,
+        frame: CapturedFrame,
+        result: LabyrinthEntryFrameResult,
+    ) {
+        if (incidentCapture == null || frame.bitmap.isRecycled) return
+        val copy = runCatching {
+            val pixels = frame.bitmap.copyToPixelImage()
+            frame.copy(bitmap = NativeBitmap.fromOwnedPixels(pixels.pixels, pixels.width, pixels.height))
+        }.getOrNull() ?: return
+        var stored = false
+        val previous = synchronized(lastFrameLock) {
+            if (activeSessionId != sessionId) {
+                null
+            } else {
+                stored = true
+                val old = retainedFrame
+                retainedFrame = RetainedResetFrame(sessionId, copy, result)
+                old
+            }
+        }
+        if (!stored) {
+            recycle(copy)
+        }
+        previous?.let { recycle(it.frame) }
+    }
+
+    private fun takeRetainedFrame(): RetainedResetFrame? = synchronized(lastFrameLock) {
+        retainedFrame.also { retainedFrame = null }
     }
 
     private fun buildOverlayPresentation(sessionId: AutomationSessionId): AutomationOverlayPresentation {

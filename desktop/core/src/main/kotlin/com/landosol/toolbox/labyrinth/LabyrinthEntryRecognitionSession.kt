@@ -71,8 +71,10 @@ import com.landosol.toolbox.labyrinth.vision.LABYRINTH_BATTLE_CHARACTER_SAFE_CON
 import com.landosol.toolbox.labyrinth.vision.NODE_SEARCH_MODE_DEFERRED
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleElementFilter
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleFailureLayout
+import com.landosol.toolbox.labyrinth.vision.LabyrinthAnchorScores
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryFrameResult
 import com.landosol.toolbox.labyrinth.vision.LabyrinthCharacterMatch
+import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleTeamObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleTeamRecognitionState
@@ -280,6 +282,7 @@ class LabyrinthEntryRecognitionSession(
     private val externalRunScoreProvider: ((runId: String?, sessionId: AutomationSessionId) -> Long?)? = null,
     private val onKernelTraceStopped: ((String) -> Unit)? = null,
     private val fastCaptureActive: () -> Boolean = { false },
+    private val incidentCapture: ((String, CapturedFrame, LabyrinthEntryRecognitionSessionState, LabyrinthEntryFrameResult, AutomationOverlayPresentation) -> Unit)? = null,
 ) {
     @Volatile var battleValueEstimator: LabyrinthBattleValueEstimator? = null
         private set
@@ -328,6 +331,14 @@ class LabyrinthEntryRecognitionSession(
     }
     private val shadowBattleRecorder = LabyrinthShadowBattleRecorder()
     @Volatile private var plannedShopImprintIsChoice: Boolean? = null
+    private data class ActiveFrameContext(
+        val sessionId: AutomationSessionId,
+        val frame: CapturedFrame,
+        val result: LabyrinthEntryFrameResult?,
+    )
+    @Volatile private var activeFrameContext: ActiveFrameContext? = null
+    private val terminalIncidentCaptured = AtomicBoolean(false)
+    @Volatile private var currentFrameTriggeredStop = false
     val kernelBundle = LabyrinthKernelBundle(
         kernelRuntime, object : ShopPurchaseTarget() {
             override var relicId by this@LabyrinthEntryRecognitionSession::plannedShopPurchaseRelicId
@@ -1648,6 +1659,9 @@ class LabyrinthEntryRecognitionSession(
         exEncounter.reset()
         resetEffectiveCharacterScan()
         runScoreCollector = LabyrinthRunScoreCollector()
+        terminalIncidentCaptured.set(false)
+        currentFrameTriggeredStop = false
+        activeFrameContext = null
         runStartedAt = clock()
         actionPlanner = if (dryRun) null else createActionPlanner()
         activeRunStartedAt = initialRunSnapshot?.startedAt
@@ -1842,6 +1856,8 @@ class LabyrinthEntryRecognitionSession(
         stopKernelSession(reason)
         closeFramePipeline()
         diagnosticLane.clear()
+        activeFrameContext = null
+        currentFrameTriggeredStop = false
         invalidateBalancedPlanning()
         synchronized(roleDecisionPublishLock) { roleDecisionGeneration.incrementAndGet() }
         firstFrameWatchdog?.cancel()
@@ -1880,6 +1896,7 @@ class LabyrinthEntryRecognitionSession(
             status = LabyrinthEntryRecognitionStatus.STOPPED,
             sessionId = null,
             paused = false,
+            nodeBindings = null,
             message = reason,
         )
         if (balancedMode) {
@@ -2012,12 +2029,16 @@ class LabyrinthEntryRecognitionSession(
                 lastNodeScanHoldReason = null
                 lastNodeScanQueryTimestampMillis = if (completed.queryUsed) frame.timestampMillis else null
                 currentFrameForcedByOcr = completed.forcedByOcr
+                currentFrameTriggeredStop = false
+                activeFrameContext = ActiveFrameContext(sessionId, frame, enrichedResult)
                 try {
                     processFrameResult(sessionId, enrichedResult, balancedDetailWidth, balancedDetailHeight, frame.timestampMillis)
                 } finally {
+                    activeFrameContext = null
                     currentFrameForcedByOcr = false
                 }
-                if ((activeSessionId == sessionId || stopRequested.get()) && !_state.value.paused &&
+                val triggeredStop = currentFrameTriggeredStop
+                if ((activeSessionId == sessionId || stopRequested.get() || triggeredStop) && !_state.value.paused &&
                     !manualPauseRequested.get() && request.lifecycleEpoch == lifecycleEpoch.get() &&
                     request.shopEvidenceVersion == shopEvidenceVersion
                 ) {
@@ -2042,7 +2063,7 @@ class LabyrinthEntryRecognitionSession(
                         // All presentation/state is built on T2; worker reads only captured values.
                         val stateSnapshot = _state.value
                         val presentation = buildOverlayPresentation(sessionId)
-                        if (stopRequested.get()) {
+                        if (stopRequested.get() || triggeredStop) {
                             publisher(frame, stateSnapshot, enrichedResult, presentation)
                         } else {
                             val diagnosticLease = frameLease.retain()
@@ -2220,6 +2241,8 @@ class LabyrinthEntryRecognitionSession(
         val frameGeneration = roleDecisionGeneration.get()
         val frameShopVersion = shopEvidenceVersion
         val ocrEvidence = currentOcrEvidence()
+        currentFrameTriggeredStop = false
+        activeFrameContext = ActiveFrameContext(sessionId, frame, result = null)
         runCatching {
             lastNodeScanHoldReason = null
             lastNodeScanQueryTimestampMillis = null
@@ -2232,6 +2255,7 @@ class LabyrinthEntryRecognitionSession(
                     processor(frame)
                 }.copy(initial1088RefinementContext = refinementContext)
             } finally { nodeScanFrameTimestampMillis = null }
+            activeFrameContext = ActiveFrameContext(sessionId, frame, result)
             val measuredVisionMillis = (System.nanoTime() - visionStarted) / 1_000_000
             val handlingStarted = System.nanoTime()
             // stop()/pause may run while an expensive frame is being recognized. Never let that
@@ -2246,7 +2270,7 @@ class LabyrinthEntryRecognitionSession(
                 frameHeight = frameHeight,
                 timestampMillis = frame.timestampMillis,
             )
-            if ((activeSessionId == sessionId || stopRequested.get()) && !_state.value.paused &&
+            if ((activeSessionId == sessionId || stopRequested.get() || currentFrameTriggeredStop) && !_state.value.paused &&
                 !manualPauseRequested.get() && roleDecisionGeneration.get() == frameGeneration &&
                 frameShopVersion == shopEvidenceVersion && frame.timestampMillis > shopRequiredCapturedAfter
             ) {
@@ -2275,14 +2299,41 @@ class LabyrinthEntryRecognitionSession(
         }.onFailure { error ->
             handleFrameFailure(sessionId, error)
         }
-            .also { recycle(frame) }
+            .also {
+                activeFrameContext = null
+                currentFrameTriggeredStop = false
+                recycle(frame)
+            }
     }
 
     private fun handleFrameFailure(sessionId: AutomationSessionId, error: Throwable) {
         if (activeSessionId != sessionId) return
         val reason = "入口识别失败：${error.message ?: "未知错误"}"
         _state.value = _state.value.copy(message = reason)
+        captureActiveIncident(sessionId, reason)
         requestStopAfterFailure(sessionId, reason)
+    }
+
+    private fun captureActiveIncident(sessionId: AutomationSessionId, reason: String) {
+        val capture = incidentCapture ?: return
+        val active = activeFrameContext?.takeIf { it.sessionId == sessionId && !it.frame.bitmap.isRecycled } ?: return
+        if (!terminalIncidentCaptured.compareAndSet(false, true)) return
+        val result = active.result ?: LabyrinthEntryFrameResult(
+            observation = LabyrinthEntryPageObservation(
+                state = LabyrinthEntryPageState.UNKNOWN,
+                confidence = 0.0,
+                stateScores = emptyMap(),
+                anchorScores = LabyrinthAnchorScores(emptyMap()),
+                reason = reason,
+            ),
+            matchedFeatures = emptyList(),
+            elapsedMillis = 0L,
+            frameWidth = active.frame.bitmap.width,
+            frameHeight = active.frame.bitmap.height,
+        )
+        val snapshot = _state.value.copy(message = reason)
+        val presentation = buildOverlayPresentation(sessionId)
+        runCatching { capture(reason, active.frame, snapshot, result, presentation) }
     }
 
     private suspend fun processFrameResult(
@@ -2365,6 +2416,7 @@ class LabyrinthEntryRecognitionSession(
             frameCount = current.frameCount + 1,
             lastResult = result,
             initial1088Recovery = null,
+            nodeBindings = null,
             pathBDecisionSummary = current.pathBDecisionSummary?.takeIf {
                 previousPage == result.observation.state ||
                     (previousPage != null && labyrinthPageUiOwner(previousPage) == LabyrinthPageUiOwner.SHOP &&
@@ -2796,7 +2848,9 @@ class LabyrinthEntryRecognitionSession(
     }
 
     private fun requestStopAfterFailure(sessionId: AutomationSessionId, reason: String) {
-        if (!stopRequested.compareAndSet(false, true)) return
+        if (activeSessionId != sessionId || !stopRequested.compareAndSet(false, true)) return
+        currentFrameTriggeredStop = true
+        captureActiveIncident(sessionId, reason)
         actionScope.launch {
             if (activeSessionId == sessionId) stopFromRunLogic(reason)
         }
@@ -5041,7 +5095,7 @@ class LabyrinthEntryRecognitionSession(
                         },
                     )
                 } else {
-                    finishFromPlanner(sessionId, decision.reason)
+                    finishFromPlannerWithoutIncident(sessionId, decision.reason)
                 }
             is LabyrinthEntryActionDecision.Stop -> finishFromPlanner(sessionId, decision.reason)
         }
@@ -5125,10 +5179,23 @@ class LabyrinthEntryRecognitionSession(
         eventChoiceRejectedIds.clear()
     }
 
-    private fun finishFromPlanner(sessionId: AutomationSessionId, reason: String, stopImmediately: Boolean = false) {
+    private fun finishFromPlanner(sessionId: AutomationSessionId, reason: String, stopImmediately: Boolean = false) =
+        finishFromPlannerInternal(sessionId, reason, stopImmediately, captureIncidentOnStop = true)
+
+    private fun finishFromPlannerWithoutIncident(sessionId: AutomationSessionId, reason: String) =
+        finishFromPlannerInternal(sessionId, reason, stopImmediately = false, captureIncidentOnStop = false)
+
+    private fun finishFromPlannerInternal(
+        sessionId: AutomationSessionId,
+        reason: String,
+        stopImmediately: Boolean,
+        captureIncidentOnStop: Boolean,
+    ) {
         if (_state.value.paused || manualPauseRequested.get()) return
         if (stopImmediately) {
             if (activeSessionId != sessionId || !stopRequested.compareAndSet(false, true)) return
+            currentFrameTriggeredStop = true
+            if (captureIncidentOnStop) captureActiveIncident(sessionId, reason)
             actionScope.launch {
                 if (activeSessionId != sessionId) return@launch
                 if (_state.value.paused || manualPauseRequested.get()) {
@@ -5140,6 +5207,8 @@ class LabyrinthEntryRecognitionSession(
             return
         }
         if (!beginGuardedAction(requireFreshEvidence = false)) return
+        currentFrameTriggeredStop = true
+        if (captureIncidentOnStop) captureActiveIncident(sessionId, reason)
         launchGuardedAction(requireFreshEvidence = false) {
             if (activeSessionId == sessionId && !_state.value.paused && !manualPauseRequested.get()) {
                 stopFromRunLogic(reason)
@@ -5526,14 +5595,14 @@ class LabyrinthEntryRecognitionSession(
         }
     }
 
-    private fun shopSwipeAction(width: Int, height: Int, up: Boolean, short: Boolean): AutomationAction.Swipe? {
+    private fun shopSwipeAction(width: Int, height: Int, up: Boolean, ratio: Float = 1f): AutomationAction.Swipe? {
         if (width <= 0 || height <= 0) return null
         val x = width * SHOP_SWIPE_X_RATIO
         val top = height * SHOP_SWIPE_TOP_Y_RATIO
         val bottom = height * SHOP_SWIPE_BOTTOM_Y_RATIO
         val from = if (up) bottom else top
         val to = if (up) top else bottom
-        val end = if (short) from + (to - from) * 0.15f else to
+        val end = from + (to - from) * ratio.coerceIn(0.15f, 1f)
         return AutomationAction.Swipe(ScreenPoint(x, from), ScreenPoint(x, end), SHOP_SCROLL_DURATION_MILLIS)
     }
 
@@ -5555,7 +5624,8 @@ class LabyrinthEntryRecognitionSession(
             else -> return
         }
         val alignment = step is LabyrinthShopScanController.Step.Reposition
-        val swipe = shopSwipeAction(width, height, up, short = alignment) ?: return
+        val ratio = (step as? LabyrinthShopScanController.Step.Reposition)?.ratio ?: 1f
+        val swipe = shopSwipeAction(width, height, up, ratio = ratio) ?: return
         if (!beginGuardedAction()) return
         val id = shopScan.submitSwipe(up, shop, clock(), alignment)
         launchGuardedAction(onSuppressed = { shopScan.swipeNotExecuted(id) }) {
@@ -5581,7 +5651,14 @@ class LabyrinthEntryRecognitionSession(
                             lastActionLabel = label, message = label + "，等待新商品画面稳定")
                         overlayCoordinator.update(sessionId, buildOverlayPresentation(sessionId))
                     }
-                    is AutomationActionResult.Rejected -> shopScan.swipeNotExecuted(id, outcome.reason)
+                    is AutomationActionResult.Rejected -> {
+                        if (outcome.reason == GAME_NOT_FOREGROUND_REASON) {
+                            shopScan.swipeNotExecuted(id, reason = null)
+                            publishWaitingForGameForeground(sessionId)
+                        } else {
+                            shopScan.swipeNotExecuted(id, outcome.reason)
+                        }
+                    }
                     else -> shopScan.swipeNotExecuted(id)
                 }
             } catch (failure: Exception) {
@@ -5977,13 +6054,14 @@ class LabyrinthEntryRecognitionSession(
         val context = LabyrinthRoleDecisionContext(defenseMarkStacks = defenseStacks)
         val planningContext = buildRunPlanningContext()
         val imprintPool = shopDomain.choiceImprintPool
-        val preferredImprint = shopDomain.preferredImprintCharacterId
+        val initialPreferredImprint = shopDomain.preferredImprintCharacterId
         val visibleCandidates = viewport.visibleCharacters.filter { card ->
             imprintPool.isEmpty() || card.characterId?.let(::canonicalLabyrinthRoleId) in imprintPool
         }
-        if (preferredImprint != null &&
-            visibleCandidates.none { it.trusted && it.characterId?.let(::canonicalLabyrinthRoleId) == preferredImprint } &&
-            seekShopImprintRole(sessionId, result, viewport, preferredImprint, timestampMillis)) return
+        if (initialPreferredImprint != null &&
+            visibleCandidates.none { it.trusted && it.characterId?.let(::canonicalLabyrinthRoleId) == initialPreferredImprint } &&
+            seekShopImprintRole(sessionId, result, viewport, initialPreferredImprint, timestampMillis)) return
+        val preferredImprint = shopDomain.preferredImprintCharacterId
         val decision = if (balancedMode) {
             val candidates = visibleCandidates
             val key = listOf(sessionId, roleDecisionGeneration.get(), balancedSceneEpoch, planner,
@@ -6069,29 +6147,80 @@ class LabyrinthEntryRecognitionSession(
         val direction = when (search) {
             LabyrinthBattleRosterSearchDecision.TO_TOP -> LabyrinthBattleRosterScrollDirection.TO_TOP
             LabyrinthBattleRosterSearchDecision.NEXT_PAGE -> LabyrinthBattleRosterScrollDirection.NEXT_PAGE
-            LabyrinthBattleRosterSearchDecision.WAIT_FOR_SETTLE -> return true
-            LabyrinthBattleRosterSearchDecision.EXHAUSTED, LabyrinthBattleRosterSearchDecision.UNAVAILABLE -> return false
+            LabyrinthBattleRosterSearchDecision.WAIT_FOR_SETTLE ->
+                return handleShopImprintSeekBlocked(sessionId, now, preferredId, "商店选择印记：等待角色列表稳定以查找计划角色")
+            LabyrinthBattleRosterSearchDecision.EXHAUSTED, LabyrinthBattleRosterSearchDecision.UNAVAILABLE -> {
+                fallbackShopImprintSeek(preferredId, "search=${search.name}", blockedMillis = 0L)
+                return false
+            }
         }
-        if (frame.frameWidth <= 0 || frame.frameHeight <= 0 || !beginGuardedAction()) return true
+        if (frame.frameWidth <= 0 || frame.frameHeight <= 0 || !beginGuardedAction()) {
+            return handleShopImprintSeekBlocked(sessionId, now, preferredId, "商店选择印记：等待执行角色列表滚动")
+        }
         val upper = ScreenPoint(frame.frameWidth * 0.75f, frame.frameHeight * 0.43f)
         val lower = ScreenPoint(frame.frameWidth * 0.75f, frame.frameHeight * 0.67f)
         val toTop = direction == LabyrinthBattleRosterScrollDirection.TO_TOP
         val swipe = AutomationAction.Swipe(if (toTop) upper else lower, if (toTop) lower else upper,
             SHOP_SCROLL_DURATION_MILLIS)
         launchGuardedAction {
-            val executor = actionExecutor ?: return@launchGuardedAction
-            if (executeBalancedAction(executor, sessionId, swipe) is AutomationActionResult.Executed &&
-                activeSessionId == sessionId) {
-                val landed = clock()
-                shopImprintRoleSearch.recordExecutedScroll(direction, viewport.scrollbar.position)
-                invalidateShopEvidence()
-                lastPostEntryActionAt = now
-                lastPostEntryActionLandedAt = landed
-                _state.value = _state.value.copy(actionCount = _state.value.actionCount + 1,
-                    message = "商店选择印记：查找计划角色")
-            } else noteEventFreeRoleBlocked(sessionId, now, "商店选择印记：角色列表滚动未执行")
+            val executor = actionExecutor
+            if (executor == null) {
+                handleShopImprintSeekBlocked(sessionId, now, preferredId, "商店选择印记：动作执行器不可用")
+                return@launchGuardedAction
+            }
+            when (val outcome = executeBalancedAction(executor, sessionId, swipe)) {
+                is AutomationActionResult.Executed -> if (activeSessionId == sessionId) {
+                    val landed = clock()
+                    shopImprintRoleSearch.recordExecutedScroll(direction, viewport.scrollbar.position)
+                    invalidateShopEvidence()
+                    lastPostEntryActionAt = now
+                    lastPostEntryActionLandedAt = landed
+                    resetEventFreeRoleProgress()
+                    _state.value = _state.value.copy(actionCount = _state.value.actionCount + 1,
+                        message = "商店选择印记：查找计划角色")
+                }
+                is AutomationActionResult.Rejected -> if (activeSessionId == sessionId) {
+                    if (outcome.reason == GAME_NOT_FOREGROUND_REASON) {
+                        publishWaitingForGameForeground(sessionId)
+                    } else {
+                        handleShopImprintSeekBlocked(
+                            sessionId,
+                            now,
+                            preferredId,
+                            "商店选择印记：角色列表滚动被拒绝（${outcome.reason}）",
+                        )
+                    }
+                }
+                else -> Unit
+            }
         }
         return true
+    }
+
+    private fun handleShopImprintSeekBlocked(
+        sessionId: AutomationSessionId,
+        now: Long,
+        preferredId: String,
+        reason: String,
+    ): Boolean {
+        if (eventFreeRoleBlockedSince == Long.MIN_VALUE) eventFreeRoleBlockedSince = now
+        val blockedMillis = (now - eventFreeRoleBlockedSince).coerceAtLeast(0L)
+        if (labyrinthEventFreeRoleBlockedAction(blockedMillis) == LabyrinthEventFreeRoleBlockedAction.STOP) {
+            fallbackShopImprintSeek(preferredId, reason, blockedMillis)
+            _state.value = _state.value.copy(
+                message = "商店选择印记：查找计划角色超过${blockedMillis / 1000}秒未推进，回退选择当前可见最优角色",
+            )
+            return false
+        }
+        noteEventFreeRoleBlocked(sessionId, now, reason)
+        return true
+    }
+
+    private fun fallbackShopImprintSeek(preferredId: String, reason: String, blockedMillis: Long) {
+        nodeLog("shop-imprint-seek-fallback preferred=$preferredId blockedMs=$blockedMillis reason=$reason", warning = true)
+        shopImprintRoleSearch.reset()
+        shopDomain.clearPreferredImprintCharacter()
+        resetEventFreeRoleProgress()
     }
 
     private fun resetEventFreeRoleProgress() {
@@ -9054,7 +9183,7 @@ class LabyrinthEntryRecognitionSession(
         _state.value = current.copy(routeProgress = progress.copy(complete = true), runSummary = summary)
         nodeLog("run-result-complete durationMs=${summary.durationMillis} score=${summary.score ?: "unread"}")
         pendingTerminalOutcome = LabyrinthRunTerminalOutcome.CLEARED
-        finishFromPlanner(sessionId, "已完成最终结算并返回黎明界主页 · ${summary.description()}")
+        finishFromPlannerWithoutIncident(sessionId, "已完成最终结算并返回黎明界主页 · ${summary.description()}")
     }
 
     private fun anchorRect(result: LabyrinthEntryFrameResult, anchorId: String): EntryPixelRect? =
