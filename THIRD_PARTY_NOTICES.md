@@ -18,8 +18,8 @@ Companion repository: <https://github.com/Flysky701/LimingjieNN>
 
 Provides offline two-tower battle neural network training, the Path B global score planning
 reference implementation, and the bundled ONNX battle model (`tower_a.onnx`, `tower_b.onnx`,
-`manifest.json`, `golden_io.json`, and `feature_pack.json`) verified by SHA-256 during
-Windows desktop packaging.
+`manifest.json`, `golden_io.json`, `feature_pack.json`, and `eval_summary.json`, alongside
+`SHA256SUMS.txt`) verified by SHA-256 during Windows desktop packaging.
 
 ## AutoPCR
 
@@ -62,7 +62,7 @@ distribution obligations or replace the derived catalog before public redistribu
 
 The Chinese-service unit and skill database is used as an ID/skill
 schema reference during resource validation; the SQLite database itself is
-not bundled in the APK:
+not bundled in the desktop distribution:
 <https://github.com/SonderXiaoming/priconne-database>
 
 ## redive.estertion.win unit images
@@ -81,7 +81,7 @@ Owned by this project's owner; its Kotlin code, visual resources, tests, and axi
 Database releases are supplied through <https://github.com/wbero/autopcr-db-builder>.
 The app downloads and validates the database at runtime; game data ownership remains with the original rights holders.
 
-## Android and Kotlin libraries
+## Kotlin, Compose, and JVM libraries
 
 AndroidX, Kotlin, Gradle, OkHttp, kotlinx.serialization, and other build/runtime dependencies are subject to their respective licenses.
 The game protocol MessagePack and AES-CBC layer is a native Kotlin implementation in this repository.

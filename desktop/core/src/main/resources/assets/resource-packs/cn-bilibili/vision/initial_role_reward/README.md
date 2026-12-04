@@ -18,7 +18,7 @@
 
 ## 角色身份识别
 
-`AndroidLabyrinthRoleRewardNameResolver` 先读取三名候选名称，通过统一名称表解析；文字证据不足时，调用 `icons.json` 和 `LabyrinthCharacterIconMatcher` 做头像回退及名称辅助。页面提供左、中、右三个候选的名称与头像 ROI，确认身份后选择。
+`LabyrinthRoleRewardNameResolver` 先读取三名候选名称，通过统一名称表解析；文字证据不足时，调用 `icons.json` 和 `LabyrinthCharacterIconMatcher` 做头像回退及名称辅助。页面提供左、中、右三个候选的名称与头像 ROI，确认身份后选择。
 
 历史名称回归素材：
 
@@ -26,4 +26,4 @@
 - `characters/character_1233_name.png`：涅娅，角色 ID `1233`
 - `characters/character_1256_name.png`：碧卡拉，角色 ID `1256`
 
-名称和头像证据不足时等待下一帧。桌面自动执行使用 1920×1080 横屏，样本统计见 `desktop/ocr/evaluation/`。
+名称和头像证据不足时等待下一帧。桌面自动执行支持 1920×1080 与 1280×720（开放测试）横屏，样本统计见 `desktop/ocr/evaluation/`。
