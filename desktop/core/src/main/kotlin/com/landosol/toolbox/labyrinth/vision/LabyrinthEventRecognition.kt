@@ -77,6 +77,7 @@ data class LabyrinthEventOcrDiagnostics(
     val status: String,
     val cropRect: EntryPixelRect? = null,
     val fingerprint: String? = null,
+    val titleFingerprint: String? = null,
     val completeLayoutCount: Int? = null,
     val buttonConfidencesByOptionCount: Map<Int, List<Double>> = emptyMap(),
     val cache: LabyrinthEventOcrCacheDiagnostics? = null,

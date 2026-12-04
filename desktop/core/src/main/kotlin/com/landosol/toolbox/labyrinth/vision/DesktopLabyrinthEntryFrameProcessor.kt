@@ -350,7 +350,8 @@ class DesktopLabyrinthEntryFrameProcessor private constructor(
             readUnknownOptionText: () -> Boolean = { false },
             shopEvidenceVersion: () -> Long = { 0 },
             allowUnknownDifficultyExOcr: () -> Boolean = { true },
-            allowMapMoveDialogOcr: () -> Boolean = { true },
+            readSessionExpiryDialog: () -> Boolean = { false },
+            isShopRefreshPending: () -> Boolean = { false },
         ): DesktopLabyrinthEntryFrameProcessor {
             val entryTemplates = LabyrinthEntryTemplateLoader(context).load()
             val preScaledTemplates = captureFrameSize()?.let { (width, height) ->
@@ -398,8 +399,9 @@ class DesktopLabyrinthEntryFrameProcessor private constructor(
                 shopItemResolver = LabyrinthShopItemResolver(),
                 shopCoinResolver = LabyrinthShopCoinResolver(),
                 shopRefreshResolver = LabyrinthShopRefreshResolver(
-                    allowMapMoveDialogOcr = allowMapMoveDialogOcr,
+                    readSessionExpiryDialog = readSessionExpiryDialog,
                     submitFeeRead = DesktopChineseRoleNameOcr::readSingleLineAsync,
+                    isShopRefreshPending = isShopRefreshPending,
                 ),
                 roleRewardNameResolver = LabyrinthRoleRewardNameResolver(
                     names = characterIconMatcher.characterNames(),

@@ -58,12 +58,14 @@ internal class ModelGuidedBattleTeamSearcher(
         }
         val context = valueContext.ruleContext
         val isBoss = valueContext.isBossBattle || requestedBossTeamCount > 1 || context.optimizeBossVanguardSynergy
+        val questId = valueContext.questId
+        val unknownNormal = questId == BattleExam.UNRECOGNIZED_QUEST && !isBoss && !valueContext.isExBattle && estimator.supportsUnknownNormal
         val exam = BattleExam(valueContext.questId, valueContext.area, isBoss, isEx = valueContext.isExBattle,
             isFinalBoss = valueContext.isFinalBoss, origin = valueContext.origin)
         val evaluator = OrderedBattlePackEvaluator(exam, EnhancementEffects(valueContext.enhanceNodeIds, valueContext.relicIds),
             startingTeamIndex = valueContext.startingTeamIndex)
         val teamPriority = compareByDescending<EvaluatedTeam> { it.utility }
-            .thenByDescending { it.value.conservativeWinProbability() }
+            .thenByDescending { it.value.conservativeWinProbability(questId) }
             .thenByDescending { it.value.damageMean }
             .thenByDescending { it.value.winRemTime }
             .then(battleTeamIdOrder)
@@ -127,7 +129,7 @@ internal class ModelGuidedBattleTeamSearcher(
                         return Outcome.Fallback(BattleModelDecisionStatus.LOAD_OR_INFERENCE_FAILED, "模型返回的胜率数量与候选队数不一致")
                     }
                     batch.zip(estimate.values).forEach { (ids, value) ->
-                        val utility = battleTeamUtility(value, valueContext.strategyStyle, isBoss, valueContext.reviveAvailable)
+                        val utility = battleTeamUtility(value, valueContext.strategyStyle, isBoss, valueContext.reviveAvailable, questId)
                         evaluated[ids] = EvaluatedTeam(ids, value, utility)
                     }
                 }
@@ -278,17 +280,17 @@ internal class ModelGuidedBattleTeamSearcher(
             rawLeadSolo.value.conservativeWinProbability() < valueContext.strategyStyle.bossSoloMinPWin && fullTeamSlots >= 2
         val effectiveTeamCount = minOf(
             if (autoDowngraded) autoDowngradeBossMaxTeams else requestedBossTeamCount,
-            fullTeamSlots,
+            fullTeamSlots.coerceAtLeast(1),
         )
         val leadSolo = if (effectiveTeamCount == 1 && failedUnitIdSets.isNotEmpty() && maxFailedOverlap(rawLeadSolo.unitIds) >= 4) {
             val bestDiverse = ranked.firstOrNull { maxFailedOverlap(it.unitIds) <= 3 }
-            val leadProbability = rawLeadSolo.value.conservativeWinProbability()
+            val leadProbability = rawLeadSolo.value.conservativeWinProbability(questId)
+            val diverseProbability = bestDiverse?.value?.conservativeWinProbability(questId) ?: 0.0
             val acceptDiverse = bestDiverse != null && when {
                 failedUnitIdSets.size >= 2 ->
-                    bestDiverse.value.conservativeWinProbability() >= BattleConfidenceTier.MARGINAL_THRESHOLD ||
-                        leadProbability - bestDiverse.value.conservativeWinProbability() <= 0.20
+                    diverseProbability >= BattleConfidenceTier.MARGINAL_THRESHOLD || leadProbability - diverseProbability <= 0.20
                 else ->
-                    leadProbability - bestDiverse.value.conservativeWinProbability() <= 0.08
+                    leadProbability - diverseProbability <= 0.08
             }
             if (acceptDiverse) requireNotNull(bestDiverse) else rawLeadSolo
         } else {
@@ -327,8 +329,8 @@ internal class ModelGuidedBattleTeamSearcher(
             }
         }
         val ruleLeadProb = ruleValues.firstOrNull()?.pWin
-        val adoptionNote = if (tier == BattleConfidenceTier.UNSAFE && ruleValues.isNotEmpty()) {
-            val ruleProb = combinedMultiTeamPassProb(ruleValues)
+        val adoptionNote = if (tier == BattleConfidenceTier.UNSAFE && !unknownNormal && ruleValues.isNotEmpty()) {
+            val ruleProb = combinedMultiTeamPassProb(ruleValues, questId)
             val ruleTotalDamage = ruleValues.sumOf { it.damageMean }
             val nnTotalDamage = packing.sumOf { it.value.damageMean }
             if (effectiveProb >= ruleProb + 0.15 ||
@@ -341,7 +343,9 @@ internal class ModelGuidedBattleTeamSearcher(
             teams,
             BattleModelAssessment(
                 tier, lead.pWin, lead.winRemTime, lead.damageMean, evaluated.size + supplements.size,
-                adopted = tier != BattleConfidenceTier.UNSAFE || adoptionNote != null, jointWinProbability = joint,
+                // A rule fallback would discard the matchup floor used to select this formation.
+                adopted = tier != BattleConfidenceTier.UNSAFE || adoptionNote != null || unknownNormal && lead.clusterWinProbs.size == 4,
+                jointWinProbability = joint,
                 plannedTeams = teams.map { team -> team.map(LabyrinthRoleProfile::characterId) },
                 teamWinProbabilities = packing.map { it.value.pWin },
                 autoDowngradedToMultiTeam = autoDowngraded,
@@ -351,7 +355,9 @@ internal class ModelGuidedBattleTeamSearcher(
                 expectedGold = estimate.expectedGold.takeIf { estimate.outcomes.all { outcome -> outcome.goldEstimate != null } },
                 expectedRealTimeSec = estimate.expectedRealTimeSec,
                 rankingReason = estimate.selectionReason ?: evaluator.reason(estimate),
-                conservativePWin = lead.pWinEpistemicStd?.let { lead.conservativeWinProbability() },
+                conservativePWin = lead.conservativeWinProbability(questId).takeIf {
+                    lead.pWinEpistemicStd != null || unknownNormal && lead.clusterWinProbs.size == 4
+                },
                 pWinEpistemicStd = lead.pWinEpistemicStd,
                 winRemTimeStd = lead.winRemTimeStd,
                 clusterWinProbs = lead.clusterWinProbs,

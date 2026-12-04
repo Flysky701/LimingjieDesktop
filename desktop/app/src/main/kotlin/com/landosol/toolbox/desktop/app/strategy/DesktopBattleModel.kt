@@ -140,6 +140,10 @@ internal class DesktopBattleModel(
         val active = loaded?.bundle
         val loadFailure = fallbackReason
         return object : ContextualBattleValueEstimator {
+            override val supportsUnknownNormal: Boolean get() = synchronized(this@DesktopBattleModel) {
+                active === loaded?.bundle && active?.supportsUnknownNormal == true
+            }
+
             private fun <T> contextHead(context: BattleValueContext, read: (EncodedBattleContext) -> T?): T? =
                 synchronized(this@DesktopBattleModel) {
                     if (active != null && active === loaded?.bundle) infer { read(encode(context, active::encodeContext)) }

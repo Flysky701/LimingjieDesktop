@@ -216,6 +216,50 @@ class BattleOnnxGoldenTest {
         }
     }
 
+    @Test fun unknownNormalUsesRealV3ModelForThreeAndSevenOwnedUnits() {
+        val directory = realBundleDirectory()
+        assumeTrue(directory.resolve("manifest.json").readObject().string("format") == BATTLE_BUNDLE_FORMAT_V3)
+        val runtime = roleRuntime()
+        val catalog = BattleOnnxBundle.load(directory).use { it.features.catalog }
+        val sample = goldenSample(directory)
+        val ownedUnits = context(sample, catalog).ownedUnits.mapNotNull { unit ->
+            runtime.profiles[(unit.unitId / 100).toString()]?.let { unit.copy(profile = it) }
+        }.distinctBy { it.profile.characterId }
+        assertTrue(ownedUnits.size >= 7)
+        val rule = LabyrinthRoleDecisionContext(0, currentArea = 1)
+        val combat = LabyrinthCombatContext(LabyrinthCombatKind.NORMAL)
+        DesktopBattleModel({ directory }, {}).use { owner ->
+            val estimator = owner.select(true, runtime.battleValueEstimator) as ContextualBattleValueEstimator
+            assertTrue(estimator.supportsUnknownNormal)
+            val planner = runtime.withBattleValueEstimator(estimator).battleTeamRecommendationPlanner
+            for (ownedCount in listOf(3, 7)) {
+                val units = ownedUnits.take(ownedCount)
+                val roster = units.map { it.profile.characterId }
+                val battle = BattleValueContext(BattleExam.UNRECOGNIZED_QUEST, 1, 5, units, rule, alphaRupee = 0)
+                val started = System.nanoTime()
+                val result = planner.initialRecommendation(roster, rule, battleValueContext = battle)
+                val elapsedMs = (System.nanoTime() - started) / 1_000_000.0
+                assertTrue(result.toString(), result is LabyrinthBattleTeamRecommendationResult.Ready)
+                val recommendation = (result as LabyrinthBattleTeamRecommendationResult.Ready).recommendation
+                assertEquals(BattleModelDecisionStatus.ADOPTED, recommendation.modelTrace?.status)
+                assertEquals(BattleExam.UNRECOGNIZED_QUEST, recommendation.modelTrace?.questId)
+                assertEquals(minOf(ownedCount, 5), recommendation.members.size)
+                assertTrue(recommendation.members.all { it.characterId in roster })
+                val assessment = requireNotNull(recommendation.modelAssessment)
+                assertEquals(4, assessment.clusterWinProbs.size)
+                assertTrue(assessment.clusterWinProbs.all { it in 0.0..1.0 })
+                assertTrue(requireNotNull(assessment.conservativePWin) <= assessment.clusterWinProbs.min())
+                assertTrue(requireNotNull(assessment.pWinEpistemicStd).isFinite())
+                assertTrue(requireNotNull(assessment.winRemTimeStd).isFinite())
+                assertEquals(ownedCount > 5, assessment.evaluatedCandidates > 1)
+                val log = recommendation.desktopDecisionText(combat)
+                assertTrue(log, log.startsWith("[普通战] NN编组（未知普通战）"))
+                for (label in listOf("NN胜率", "余时", "标准差", "常规", "物盾", "蓝魔像", "布丁")) assertTrue(log, label in log)
+                println("V3 unknown normal: roster=$ownedCount, candidates=${assessment.evaluatedCandidates}, elapsedMs=$elapsedMs")
+            }
+        }
+    }
+
     @Test fun pathBMarginalsReuseInterleavedBossContexts() {
         val directory = realBundleDirectory()
         val runtime = roleRuntime()

@@ -8,6 +8,8 @@ import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.math.ln
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -22,6 +24,7 @@ class BattleOnnxCompatibilityTest {
     @Test fun v1BundleWithOnlyRequiredInputsRecoversEmptyLegacyFeatures() {
         loadFixture("v1").use { bundle ->
             assertEquals(BATTLE_BUNDLE_FORMAT_V1, bundle.format)
+            assertFalse(bundle.supportsUnknownNormal)
             val catalog = bundle.features.catalog
             val unit = catalog.units.getValue(unitId).features
             assertEquals(27, unit.size)
@@ -56,6 +59,7 @@ class BattleOnnxCompatibilityTest {
 
     @Test fun unrecognizedQuestUsesTheUnknownNormalCalibrationBucket() {
         loadFixture("v3").use { bundle ->
+            assertTrue(bundle.supportsUnknownNormal)
             val team = listOf(unitId)
             val unknown = context.copy(questId = 0)
             val encoded = bundle.encodeContext(unknown)

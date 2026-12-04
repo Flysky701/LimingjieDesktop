@@ -613,6 +613,50 @@ class BattleValueStrategyTest {
         assertTrue(estimator.batches.isEmpty())
     }
 
+    @Test fun unknownNormalUsesModelForTheOnlyThreePersonFormation() {
+        val roster = modelRoster(3)
+        val profiles = roster.associateBy { it.characterId }
+        val context = LabyrinthRoleDecisionContext(0, currentArea = 1)
+        val model = ModelEstimator(supportsUnknownNormal = true, clusterWinProbs = { listOf(.8, .35, .7, .25) }) { .7 }
+        val inputs = BattleModelInputs(null, 5, emptyList(), emptyMap(), false, model, combatKind = LabyrinthCombatKind.NORMAL)
+        val ids = profiles.keys.toList()
+        val battle = requireNotNull(inputs.valueContext(ids, profiles, context))
+        assertNull(inputs.skipTrace(LabyrinthCombatKind.NORMAL, 1, ids, profiles, context))
+        for (kind in listOf(LabyrinthCombatKind.BOSS, LabyrinthCombatKind.EX)) {
+            val other = inputs.copy(combatKind = kind)
+            assertNull(other.valueContext(ids, profiles, context))
+            assertEquals(BattleModelDecisionStatus.NO_QUEST_ID, other.skipTrace(kind, 1, ids, profiles, context)?.status)
+        }
+        val result = planner(roster).withBattleValueEstimator(model).initialRecommendation(ids, context, battleValueContext = battle)
+            as LabyrinthBattleTeamRecommendationResult.Ready
+        assertEquals(BattleModelDecisionStatus.ADOPTED, result.recommendation.modelTrace?.status)
+        assertEquals(listOf(BattleExam.UNRECOGNIZED_QUEST), model.questIds)
+        assertEquals(ids.toSet(), result.recommendation.members.map { it.characterId }.toSet())
+        assertEquals(.25, requireNotNull(result.recommendation.modelAssessment?.conservativePWin), 1e-12)
+        assertEquals(BattleConfidenceTier.UNSAFE, result.recommendation.modelAssessment?.tier)
+    }
+
+    @Test fun unknownNormalProtectsAgainstPhysicalWallAndMiyakoWhileKnownQuestKeepsItsRanking() {
+        val roster = modelRoster(6)
+        val first = requireNotNull(labyrinthCharacterIdToUnitId(roster.first().characterId))
+        val last = requireNotNull(labyrinthCharacterIdToUnitId(roster.last().characterId))
+        val model = ModelEstimator(supportsUnknownNormal = true, clusterWinProbs = { team ->
+            when {
+                last !in team -> listOf(.99, .15, .96, .25)
+                first !in team -> listOf(.94, .85, .92, .21)
+                else -> listOf(.80, .79, .78, .77)
+            }
+        }) { team -> if (last !in team) .98 else if (first !in team) .93 else .81 }
+        val searcher = ModelGuidedBattleTeamSearcher(model, optimizer = null)
+        val known = modelContext(roster)
+        val unknown = known.copy(questId = BattleExam.UNRECOGNIZED_QUEST)
+        val knownResult = requireNotNull(searcher.search(known, roster, emptyList(), emptySet(), 1, false))
+        assertFalse(knownResult.teams.single().any { it == roster.last() })
+        val unknownResult = requireNotNull(searcher.search(unknown, roster, emptyList(), emptySet(), 1, false))
+        assertTrue(unknownResult.teams.single().containsAll(listOf(roster.first(), roster.last())))
+        assertEquals(.77, requireNotNull(unknownResult.assessment.conservativePWin), 1e-12)
+    }
+
     @Test fun journalContainsOnlyPythonSampleFieldsAndObservedLabels() {
         val runtime = KernelRuntime()
         val round = UUID.randomUUID()
@@ -680,6 +724,8 @@ class BattleValueStrategyTest {
         private val winRemTime: ((List<Int>) -> Double)? = null,
         private val speedAffinities: Map<Int, Double>? = null,
         private val epistemicStd: ((List<Int>) -> Double)? = null,
+        override val supportsUnknownNormal: Boolean = false,
+        private val clusterWinProbs: ((List<Int>) -> List<Double>)? = null,
         private val probability: (List<Int>) -> Double,
     ) : ContextualBattleValueEstimator {
         val batches = mutableListOf<List<List<Int>>>()
@@ -696,7 +742,7 @@ class BattleValueStrategyTest {
             val values = candidates.map { team ->
                 val win = probability(team)
                 BattleValue(win, 0.0, 1.0 - win, damageMean?.invoke(team) ?: win, 0.0, winRemTime?.invoke(team) ?: win,
-                    pWinEpistemicStd = epistemicStd?.invoke(team))
+                    pWinEpistemicStd = epistemicStd?.invoke(team), clusterWinProbs = clusterWinProbs?.invoke(team).orEmpty())
             }
             val source = sourceForBatch(batches.size)
             return BattleValueEstimate(values, source, fallbackReason.takeIf { source == BattleValueSource.RULE })

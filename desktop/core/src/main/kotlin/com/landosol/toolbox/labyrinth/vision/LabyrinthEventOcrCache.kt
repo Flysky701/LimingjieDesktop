@@ -7,7 +7,6 @@ internal class LabyrinthEventOcrCache {
         val rect: EntryPixelRect,
         /** Request-source metadata only; generic cache similarity remains unchanged. */
         val titleFingerprint: Long? = null,
-        val textFingerprint: Long? = null,
         val singleChoiceAnchored: Boolean = false,
     )
     private data class Request(val id: Long, val key: Key, val startedAt: Long)
@@ -19,6 +18,7 @@ internal class LabyrinthEventOcrCache {
         /** Comes from the request that produced cached text, never from the current lookup. */
         val requestTitleFingerprint: Long? = null,
         val sameInput: Boolean = false,
+        val sameEventTitle: Boolean = false,
         val sameSingleChoiceTitle: Boolean = false,
     )
 
@@ -49,11 +49,14 @@ internal class LabyrinthEventOcrCache {
             requireNotNull(age) < 0 -> "CLOCK_ROLLBACK"
             age >= CACHE_LIFETIME_MILLIS -> "EXPIRED"
             result.request.key.rect != key.rect -> "CROP_CHANGED"
-            requireNotNull(distance) > 8 -> "FINGERPRINT_CHANGED"
+            requireNotNull(distance) > MAX_CROP_FINGERPRINT_DISTANCE -> "FINGERPRINT_CHANGED"
             else -> "HIT"
         }
         val source = result?.request?.key
-        val sameTitle = status == "HIT" && source?.titleFingerprint == key.titleFingerprint
+        val sameTitle = status == "HIT" &&
+            source?.titleFingerprint != null &&
+            key.titleFingerprint != null &&
+            isSimilarTitleFingerprint(source.titleFingerprint, key.titleFingerprint)
         return Lookup(result?.text?.takeIf { status == "HIT" }, LabyrinthEventOcrCacheDiagnostics(
             status = status,
             ageMillis = age,
@@ -69,7 +72,8 @@ internal class LabyrinthEventOcrCache {
             cacheLifetimeMillis = CACHE_LIFETIME_MILLIS,
         ), requestTitleFingerprint = source?.titleFingerprint,
             sameInput = status == "HIT" && source == key,
-            sameSingleChoiceTitle = sameTitle && key.titleFingerprint != null &&
+            sameEventTitle = sameTitle,
+            sameSingleChoiceTitle = sameTitle &&
                 key.singleChoiceAnchored && source?.singleChoiceAnchored == true)
     }
 
@@ -102,5 +106,10 @@ internal class LabyrinthEventOcrCache {
     companion object {
         private const val CACHE_LIFETIME_MILLIS = 5_000L
         const val REQUEST_TIMEOUT_MILLIS = 5_000L
+        const val MAX_CROP_FINGERPRINT_DISTANCE = 8
+        const val MAX_TITLE_FINGERPRINT_DISTANCE = 2
+
+        fun isSimilarTitleFingerprint(first: Long, second: Long): Boolean =
+            java.lang.Long.bitCount(first xor second) <= MAX_TITLE_FINGERPRINT_DISTANCE
     }
 }

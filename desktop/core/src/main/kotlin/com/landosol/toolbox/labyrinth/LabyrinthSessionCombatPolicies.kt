@@ -1,6 +1,7 @@
 package com.landosol.toolbox.labyrinth
 
 import com.landosol.toolbox.labyrinth.kernel.strategy.BATTLE_MODEL_GOLD_CAP
+import com.landosol.toolbox.labyrinth.kernel.planning.BattleExam
 import com.landosol.toolbox.labyrinth.kernel.planning.BattleEncounterOrigin
 import com.landosol.toolbox.labyrinth.kernel.planning.ModelBattlePassEstimator
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleModelDecisionStatus
@@ -107,21 +108,27 @@ internal data class BattleModelInputs(
     val isExBattle: Boolean = false,
     val origin: BattleEncounterOrigin = BattleEncounterOrigin.MAP,
     val enhanceNodeIds: Set<Int>? = null,
+    val combatKind: LabyrinthCombatKind? = null,
 ) {
     val modelCacheKey: BattleModelInputs get() =
         if (alphaRupee != null && alphaRupee > BATTLE_MODEL_GOLD_CAP) copy(alphaRupee = BATTLE_MODEL_GOLD_CAP) else this
+
+    private fun modelQuestId(kind: LabyrinthCombatKind?) = questId ?: BattleExam.UNRECOGNIZED_QUEST.takeIf {
+        kind == LabyrinthCombatKind.NORMAL && (estimator as? ContextualBattleValueEstimator)?.supportsUnknownNormal == true
+    }
 
     fun valueContext(
         acquiredCharacterIds: List<String>,
         profiles: Map<String, LabyrinthRoleProfile>,
         ruleContext: LabyrinthRoleDecisionContext,
         requireModelEstimator: Boolean = true,
+        kind: LabyrinthCombatKind? = combatKind,
     ): BattleValueContext? {
         if ((requireModelEstimator && estimator !is ContextualBattleValueEstimator) || acquiredCharacterIds.isEmpty()) return null
         return buildBattleValueContext(
             acquiredCharacterIds = acquiredCharacterIds,
             profiles = profiles,
-            questId = questId ?: return null,
+            questId = modelQuestId(kind) ?: return null,
             area = ruleContext.currentArea ?: return null,
             difficulty = difficulty ?: return null,
             ruleContext = ruleContext,
@@ -146,7 +153,8 @@ internal data class BattleModelInputs(
         if (estimator !is ContextualBattleValueEstimator) {
             return BattleModelTrace(BattleModelDecisionStatus.MODEL_DISABLED, questId)
         }
-        if (questId == null) {
+        val modelQuestId = modelQuestId(combatKind)
+        if (modelQuestId == null) {
             val detail = when (combatKind) {
                 LabyrinthCombatKind.NORMAL -> "普通战节点缺少 questId"
                 LabyrinthCombatKind.BOSS -> "Boss 节点缺少 questId"
@@ -160,10 +168,10 @@ internal data class BattleModelInputs(
             area == null || ruleContext.currentArea == null -> "缺少战斗所在层数"
             difficulty == null -> "缺少迷宫难度"
             acquiredCharacterIds.isEmpty() -> "没有已获得的角色"
-            valueContext(acquiredCharacterIds, profiles, ruleContext) == null -> "已获得角色无法匹配模型角色 ID"
+            valueContext(acquiredCharacterIds, profiles, ruleContext, kind = combatKind) == null -> "已获得角色无法匹配模型角色 ID"
             else -> return null
         }
-        return BattleModelTrace(BattleModelDecisionStatus.CONTEXT_UNAVAILABLE, questId, detail)
+        return BattleModelTrace(BattleModelDecisionStatus.CONTEXT_UNAVAILABLE, modelQuestId, detail)
     }
 }
 

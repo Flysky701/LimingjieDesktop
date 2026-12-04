@@ -93,6 +93,7 @@ data class PassEstimate(
 )
 
 fun interface BattlePassEstimator {
+    val supportsUnknownNormal: Boolean get() = false
     fun estimate(state: PlanningState, exam: BattleExam): PassEstimate?
 }
 
@@ -126,14 +127,15 @@ fun passProfile(
     var usedModel = false
     val conditional = exams.map { exam ->
         checkPlanningCancellation(state.checkCancelled)
-        val estimate = if (!exam.immediateAssets || exam.questId == BattleExam.UNRECOGNIZED_QUEST) {
-            val prior = if (exam.isBoss) 0.99 else if (exam.isEx) 0.98 else 0.995
-            PassEstimate(prior, 1.0)
-        } else when (estimator) {
+        val knownQuest = exam.questId != BattleExam.UNRECOGNIZED_QUEST
+        val canEstimate = exam.immediateAssets && (knownQuest || exam.kind == LabyrinthCombatKind.NORMAL && estimator?.supportsUnknownNormal == true)
+        val modeled = if (canEstimate) when (estimator) {
             is SeedAwareBattlePassEstimator -> estimator.estimate(state, exam, seedTeamsByQuest[exam.questId].orEmpty())
             else -> estimator?.estimate(state, exam)
-        } ?: return null
-        if (exam.immediateAssets && exam.questId != BattleExam.UNRECOGNIZED_QUEST) usedModel = true
+        } else null
+        if (modeled == null && canEstimate && knownQuest) return null
+        val estimate = modeled ?: PassEstimate(if (exam.isBoss) 0.99 else if (exam.isEx) 0.98 else 0.995, 1.0)
+        if (modeled != null) usedModel = true
         if (estimate.selectedTeams.isNotEmpty()) {
             selectedTeamsByQuest[exam.questId] = estimate.selectedTeams
         }

@@ -293,9 +293,9 @@ class LabyrinthEntryRecognitionSession(
     @Volatile private var strictProbabilityScreening = false
     @Volatile private var activeRunTargetScore: Long = 0L
     @Volatile private var pendingTerminalReason: String? = null
-    @Volatile private var lastScoreTargetCacheKey: String? = null
-    @Volatile private var lastScoreTargetEval: ScoreTargetEvaluation? = null
-    @Volatile private var lastDynamicReplanCacheKey: String? = null
+    @Volatile private var lastScoreTargetEvaluation: Pair<String, ScoreTargetEvaluation>? = null
+    private val forkReviewDirty = AtomicBoolean(false)
+    @Volatile private var lastPseudoForkNodeId: Long? = null
     private var ledgerRunKey: String? = null
     private var ledgerAccountId: Long? = null
     private var ledgerNode: LabyrinthMapNode? = null
@@ -468,6 +468,7 @@ class LabyrinthEntryRecognitionSession(
                     encounterStack.popExpected(event.id, "event_completed", kernelRouteCause ?: source)
                     kernelRouteCause = encounterStack.lastTransition() ?: kernelRouteCause
                 }
+                forkReviewDirty.set(true)
                 clearEventCompletionSettle()
                 kernelEventReceipt = null
             }
@@ -1964,6 +1965,8 @@ class LabyrinthEntryRecognitionSession(
         }
 
     fun isActiveCombatContextEx(): Boolean = _state.value.combatContext?.kind == LabyrinthCombatKind.EX
+
+    fun isShopRefreshPending(): Boolean = shopDomain.refreshOwnsWallet()
 
     private fun balancedRequestCurrent(request: LabyrinthBalancedVisionContext.RequestSnapshot): Boolean =
         request.lifecycleEpoch == lifecycleEpoch.get() && request.sceneEpoch == balancedSceneEpoch &&
@@ -3702,8 +3705,9 @@ class LabyrinthEntryRecognitionSession(
                     observedRelics = snapshot?.observedRelics ?: LabyrinthRelicMerger.merge(_state.value.observedRelics, relics, timestampMillis),
                     pendingAcquiredCharacterId = pendingAcquiredCharacterId,
                 )
-                alphaRupeeLedger.onAssetsConfirmed(characters.mapNotNull { it.characterId }, relics.mapNotNull { it.relicId },
+                val assetsAdded = alphaRupeeLedger.onAssetsConfirmed(characters.mapNotNull { it.characterId }, relics.mapNotNull { it.relicId },
                     timestampMillis, currentLedgerNode()?.blockId, initial = initialSelection)
+                if (assetsAdded && !initialSelection) forkReviewDirty.set(true)
                 true
             }
         } catch (failure: Exception) {
@@ -4180,9 +4184,7 @@ class LabyrinthEntryRecognitionSession(
     }
 
     private fun invalidateScoreTargetCache() {
-        lastScoreTargetCacheKey = null
-        lastScoreTargetEval = null
-        lastDynamicReplanCacheKey = null
+        lastScoreTargetEvaluation = null
     }
 
     private fun observeLedgerShelf(
@@ -4283,11 +4285,12 @@ class LabyrinthEntryRecognitionSession(
 
     private fun currentLedgerNode() = ledgerNode ?: labyrinthPersistedCurrentNode(validatedRoute)?.toLabyrinthMapNode()
 
-    private fun recordLedgerClear(node: LabyrinthMapNode, now: Long) {
+    private fun recordLedgerClear(node: LabyrinthMapNode, now: Long): Boolean {
         val areaEnd = node.isAreaLastPoint || validatedRoute?.nodes?.lastOrNull { it.area == node.area }?.blockId == node.blockId
-        alphaRupeeLedger.onBlockCleared(node.blockId, node.area, node.blockType, areaEnd, now)
+        val firstClear = alphaRupeeLedger.onBlockCleared(node.blockId, node.area, node.blockType, areaEnd, now)
         combatContextFor(node.blockType)?.kind?.let { recordLedgerBattle(node, it, now) }
         syncAlphaRupeeState()
+        return firstClear
     }
 
     private fun recordLedgerBattle(node: LabyrinthMapNode, kind: LabyrinthCombatKind, now: Long) {
@@ -4303,6 +4306,7 @@ class LabyrinthEntryRecognitionSession(
     }
 
     private fun completeLedgerAttempt(code: Int, now: Long) {
+        if (code == 1) forkReviewDirty.set(true)
         val sample = shadowBattleRecorder.completeAttempt(code, now, kernelRuntime) ?: return
         val node = currentLedgerNode() ?: return
         val event = if (node.blockType == LabyrinthNodeTypes.EVENT)
@@ -4355,6 +4359,7 @@ class LabyrinthEntryRecognitionSession(
         alphaRupeeLedger.onEventChoiceCommitted(pending.choiceId, now,
             "event:${pending.blockId ?: pending.dispatchedAt}:${pending.eventId ?: pending.dispatchedAt}", pending.blockId, outcome)
         pendingLedgerChoice = null
+        forkReviewDirty.set(true)
         syncAlphaRupeeState()
     }
 
@@ -4364,6 +4369,7 @@ class LabyrinthEntryRecognitionSession(
             _state.value.observedRelics.any { it.relicId == "40003" }, now, purchase.key, purchase.itemId, currentLedgerNode()?.blockId)
         ledgerPurchase = null
         plannedShopImprintIsChoice = null
+        forkReviewDirty.set(true)
         syncAlphaRupeeState()
     }
 
@@ -4419,6 +4425,7 @@ class LabyrinthEntryRecognitionSession(
             origin = if (labyrinthPersistedCurrentNode(route)?.blockType == LabyrinthNodeTypes.EVENT && kind != LabyrinthCombatKind.BOSS)
                 BattleEncounterOrigin.EVENT else BattleEncounterOrigin.MAP,
             enhanceNodeIds = route?.openingRelics?.enhanceNodeIds,
+            combatKind = kind,
         )
     }
 
@@ -5234,15 +5241,19 @@ class LabyrinthEntryRecognitionSession(
             ) && !battleRelicReviveConsumed
         val boostNode21 = 21 in openingRelics?.enhanceNodeIds.orEmpty()
         val confirmedCounts = alphaRupeeLedger.confirmedCounts()
+        val walletEvidence = alphaRupeeLedger.walletEvidence()
+        val openShop = currentOpenShop().takeUnless { lastObservedPageState == LabyrinthEntryPageState.NODE_SELECTION }
         val estimator = planningEstimator
         val pendingEventId = currentState.lastResult?.takeIf { it.observation.state == LabyrinthEntryPageState.EVENT_CHOICE }
             ?.eventChoiceSelection?.takeIf { it.trusted }?.event?.id?.toIntOrNull()
+        val remainingPolicy = route.remainingPolicy(visitedSet)
         val cacheKey = buildString {
-            append(shopPolicy.planningPolicy).append('|').append(pendingEventId).append('|').append(lastObservedPageState).append('|')
+            append(shopPolicy.planningPolicy).append('|').append(strictProbabilityScreening).append('|')
+            append(remainingPolicy).append('|').append(pendingEventId).append('|').append(lastObservedPageState).append('|')
             append(route.enterId).append('|').append(targetScore).append('|')
             append(nodeState.currentArea).append('|')
-            append(nodeState.currentNodeId).append('|').append(visitedSet.sorted()).append('|').append(currentOpenShop()).append('|').append(pendingLedgerChoice).append('|')
-            append(LabyrinthRunPlanningContext.assetFingerprint(acquiredIds, relicIds)).append('|').append(alphaRupeeLedger.walletEvidence().revision).append('|').append(confirmedCounts).append('|')
+            append(nodeState.currentNodeId).append('|').append(visitedSet.sorted()).append('|').append(openShop).append('|').append(pendingLedgerChoice).append('|')
+            append(LabyrinthRunPlanningContext.assetFingerprint(acquiredIds, relicIds)).append('|').append(walletEvidence.revision).append('|').append(confirmedCounts).append('|')
             append(markStacks.entries.sortedBy { it.key.ordinal }.joinToString(",") { "${it.key.ordinal}:${it.value}" }).append('|')
             append(alphaRupee).append('|').append(reviveAvailable).append('|')
             append(openingRelics?.enhanceNodeIds?.sorted()).append('|')
@@ -5258,13 +5269,13 @@ class LabyrinthEntryRecognitionSession(
             enhanceNode21 = boostNode21,
             enhanceNodeIds = openingRelics?.enhanceNodeIds,
             guildId = route.guildId,
-            walletEvidence = alphaRupeeLedger.walletEvidence(),
+            walletEvidence = walletEvidence,
             reviveUsed = if (battleRelicReviveConsumed) 1 else 0,
             cursorBlockId = nodeState.currentNodeId,
             pendingEventId = pendingEventId,
-            remainingPolicy = route.remainingPolicy(visitedSet),
+            remainingPolicy = remainingPolicy,
             confirmedAreaIds = confirmedCounts.areaIds(com.landosol.toolbox.labyrinth.kernel.planning.ScoreSettings.currentOfficial()),
-            openShop = currentOpenShop(),
+            openShop = openShop,
             reviveAvailable = reviveAvailable,
             alphaRupee = alphaRupee,
             targetScore = targetScore,
@@ -5277,19 +5288,21 @@ class LabyrinthEntryRecognitionSession(
         session: LabyrinthNodeSession,
         nodeState: NodeSessionState,
     ) {
+        if (!forkReviewDirty.get()) return
         val route = validatedRoute ?: return
         if (route.evaluationMode != LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP || route.allNodes.isEmpty()) return
         if (nodeState.isComplete || postBossStage != LabyrinthPostBossStage.NONE || pendingNodeTransition != null) return
         if (!session.hasForwardForkAtCurrentNode()) return
         val currentNodeId = nodeState.currentNodeId ?: return
+        if (lastPseudoForkNodeId == currentNodeId) return
         val snapshot = buildMidRunPlanningSnapshot(route, nodeState, activeRunTargetScore) ?: return
-        if (snapshot.cacheKey == lastDynamicReplanCacheKey) return
-        lastDynamicReplanCacheKey = snapshot.cacheKey
 
         val routeNodes = route.toLabyrinthRoute().nodes
         val currentIndex = routeNodes.indexOfFirst { it.blockId == currentNodeId }
-        if (currentIndex < 0) return
-        val incumbentRemaining = routeNodes.drop(currentIndex + 1)
+        val incumbentRemaining = currentIndex.takeIf { it >= 0 }?.let { routeNodes.drop(it + 1) }
+        val started = System.nanoTime()
+        val canApplyGate = canEvaluateMidRunScoreTarget(snapshot)
+        var legalForkEntered = false
         val replan = com.landosol.toolbox.labyrinth.kernel.planning.replanMidRunRouteFromCurrentNode(
             allMapNodes = route.toFullMap(),
             incumbentRemainingRoute = incumbentRemaining,
@@ -5302,23 +5315,35 @@ class LabyrinthEntryRecognitionSession(
             passEstimator = planningEstimator,
             area3BossIds = route.area3BossIds.toSet(),
             area5BossIds = route.area5BossIds.toSet(),
-        ) ?: return
-        if (!replan.shouldSwitch) return
-        if (!session.replaceRemainingRoute(replan.bestRemainingRoute)) return
+            onLegalForkEntered = {
+                legalForkEntered = true
+                forkReviewDirty.set(false)
+                lastPseudoForkNodeId = null
+            },
+            onScoreTargetEvaluated = { evaluation ->
+                if (canApplyGate) rememberScoreTargetEvaluation(snapshot.cacheKey, evaluation, started, "fork")
+            },
+        )
+        if (!legalForkEntered) {
+            lastPseudoForkNodeId = currentNodeId
+            return
+        }
+        val switched = replan?.shouldSwitch == true && session.replaceRemainingRoute(replan.bestRemainingRoute)
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        nodeLog(
+            "route-dynamic-replan current=#$currentNodeId next=#${session.currentRouteTarget()?.blockId} " +
+                "gold=${snapshot.planningState.alphaRupee} elapsedMs=$elapsedMs switched=$switched " +
+                "model=${replan?.usedModel} ${replan?.reason ?: "未完成分叉比较"}",
+        )
+        if (!switched) return
 
-        val updatedNodes = routeNodes.take(currentIndex + 1) + replan.bestRemainingRoute.drop(1)
+        val updatedNodes = session.plannedRoute
         val updatedNodeJsons = updatedNodes.map(LabyrinthMapNode::toLabyrinthNodeJson)
-        validatedRoute = route.copy(nodes = updatedNodeJsons)
+        validatedRoute = route.copy(nodes = updatedNodeJsons, currentBlockId = currentNodeId)
         routeNodeCount = updatedNodes.size
         resetPendingNodeClickStability()
         resetStrongRouteTargetBinding()
         nodeConflictRecovery.reset()
-        invalidateScoreTargetCache()
-        lastDynamicReplanCacheKey = snapshot.cacheKey
-        nodeLog(
-            "route-dynamic-replan current=#$currentNodeId next=#${replan.bestRemainingRoute.getOrNull(1)?.blockId} " +
-                "gold=${snapshot.planningState.alphaRupee} model=${replan.usedModel} ${replan.reason}",
-        )
         if (!_state.value.dryRun) {
             val accountId = activeRunAccountId
             val saver = routeReplanSaver
@@ -5332,6 +5357,20 @@ class LabyrinthEntryRecognitionSession(
                 }
             }
         }
+    }
+
+    private fun canEvaluateMidRunScoreTarget(snapshot: MidRunPlanningSnapshot) = openingRelicBaselineKnown &&
+        snapshot.planningState.ownedCharacterIds.size >= 5 && snapshot.confirmedCounts.units >= 5
+
+    private fun rememberScoreTargetEvaluation(cacheKey: String, evaluation: ScoreTargetEvaluation, started: Long, source: String) {
+        lastScoreTargetEvaluation = cacheKey to evaluation
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        nodeLog(
+            "score-target target=${evaluation.targetScore} confirmed=${evaluation.confirmedPts} " +
+                "expected=${evaluation.expectedScore.takeIf(Double::isFinite)?.toLong()} upper=${evaluation.hardUpperBound} " +
+                "prob=${evaluation.probReachTarget?.let { "%.3f".format(it) }} retire=${evaluation.shouldRetire} " +
+                "model=${evaluation.usedModel} elapsedMs=$elapsedMs source=$source reason=${evaluation.gate.reason}",
+        )
     }
 
     private fun evaluateMidRunScoreTargetIfNeeded(
@@ -5354,14 +5393,12 @@ class LabyrinthEntryRecognitionSession(
         }
         if (!openingRelicBaselineKnown) return false
         val snapshot = buildMidRunPlanningSnapshot(route, nodeState, targetScore) ?: return false
-        if (snapshot.planningState.ownedCharacterIds.size < 5 || snapshot.confirmedCounts.units < 5) return false
+        if (!canEvaluateMidRunScoreTarget(snapshot)) return false
         val gateConfig = ScoreTargetGateConfig(shopPolicy = shopPolicy.planningPolicy, strictProbabilityScreening = strictProbabilityScreening)
         val currentState = _state.value
-        val estimator = planningEstimator
-        val cachedEval = lastScoreTargetEval
-        val evaluation = if (snapshot.cacheKey == lastScoreTargetCacheKey && cachedEval != null) {
-            cachedEval
-        } else {
+        val evaluation = lastScoreTargetEvaluation?.takeIf { it.first == snapshot.cacheKey }?.second ?: run {
+            val started = System.nanoTime()
+            val estimator = planningEstimator.takeIf { strictProbabilityScreening }
             val dagEval = if (route.evaluationMode == LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP &&
                 route.allNodes.isNotEmpty() &&
                 nodeState.currentNodeId != null
@@ -5388,14 +5425,7 @@ class LabyrinthEntryRecognitionSession(
                 config = gateConfig,
                 passEstimator = estimator,
             )).also { eval ->
-                lastScoreTargetCacheKey = snapshot.cacheKey
-                lastScoreTargetEval = eval
-                nodeLog(
-                    "score-target target=$targetScore confirmed=${eval.confirmedPts} " +
-                        "expected=${eval.expectedScore.takeIf(Double::isFinite)?.toLong()} upper=${eval.hardUpperBound} " +
-                        "prob=${eval.probReachTarget?.let { "%.3f".format(it) }} retire=${eval.shouldRetire} " +
-                        "model=${eval.usedModel} reason=${eval.gate.reason}",
-                )
+                rememberScoreTargetEvaluation(snapshot.cacheKey, eval, started, "gate")
             }
         }
         val nextStatus = LabyrinthScoreTargetStatus(
@@ -6479,6 +6509,7 @@ class LabyrinthEntryRecognitionSession(
             // defensive path for a missing observation keep their exact previous behaviour.
             val advanceOnly = result.battleFailure?.layout == LabyrinthBattleFailureLayout.TWO_BUTTON
             if (advanceOnly) {
+                forkReviewDirty.set(true)
                 shadowBattleRecorder.markReviveTriggered()
             } else {
                 completeLedgerAttempt(1, timestampMillis)
@@ -8892,6 +8923,7 @@ class LabyrinthEntryRecognitionSession(
                             // the retry budget or clearing the failed-team books here would book the
                             // run wrongly. Reset the wait and frame budget for "遗物效果结果".
                             battleRelicReviveConsumed = true
+                            forkReviewDirty.set(true)
                             resetBattleWait()
                             postEntryStableFrames = 0
                             postEntryAttempts = 0
@@ -9039,6 +9071,8 @@ class LabyrinthEntryRecognitionSession(
 
     private fun resetNodeExecutionState() {
         battleRelicReviveConsumed = false
+        forkReviewDirty.set(false)
+        lastPseudoForkNodeId = null
         lastPublishedShopPathBTarget = null
         nodeActionEvidence.reset()
         nodeEvidenceFrameWidth = 0
@@ -9241,7 +9275,9 @@ class LabyrinthEntryRecognitionSession(
             return
         }
         val nodeState = session.getState()
-        if (!_state.value.dryRun && pendingNodeTransition == null) currentLedgerNode()?.let { recordLedgerClear(it, timestampMillis) }
+        if (!_state.value.dryRun && pendingNodeTransition == null) currentLedgerNode()?.let { node ->
+            if (recordLedgerClear(node, timestampMillis) && node.blockType == LabyrinthNodeTypes.EVENT) forkReviewDirty.set(true)
+        }
         // Two identities on purpose. The classification-bucketed signature is stable across the
         // map's glow animation and gates "hold the camera N frames before scrolling"; the pixel
         // hash keys the viewport tracker and stays available when no node can be classified.
@@ -9995,6 +10031,7 @@ class LabyrinthEntryRecognitionSession(
         ) ?: return false
         if (planned.refreshOutcome == LabyrinthShopRefreshOutcome.COMMITTED) {
             lastPublishedShopPathBTarget = null
+            forkReviewDirty.set(true)
             val blockId = activeShopBlockId ?: currentLedgerNode()?.blockId
             alphaRupeeLedger.onShopRefreshCommitted(
                 fee = refresh.expectedFee,
@@ -10259,6 +10296,7 @@ class LabyrinthEntryRecognitionSession(
                 return
             }
             val currentNodeBlockType = session.currentNode()?.blockType
+            forkReviewDirty.set(true)
             if (!labyrinthShouldAdvanceCursorOnTypeMismatch(pending.blockType, observedType, currentNodeBlockType)) {
                 nodeLog(
                     "node-entry-mismatch-blocked-cursor-advance target=${pending.label} " +
@@ -10309,7 +10347,11 @@ class LabyrinthEntryRecognitionSession(
         kernelRouteCause = mapDomain.recordRouteArrival(eventDomain.currentFrame, kernelNodeReceipt,
             MapNodeTarget(pending.blockId, enteredType), pageState, clock())
         kernelNodeReceipt = null
-        val entered = validatedRoute?.nodes?.firstOrNull { it.blockId == pending.blockId }?.toLabyrinthMapNode()
+        if (session.currentRouteTarget()?.blockId != pending.blockId) forkReviewDirty.set(true)
+        val entered = validatedRoute?.let { route ->
+            (route.nodes.firstOrNull { it.blockId == pending.blockId }
+                ?: route.allNodes.firstOrNull { it.blockId == pending.blockId })?.toLabyrinthMapNode()
+        }
         if (entered != null && !_state.value.dryRun) {
             currentLedgerNode()?.takeIf { it.blockId != entered.blockId }?.let { recordLedgerClear(it, clock()) }
             ledgerNode = entered.copy(blockType = enteredType)
@@ -10495,6 +10537,7 @@ class LabyrinthEntryRecognitionSession(
                 ) {
                     val restored = activeNodeSession.rollbackCurrentNodeOneStep()
                     if (restored != null && currentNode != null) {
+                        forkReviewDirty.set(true)
                         synchronized(cursorRollbackAttemptedKeys) { cursorRollbackAttemptedKeys += requireNotNull(rollbackKey) }
                         val route = validatedRoute
                         validatedRoute = route?.copy(currentBlockId = restored.blockId)

@@ -72,10 +72,12 @@ data class BattleValue(
     val clusterWinProbs: List<Double> = emptyList(),
 )
 
-internal fun BattleValue.conservativeWinProbability(): Double {
+internal fun BattleValue.conservativeWinProbability(questId: Int? = null): Double {
     // Ignore the first two points of spread, then subtract half the excess, capped at five points.
     val penalty = (((pWinEpistemicStd ?: 0.0) - 0.02) * 0.5).coerceIn(0.0, 0.05)
-    return (pWin - penalty).coerceIn(0.0, 1.0)
+    val adjusted = pWin - penalty
+    val floor = if (questId == BattleExam.UNRECOGNIZED_QUEST && clusterWinProbs.size == 4) clusterWinProbs.min() else adjusted
+    return minOf(adjusted, floor).coerceIn(0.0, 1.0)
 }
 
 internal fun battleTeamUtility(
@@ -83,18 +85,19 @@ internal fun battleTeamUtility(
     style: LabyrinthBattleModelStyle,
     isBossBattle: Boolean,
     reviveAvailable: Boolean,
+    questId: Int? = null,
 ): Double {
-    val p = value.conservativeWinProbability()
+    val p = value.conservativeWinProbability(questId)
     val beta = if (!isBossBattle && reviveAvailable) {
         style.speedUtilityWeight * style.reviveSpeedMultiplier
     } else style.speedUtilityWeight
     return ln(maxOf(p, 1e-6)) + beta * p * value.winRemTime.coerceIn(0.0, 1.0)
 }
 
-internal fun combinedMultiTeamPassProb(values: List<BattleValue>): Double {
+internal fun combinedMultiTeamPassProb(values: List<BattleValue>, questId: Int? = null): Double {
     if (values.isEmpty()) return 0.0
-    if (values.size == 1) return values[0].conservativeWinProbability()
-    val pIndep = 1.0 - values.fold(1.0) { miss, value -> miss * (1.0 - value.conservativeWinProbability()) }
+    if (values.size == 1) return values[0].conservativeWinProbability(questId)
+    val pIndep = 1.0 - values.fold(1.0) { miss, value -> miss * (1.0 - value.conservativeWinProbability(questId)) }
     val totalDamage = values.sumOf { it.damageMean.coerceIn(0.0, 1.0) }
     val totalVar = values.sumOf {
         val std = exp(it.damageLogStd).coerceIn(0.15, 0.35)
@@ -102,7 +105,7 @@ internal fun combinedMultiTeamPassProb(values: List<BattleValue>): Double {
     }
     val rawDamage = if (totalDamage <= 0.0) 0.0
         else normalCdf((totalDamage - 1.15) / sqrt(totalVar)).coerceAtMost(0.98)
-    val pDamage = if (values.size == 2 && values.maxOf { it.conservativeWinProbability() } < 0.20) {
+    val pDamage = if (values.size == 2 && values.maxOf { it.conservativeWinProbability(questId) } < 0.20) {
         rawDamage.coerceAtMost(0.68)
     } else rawDamage
     return maxOf(pIndep, pDamage).coerceIn(0.0, 1.0)
@@ -150,7 +153,7 @@ internal class OrderedBattlePackEvaluator(
         for ((index, value) in values.withIndex()) {
             val count = index + 1
             expectedTeams += 1.0 - passed
-            val cumulative = maxOf(passed, combinedMultiTeamPassProb(values.subList(0, count)))
+            val cumulative = maxOf(passed, combinedMultiTeamPassProb(values.subList(0, count), exam.questId))
             val teamIndex = startingTeamIndex + index
             val ratio = (if (teamIndex == 1) value.winRemTime else continuationWinRemRatio).coerceIn(0.0, 1.0)
             val seconds = remainingGameSeconds(ratio, exam.limitSeconds)
@@ -178,7 +181,7 @@ internal class OrderedBattlePackEvaluator(
         }
         return PassEstimate(
             passed, expectedTeams, values.map { it.pWin }, teams.map { it.unitIds }, source = BattleValueSource.MODEL,
-            firstTeamKillProb = if (startingTeamIndex == 1) values.first().conservativeWinProbability() else 0.0,
+            firstTeamKillProb = if (startingTeamIndex == 1) values.first().conservativeWinProbability(exam.questId) else 0.0,
             predictedWinRemRatio = if (startingTeamIndex == 1) values.first().winRemTime.coerceIn(0.0, 1.0) else continuationWinRemRatio,
             outcomes = outcomes,
             expectedGold = outcomes.sumOf { it.probability * (it.goldEstimate ?: 0) },
@@ -207,7 +210,7 @@ internal class OrderedBattlePackEvaluator(
                 if ((0 until depth).any { conflicts[index][chosen[it]] }) continue
                 chosen[depth] = index
                 values += candidate.value
-                val passed = maxOf(previous, combinedMultiTeamPassProb(values))
+                val passed = maxOf(previous, combinedMultiTeamPassProb(values, exam.questId))
                 consume(passed)
                 if (values.size < maxTeams) visit(passed, consume)
                 values.removeAt(depth)
@@ -333,6 +336,7 @@ data class BattleValueEstimate(
 )
 
 interface ContextualBattleValueEstimator : LabyrinthBattleValueEstimator {
+    val supportsUnknownNormal: Boolean get() = false
     fun estimateWithSource(context: BattleValueContext, candidates: List<List<Int>>): BattleValueEstimate
     fun unitAffinities(context: BattleValueContext): Map<Int, Double>? = null
     fun unitSpeedAffinities(context: BattleValueContext): Map<Int, Double>? = null

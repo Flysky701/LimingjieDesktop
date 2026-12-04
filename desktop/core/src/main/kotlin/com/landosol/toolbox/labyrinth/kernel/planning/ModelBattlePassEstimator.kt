@@ -27,22 +27,31 @@ class ModelBattlePassEstimator(
     private val requireLeadVanguard: Boolean = true,
     private val timing: BattleTimingModel = BattleTimingModel(),
 ) : SeedAwareBattlePassEstimator {
+    override val supportsUnknownNormal: Boolean get() = estimator.supportsUnknownNormal
+
     private fun context(state: PlanningState, exam: BattleExam): BattleValueContext? {
         checkPlanningCancellation(state.checkCancelled)
         val owned = state.ownedCharacterIds.map(::canonicalLabyrinthRoleId).distinct().sorted()
-        if (owned.size < TEAM_SIZE || owned.any { it !in profiles } || exam.maxTeams < 1) return null
+        val unknownNormal = exam.questId == BattleExam.UNRECOGNIZED_QUEST && !exam.isBoss && !exam.isEx && supportsUnknownNormal
+        if (owned.size < (if (unknownNormal) 1 else TEAM_SIZE) || owned.any { it !in profiles } || exam.maxTeams < 1) return null
         val encounter = if (exam.isBoss) {
             LabyrinthBossEncounterCatalog.forUnitId(LabyrinthBossCatalog.unitIdForQuest(exam.area, exam.questId))
         } else null
         val defense = state.markStacks[LabyrinthRelicMark.DEFENSE] ?: 0
         if (defense < 0) return null
-        val rule = LabyrinthRoleDecisionContext(
+        val baseRule = LabyrinthRoleDecisionContext(
             defenseMarkStacks = defense,
             targetCount = encounter?.targetCount ?: 1,
             optimizeBossVanguardSynergy = exam.isBoss,
             encounterStrategy = encounter,
             currentArea = exam.area,
             frontlineSurvivalGateEnabled = requireLeadVanguard,
+        )
+        val gate = optimizer?.scoringConfig?.vanguardGate(baseRule)
+        val poolHasVanguard = owned.any { profiles.getValue(it).isEligibleBattleVanguard(baseRule, gate) }
+        val rule = baseRule.copy(
+            frontlineSurvivalGateEnabled = requireLeadVanguard &&
+                (!unknownNormal || (owned.size > TEAM_SIZE && poolHasVanguard)),
         )
         return buildBattleValueContext(
             owned, profiles, exam.questId, exam.area, state.difficulty, rule,
@@ -54,7 +63,9 @@ class ModelBattlePassEstimator(
 
     /** Cheap state-only estimate for ordinary route battles, where no formation is selected. */
     internal fun estimateRouteState(state: PlanningState, exam: BattleExam): PassEstimate? {
-        if (exam.isBoss || exam.isEx || exam.origin != BattleEncounterOrigin.MAP) return null
+        if (exam.isBoss || exam.isEx || exam.origin != BattleEncounterOrigin.MAP ||
+            exam.questId == BattleExam.UNRECOGNIZED_QUEST
+        ) return null
         val context = context(state, exam) ?: return null
         if (context.ownedUnits.size <= TEAM_SIZE) return null
         val remainingRatio = estimator.stateValueRemTime(context)?.takeIf { it in 0.0..1.0 } ?: return null
@@ -81,7 +92,7 @@ class ModelBattlePassEstimator(
         // Reserve inference budget for disjoint continuations; the provisional lead only seeds the next round.
         for (index in 0 until teamCount) {
             checkPlanningCancellation(state.checkCancelled)
-            val roundRule = rule.copy(frontlineSurvivalGateEnabled = index == 0 && requireLeadVanguard)
+            val roundRule = rule.copy(frontlineSurvivalGateEnabled = index == 0 && rule.frontlineSurvivalGateEnabled)
             val budget = (MAX_CANDIDATES - evaluated.size) / (teamCount - index)
             val teams = candidates(remaining, roundRule, budget, evaluated.keys, seedTeams)
             if (teams.isNotEmpty()) {
@@ -93,14 +104,14 @@ class ModelBattlePassEstimator(
             }
             val available = remaining.mapTo(hashSetOf()) { it.unitId }
             val best = evaluated.values.filter { team -> team.unitIds.all { it in available } }.minWithOrNull(
-                compareByDescending<EvaluatedTeam> { it.value.conservativeWinProbability() }.thenByDescending { it.value.winRemTime }
+                compareByDescending<EvaluatedTeam> { it.value.conservativeWinProbability(exam.questId) }.thenByDescending { it.value.winRemTime }
                     .thenByDescending { it.value.damageMean }.then(battleTeamIdOrder),
             ) ?: return null
             val selected = best.unitIds.toSet()
             remaining = remaining.filterNot { it.unitId in selected }
         }
         val gate = optimizer?.scoringConfig?.vanguardGate(rule)
-        val legalLeads = if (requireLeadVanguard) evaluated.keys.filterTo(hashSetOf()) { ids ->
+        val legalLeads = if (rule.frontlineSurvivalGateEnabled) evaluated.keys.filterTo(hashSetOf()) { ids ->
             ids.map { byId.getValue(it).profile }.hasEligibleVanguardAtActualFront(rule, gate)
         } else null
         return evaluator.select(evaluated.values.toList(), teamCount, legalLeads, withinTier = false, checkCancelled = state.checkCancelled)

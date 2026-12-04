@@ -12,6 +12,7 @@ internal data class LabyrinthEventVisualIdentity(
     val fingerprint: String,
     val cropRect: EntryPixelRect,
     val layoutCount: Int,
+    val titleFingerprint: String? = null,
 ) {
     companion object {
         /** Fail closed unless the diagnostic describes a complete, in-frame event layout. */
@@ -39,7 +40,13 @@ internal data class LabyrinthEventVisualIdentity(
                 ) != layoutCount
             ) return null
             return LabyrinthEventVisualIdentity(
-                sceneEpoch, frameWidth, frameHeight, fingerprint, crop, layoutCount,
+                sceneEpoch = sceneEpoch,
+                frameWidth = frameWidth,
+                frameHeight = frameHeight,
+                fingerprint = fingerprint,
+                cropRect = crop,
+                layoutCount = layoutCount,
+                titleFingerprint = evidence.titleFingerprint?.takeIf { it.isNotBlank() },
             )
         }
     }
@@ -59,7 +66,6 @@ internal fun canRetainEventCalculationDuringOcrExpiry(
     if (page != LabyrinthEntryPageState.EVENT_CHOICE) return false
     val previous = lastTrusted ?: return false
     val visual = current ?: return false
-    if (previous != visual) return false
     val evidence = diagnostic ?: return false
     if (evidence.status != "TITLE_WAITING_OCR" && evidence.status != "WAITING_OCR") return false
     // Validate that the supplied identity really belongs to this current diagnostic.
@@ -67,9 +73,30 @@ internal fun canRetainEventCalculationDuringOcrExpiry(
             visual.sceneEpoch, visual.frameWidth, visual.frameHeight, evidence,
         ) != visual
     ) return false
+    if (previous.sceneEpoch != visual.sceneEpoch ||
+        previous.frameWidth != visual.frameWidth ||
+        previous.frameHeight != visual.frameHeight ||
+        previous.cropRect != visual.cropRect ||
+        previous.layoutCount != visual.layoutCount
+    ) return false
+    if (previous.titleFingerprint != null || visual.titleFingerprint != null) {
+        if (!fingerprintMatchesWithin(
+                previous.titleFingerprint,
+                visual.titleFingerprint,
+                LabyrinthEventOcrCache.MAX_TITLE_FINGERPRINT_DISTANCE,
+            )
+        ) return false
+    }
+    val maxDistance = if (evidence.status == "TITLE_WAITING_OCR") {
+        LabyrinthEventOcrCache.MAX_TITLE_FINGERPRINT_DISTANCE
+    } else {
+        LabyrinthEventOcrCache.MAX_CROP_FINGERPRINT_DISTANCE
+    }
+    if (!fingerprintMatchesWithin(previous.fingerprint, visual.fingerprint, maxDistance)) return false
     val cache = evidence.cache ?: return false
+    val distance = cache.fingerprintDistance ?: return false
     if (cache.status != "EXPIRED" || cache.cachedCropRect != visual.cropRect ||
-        cache.fingerprintDistance != 0 || cache.lastResultStatus != "TEXT"
+        distance !in 0..maxDistance || cache.lastResultStatus != "TEXT"
     ) return false
     val age = cache.ageMillis ?: return false
     val lifetime = cache.cacheLifetimeMillis
@@ -77,6 +104,51 @@ internal fun canRetainEventCalculationDuringOcrExpiry(
     // Both operands are now nonnegative and age >= lifetime, so subtraction cannot overflow.
     // At the exclusive upper boundary, one OCR request-timeout window has elapsed: fail closed.
     return age - lifetime < MAXIMUM_OCR_REFRESH_GRACE_MILLIS
+}
+
+internal fun isSameEventVisualDuringRefresh(
+    previous: LabyrinthEventVisualIdentity?,
+    current: LabyrinthEventVisualIdentity?,
+): Boolean {
+    if (previous == null || current == null) return false
+    if (previous.sceneEpoch != current.sceneEpoch ||
+        previous.frameWidth != current.frameWidth ||
+        previous.frameHeight != current.frameHeight ||
+        previous.cropRect != current.cropRect ||
+        previous.layoutCount != current.layoutCount
+    ) return false
+    if (previous.titleFingerprint != null || current.titleFingerprint != null) {
+        if (!fingerprintMatchesWithin(
+                previous.titleFingerprint,
+                current.titleFingerprint,
+                LabyrinthEventOcrCache.MAX_TITLE_FINGERPRINT_DISTANCE,
+            )
+        ) return false
+    }
+    // Full animated event crops carry a distinct titleFingerprint alongside the crop dHash;
+    // title-only probes set fingerprint == titleFingerprint (or omit titleFingerprint in tests).
+    val isFullAnimatedCrop = previous.titleFingerprint != null &&
+        previous.titleFingerprint != previous.fingerprint
+    val maxDistance = if (isFullAnimatedCrop) {
+        LabyrinthEventOcrCache.MAX_CROP_FINGERPRINT_DISTANCE
+    } else {
+        LabyrinthEventOcrCache.MAX_TITLE_FINGERPRINT_DISTANCE
+    }
+    return fingerprintMatchesWithin(previous.fingerprint, current.fingerprint, maxDistance)
+}
+
+private fun fingerprintMatchesWithin(first: String?, second: String?, maxDistance: Int): Boolean {
+    if (first == null || second == null) return false
+    if (first == second) return true
+    if (maxDistance <= 0) return false
+    val a = parseUnsignedHexLong(first) ?: return false
+    val b = parseUnsignedHexLong(second) ?: return false
+    return java.lang.Long.bitCount(a xor b) <= maxDistance
+}
+
+private fun parseUnsignedHexLong(value: String): Long? {
+    if (value.isEmpty() || value.length > 16) return null
+    return runCatching { java.lang.Long.parseUnsignedLong(value, 16) }.getOrNull()
 }
 
 private const val MINIMUM_LAYOUT_BUTTON_CONFIDENCE = 0.12

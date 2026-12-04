@@ -68,7 +68,9 @@ class ScoreTargetGateTest {
         assertTrue("expectedScore=${reachable.expectedScore}", reachable.expectedScore > 0 && reachable.expectedScore < reachable.hardUpperBound)
         assertTrue("hardUpperBound=${reachable.hardUpperBound}", reachable.hardUpperBound >= 55_000L)
 
+        val started = System.nanoTime()
         val formerTarget = evaluateOpeningScoreTarget(graph, 5, 50_000L, official, guildId = 1, enhanceNodeIds = setOf(21, 31))
+        val openingElapsedMs = (System.nanoTime() - started) / 1_000_000.0
         assertTrue(formerTarget.hardUpperBound >= 50_000L)
         assertFalse(formerTarget.gate.reason, formerTarget.shouldRetire)
         val strict = ScoreTargetGateConfig(strictProbabilityScreening = true)
@@ -76,7 +78,8 @@ class ScoreTargetGateTest {
             enhanceNodeIds = setOf(21, 31), config = strict)
         assertNull(formerTarget.probReachTarget)
         assertEquals(requireNotNull(strictGate.probReachTarget) < strict.minOpeningReachProb, strictGate.shouldRetire)
-        println("standard 50000 opening: E=${formerTarget.expectedScore} U=${formerTarget.hardUpperBound} p=${formerTarget.probReachTarget}")
+        assertEquals(5, formerTarget.bestRoute.last().area)
+        println("standard 50000 opening: E=${formerTarget.expectedScore} U=${formerTarget.hardUpperBound} elapsedMs=$openingElapsedMs")
 
         val impossible = evaluateOpeningScoreTarget(
             graph = graph,
@@ -313,18 +316,75 @@ class ScoreTargetGateTest {
         )
 
         val lowEval = evaluate(lowProbEstimator)
-        assertTrue(lowEval.usedModel)
+        assertFalse(lowEval.usedModel)
         assertEquals(50_000L, lowEval.hardUpperBound)
         assertFalse(lowEval.gate.reason, lowEval.shouldRetire)
 
         val softConfig = ScoreTargetGateConfig(strictProbabilityScreening = true)
         assertNull(lowEval.probReachTarget)
         val strictLow = evaluate(lowProbEstimator, softConfig)
+        assertTrue(strictLow.usedModel)
         assertTrue(requireNotNull(strictLow.probReachTarget) < softConfig.minMidRunReachProb)
         assertTrue(strictLow.shouldRetire)
         val highEval = evaluate(highProbEstimator, softConfig)
         assertTrue(highEval.usedModel)
         assertFalse(highEval.shouldRetire)
+    }
+
+    @Test fun `five floor branched mid-run gate computes the exact bound without policy states or inference`() {
+        val linear = fullStandardFiveAreaMap()
+        fun ids(node: LabyrinthMapNode) = if (node.blockType == Node.START || node.isAreaLastPoint) {
+            listOf(node.blockId)
+        } else listOf(node.blockId, node.blockId + 1000, node.blockId + 2000)
+        val byId = linear.associateBy { it.blockId }
+        val map = linear.flatMap { node ->
+            ids(node).mapIndexed { row, id ->
+                val weaker = row != 0 && node.blockType == Node.EX_BATTLE
+                node.copy(blockId = id, row = row + 1, blockType = if (weaker) Node.NORMAL_BATTLE else node.blockType,
+                    questId = node.questId.takeUnless { weaker }, nextBlockIds = node.nextBlockIds.flatMap { ids(byId.getValue(it)) })
+            }
+        }
+        val current = linear.first { it.area == 1 && it.column == 3 }
+        val state = areaOneNodeThreeState(5, 50_000L).copy(alphaRupee = 1200, enhanceNodeIds = setOf(21, 31))
+        val reference = evaluateMidRunScoreTarget(linear.dropWhile { it != current }.drop(1),
+            areaOneNodeThreeCounts, 5, 50_000L, state, maxStates = 0)
+        val estimator = BattlePassEstimator { _, _ -> error("The hard upper bound must not run model inference") }
+        val started = System.nanoTime()
+        val result = requireNotNull(evaluateMidRunScoreTargetOnDag(map, current.blockId,
+            areaOneNodeThreeCounts, 5, 50_000L, state, estimator, maxStates = 0))
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000.0
+        println("Five-floor DAG (${map.size} nodes): hardUpperBound=${result.hardUpperBound}, elapsedMs=$elapsedMs")
+        assertTrue("elapsedMs=$elapsedMs", elapsedMs < 500.0)
+        assertEquals(reference.hardUpperBound, result.hardUpperBound)
+        assertTrue(result.gate.reason, result.hardUpperBound >= 50_000L && !result.shouldRetire)
+        assertTrue(result.gate.reason.contains("已达到目标"))
+        assertFalse(result.usedModel)
+        assertNull(result.probReachTarget)
+    }
+
+    @Test fun `unknown map normal uses capable planning estimator in both policy and marginal evaluation`() {
+        val normal = LabyrinthMapNode(1, 1, 1, 1, Node.NORMAL_BATTLE, null, emptyList(), true)
+        val state = areaOneNodeThreeState(3, 0).copy(alphaRupee = 0, enhanceNodeIds = emptySet())
+        val exam = BattleExam(BattleExam.UNRECOGNIZED_QUEST, 1, false)
+        val calls = mutableListOf<BattleExam>()
+        val model = object : BattlePassEstimator {
+            override val supportsUnknownNormal = true
+            override fun estimate(state: PlanningState, exam: BattleExam): PassEstimate {
+                calls += exam
+                return PassEstimate(0.4, 1.0)
+            }
+        }
+        val legacy = BattlePassEstimator { _, _ -> error("Legacy estimator received quest 0") }
+        for ((estimator, expected) in listOf(model to 0.4, legacy to 0.995)) {
+            val route = evaluateOfficialScoreRoute(listOf(normal).toFixedPlanningGraph(), 5,
+                planningState = state, passEstimator = estimator)
+            assertEquals(expected, route.dp.clearProb, 1e-12)
+            assertEquals(estimator === model, route.usedModel)
+            val marginal = requireNotNull(passProfile(state, listOf(exam), estimator))
+            assertEquals(expected, marginal.pPass, 1e-12)
+            assertEquals(estimator === model, marginal.usedModel)
+        }
+        assertEquals(listOf(exam.copy(maxTeams = 1), exam), calls)
     }
 
     @Test

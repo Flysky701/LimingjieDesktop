@@ -39,6 +39,7 @@ class LabyrinthNodeSession(
     private var state = NodeSessionState()
     private var allMapNodes: List<LabyrinthMapNode> = emptyList()
     private var routeNodes: List<LabyrinthMapNode> = emptyList()
+    internal val plannedRoute: List<LabyrinthMapNode> get() = routeNodes
     private var templates: NodeTemplateSet = NodeTemplateSet(emptyMap())
     private var lastMatchResult: NodeMatchResult? = null
     private var lastClassifications: List<NodeClassification> = emptyList()
@@ -412,8 +413,9 @@ class LabyrinthNodeSession(
             }
         }
         val currentIndex = routeNodes.indexOfFirst { it.blockId == currentId }
-        if (currentIndex < 0) return false
-        routeNodes = routeNodes.take(currentIndex + 1) +
+        val prefix = if (currentIndex >= 0) routeNodes.take(currentIndex + 1)
+            else state.visitedNodes.map(byId::getValue)
+        routeNodes = prefix +
             newRemainingFromCurrent.drop(1).map { byId.getValue(it.blockId) }
         lastMatchResult = null
         return true

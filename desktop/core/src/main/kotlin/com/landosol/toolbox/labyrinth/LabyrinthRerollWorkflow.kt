@@ -116,7 +116,7 @@ data class LabyrinthRouteJson(
 
     internal fun remainingPolicy(visited: Set<Long>) = LabyrinthRoutePolicy(
         requiredBlockIds = requiredBlockIds - visited, forbiddenBlockIds = forbiddenBlockIds,
-        requiredBlockTypes = requiredBlockTypes - nodes.filter { it.blockId in visited }.map { it.blockType }.toSet(),
+        requiredBlockTypes = requiredBlockTypes - (nodes + allNodes).filter { it.blockId in visited }.map { it.blockType }.toSet(),
         forbiddenBlockTypes = forbiddenBlockTypes, perfectStart = perfectStart, shopPolicy = shopPolicy,
         thirdBlockChoice = LabyrinthThirdBlockChoice.entries.firstOrNull { it.name == thirdBlockChoice } ?: LabyrinthThirdBlockChoice.EITHER,
         area3BossIds = area3BossIds.toSet(), area5BossIds = area5BossIds.toSet(),
