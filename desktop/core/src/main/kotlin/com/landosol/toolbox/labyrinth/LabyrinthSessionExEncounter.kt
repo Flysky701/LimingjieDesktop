@@ -25,7 +25,7 @@ internal abstract class LabyrinthSessionExEncounter(
     protected abstract fun clearEffectiveCharacters()
     protected abstract fun finish(sessionId: AutomationSessionId, reason: String)
     protected abstract fun dispatch(sessionId: AutomationSessionId, kind: LabyrinthPostEntryActionKind,
-        label: String, rect: EntryPixelRect, timestampMillis: Long)
+        label: String, rect: EntryPixelRect, timestampMillis: Long, onProbeFinished: ((Long?) -> Unit)? = null)
     protected abstract fun logFallback(displayName: String)
 
     @Volatile
@@ -41,20 +41,19 @@ internal abstract class LabyrinthSessionExEncounter(
     @Volatile
     var fallbackApproved = false
         private set
-    @Volatile
+    private var pendingProbeInput: Any? = null
     private var exSlot3ProbePending = false
-    @Volatile
     private var exSlot3ProbeAttempts = 0
-    @Volatile
     private var exEncounterProbeStartedAt = Long.MIN_VALUE
     /** Last non-UNKNOWN page the EX handler saw; a challenge page after any other page is a fresh visit. */
     private var exLastKnownPage: LabyrinthEntryPageState? = null
-    @Volatile
     private var exIdentityProbeDescription = "EX识别目标"
 
+    @Synchronized
     fun reset() {
         strategy = null
         fallbackApproved = false
+        pendingProbeInput = null
         exSlot3ProbePending = false
         exSlot3ProbeAttempts = 0
         exEncounterProbeStartedAt = Long.MIN_VALUE
@@ -64,15 +63,29 @@ internal abstract class LabyrinthSessionExEncounter(
         // cleared by [resetEffectiveCharacterScan] instead of here.
     }
 
+    @Synchronized
     fun detailClosed() {
         exSlot3ProbePending = false
         exEncounterProbeStartedAt = Long.MIN_VALUE
     }
 
-    fun probeRejected() {
-        exSlot3ProbePending = false
-        exSlot3ProbeAttempts = (exSlot3ProbeAttempts - 1).coerceAtLeast(0)
-        exEncounterProbeStartedAt = Long.MIN_VALUE
+    @Synchronized
+    private fun recordProbeReceipt(probe: Any, executedAt: Long?) {
+        if (pendingProbeInput !== probe) return
+        pendingProbeInput = null
+        if (executedAt != null) {
+            exSlot3ProbeAttempts++
+            exSlot3ProbePending = true
+        }
+        exEncounterProbeStartedAt = executedAt ?: Long.MIN_VALUE
+    }
+
+    private fun dispatchProbe(sessionId: AutomationSessionId, label: String, rect: EntryPixelRect, timestampMillis: Long) {
+        val probe = Any()
+        pendingProbeInput = probe
+        dispatch(sessionId, LabyrinthPostEntryActionKind.EX_PROBE_DETAIL, label, rect, timestampMillis) { executedAt ->
+            recordProbeReceipt(probe, executedAt)
+        }
     }
 
     /**
@@ -128,6 +141,7 @@ internal abstract class LabyrinthSessionExEncounter(
         }
     }
 
+    @Synchronized
     fun handleFrame(
         sessionId: AutomationSessionId,
         result: LabyrinthEntryFrameResult,
@@ -145,6 +159,7 @@ internal abstract class LabyrinthSessionExEncounter(
         if (freshChallengeVisit && combatContext?.kind == LabyrinthCombatKind.EX) {
             // Coming back from a lost battle (重新挑战) or the map: give name OCR and the detail
             // probe their full budget again instead of inheriting the previous visit's clock.
+            pendingProbeInput = null
             exSlot3ProbePending = false
             exSlot3ProbeAttempts = 0
             exEncounterProbeStartedAt = timestampMillis
@@ -179,6 +194,7 @@ internal abstract class LabyrinthSessionExEncounter(
             )
             strategy = null
             fallbackApproved = false
+            pendingProbeInput = null
             exSlot3ProbePending = false
             exEncounterProbeStartedAt = Long.MIN_VALUE
             invalidateRecommendation()
@@ -206,6 +222,7 @@ internal abstract class LabyrinthSessionExEncounter(
             )
             strategy = null
             fallbackApproved = false
+            pendingProbeInput = null
             exSlot3ProbePending = false
             exSlot3ProbeAttempts = 0
             exEncounterProbeStartedAt = timestampMillis
@@ -268,6 +285,8 @@ internal abstract class LabyrinthSessionExEncounter(
             }
             return true
         }
+
+        if (pendingProbeInput != null) return true
 
         // A monster-detail modal is action-owned only when this session opened slot 3.  Manually
         // opened details remain read-only, which prevents a generic UNKNOWN fallback from closing
@@ -406,14 +425,8 @@ internal abstract class LabyrinthSessionExEncounter(
                 return true
             }
             if (postEntryStableFrames < requiredStableFrames) return true
-            exSlot3ProbeAttempts++
-            // Set pending before dispatch so a very fast next capture cannot be treated as a
-            // manually opened modal while the executor callback is still finishing.
-            exSlot3ProbePending = true
-            exEncounterProbeStartedAt = timestampMillis
-            dispatch(
+            dispatchProbe(
                 sessionId = sessionId,
-                kind = LabyrinthPostEntryActionKind.EX_PROBE_DETAIL,
                 label = "识别EX：查看$probeDescription 详情",
                 rect = rect,
                 timestampMillis = timestampMillis,
@@ -440,12 +453,8 @@ internal abstract class LabyrinthSessionExEncounter(
         )
         if (singleDetailRect != null) {
             exIdentityProbeDescription = "单体魔物"
-            exSlot3ProbeAttempts++
-            exSlot3ProbePending = true
-            exEncounterProbeStartedAt = timestampMillis
-            dispatch(
+            dispatchProbe(
                 sessionId = sessionId,
-                kind = LabyrinthPostEntryActionKind.EX_PROBE_DETAIL,
                 label = "识别EX：查看单体魔物详情",
                 rect = singleDetailRect,
                 timestampMillis = timestampMillis,

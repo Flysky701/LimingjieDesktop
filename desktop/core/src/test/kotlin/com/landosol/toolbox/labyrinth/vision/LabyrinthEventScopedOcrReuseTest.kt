@@ -3,8 +3,15 @@ package com.landosol.toolbox.labyrinth.vision
 import com.landosol.toolbox.gamedata.EventChoiceResource
 import com.landosol.toolbox.gamedata.EventResource
 import com.landosol.toolbox.gamedata.LabyrinthEventOcrDocument
+import com.landosol.toolbox.labyrinth.LabyrinthEventChoiceDecision
+import com.landosol.toolbox.labyrinth.LabyrinthEventChoicePlanner
+import com.landosol.toolbox.labyrinth.LabyrinthRoleDecisionContext
+import com.landosol.toolbox.labyrinth.LabyrinthTeamOptimizer
+import com.landosol.toolbox.labyrinth.LabyrinthTeamScorer
+import com.landosol.toolbox.labyrinth.LabyrinthTeamScoringConfig
 import com.landosol.toolbox.vision.NativeBitmap
 import java.io.File
+import kotlin.math.roundToInt
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -210,7 +217,7 @@ class LabyrinthEventScopedOcrReuseTest {
     }
 
     @Test
-    fun `full ocr fallback for non custom two choice event tolerates animation jitter and transient waiting ocr`() {
+    fun `event stability requires independent OCR after similar crops and submission`() {
         val ocr = Json.decodeFromString<LabyrinthEventOcrDocument>(
             File("src/main/resources/assets/resource-packs/cn-bilibili/labyrinth-event-ocr.json").readText(),
         )
@@ -254,7 +261,9 @@ class LabyrinthEventScopedOcrReuseTest {
         val fullText3315 = "完美！不过食材还有很多哦！\n" +
             "这么多 根本吃不完吧！随机职能的 选择印记×2\n" +
             "诶嘿嘿～ 再一下就好……有50％的概率获得全体选择印记×２"
+        var now = 0L
         val resolver = LabyrinthEventChoiceResolver(
+            elapsedMillis = { now },
             data = LabyrinthEventRecognitionData(listOf(event3315, event1108), ocr),
             submitTextRead = { _, done ->
                 if (holdPending) {
@@ -298,62 +307,153 @@ class LabyrinthEventScopedOcrReuseTest {
             }
         }
         val bitmapSmallJitter = NativeBitmap.create(pixelsChangedOnce, width, height)
-        val pixelsMajorShift = pixels.copyOf().also { copy ->
-            for (y in fullCrop.top until fullCrop.top + fullCrop.height) {
-                for (x in fullCrop.left until fullCrop.left + fullCrop.width) {
-                    val v = if ((x + y) % 16 < 8) 0xff101010.toInt() else 0xfff0f0f0.toInt()
-                    copy[y * width + x] = v
-                }
-            }
-            for (rect in mapper.buttonRects(2, width, height)) {
-                for (y in rect.top until rect.top + rect.height) {
-                    copy.fill(0xff63a6f7.toInt(), y * width + rect.left, y * width + rect.left + rect.width)
-                }
-            }
-        }
-        val bitmapMajorShift = NativeBitmap.create(pixelsMajorShift, width, height)
+        val nextBody = NativeBitmap.create(pixels.copyOf().apply {
+            this[(fullCrop.top + 46) * width + fullCrop.left + 4] = 0xff000000.toInt()
+        }, width, height)
+        val title = requireNotNull(mapper.titleBounds(2, width, height))
+        val nextTitle = NativeBitmap.create(pixels.copyOf().apply {
+            // Changes the title signature between the sparse dHash sample points.
+            this[(title.top + 4) * width + title.left + 4] = 0xff000000.toInt()
+        }, width, height)
         try {
-            // 1) Initial title-only probe misses custom titles -> TITLE_FALLBACK switches to fullOcrFallback.
             assertEquals("TITLE_WAITING_OCR", resolver.resolve(bitmapA, unknownFrame).eventOcrDiagnostics?.status)
             assertEquals("TITLE_FALLBACK", resolver.resolve(bitmapA, unknownFrame).eventOcrDiagnostics?.status)
-            // 2) Full OCR fallback caches full text and produces first candidate match for 3315.
+            now += 1_500L
             assertEquals("WAITING_OCR", resolver.resolve(bitmapA, unknownFrame).eventOcrDiagnostics?.status)
+            holdPending = true
+            now += 1_500L
             val firstMatch = resolver.resolve(bitmapA, unknownFrame)
             assertEquals("CANDIDATE_MATCH", firstMatch.eventOcrDiagnostics?.status)
             assertEquals("3315", firstMatch.eventChoiceSelection?.event?.id)
             assertEquals(1, firstMatch.eventChoiceSelection?.stableFrames)
+            assertEquals(1, resolver.resolve(bitmapA, eventPageFrame).eventChoiceSelection?.stableFrames)
 
-            // 3) Transient WAITING_OCR frame (major crop shift forces cache miss) on EVENT_CHOICE preserves stableFrames=1,
-            //    and once OCR completes again the next frame reaches stableFrames=2, trusted=true.
-            holdPending = true
-            val waiting = resolver.resolve(bitmapMajorShift, eventPageFrame)
+            val waiting = resolver.resolve(bitmapSmallJitter, eventPageFrame)
             assertEquals("WAITING_OCR", waiting.eventOcrDiagnostics?.status)
-            deferredDone?.invoke(fullText3315)
-            holdPending = false
-            val secondAfterWait = resolver.resolve(bitmapMajorShift, eventPageFrame)
-            assertEquals("TRUSTED_MATCH", secondAfterWait.eventOcrDiagnostics?.status)
-            assertEquals(2, secondAfterWait.eventChoiceSelection?.stableFrames)
-            assertTrue(secondAfterWait.eventChoiceSelection?.trusted == true)
+            assertEquals("HIT", waiting.eventOcrDiagnostics?.cache?.status)
+            assertTrue(waiting.eventOcrDiagnostics?.cache?.fingerprintDistance in 1..8)
+            assertNull(waiting.eventChoiceSelection)
+            requireNotNull(deferredDone)(fullText3315)
+            assertTrue(resolver.resolve(bitmapA, eventPageFrame).eventChoiceSelection?.trusted == true)
 
-            // 4) Non-custom fullOcrFallback also accepts 1..8 bit crop jitter when reusing text directly.
-            holdPending = true
-            resolver.resolve(bitmapA, eventPageFrame)
-            deferredDone?.invoke(fullText3315)
-            holdPending = false
-            val anchor = resolver.resolve(bitmapA, eventPageFrame)
-            val reused = resolver.resolve(bitmapSmallJitter, eventPageFrame)
-            val distance = reused.eventOcrDiagnostics?.cache?.fingerprintDistance
-            assertEquals("HIT", reused.eventOcrDiagnostics?.cache?.status)
-            assertTrue("expected distance in 1..8, got $distance", distance in 1..8)
-            assertEquals("TRUSTED_MATCH", reused.eventOcrDiagnostics?.status)
-            assertEquals(
-                requireNotNull(anchor.eventChoiceSelection).stableFrames + 1,
-                reused.eventChoiceSelection?.stableFrames,
+            now += 1_500L
+            val changedBody = resolver.resolve(nextBody, eventPageFrame)
+            assertEquals("HIT", changedBody.eventOcrDiagnostics?.cache?.status)
+            assertEquals(0, changedBody.eventOcrDiagnostics?.cache?.fingerprintDistance)
+            assertNull(changedBody.eventChoiceSelection)
+            val bodyRequest = requireNotNull(deferredDone)
+            val switched = resolver.resolve(nextTitle, eventPageFrame)
+            assertEquals("TITLE_WAITING_OCR", switched.eventOcrDiagnostics?.status)
+            assertNull(switched.eventChoiceSelection)
+            bodyRequest(fullText3315)
+            now += 1_500L
+            resolver.resolve(nextTitle, eventPageFrame)
+            val oldRequest = requireNotNull(deferredDone)
+            fun afterSubmit(capturedAt: Long = 101L) = resolver.resolve(
+                bitmapA, eventPageFrame, submittedAt = 100L, capturedAt = capturedAt,
             )
+            assertEquals("PRE_SUBMISSION_FRAME", afterSubmit(capturedAt = 100L).eventOcrDiagnostics?.status)
+            oldRequest(fullText3315)
+            holdPending = false
+            now += 1_500L
+            assertEquals("TITLE_WAITING_OCR", afterSubmit().eventOcrDiagnostics?.status)
+            assertEquals("TITLE_FALLBACK", afterSubmit(102L).eventOcrDiagnostics?.status)
+            now += 1_500L
+            assertNull(afterSubmit(103L).eventChoiceSelection)
+            holdPending = true
+            now += 1_500L
+            assertEquals(1, afterSubmit(104L).eventChoiceSelection?.stableFrames)
+            val reused = requireNotNull(afterSubmit(105L).eventChoiceSelection)
+            assertEquals(1, reused.stableFrames)
+            assertFalse(reused.trusted)
+            requireNotNull(deferredDone)(fullText3315)
+            assertTrue(afterSubmit(106L).eventChoiceSelection?.trusted == true)
+
+            val otherPage = eventPageFrame.copy(
+                observation = eventPageFrame.observation.copy(state = LabyrinthEntryPageState.NODE_SELECTION),
+            )
+            resolver.resolve(bitmapA, otherPage, submittedAt = 100L, capturedAt = 107L)
+            holdPending = false
+            assertNull(afterSubmit(108L).eventChoiceSelection)
         } finally {
             bitmapA.recycle()
             bitmapSmallJitter.recycle()
-            bitmapMajorShift.recycle()
+            nextBody.recycle()
+            nextTitle.recycle()
+        }
+    }
+
+    @Test fun singleChoiceSurvivesAnimatedBackgroundAndObsoleteRequestsCannotFloodTheQueue() {
+        val ocr = Json.decodeFromString<LabyrinthEventOcrDocument>(
+            File("src/main/resources/assets/resource-packs/cn-bilibili/labyrinth-event-ocr.json").readText())
+        val mapper = LabyrinthEventLayoutMapper(ocr.layouts)
+        val width = 640
+        val height = 360
+        val pixels = IntArray(width * height) { -1 }
+        val buttons = mapper.buttonRects(3, width, height)
+        // Blue scenery in both side ROIs makes the measured layout three even on this single card.
+        for (rect in buttons) for (y in rect.top until rect.top + rect.height)
+            pixels.fill(0xff63a6f7.toInt(), y * width + rect.left, y * width + rect.left + rect.width)
+        val crop = requireNotNull(mapper.ocrBounds(3, width, height))
+        val still = NativeBitmap.create(pixels, width, height)
+        val y = crop.top + ((crop.height - 1) * 4.0 / 7).roundToInt()
+        val x = crop.left + ((crop.width - 1) * 4.0 / 8).roundToInt()
+        for (dy in -1..1) pixels.fill(0xff000000.toInt(), (y + dy) * width + x - 1, (y + dy) * width + x + 2)
+        val moving = NativeBitmap.create(pixels, width, height)
+        val choice = EventChoiceResource("13141", "悠闲地 钓鱼吧", 1, "有50％的概率获得★1迷宫遗物×1 并进入下一个事件")
+        val event = EventResource(id = "1314", name = "发现了钓鱼地点！", choices = listOf(choice))
+        val text = event.name + choice.name + choice.description
+        val frame = LabyrinthEntryFrameResult(LabyrinthEntryPageObservation(LabyrinthEntryPageState.EVENT_CHOICE,
+            1.0, emptyMap(), LabyrinthAnchorScores(mapOf(EntryAnchorId.EVENT_SINGLE_CHOICE_TRIGGER_TITLE to 0.95))),
+            emptyList(), 0, frameWidth = width, frameHeight = height, anchorMatches = mapOf(
+                EntryAnchorId.EVENT_SINGLE_CHOICE_SELECT_BUTTON to EntryAnchorMatch(0.95, buttons[1])))
+        var now = 0L
+        val callbacks = mutableListOf<(String?) -> Unit>()
+        val resolver = LabyrinthEventChoiceResolver(LabyrinthEventRecognitionData(listOf(event), ocr),
+            submitTextRead = { _, done -> callbacks += done }, elapsedMillis = { now })
+        try {
+            resolver.resolve(still, frame)
+            repeat(12) { i ->
+                now += 140
+                resolver.resolve(moving, frame, sceneEpoch = i + 1L)
+            }
+            assertEquals(1, callbacks.size)
+            callbacks.single()(text) // obsolete scene
+            val empty = resolver.resolve(still, frame, sceneEpoch = 12L)
+            assertNull(empty.eventChoiceSelection)
+            callbacks.last()(null) // queue rejection
+            repeat(10) { now += 100; resolver.resolve(moving, frame, sceneEpoch = 12L) }
+            assertEquals(2, callbacks.size)
+            now += 500
+            resolver.resolve(still, frame, sceneEpoch = 12L)
+            callbacks.last()(text)
+            val first = resolver.resolve(moving, frame, sceneEpoch = 12L)
+            assertEquals(3, first.eventOcrDiagnostics?.completeLayoutCount)
+            assertEquals(1, first.eventOcrDiagnostics?.cache?.fingerprintDistance)
+            assertEquals(first.eventOcrDiagnostics.toString(), 1, first.eventChoiceSelection?.stableFrames)
+            assertFalse(requireNotNull(first.eventChoiceSelection).trusted)
+            now += 1_500
+            resolver.resolve(moving, frame, sceneEpoch = 12L)
+            callbacks.last()(text)
+            val confirmed = requireNotNull(resolver.resolve(still, frame, sceneEpoch = 12L).eventChoiceSelection)
+            assertTrue(confirmed.trusted)
+            val planner = LabyrinthEventChoicePlanner(emptyMap(), LabyrinthTeamOptimizer(LabyrinthTeamScorer(
+                LabyrinthTeamScoringConfig(attributeDamageBonus = mapOf(1 to 0.0, 2 to 0.08, 3 to 0.16, 4 to 0.25, 5 to 0.75)))))
+            val select = planner.decide(confirmed, emptySet(), LabyrinthRoleDecisionContext(defenseMarkStacks = 0),
+                emptyMap()) as LabyrinthEventChoiceDecision.Select
+            assertTrue(select.actionSafe)
+            assertEquals("13141", select.choiceId)
+            assertEquals(buttons[1], select.buttonRect)
+            assertEquals(4, callbacks.size)
+            // This template also matches side buttons. Moving it off center invalidates
+            // the single-choice exception even with the same title and only one changed bit.
+            val sideButton = frame.copy(anchorMatches = mapOf(
+                EntryAnchorId.EVENT_SINGLE_CHOICE_SELECT_BUTTON to EntryAnchorMatch(0.95, buttons.first())))
+            assertNull(resolver.resolve(still, sideButton, sceneEpoch = 12L).eventChoiceSelection)
+            assertNull(resolver.resolve(still, frame, sceneEpoch = 13L).eventChoiceSelection)
+        } finally {
+            still.recycle()
+            moving.recycle()
         }
     }
 

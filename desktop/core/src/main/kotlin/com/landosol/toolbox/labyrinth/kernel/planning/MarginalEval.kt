@@ -34,7 +34,8 @@ data class BattleExam(
     }
 }
 
-data class ShopVisitState(val blockId: Long, val refreshesUsed: Int = 0, val shelf: List<ShopItem>? = null)
+data class ShopVisitState(val blockId: Long, val refreshesUsed: Int = 0, val shelf: List<ShopItem>? = null,
+                          val initialShelf: List<ShopItem>? = null)
 
 data class PlanningState(
     val difficulty: Int,
@@ -57,6 +58,7 @@ data class PlanningState(
     val reviveUsed: Int = 0,
     val guildId: Int = 0,
     val confirmedAreaIds: Set<Int> = emptySet(),
+    val checkCancelled: (() -> Unit)? = null,
     val remainingPolicy: com.landosol.toolbox.labyrinth.LabyrinthRoutePolicy? = null,
 ) {
     internal val discount: ShopDiscountModel get() = ShopDiscountModel(enhanceNodeIds?.contains(21) ?: enhanceNode21, 40003 in relicIds)
@@ -106,6 +108,7 @@ data class BattlePassProfile(
     val expectedTeams: Double,
     val expectedTimeSec: Double = 0.0,
     val selectedTeamsByQuest: Map<Int, List<List<Int>>> = emptyMap(),
+    val usedModel: Boolean = false,
 )
 
 /** The revive charge survives a win and can retry one non-boss exam across the whole sequence. */
@@ -120,7 +123,9 @@ fun passProfile(
     var expectedTeams = 0.0
     var expectedTimeSec = 0.0
     val selectedTeamsByQuest = linkedMapOf<Int, List<List<Int>>>()
+    var usedModel = false
     val conditional = exams.map { exam ->
+        checkPlanningCancellation(state.checkCancelled)
         val estimate = if (!exam.immediateAssets || exam.questId == BattleExam.UNRECOGNIZED_QUEST) {
             val prior = if (exam.isBoss) 0.99 else if (exam.isEx) 0.98 else 0.995
             PassEstimate(prior, 1.0)
@@ -128,6 +133,7 @@ fun passProfile(
             is SeedAwareBattlePassEstimator -> estimator.estimate(state, exam, seedTeamsByQuest[exam.questId].orEmpty())
             else -> estimator?.estimate(state, exam)
         } ?: return null
+        if (exam.immediateAssets && exam.questId != BattleExam.UNRECOGNIZED_QUEST) usedModel = true
         if (estimate.selectedTeams.isNotEmpty()) {
             selectedTeamsByQuest[exam.questId] = estimate.selectedTeams
         }
@@ -144,7 +150,7 @@ fun passProfile(
         withoutCharge = (withoutCharge + retry) * p
         if (alive > 0.0) (withCharge + withoutCharge) / alive else 0.0
     }
-    return BattlePassProfile(conditional, withCharge + withoutCharge, expectedTeams, expectedTimeSec, selectedTeamsByQuest)
+    return BattlePassProfile(conditional, withCharge + withoutCharge, expectedTeams, expectedTimeSec, selectedTeamsByQuest, usedModel)
 }
 
 private fun seedTeamsWithAddedCharacters(
@@ -186,6 +192,7 @@ private fun battlePoints(
     exam.weight * pts * profile.conditionalPassProbs[index]
 }
 
+@kotlinx.serialization.Serializable
 data class RelicMarkAward(val mark: LabyrinthRelicMark, val count: Int)
 
 fun awardCollections(
@@ -241,23 +248,7 @@ data class RelicChoiceEval(
     val usedModel: Boolean,
 )
 
-private fun shopPayouts(state: PlanningState, settings: ScoreSettings, shelfModel: ShopShelfModel): Map<Long, Double> {
-    val gold = state.alphaRupee ?: return mapOf(0L to 1.0)
-    return shopScoreDistribution(
-        gold, state.remainingShops, settings, state.difficulty, state.discount, shelfModel,
-        ownedCharacterIds = state.ownedCharacterIds.mapTo(hashSetOf(), ::canonicalLabyrinthRoleId),
-        scoreRemainder = state.scoreRemainder,
-    )
-}
-
 private fun Map<Long, Double>.expectedPts(): Double = entries.sumOf { (pts, p) -> pts * p }
-
-private fun walletValue(
-    state: PlanningState,
-    settings: ScoreSettings,
-    shelfModel: ShopShelfModel,
-    shopCurve: ((PlanningState) -> Double)?,
-): Double = shopCurve?.invoke(state) ?: shopPayouts(state, settings, shelfModel).expectedPts()
 
 fun evaluateRoleChoices(
     state: PlanningState,
@@ -269,7 +260,8 @@ fun evaluateRoleChoices(
     shopCurve: ((PlanningState) -> Double)? = null,
 ): List<RoleChoiceEval> {
     val before = passProfile(state, exams, estimator)
-    val beforeShop = walletValue(state, settings, shelfModel, shopCurve)
+    val walletValue = shopCurve ?: PlanningWalletCurve(settings, shelfModel)::value
+    val beforeShop = walletValue(state)
     val beforeSeeds = before?.selectedTeamsByQuest.orEmpty()
     return candidates.map { id ->
         val after = awardCollections(state, settings, characterIds = listOf(id))
@@ -279,7 +271,7 @@ fun evaluateRoleChoices(
             battlePoints(exams, profile, settings, state.difficulty) - battlePoints(exams, before, settings, state.difficulty)
         } else 0.0
         val collection = (after.confirmedPts - state.confirmedPts).toDouble()
-        val shop = walletValue(after, settings, shelfModel, shopCurve) - beforeShop
+        val shop = walletValue(after) - beforeShop
         RoleChoiceEval(id, collection + shop + battle, battle, collection, before?.pPass ?: 0.0,
             profile?.pPass ?: 0.0, exams.isNotEmpty() && before != null && profile != null)
     }.sortedWith(compareByDescending<RoleChoiceEval> { it.totalScore }.thenBy { it.characterId })
@@ -296,7 +288,8 @@ fun evaluateRelicChoices(
     shopCurve: ((PlanningState) -> Double)? = null,
 ): List<RelicChoiceEval> {
     val before = passProfile(state, exams, estimator)
-    val beforeShop = walletValue(state, settings, shelfModel, shopCurve)
+    val walletValue = shopCurve ?: PlanningWalletCurve(settings, shelfModel)::value
+    val beforeShop = walletValue(state)
     val beforeSeeds = before?.selectedTeamsByQuest.orEmpty()
     return candidates.map { id ->
         val after = awardCollections(state, settings, relicIds = listOf(id), relicMarks = relicMarks)
@@ -315,9 +308,9 @@ fun evaluateRelicChoices(
             }
         }
         val collection = (after.confirmedPts - state.confirmedPts).toDouble()
-        val afterShop = walletValue(after, settings, shelfModel, shopCurve)
+        val afterShop = walletValue(after)
         val discountDelta = if (after.discount != state.discount) {
-            afterShop - walletValue(after.copy(relicIds = after.relicIds - 40003), settings, shelfModel, shopCurve)
+            afterShop - walletValue(after.copy(relicIds = after.relicIds - 40003))
         } else 0.0
         RelicChoiceEval(id, collection + (afterShop - beforeShop) + battle + markSynergy, battle, collection,
             discountDelta, markSynergy, before?.pPass ?: 0.0, profile?.pPass ?: 0.0,
@@ -336,6 +329,26 @@ data class EventBranchSpec(
     val elapsedSec: Double = 0.0,
     val battleKindWon: LabyrinthCombatKind? = null,
 )
+
+/** Two draws without replacement. Keep named combat candidates, then group the other
+ * draws by whether they add a collection award. Multiplicity preserves the original odds. */
+internal fun guildPairBranches(rankedPool: List<String>, owned: Set<String>, k: Int, gold: Int): List<EventBranchSpec> {
+    if (rankedPool.size < 2) return listOf(EventBranchSpec(goldDelta = gold, characterIds = rankedPool,
+        newUnits = if (rankedPool.isEmpty()) 2 else 0))
+    data class Group(val id: String?, val anonymousUnits: Int, val size: Int)
+    val unowned = rankedPool.filterNot(owned::contains)
+    val groups = unowned.take(k).map { Group(it, 0, 1) } +
+        listOf(Group(null, 1, (unowned.size - k).coerceAtLeast(0)), Group(null, 0, rankedPool.size - unowned.size))
+    val pairs = rankedPool.size.toLong() * (rankedPool.size - 1) / 2
+    return buildList {
+        for ((i, first) in groups.withIndex()) for (j in i until groups.size) {
+            val second = groups[j]
+            val weight = if (i == j) first.size.toLong() * (first.size - 1) / 2 else first.size.toLong() * second.size
+            if (weight > 0) add(EventBranchSpec(weight.toDouble() / pairs, gold,
+                characterIds = listOfNotNull(first.id, second.id), newUnits = first.anonymousUnits + second.anonymousUnits))
+        }
+    }
+}
 
 data class EventOptionSpec(
     val choiceId: Int,
@@ -447,9 +460,10 @@ fun evaluateEventOptions(
     require(lambdaRate.isFinite() && lambdaRate >= 0.0)
     checkProbabilityMass(futureScoreDistribution.values)
 
+    val wallet by lazy { PlanningWalletCurve(settings, shelfModel) }
     fun payouts(s: PlanningState): Map<Long, Double>? =
         shopDistributionFn?.invoke(s)?.also { checkProbabilityMass(it.values) }
-            ?: if (shopCurve == null) shopPayouts(s, settings, shelfModel) else null
+            ?: if (shopCurve == null) wallet.payouts(s) else null
 
     val suffixes = mutableMapOf<PlanningState, RouteDpResult>()
     val initialShop = if (continuation == null) payouts(state)?.expectedPts() ?: shopCurve?.invoke(state) ?: 0.0 else 0.0
@@ -464,11 +478,13 @@ fun evaluateEventOptions(
         var battle = 0.0
         var hit = 0.0
         var time = 0.0
-        var usedModel = exams.isNotEmpty() && initialProfile != null
+        var usedModel = initialProfile?.usedModel == true
         for (outcome in outcomes) {
+            checkPlanningCancellation(state.checkCancelled)
             val (prob, after, elapsed) = outcome
             if (continuation != null) {
                 val suffix = suffixes.getOrPut(after) { continuation(after) }
+                usedModel = usedModel || suffix.usedModel
                 direct += prob * (after.confirmedPts - state.confirmedPts)
                 shop += prob * (suffix.expectedScore - after.confirmedPts)
                 hit += prob * suffix.probReachTarget
@@ -484,7 +500,7 @@ fun evaluateEventOptions(
             shop += prob * (balance - initialShop)
             time += prob * (elapsed + (profile?.expectedTimeSec ?: 0.0))
             if (initialProfile != null && profile != null) battle += prob * (points(profile) - initialBattle)
-            usedModel = usedModel && profile != null
+            usedModel = usedModel || profile?.usedModel == true
             if (targetScore > 0 && profile != null) {
                 val shopHit = { pts: Double ->
                     futureScoreDistribution.entries.sumOf { (extra, p) ->
@@ -509,6 +525,7 @@ fun evaluateEventOptions(
         if ((wallet ?: 0) < option.conditionValue) return@mapNotNull null
         val principal = if (deductConditionPrincipal) option.conditionValue else 0
         val outcomes = option.branches.flatMapIndexed { index, branch ->
+            checkPlanningCancellation(state.checkCancelled)
             if (branch.probability == 0.0) return@flatMapIndexed emptyList()
             val after = applyEventBranch(start.state, principal, branch, settings, relicMarks)
             val leaf = EventChoiceOutcome(branch.probability, after, start.elapsedSec + option.timeSec + branch.elapsedSec,

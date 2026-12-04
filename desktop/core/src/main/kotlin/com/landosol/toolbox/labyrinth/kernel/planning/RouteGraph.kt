@@ -3,7 +3,8 @@ package com.landosol.toolbox.labyrinth.kernel.planning
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes as Node
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
 
-class RouteGraph internal constructor(
+@ConsistentCopyVisibility
+data class RouteGraph internal constructor(
     val nodes: Map<Long, LabyrinthMapNode>,
     val children: Map<Long, List<Long>>,
     val starts: List<Long>,

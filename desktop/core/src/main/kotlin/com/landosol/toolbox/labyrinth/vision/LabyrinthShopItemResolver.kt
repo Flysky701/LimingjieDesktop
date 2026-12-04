@@ -11,19 +11,27 @@ class LabyrinthShopItemResolver(
     constructor(submitTextRead: (NativeBitmap, (String?) -> Unit) -> Unit) :
         this(submitTextRead, MonotonicClock::elapsedRealtime)
 
-    private val ocr = RelicRoiOcr(submitTextRead, maximumAttempts = 2, clock = clock)
+    private var lastTitleStartedAt = Long.MIN_VALUE
+    private val ocr = RelicRoiOcr({ bitmap, done ->
+        lastTitleStartedAt = clock()
+        submitTextRead(bitmap, done)
+    }, maximumAttempts = 2, clock = clock)
     private val categories = LabyrinthShopCategoryResolution()
     private val accepted = mutableMapOf<String, Pair<Long, RelicOcrScheduler.Read>>()
+    private data class ButtonRead(val fingerprint: Long, val position: Int?, val capturedAt: Long)
+    private val unknownButtons = mutableMapOf<String, ButtonRead>()
 
     @Synchronized
     fun clear() {
         ocr.clear()
         categories.clear()
         accepted.clear()
+        unknownButtons.clear()
+        lastTitleStartedAt = Long.MIN_VALUE
     }
 
     @Synchronized
-    fun resolve(bitmap: NativeBitmap, result: LabyrinthEntryFrameResult): LabyrinthEntryFrameResult {
+    fun resolve(bitmap: NativeBitmap, result: LabyrinthEntryFrameResult, capturedAt: Long = clock()): LabyrinthEntryFrameResult {
         if (result.observation.state != LabyrinthEntryPageState.SHOP) {
             clear()
             return result
@@ -31,11 +39,19 @@ class LabyrinthShopItemResolver(
         val shop = result.shopObservation ?: return result
         val items = shop.items.map { item ->
             item.skipOcrIfButtonUnknown()?.let { unknown ->
-                // Non-FULL/unknown controls do not consume OCR or reuse pre-scroll title evidence.
-                // FULL UNKNOWN remains READING so the controller requests another recognition.
                 accepted.remove(item.slotId)
-                return@map unknown
+                categories.resetSlot(item.slotId)
+                if (item.visibility != LabyrinthShopItemVisibility.FULL || !shop.layoutReady || shop.visualFingerprint == 0L) {
+                    unknownButtons.remove(item.slotId)
+                    return@map unknown
+                }
+                val first = unknownButtons[item.slotId]?.takeIf {
+                    it.fingerprint == shop.visualFingerprint && it.position == shop.viewport?.position
+                } ?: ButtonRead(shop.visualFingerprint, shop.viewport?.position, capturedAt).also { unknownButtons[item.slotId] = it }
+                return@map if (capturedAt - first.capturedAt >= BUTTON_RECHECK_MILLIS)
+                    unknown.copy(status = LabyrinthShopItemStatus.UNCONFIRMED) else unknown
             }
+            unknownButtons.remove(item.slotId)
             if (item.status == LabyrinthShopItemStatus.DISABLED) {
                 accepted.remove(item.slotId)
                 categories.resetSlot(item.slotId)
@@ -65,8 +81,11 @@ class LabyrinthShopItemResolver(
             if (categories.isJitterExhausted(item.slotId, now)) {
                 return@map categories.resolve(item, null, null, attempt)
             }
-            val ocrSlot = "shop-title-${item.slotId}-$variant"
-            val read = ocr.read(bitmap, ocrSlot, rect, scale = if (variant == 0) 2 else 3, fingerprint = ocrFingerprint)
+            // One logical slot owns all three variants. A crop switch invalidates its old ticket.
+            val ocrSlot = "shop-title-${item.slotId}"
+            val variantFingerprint = ocrFingerprint * 31 + variant
+            val read = if (attempt >= LabyrinthShopCategoryResolution.MAX_ATTEMPTS) categories.exhaustedRead(item.slotId)
+                else ocr.read(bitmap, ocrSlot, rect, scale = if (variant == 0) 2 else 3, fingerprint = variantFingerprint)
             val resolved = categories.resolve(item, read?.text, read?.id, attempt)
             val labelPending = categories.needsRoleName(resolved) &&
                 categories.labelGraceOpen(item.slotId, now)
@@ -74,7 +93,7 @@ class LabyrinthShopItemResolver(
                 accepted[item.slotId] = fingerprint to read
                 categories.resetSlot(item.slotId)
             } else {
-                val variantDone = read?.text != null || ocr.isExhaustedWithoutRead(ocrSlot, ocrFingerprint)
+                val variantDone = read?.text != null || ocr.isExhaustedWithoutRead(ocrSlot, variantFingerprint)
                 categories.noteVariantOutcome(
                     slot = item.slotId,
                     fingerprint = fingerprint,
@@ -82,6 +101,8 @@ class LabyrinthShopItemResolver(
                     completed = variantDone,
                     engineLastCompletedAt = ocr.lastCompletionAt(),
                     now = now,
+                    engineLastStartedAt = lastTitleStartedAt,
+                    read = read,
                 )
             }
             if (labelPending) resolved.copy(imprintLabelPending = true) else resolved
@@ -90,6 +111,7 @@ class LabyrinthShopItemResolver(
     }
 
     private companion object {
+        const val BUTTON_RECHECK_MILLIS = 500L
         val STANDARD_REFERENCE = EntryReferenceSize(1920, 1080)
         val TITLE_RECTS = mapOf(
             "shop_item_1" to EntryReferenceRect(125, 230, 390, 55),

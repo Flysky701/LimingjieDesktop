@@ -25,6 +25,7 @@ class ModelBattlePassEstimator(
     private val timing: BattleTimingModel = BattleTimingModel(),
 ) : SeedAwareBattlePassEstimator {
     override fun estimate(state: PlanningState, exam: BattleExam, seedTeams: List<List<Int>>): PassEstimate? {
+        checkPlanningCancellation(state.checkCancelled)
         val owned = state.ownedCharacterIds.map(::canonicalLabyrinthRoleId).distinct().sorted()
         if (owned.size < TEAM_SIZE || owned.any { it !in profiles } || exam.maxTeams < 1) return null
         val encounter = if (exam.isBoss) {
@@ -57,6 +58,7 @@ class ModelBattlePassEstimator(
         val evaluator = OrderedBattlePackEvaluator(exam, EnhancementEffects(state.enhanceNodeIds, state.relicIds), timing)
         // Reserve inference budget for disjoint continuations; the provisional lead only seeds the next round.
         for (index in 0 until teamCount) {
+            checkPlanningCancellation(state.checkCancelled)
             val roundRule = rule.copy(frontlineSurvivalGateEnabled = index == 0 && requireLeadVanguard)
             val budget = (MAX_CANDIDATES - evaluated.size) / (teamCount - index)
             val teams = candidates(remaining, roundRule, budget, evaluated.keys, seedTeams)
@@ -79,7 +81,7 @@ class ModelBattlePassEstimator(
         val legalLeads = if (requireLeadVanguard) evaluated.keys.filterTo(hashSetOf()) { ids ->
             ids.map { byId.getValue(it).profile }.hasEligibleVanguardAtActualFront(rule, gate)
         } else null
-        return evaluator.select(evaluated.values.toList(), teamCount, legalLeads, withinTier = false)
+        return evaluator.select(evaluated.values.toList(), teamCount, legalLeads, withinTier = false, checkCancelled = state.checkCancelled)
     }
 
     private fun candidates(

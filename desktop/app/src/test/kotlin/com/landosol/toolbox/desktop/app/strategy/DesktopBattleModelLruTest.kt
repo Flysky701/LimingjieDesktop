@@ -54,6 +54,8 @@ class DesktopBattleModelLruTest {
             assertEquals(17, owner.towerAInvocations)
             encode(3)
             assertEquals(18, owner.towerAInvocations)
+            assertSame(encode(10_000), encode(12_495))
+            assertEquals(19, owner.towerAInvocations)
         }
     }
 

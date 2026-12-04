@@ -47,8 +47,9 @@ class DeviceConnectionActions(
             devicesState.value = device.discover()
             discoverySucceeded = true
             succeeded = true
-            if (devicesState.value.isEmpty()) messageState.value = device.discoveryNotice
-                ?: "ADB 暂无已在线且授权的设备。请在模拟器中开启并允许 ADB 调试；若仍未列出，请在“手动填写地址”连接模拟器显示的端口。离线历史记录已隐藏。"
+            messageState.value = device.discoveryNotice ?: if (devicesState.value.isEmpty())
+                "ADB 暂无在线且已授权的设备。请在模拟器中开启并允许 ADB 调试后重新检测，也可以手动填写地址。"
+            else null
         }
         return succeeded
     }

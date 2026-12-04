@@ -7,6 +7,8 @@ import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
 const val DEVICE_DISPATCH_SUPPRESSED = "device-dispatch-suppressed"
+const val EMULATOR_RESOLUTION_HINT = "请设为 1920 × 1080 或 1280 × 720 横屏。蓝叠请避开默认的 1600 × 900。若画面被裁成 1920 × 1032 或发生偏移，请关闭或隐藏 Android 内部虚拟导航栏。"
+const val EMULATOR_ANDROID_HINT = "需要 Android 8.0 或更高版本（API ≥ 26）。若使用蓝叠 Nougat 7，请在多开器中新建 Pie 9 实例，或选择当前版本提供的 Android 11 及以上实例。"
 
 /** Rechecked after device queries, immediately before native input is dispatched. */
 class DeviceDispatchPermit(val allowed: () -> Boolean) : AbstractCoroutineContextElement(Key) {
@@ -77,7 +79,7 @@ data class UiNode(val packageName: String, val text: String?, val description: S
 interface DeviceService : AutoCloseable {
     val state: StateFlow<DeviceConnectionState>
     val foregroundPackage: String?
-    /** Explains an empty usable-device list when ADB actually returned transports. */
+    /** Explains emulator discovery or transport issues, even when other devices are available. */
     val discoveryNotice: String? get() = null
     suspend fun discover(): List<DeviceDescriptor>
     /** Resolve a user-selected address without installing touch or sending game input. */

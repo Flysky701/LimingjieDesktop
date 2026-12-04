@@ -37,4 +37,17 @@ class CoordinateMapperTest {
         assertEquals(ScreenPoint(1204f, 538f), screen)
         assertEquals(ScreenPoint(960f, 540f), mapping.toReference(screen!!))
     }
+
+    @Test
+    fun `rejects exclusive edges and keeps rounded points within the last pixel`() {
+        val mapping = mapper.createMapping(PixelRect(0f, 0f, 1280f, 720f))
+
+        assertEquals(ScreenPoint(0f, 0f), mapping.toScreen(ScreenPoint(0f, 0f)))
+        assertEquals(ScreenPoint(1279f, 719f), mapping.toScreen(ScreenPoint(1919.4f, 1079.4f)))
+        assertNull(mapping.toScreen(ScreenPoint(1920f, 540f)))
+        assertNull(mapping.toScreen(ScreenPoint(960f, 1080f)))
+        assertEquals(ScreenPoint(1919f, 1079f), mapping.toReference(ScreenPoint(1279.6f, 719.6f)))
+        assertNull(mapping.toReference(ScreenPoint(1280f, 360f)))
+        assertNull(mapping.toReference(ScreenPoint(640f, 720f)))
+    }
 }

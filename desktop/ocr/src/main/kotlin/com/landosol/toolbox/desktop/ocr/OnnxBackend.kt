@@ -33,37 +33,36 @@ internal class OnnxBackend : OcrBackend {
     private val shrinkOptions: OrtSession.RunOptions
 
     init {
-        val options = OrtSession.SessionOptions().apply {
-            // Each active device has its own inference worker and model sessions.
-            setIntraOpNumThreads(min(3, max(1, Runtime.getRuntime().availableProcessors() / 2)))
-            setInterOpNumThreads(1)
-            // Variable game ROIs must not keep the largest activation arena indefinitely.
-            setMemoryPatternOptimization(false)
-            addConfigEntry("session.intra_op.allow_spinning", "0")
-            addConfigEntry("session.inter_op.allow_spinning", "0")
-        }
+        val opened = ArrayList<AutoCloseable>(4)
         try {
-            detection = environment.createSession(resource("ch_PP-OCRv5_det_mobile.onnx"), options)
-            try { recognition = environment.createSession(resource("ch_PP-OCRv5_rec_mobile_ctc.onnx"), options) }
-            catch (error: Exception) { detection.close(); throw error }
-        } finally { options.close() }
-        try {
+            OrtSession.SessionOptions().use { options ->
+                // Each active device has its own inference worker and model sessions.
+                options.setIntraOpNumThreads(min(3, max(1, Runtime.getRuntime().availableProcessors() / 2)))
+                options.setInterOpNumThreads(1)
+                // Variable game ROIs must not keep the largest activation arena indefinitely.
+                options.setMemoryPatternOptimization(false)
+                options.addConfigEntry("session.intra_op.allow_spinning", "0")
+                options.addConfigEntry("session.inter_op.allow_spinning", "0")
+                detection = environment.createSession(resource("ch_PP-OCRv5_det_mobile.onnx"), options).also { opened.add(it) }
+                recognition = environment.createSession(resource("ch_PP-OCRv5_rec_mobile_ctc.onnx"), options).also { opened.add(it) }
+            }
             val characters = resource("ppocrv5_dict.txt").toString(Charsets.UTF_8).lineSequence().filter { it.isNotEmpty() }.toList()
             dictionary = listOf("") + characters + " "
             check(recognition.metadata.customMetadata["desktop_ctc_classes"]?.toIntOrNull() == dictionary.size) {
                 "OCR 模型字符数与字典不一致"
             }
-            noShrinkOptions = OrtSession.RunOptions()
-            shrinkOptions = try {
-                OrtSession.RunOptions().apply {
-                    addRunConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0")
+            noShrinkOptions = OrtSession.RunOptions().also { opened.add(it) }
+            shrinkOptions = OrtSession.RunOptions().also { opened.add(it) }
+            shrinkOptions.addRunConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0")
+        } catch (failure: Throwable) {
+            for (index in opened.lastIndex downTo 0) {
+                try {
+                    opened[index].close()
+                } catch (closing: Throwable) {
+                    if (closing !== failure) failure.addSuppressed(closing)
                 }
-            } catch (error: Exception) {
-                noShrinkOptions.close()
-                throw error
             }
-        } catch (error: Exception) {
-            recognition.close(); detection.close(); throw error
+            throw failure
         }
     }
 
@@ -82,15 +81,16 @@ internal class OnnxBackend : OcrBackend {
         if (!nonSolid) return ""
         val compactCrop = image.width in 32..256 && image.height in 32..256 &&
             image.width * 2 >= image.height && image.height * 2 >= image.width
-        val singleLineWideCrop = image.height in 32..256 && image.width in 32..960 &&
+        val singleLineWideCrop = image.height in 32..256 && image.width in 32..1400 &&
             image.width * 2 >= image.height && image.height * 8 >= image.width
 
         if (mode == OcrMode.SINGLE_LINE_DIRECT) {
             val direct = recognizeLine(image, shrinkAfter = shrinkAfter).first
             if (direct.isNotBlank()) return direct
+            // Never lose detector recovery on wide 3x retries (e.g. 1170x165 shop titles).
+            val detected = recognizeBoxes(image, shrinkAfter = shrinkAfter)
+            if (detected.isNotEmpty()) return OcrPostprocessing.join(detected)
             if (compactCrop || singleLineWideCrop) {
-                val detected = recognizeBoxes(image, shrinkAfter = shrinkAfter)
-                if (detected.isNotEmpty()) return OcrPostprocessing.join(detected)
                 return recognizeBorderPadded(image, shrinkAfter = shrinkAfter)
             }
             return ""
@@ -126,7 +126,7 @@ internal class OnnxBackend : OcrBackend {
     }
 
     private fun recognizeBoxes(image: OcrImage, shrinkAfter: Boolean): List<RecognizedText> {
-        val boxes = detect(image, shrinkAfter = false)
+        val boxes = detect(image, shrinkAfter = shrinkAfter)
         if (boxes.isEmpty()) return emptyList()
         return boxes.mapIndexedNotNull { index, box ->
             val lastBox = index == boxes.lastIndex

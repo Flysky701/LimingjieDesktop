@@ -90,9 +90,9 @@ object LabyrinthConfigShareCodec {
     }
     private val optionalStrategyFields = setOf("frontlineSurvivalMode")
     private val rerollTemplate by lazy {
-        JsonObject(json.encodeToJsonElement(LabyrinthRerollSettings()).jsonObject - "targetScore")
+        JsonObject(json.encodeToJsonElement(LabyrinthRerollSettings()).jsonObject - optionalRerollFields)
     }
-    private val optionalRerollFields = setOf("targetScore")
+    private val optionalRerollFields = setOf("targetScore", "strictProbabilityScreening")
 
     @Serializable
     private data class Envelope(
@@ -132,7 +132,9 @@ object LabyrinthConfigShareCodec {
         }
         configuration.personalScores?.let { modules["personalScores"] = json.encodeToJsonElement(it) }
         configuration.reroll?.let { settings ->
-            val rerollFields = json.encodeToJsonElement(settings).jsonObject
+            val rerollFields = json.encodeToJsonElement(settings).jsonObject.filterKeys {
+                it != "strictProbabilityScreening" || (settings.strictProbabilityScreening && settings.targetScore > 0L)
+            }
             modules["reroll"] = JsonObject(
                 if (settings.targetScore == LabyrinthRerollOptions.DEFAULT_TARGET_SCORE) rerollFields - "targetScore" else rerollFields,
             )
@@ -205,6 +207,7 @@ object LabyrinthConfigShareCodec {
                 JsonObject(supplied + ("customNodePlan" to rerollTemplate.getValue("customNodePlan")))
             } else supplied
             val fields = requireFields(compatible, rerollTemplate, optionalRerollFields)
+            fields["strictProbabilityScreening"]?.let { requirePrimitive(it, false) }
             fields["targetScore"]?.let { requirePrimitive(it, false) }
             requireFields(fields.getValue("customNodePlan"), rerollTemplate.getValue("customNodePlan") as JsonObject)
             listOf("area3BossIds", "area5BossIds").forEach { key ->

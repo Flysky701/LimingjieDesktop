@@ -20,6 +20,37 @@ class RelicOcrSchedulerTest {
     }
     private var now = 0L
     private val scheduler = RelicOcrScheduler({ now })
+
+    @Test fun `only accepted text and terminal attempts request a wakeup`() {
+        for (empty in listOf(null, "  ")) {
+            scheduler.clear()
+            val first = requireNotNull(scheduler.request("title", 1))
+            assertFalse(scheduler.complete(first, empty))
+            now += 400
+            val last = requireNotNull(scheduler.request("title", 1))
+            assertTrue(scheduler.complete(last, empty))
+            assertFalse(scheduler.complete(last, "duplicate"))
+            now += 400
+        }
+        scheduler.clear()
+        val valid = requireNotNull(scheduler.request("title", 1))
+        assertTrue(scheduler.complete(valid, " 4 "))
+        assertEquals("4", scheduler.cached("title", 1)?.text)
+    }
+
+    @Test fun `a discarded ticket is only an engine heartbeat even when the old pixels return`() {
+        val stale = requireNotNull(scheduler.request("title", 1))
+        scheduler.cached("title", 2)
+        scheduler.cached("title", 1)
+        now = 400
+        assertFalse(scheduler.complete(stale, "old"))
+        assertEquals(now, scheduler.lastCompletionAt())
+        assertNull(scheduler.cached("title", 1))
+        val valid = requireNotNull(scheduler.request("title", 1))
+        scheduler.clear()
+        assertFalse(scheduler.complete(valid, "old session"))
+    }
+
     @Test fun `stable pixels have two independent reads then stop scanning`() {
         val first = requireNotNull(scheduler.request("a", 1))
         scheduler.complete(first, "4")

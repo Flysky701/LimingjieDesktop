@@ -217,6 +217,16 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
             .takeWhile { it.kind != LedgerKind.REFRESH && it.kind != LedgerKind.PURCHASE }
             .firstOrNull { it.kind == LedgerKind.SHELF && it.shelfEdge == "full" &&
                 it.txKey.startsWith("shelf:$block:$refresh:") }?.shelf ?: return null
+        return planningShelf(stock)
+    }
+
+    @Synchronized
+    fun initialShopShelf(block: Long): List<ShopItem>? = book.values.asSequence()
+        .filter { it.kind == LedgerKind.SHELF && it.blockId == block && it.shelfEdge == "full" &&
+            it.txKey.startsWith("shelf:$block:0:") }
+        .mapNotNull { planningShelf(it.shelf) }.firstOrNull { it.isNotEmpty() }
+
+    private fun planningShelf(stock: List<LedgerShelfItem>): List<ShopItem>? {
         return buildList {
             for ((slot, item) in stock.withIndex()) {
                 if (item.status == "DISABLED") continue

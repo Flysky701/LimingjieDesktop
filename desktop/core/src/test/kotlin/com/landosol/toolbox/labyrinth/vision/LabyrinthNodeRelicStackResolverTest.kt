@@ -1,5 +1,8 @@
 package com.landosol.toolbox.labyrinth.vision
 
+import com.landosol.toolbox.labyrinth.LabyrinthRelicMark
+import com.landosol.toolbox.labyrinth.LabyrinthRelicStackLedger
+import com.landosol.toolbox.labyrinth.LabyrinthRelicStackSource
 import com.landosol.toolbox.vision.DigitMatchResult
 import com.landosol.toolbox.vision.NativeBitmap
 import org.junit.Assert.assertEquals
@@ -55,22 +58,74 @@ class LabyrinthNodeRelicStackResolverTest {
     }
 
     @Test
-    fun `template and OCR share one strictly monotonic evidence sequence across frame advances`() {
-        val fresh = LabyrinthNodeRelicStackResolver(submitTextRead = { _, callback -> callback("") })
-        assertNull(fresh.nextTemplateEvidenceIdForTest("slot1", Long.MIN_VALUE))
-        val t1 = fresh.nextTemplateEvidenceIdForTest("slot1", 1_000L)
-        assertEquals(1L, t1)
-        // Same or older frame timestamp never double-votes.
-        assertEquals(1L, fresh.nextTemplateEvidenceIdForTest("slot1", 1_000L))
-        assertEquals(1L, fresh.nextTemplateEvidenceIdForTest("slot1", 900L))
-        val t2 = fresh.nextTemplateEvidenceIdForTest("slot1", 1_200L)
-        assertEquals(2L, t2)
-        // Switching to OCR on the same slot (e.g. stacks 3 -> 4) stays strictly > prior template id.
-        val o1 = fresh.nextOcrEvidenceIdForTest("slot1", 1L)
-        assertTrue("OCR evidence id ($o1) must exceed prior template id ($t2)", o1 > t2!!)
-        assertEquals(o1, fresh.nextOcrEvidenceIdForTest("slot1", 1L))
-        val o2 = fresh.nextOcrEvidenceIdForTest("slot1", 2L)
-        assertTrue(o2 > o1)
+    fun `template match never bypasses OCR or manufactures evidenceId for higher counters`() {
+        val fixture = generateSequence(java.io.File(".").canonicalFile, java.io.File::getParentFile)
+            .map { java.io.File(it, "desktop/core/src/test/resources/labyrinth/final-boss-active-20260909.jpg") }
+            .firstOrNull { it.isFile }
+        assertNotNull("Expected tracked fixture final-boss-active-20260909.jpg", fixture)
+        val image = javax.imageio.ImageIO.read(fixture!!)
+        val pixels = IntArray(image.width * image.height)
+        image.getRGB(0, 0, image.width, image.height, pixels, 0, image.width)
+        val bitmap = NativeBitmap.create(pixels, image.width, image.height)
+        try {
+            var ocrCalls = 0
+            val pendingResolver = LabyrinthNodeRelicStackResolver(submitTextRead = { _, _ -> ocrCalls++ })
+            val mapFrame = LabyrinthEntryFrameResult(
+                observation = LabyrinthEntryPageObservation(
+                    LabyrinthEntryPageState.NODE_SELECTION, 0.95, emptyMap(), LabyrinthAnchorScores(emptyMap()),
+                ),
+                matchedFeatures = emptyList(),
+                elapsedMillis = 1L,
+            )
+            val unresolved = pendingResolver.resolve(bitmap, mapFrame, capturedAtMillis = 1_000L)
+            assertTrue("Expected OCR to be requested rather than bypassed by 3-digit template", ocrCalls >= 1)
+            val entries = requireNotNull(unresolved.nodeRelicStackObservation).entries
+            assertTrue("Without completed OCR, no slot may emit a commit-ready evidenceId", entries.all { it.evidenceId == null })
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    @Test
+    fun `two malformed map-boss-1 reads cannot certify the template digit for the four-stack badge`() {
+        val frame = Batch5FrameFixtures.fixture("final-boss-active-20260909.jpg")
+        val bitmap = NativeBitmap.create(frame.pixels, frame.width, frame.height)
+        val map = LabyrinthEntryFrameResult(
+            observation = LabyrinthEntryPageObservation(
+                LabyrinthEntryPageState.NODE_SELECTION, 0.95, emptyMap(), LabyrinthAnchorScores(emptyMap()),
+            ),
+            matchedFeatures = emptyList(), elapsedMillis = 1L,
+        )
+        var now = 1_000L
+        val replies = ArrayDeque(listOf("?", "1 4", "4"))
+        val reader = LabyrinthNodeRelicStackResolver(RelicRoiOcr(
+            submit = { _, done -> done(replies.removeFirst()) }, maximumAttempts = 3, clock = { now },
+        ))
+        val ledger = LabyrinthRelicStackLedger()
+        val mark = LabyrinthRelicMark.ACCELERATION
+        fun read() = requireNotNull(reader.resolve(bitmap, map, now, priorityMarks = setOf(mark.label))
+            .nodeRelicStackObservation).entries.single()
+        try {
+            read() // Dispatch the first read. Each frame observes the preceding completion.
+            repeat(2) {
+                now += 400
+                val entry = read()
+                assertEquals("node_relic_mark_2", entry.slotId)
+                assertEquals(1, entry.stacks)
+                assertNull(entry.evidenceId)
+                assertEquals(Long.MIN_VALUE, entry.capturedAtMillis)
+                ledger.observe(mark, entry.stacks, LabyrinthRelicStackSource.MAP, entry.slotId,
+                    entry.evidenceId, entry.capturedAtMillis)
+            }
+            assertTrue(ledger.stacks.isEmpty())
+            assertTrue(replies.isEmpty())
+            val valid = read()
+            assertEquals(4, valid.stacks)
+            assertNotNull(valid.evidenceId)
+            assertEquals(now, valid.capturedAtMillis)
+        } finally {
+            bitmap.recycle()
+        }
     }
 
     @Test

@@ -223,12 +223,14 @@ class LabyrinthPageRuntimePolicyTest {
     fun `single-choice templates wait for pending OCR even with a complete single layout`() {
         val frame = singleChoiceEventResult()
         for (count in listOf(null, 1)) {
-            assertNull(labyrinthSingleChoiceEventButtonRect(frame.copy(
+            val pending = frame.copy(
                 eventOcrDiagnostics = LabyrinthEventOcrDiagnostics(
                     status = "WAITING_OCR",
                     completeLayoutCount = count,
                 ),
-            ), eventCustomizationEnabled = true))
+            )
+            assertNull(labyrinthSingleChoiceEventButtonRect(pending))
+            assertNull(labyrinthSingleChoiceEventButtonRect(pending, eventCustomizationEnabled = true))
         }
     }
 

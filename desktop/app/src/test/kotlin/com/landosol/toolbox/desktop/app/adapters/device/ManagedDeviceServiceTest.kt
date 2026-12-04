@@ -20,11 +20,30 @@ class ManagedDeviceServiceTest {
                 registered = true
                 device.descriptors = listOf("127.0.0.1:16384", "127.0.0.1:16416")
                     .map { DeviceDescriptor(it, "MuMu", "device") }
+                emptyList()
             }).use { managed ->
             managed.prepare()
             assertFalse(registered)
             assertEquals(2, managed.discover().size)
             assertEquals(0, device.connections)
+        }
+    }
+
+    @Test fun vendorNoticesReachConnectionActionsAlongsideOnlineDevicesAndClearOnRefresh() = runBlocking {
+        val device = ConnectionFixture()
+        var notices = listOf("LDPlayer notice", "BlueStacks notice")
+        ManagedDeviceService(directory.root.toPath(), { "adb" }, {}, {},
+            locate = { _, _ -> AdbLocation("adb", "fixture", "version") },
+            createService = { device }, registerEmulators = { notices }).use { managed ->
+            val actions = DeviceConnectionActions(managed, { "adb" }, { fail(it) })
+            try {
+                assertTrue(actions.discover())
+                assertEquals(device.descriptors, actions.devices.value)
+                assertEquals(notices.joinToString("\n"), actions.message.value)
+                notices = emptyList()
+                assertTrue(actions.discover())
+                assertNull(actions.message.value)
+            } finally { actions.closeAndJoin() }
         }
     }
 

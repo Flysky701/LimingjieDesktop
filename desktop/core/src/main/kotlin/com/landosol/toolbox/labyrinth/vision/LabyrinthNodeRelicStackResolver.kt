@@ -15,15 +15,12 @@ import kotlin.math.roundToInt
  * ML Kit, at most once per captured frame, and stable counters are cached. This gives us a second
  * in-game calibration source that remains visible on ordinary node-selection pages.
  */
-class LabyrinthNodeRelicStackResolver(
-    submitTextRead: (NativeBitmap, (String?) -> Unit) -> Unit = DesktopChineseRoleNameOcr::readAsync,
-) {
-    private val ocr = RelicRoiOcr(submitTextRead, maximumAttempts = 3)
+class LabyrinthNodeRelicStackResolver internal constructor(private val ocr: RelicRoiOcr) {
+    constructor(
+        submitTextRead: (NativeBitmap, (String?) -> Unit) -> Unit = DesktopChineseRoleNameOcr::readAsync,
+    ) : this(RelicRoiOcr(submitTextRead, maximumAttempts = 3))
+
     private val templateCache = mutableMapOf<String, Pair<Long, DigitMatchResult?>>()
-    private val lastTemplateCapturedAt = mutableMapOf<String, Long>()
-    private val lastTemplateEvidenceId = mutableMapOf<String, Long>()
-    private val lastOcrEvidenceId = mutableMapOf<String, Pair<Long, Long>>()
-    private var evidenceSequence = 0L
     private var evidenceVersion = Long.MIN_VALUE
     private val slotMarks = mutableMapOf<String, String>()
 
@@ -36,14 +33,11 @@ class LabyrinthNodeRelicStackResolver(
         priorityMarks: Set<String> = emptySet(),
     ): LabyrinthEntryFrameResult {
         if (evidenceVersion != version) {
-            ocr.clear(); templateCache.clear(); lastTemplateCapturedAt.clear(); lastTemplateEvidenceId.clear(); lastOcrEvidenceId.clear(); slotMarks.clear(); evidenceVersion = version
+            ocr.clear(); templateCache.clear(); slotMarks.clear(); evidenceVersion = version
         }
         if (result.observation.state != LabyrinthEntryPageState.NODE_SELECTION) {
             ocr.clear()
             templateCache.clear()
-            lastTemplateCapturedAt.clear()
-            lastTemplateEvidenceId.clear()
-            lastOcrEvidenceId.clear()
             slotMarks.clear()
             return result
         }
@@ -64,10 +58,18 @@ class LabyrinthNodeRelicStackResolver(
             val slotId = "node_relic_mark_${index + 1}"
             if (slotMarks.put(slotId, mark.label) != mark.label) {
                 ocr.clear()
-                lastTemplateCapturedAt.remove(slotId)
-                lastTemplateEvidenceId.remove(slotId)
-                lastOcrEvidenceId.remove(slotId)
             }
+            val ocrDigitRect = ReferenceFitMapper.map(
+                frameWidth = bitmap.width,
+                frameHeight = bitmap.height,
+                referenceSize = STANDARD_REFERENCE,
+                referenceRect = OCR_DIGIT_RECTS[index],
+            ) ?: return@mapIndexedNotNull null
+            val read = ocr.read(bitmap, slotId, ocrDigitRect, OCR_SCALE, capturedAtMillis)
+            val text = read?.text
+            val parsedOcr = text?.let(::parseStacks)
+            // Keep 3-digit template as a cross-check / fallback, never bypassing OCR because
+            // higher counters (e.g. "4" on map-boss-1) can resemble "1" in the 1..3 template set.
             val templateMatch = run {
                 val templateDigitRect = ReferenceFitMapper.map(
                     frameWidth = bitmap.width,
@@ -91,44 +93,14 @@ class LabyrinthNodeRelicStackResolver(
                 }
             }
             val templateStack = templateMatch?.let(::acceptTemplateStack)
-            val strongTemplate = templateStack != null &&
-                templateMatch.score >= STRONG_TEMPLATE_SCORE &&
-                templateMatch.margin >= STRONG_TEMPLATE_MARGIN
-            if (strongTemplate) {
-                val evidenceId = nextTemplateEvidenceId(slotId, capturedAtMillis)
-                return@mapIndexedNotNull LabyrinthNodeRelicMarkStack(
-                    slotId = slotId,
-                    attribute = mark.label,
-                    stacks = templateStack,
-                    iconConfidence = mark.confidence,
-                    evidenceId = evidenceId,
-                    capturedAtMillis = capturedAtMillis,
-                    evidenceText = buildString {
-                        append("模板 ")
-                        append(templateStack)
-                        append(" · ")
-                        append("%.2f/%.2f".format(templateMatch.score, templateMatch.margin))
-                    },
-                )
-            }
-            val ocrDigitRect = ReferenceFitMapper.map(
-                frameWidth = bitmap.width,
-                frameHeight = bitmap.height,
-                referenceSize = STANDARD_REFERENCE,
-                referenceRect = OCR_DIGIT_RECTS[index],
-            ) ?: return@mapIndexedNotNull null
-            val read = ocr.read(bitmap, slotId, ocrDigitRect, OCR_SCALE, capturedAtMillis)
-            val text = read?.text
-            val parsedOcr = text?.let(::parseStacks)
             val resolvedStack = resolveStackValue(parsedOcr, templateStack)
-            val evidenceId = read?.id?.let { ocrReadId -> nextOcrEvidenceId(slotId, ocrReadId) }
             LabyrinthNodeRelicMarkStack(
                 slotId = slotId,
                 attribute = mark.label,
                 stacks = resolvedStack,
                 iconConfidence = mark.confidence,
-                evidenceId = evidenceId,
-                capturedAtMillis = read?.capturedAtMillis ?: Long.MIN_VALUE,
+                evidenceId = read?.id?.takeIf { parsedOcr != null },
+                capturedAtMillis = if (parsedOcr != null) read?.capturedAtMillis ?: Long.MIN_VALUE else Long.MIN_VALUE,
                 evidenceText = when {
                     parsedOcr != null && templateStack != null && resolvedStack == null ->
                         "数字冲突：OCR=$parsedOcr，模板=$templateStack"
@@ -145,28 +117,6 @@ class LabyrinthNodeRelicStackResolver(
         }
         if (entries.isEmpty() && result.nodeRelicStackObservation == null) return result
         return result.copy(nodeRelicStackObservation = LabyrinthNodeRelicStackObservation(entries))
-    }
-
-    /** Advances only on strictly newer captured frames so duplicate frames never double-vote. */
-    private fun nextTemplateEvidenceId(slotId: String, capturedAtMillis: Long): Long? {
-        if (capturedAtMillis == Long.MIN_VALUE) return null
-        val previousAt = lastTemplateCapturedAt[slotId]
-        if (previousAt != null && capturedAtMillis <= previousAt) {
-            return lastTemplateEvidenceId[slotId]
-        }
-        val nextId = ++evidenceSequence
-        lastTemplateCapturedAt[slotId] = capturedAtMillis
-        lastTemplateEvidenceId[slotId] = nextId
-        return nextId
-    }
-
-    /** Shares one monotonic evidence sequence with template fast-path so switching 3->4 never drops OCR votes. */
-    private fun nextOcrEvidenceId(slotId: String, ocrReadId: Long): Long {
-        val existing = lastOcrEvidenceId[slotId]
-        if (existing != null && existing.first == ocrReadId) return existing.second
-        val nextId = ++evidenceSequence
-        lastOcrEvidenceId[slotId] = ocrReadId to nextId
-        return nextId
     }
 
     internal fun parseStacks(text: String): Int? {
@@ -188,12 +138,6 @@ class LabyrinthNodeRelicStackResolver(
         ocr == null -> template
         else -> ocr
     }
-
-    internal fun nextTemplateEvidenceIdForTest(slotId: String, capturedAtMillis: Long): Long? =
-        nextTemplateEvidenceId(slotId, capturedAtMillis)
-
-    internal fun nextOcrEvidenceIdForTest(slotId: String, ocrReadId: Long): Long =
-        nextOcrEvidenceId(slotId, ocrReadId)
 
     private fun classifyIcon(bitmap: NativeBitmap, rect: EntryPixelRect): ClassifiedMark? {
         val hues = ArrayList<Double>()
@@ -309,7 +253,5 @@ class LabyrinthNodeRelicStackResolver(
         const val OCR_SCALE = 4
         const val MIN_TEMPLATE_SCORE = 0.40
         const val MIN_TEMPLATE_MARGIN = 0.08
-        const val STRONG_TEMPLATE_SCORE = 0.45
-        const val STRONG_TEMPLATE_MARGIN = 0.12
     }
 }

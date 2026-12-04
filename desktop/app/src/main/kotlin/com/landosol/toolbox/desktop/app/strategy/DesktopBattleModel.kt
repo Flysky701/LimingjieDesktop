@@ -1,5 +1,6 @@
 package com.landosol.toolbox.desktop.app.strategy
 
+import com.landosol.toolbox.labyrinth.kernel.strategy.BATTLE_MODEL_GOLD_CAP
 import com.landosol.toolbox.desktop.platform.DataDirectories
 import com.landosol.toolbox.core.logging.LogRedactor
 import com.landosol.toolbox.labyrinth.kernel.strategy.*
@@ -112,7 +113,7 @@ internal class DesktopBattleModel(
     ) {
         constructor(context: BattleValueContext) : this(
             context.questId, context.area, context.difficulty, context.ownedUnits.sortedBy { it.unitId },
-            context.relicIds.toList(), context.markStacks.toList(), context.alphaRupee, context.reviveAvailable,
+            context.relicIds.toList(), context.markStacks.toList(), context.alphaRupee?.coerceIn(0, BATTLE_MODEL_GOLD_CAP), context.reviveAvailable,
             context.enemyIds?.toList(),
         )
     }

@@ -462,6 +462,7 @@ internal class LabyrinthSessionOverlayBuilder(
                     LabyrinthShopItemStatus.AVAILABLE -> "可购买"
                     LabyrinthShopItemStatus.DISABLED -> "不可购买/余额不足"
                     LabyrinthShopItemStatus.UNKNOWN -> "按钮未确认"
+                    LabyrinthShopItemStatus.UNCONFIRMED -> "按钮复采仍未确认，跳过"
                 }
                 val relic = item.relicMatch?.takeIf(LabyrinthRelicMatch::recognized)
                 val relicLabel = relic?.displayName?.let { " · $it" }.orEmpty()

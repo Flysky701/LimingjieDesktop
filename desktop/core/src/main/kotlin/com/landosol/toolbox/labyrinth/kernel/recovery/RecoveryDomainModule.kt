@@ -4,6 +4,7 @@ import com.landosol.toolbox.automation.AutomationActionResult
 import com.landosol.toolbox.automation.GAME_NOT_FOREGROUND_REASON
 import com.landosol.toolbox.automation.session.SessionBlockClassifier
 import com.landosol.toolbox.automation.session.SessionBlockKind
+import com.landosol.toolbox.labyrinth.LABYRINTH_ADB_FRAME_INTERVAL_MILLIS
 import com.landosol.toolbox.labyrinth.kernel.ActionDispatchedPayload
 import com.landosol.toolbox.labyrinth.kernel.ActionReceiptPayload
 import com.landosol.toolbox.labyrinth.kernel.CustomPayload
@@ -57,6 +58,7 @@ class RecoveryDomainModule(private val runtime: KernelRuntime) : KernelDomainMod
         private set
     var returnTitleStableFrames: Int = 0
         private set
+    private var returnTitleStableSince = Long.MIN_VALUE
     var returnTitleAttempts: Int = 0
         private set
     var lastReturnTitleActionAt: Long = Long.MIN_VALUE
@@ -127,6 +129,8 @@ class RecoveryDomainModule(private val runtime: KernelRuntime) : KernelDomainMod
         val page = result.observation.state
         val cause = parentEvent ?: lastEvent
         if (channelPromptActive) {
+            returnTitleStableFrames = 0
+            returnTitleStableSince = Long.MIN_VALUE
             val reason = "渠道弹窗接管当前画面，暂停普通点击"
             val event = emit(K.STATE_REDUCED, blockState(page), "channel_prompt", reason, cause)
             revoke("channel_prompt")
@@ -153,12 +157,15 @@ class RecoveryDomainModule(private val runtime: KernelRuntime) : KernelDomainMod
         blockStableFrames++
         val rect = block.returnTitleRect
         returnTitleStableFrames = labyrinthSessionReturnTitleStreak(returnTitleStableFrames, rect != null)
+        if (rect == null) returnTitleStableSince = Long.MIN_VALUE
+        else if (returnTitleStableSince == Long.MIN_VALUE) returnTitleStableSince = timestampMillis
         val label = block.actionLabel
         val decision: KernelDecision = when {
             dryRun -> KernelDecision.Wait("检测到账号会话失效；只读模式不会点击$label")
             block.kind == SessionBlockKind.UNKNOWN_PROMPT -> KernelDecision.Wait("检测到未知会话弹窗，已暂停普通点击")
             rect == null -> KernelDecision.Wait("检测到账号会话失效，等待识别“${label}”按钮")
-            returnTitleStableFrames < SESSION_BLOCK_STABLE_FRAMES ->
+            returnTitleStableFrames < SESSION_BLOCK_STABLE_FRAMES ||
+                timestampMillis - returnTitleStableSince < LABYRINTH_ADB_FRAME_INTERVAL_MILLIS ->
                 KernelDecision.Wait("检测到账号会话失效，正在确认“${label}”按钮")
             returnTitleAttempts >= MAX_SESSION_RETURN_TITLE_ATTEMPTS -> {
                 val reason = "${label}多次无响应，请手动点击；自动会话仍保持运行"
@@ -291,6 +298,7 @@ class RecoveryDomainModule(private val runtime: KernelRuntime) : KernelDomainMod
         lastBlockKind = SessionBlockKind.NONE
         blockStableFrames = 0
         returnTitleStableFrames = 0
+        returnTitleStableSince = Long.MIN_VALUE
         returnTitleAttempts = 0
         lastReturnTitleActionAt = Long.MIN_VALUE
     }

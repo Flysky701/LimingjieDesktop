@@ -22,6 +22,7 @@ internal class RunScoreSidecar(
     private val engineFactory: () -> OcrEngine = ::OnnxOcrEngine,
     private val modelIdleMillis: Long = 60_000,
     private val readTimeoutMillis: Long = 30_000,
+    private val minFrameSpanMillis: Long = 0L,
 ) {
     private data class Crop(val width: Int, val height: Int, val pixels: IntArray)
     private data class Frame(val timestamp: Long, val title: Crop, val total: Crop)
@@ -100,9 +101,13 @@ internal class RunScoreSidecar(
         pending = null
         if (candidate.frames.size < 2) return
         val latest = candidate.frames.last()
-        val spacedPrevious = candidate.frames.dropLast(1)
-            .lastOrNull { latest.timestamp - it.timestamp >= MIN_FRAME_SPAN_MILLIS }
-            ?: candidate.frames[candidate.frames.size - 2]
+        val spacedPrevious = if (minFrameSpanMillis > 0L) {
+            candidate.frames.dropLast(1)
+                .lastOrNull { latest.timestamp - it.timestamp >= minFrameSpanMillis }
+                ?: return
+        } else {
+            candidate.frames[candidate.frames.size - 2]
+        }
         val pair = Pending(candidate.recordId).apply {
             frames.addLast(spacedPrevious)
             frames.addLast(latest)
@@ -158,7 +163,6 @@ internal class RunScoreSidecar(
 
     private companion object {
         const val MAX_BUFFERED_FRAMES = 6
-        const val MIN_FRAME_SPAN_MILLIS = 250L
     }
 }
 

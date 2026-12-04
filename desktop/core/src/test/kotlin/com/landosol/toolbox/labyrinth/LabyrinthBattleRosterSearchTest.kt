@@ -10,6 +10,24 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class LabyrinthBattleRosterSearchTest {
+    @Test fun `fast scroll captures wait for both rebound and settle spans`() {
+        val rebound = observation(0.05).let { it.copy(scrollbar = it.scrollbar.copy(contentEndVisible = true)) }
+        val search = LabyrinthBattleRosterSearch()
+        search.observe(session, rebound, listOf("A"), 0L)
+        search.recordExecutedScroll(LabyrinthBattleRosterScrollDirection.TO_TOP, 0.05)
+        for (at in 100L..300L step 100L) {
+            assertEquals(LabyrinthBattleRosterSearchDecision.WAIT_FOR_SETTLE, search.observe(session, rebound, listOf("A"), at))
+        }
+        assertEquals(LabyrinthBattleRosterSearchDecision.EXHAUSTED, search.observe(session, rebound, listOf("A"), 350L))
+
+        val noThumb = rebound.copy(scrollbar = rebound.scrollbar.copy(visible = false, thumbRect = null))
+        search.recordExecutedScroll(LabyrinthBattleRosterScrollDirection.TO_TOP, 0.05)
+        for (at in 400L..3_100L step 100L) {
+            assertEquals(LabyrinthBattleRosterSearchDecision.WAIT_FOR_SETTLE, search.observe(session, noThumb, listOf("A"), at))
+        }
+        assertEquals(LabyrinthBattleRosterSearchDecision.TO_TOP, search.observe(session, noThumb, listOf("A"), 3_150L))
+    }
+
     @Test fun `missing scrollbar permits probes and repeated unchanged portraits establish boundaries`() {
         val search = LabyrinthBattleRosterSearch()
         val frame = observation(0.5).let { it.copy(scrollbar = it.scrollbar.copy(visible = false, thumbRect = null)) }
@@ -114,6 +132,16 @@ class LabyrinthBattleRosterSearchTest {
     }
 
     private val session = AutomationSessionId(1L)
+    private var adbFrameTime = 0L
+
+    private fun LabyrinthBattleRosterSearch.observe(
+        sessionId: AutomationSessionId,
+        observation: LabyrinthBattleTeamObservation,
+        recommendedIds: List<String>,
+    ): LabyrinthBattleRosterSearchDecision {
+        adbFrameTime += 250L
+        return observe(sessionId, observation, recommendedIds, adbFrameTime)
+    }
 
     @Test fun `visible end of short roster finishes only after top was observed`() {
         val search = LabyrinthBattleRosterSearch()

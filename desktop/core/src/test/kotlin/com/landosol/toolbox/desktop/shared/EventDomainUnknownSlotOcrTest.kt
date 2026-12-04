@@ -32,6 +32,7 @@ class EventDomainUnknownSlotOcrTest {
             LabyrinthAnchorScores(emptyMap())), emptyList(), 0, frameWidth = width, frameHeight = height)
         var requests = 0
         var readSlots = false
+        var now = 0L
         val resolver = LabyrinthEventChoiceResolver(LabyrinthEventRecognitionData(listOf(
             EventResource(id = "other", name = "完全不同的故事", choices = listOf(EventChoiceResource("other-choice", "钓鱼吧", 1)))), ocr),
             submitTextRead = { crop, done ->
@@ -41,15 +42,18 @@ class EventDomainUnknownSlotOcrTest {
                     crop.getPixel(0, 0) == 0xff222222.toInt() -> "消耗2000金币＋金币×300\n选择"
                     else -> "免费领取阿尔法金币×200\n选择"
                 })
-            }, readUnknownOptionText = { readSlots })
+            }, readUnknownOptionText = { readSlots }, elapsedMillis = { now })
         try {
-            repeat(3) { resolver.resolve(bitmap, frame) }
-            assertEquals(1, requests)
+            resolver.resolve(bitmap, frame)
+            now += 1_500L
+            resolver.resolve(bitmap, frame)
+            resolver.resolve(bitmap, frame)
+            assertEquals(2, requests)
             readSlots = true
-            repeat(2) { resolver.resolve(bitmap, frame) }
+            repeat(2) { now += 1_500L; resolver.resolve(bitmap, frame) }
             val obs = requireNotNull(resolver.resolve(bitmap, frame).eventChoiceSelection)
             assertTrue(obs.trusted && !obs.catalogMatched && obs.stableFrames >= 2)
-            assertEquals(3, requests)
+            assertEquals(4, requests)
             assertFalse(UnknownGameEventPolicy.SAFE_PARSE_OR_WAIT.allows(obs.choices[0].choice))
             assertTrue(UnknownGameEventPolicy.SAFE_PARSE_OR_WAIT.allows(obs.choices[1].choice))
             assertTrue(obs.choices.all { it.enabledConfidence >= 0.35 })

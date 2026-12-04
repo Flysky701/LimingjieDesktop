@@ -14,20 +14,37 @@ internal data class MuMuInstanceBinding(
 
 /** Uses the running vendor's reported endpoints, never a port range or guessed instance index. */
 object MuMuDeviceDiscovery {
-    internal fun instanceBindings(document: String, managerPath: Path): List<MuMuInstanceBinding> = runCatching {
-        val root = Json.parseToJsonElement(document).jsonObject
-        val entries: List<Pair<String?, JsonObject>> = if ("adb_port" in root) {
-            listOf(null to root)
-        } else {
-            root.entries.mapNotNull { (key, value) -> (value as? JsonObject)?.let { key to it } }
+    private fun isZeroErrorCode(obj: JsonObject): Boolean {
+        val raw = obj["error_code"] ?: return true
+        return (raw as? JsonPrimitive)?.intOrNull == 0
+    }
+
+    private fun extractPlayerEntries(document: String): List<Pair<String?, JsonObject>> {
+        val parsed = Json.parseToJsonElement(document)
+        return when (parsed) {
+            is JsonArray -> parsed.mapNotNull { (it as? JsonObject)?.let { obj -> null to obj } }
+            is JsonObject -> {
+                if (!isZeroErrorCode(parsed)) return emptyList()
+                val emulators = parsed["emulators"] as? JsonArray
+                if (emulators != null) {
+                    emulators.mapNotNull { (it as? JsonObject)?.let { obj -> null to obj } }
+                } else if ("adb_port" in parsed || "adbPort" in parsed) {
+                    listOf(null to parsed)
+                } else {
+                    parsed.entries.mapNotNull { (key, value) -> (value as? JsonObject)?.let { key to it } }
+                }
+            }
+            else -> emptyList()
         }
-        entries.mapNotNull { (entryKey, player) ->
+    }
+
+    internal fun instanceBindings(document: String, managerPath: Path): List<MuMuInstanceBinding> = runCatching {
+        extractPlayerEntries(document).mapNotNull { (entryKey, player) ->
             fun flag(name: String) = player[name]?.jsonPrimitive?.booleanOrNull == true
-            val host = player["adb_host_ip"]?.jsonPrimitive?.contentOrNull
-            val port = player["adb_port"]?.jsonPrimitive?.intOrNull
-            val error = player["error_code"]?.jsonPrimitive?.intOrNull ?: 0
+            val host = (player["adb_host_ip"] ?: player["adbHostIp"])?.jsonPrimitive?.contentOrNull
+            val port = (player["adb_port"] ?: player["adbPort"])?.jsonPrimitive?.intOrNull
             val index = player["index"]?.jsonPrimitive?.intOrNull ?: entryKey?.toIntOrNull()
-            if (!flag("is_android_started") || !flag("is_process_started") || error != 0 ||
+            if (!flag("is_android_started") || !flag("is_process_started") || !isZeroErrorCode(player) ||
                 port == null || port !in 1..65535 || index == null || index < 0
             ) {
                 null
@@ -43,14 +60,11 @@ object MuMuDeviceDiscovery {
     }.getOrDefault(emptyList())
 
     internal fun endpoints(document: String): Set<String> = runCatching {
-        val root = Json.parseToJsonElement(document).jsonObject
-        val players = if ("adb_port" in root) listOf(root) else root.values.filterIsInstance<JsonObject>()
-        players.mapNotNull { player ->
+        extractPlayerEntries(document).mapNotNull { (_, player) ->
             fun flag(name: String) = player[name]?.jsonPrimitive?.booleanOrNull == true
-            val host = player["adb_host_ip"]?.jsonPrimitive?.contentOrNull
-            val port = player["adb_port"]?.jsonPrimitive?.intOrNull
-            val error = player["error_code"]?.jsonPrimitive?.intOrNull ?: 0
-            if (!flag("is_android_started") || !flag("is_process_started") || error != 0 || port == null || port !in 1..65535) null
+            val host = (player["adb_host_ip"] ?: player["adbHostIp"])?.jsonPrimitive?.contentOrNull
+            val port = (player["adb_port"] ?: player["adbPort"])?.jsonPrimitive?.intOrNull
+            if (!flag("is_android_started") || !flag("is_process_started") || !isZeroErrorCode(player) || port == null || port !in 1..65535) null
             else when (host) {
                 "127.0.0.1", "localhost" -> "127.0.0.1:$port"
                 "::1" -> "[::1]:$port"
@@ -68,19 +82,56 @@ object MuMuDeviceDiscovery {
         }
     }
 
-    internal fun candidateManagers(adbPath: Path?): List<Path> {
-        val seeds = buildList {
-            if (adbPath != null && Files.isRegularFile(adbPath)) add(adbPath)
-            addAll(AdbLocator.vendorCandidates(AdbLocator.emulatorCommands()))
+    private fun isMuMuPath(path: Path): Boolean =
+        Regex("mumu|nemu", RegexOption.IGNORE_CASE).containsMatchIn(path.toString())
+
+    internal fun candidateManagers(
+        adbPath: Path?,
+        processCommands: List<Path> = AdbLocator.emulatorCommands(),
+    ): List<Path> {
+        val candidates = linkedSetOf<Path>()
+        val muMuSeeds = mutableListOf<Path>()
+        if (adbPath != null && Files.isRegularFile(adbPath)) {
+            val normalizedAdb = adbPath.toAbsolutePath().normalize()
+            candidates.add(normalizedAdb.resolveSibling("MuMuManager.exe").toAbsolutePath().normalize())
+            if (isMuMuPath(normalizedAdb)) muMuSeeds.add(normalizedAdb)
         }
-        return seeds
-            .map { it.resolveSibling("MuMuManager.exe").toAbsolutePath().normalize() }
-            .distinct()
-            .filter(Files::isRegularFile)
+        processCommands.filter(::isMuMuPath).forEach { muMuSeeds.add(it.toAbsolutePath().normalize()) }
+        for (seed in muMuSeeds) {
+            generateSequence(seed.parent) { it.parent }
+                .take(4)
+                .takeWhile { !AdbLocator.isGenericSystemDirectory(it) }
+                .forEach { dir ->
+                    candidates.add(dir.resolve("MuMuManager.exe").toAbsolutePath().normalize())
+                    candidates.add(dir.resolve("nx_main/MuMuManager.exe").toAbsolutePath().normalize())
+                    candidates.add(dir.resolve("shell/MuMuManager.exe").toAbsolutePath().normalize())
+                    val nxDevice = dir.resolve("nx_device")
+                    if (Files.isDirectory(nxDevice)) {
+                        runCatching {
+                            Files.list(nxDevice).use { children ->
+                                children.filter(Files::isDirectory).sorted().forEach { versionDir ->
+                                    candidates.add(versionDir.resolve("shell/MuMuManager.exe").toAbsolutePath().normalize())
+                                }
+                            }
+                        }
+                    }
+                }
+        }
+        return candidates.filter(Files::isRegularFile)
+    }
+
+    internal fun isLoopbackEndpoint(endpoint: String): Boolean {
+        val port = when {
+            endpoint.startsWith("127.0.0.1:") -> endpoint.removePrefix("127.0.0.1:").toIntOrNull()
+            endpoint.startsWith("[::1]:") -> endpoint.removePrefix("[::1]:").toIntOrNull()
+            else -> null
+        }
+        return port != null && port in 1..65535
     }
 
     internal suspend fun resolveInstance(serial: String, adbExecutable: String?): MuMuInstanceBinding? {
         val target = normalizeSerialEndpoint(serial)
+        if (!isLoopbackEndpoint(target)) return null
         val adbPath = adbExecutable?.takeIf { it.isNotBlank() }?.let { runCatching { Path.of(it) }.getOrNull() }
         val managers = candidateManagers(adbPath)
         if (managers.isEmpty()) return null
@@ -99,42 +150,50 @@ object MuMuDeviceDiscovery {
                 /* Fall back silently to Raw/PNG ADB capture. */
             }
         }
-        // Fail closed if multiple MuMu installations claim the same endpoint ambiguously.
-        return matches.distinctBy { it.managerPath to it.instanceIndex }.singleOrNull()
+        // Deduplicate multiple MuMuManager.exe wrappers under the same install root (e.g. nx_main/ + shell/),
+        // while still failing closed if two separate MuMu installations claim the same endpoint ambiguously.
+        return matches.distinctBy { MuMuRendererCapture.resolveInstallRoot(it.managerPath) to it.instanceIndex }.singleOrNull()
     }
 
     internal suspend fun register(
         endpoints: Set<String>, registered: List<DeviceDescriptor>,
         connect: suspend (String) -> AdbResult, onEvent: (String) -> Unit,
         disconnect: suspend (String) -> AdbResult = { AdbResult.Success(0, ByteArray(0), "") },
-    ) {
+    ): List<String> {
         val online = registered.filter { it.state == "device" }.map { it.serial }.toSet()
         val offline = registered.filter { it.state == "offline" }.map { it.serial }.toSet()
+        val notices = mutableListOf<String>()
         for (endpoint in endpoints - online) {
             if (endpoint in offline) {
                 onEvent("检测到离线 MuMu 通道，正在重置连接：$endpoint")
                 val reset = disconnect(endpoint)
                 if (reset is AdbResult.Failure && reset.kind == AdbFailureKind.ServerVersionConflict) {
-                    onEvent("MuMu 设备 $endpoint 尚未就绪：${reset.detail}")
+                    "MuMu 设备 $endpoint 尚未就绪：${reset.detail}".also { notices += it; onEvent(it) }
                     continue
                 }
             }
             when (val result = connect(endpoint)) {
                 is AdbResult.Success -> onEvent("已向 ADB 请求连接 MuMu 设备：$endpoint")
-                is AdbResult.Failure -> onEvent("MuMu 设备 $endpoint 尚未就绪：${result.detail}")
+                is AdbResult.Failure -> {
+                    "MuMu 设备 $endpoint 尚未就绪：${result.detail}".also { notices += it; onEvent(it) }
+                }
             }
         }
+        return notices
     }
 
-    suspend fun registerRunning(location: AdbLocation, onEvent: (String) -> Unit) {
+    suspend fun registerRunning(location: AdbLocation, onEvent: (String) -> Unit): List<String> {
+        if (!AdbServerClient.isDefaultAddressLoopback()) return emptyList()
         val adbPath = Path.of(location.path)
-        if (!Files.isRegularFile(adbPath)) return
-        val managers = (listOf(adbPath) + AdbLocator.vendorCandidates(AdbLocator.emulatorCommands()))
-            .map { it.resolveSibling("MuMuManager.exe").toAbsolutePath().normalize() }
-            .distinct().filter(Files::isRegularFile)
-        if (managers.isEmpty()) return
-        ProcessAdbExecutor(location.path, server = AdbServerClient()).use { adb ->
-            val listed = adb.execute(listOf("devices", "-l")).requireSuccess().text().let(DeviceParsers::devices)
+        if (!Files.isRegularFile(adbPath)) return emptyList()
+        val managers = candidateManagers(adbPath)
+        if (managers.isEmpty()) return emptyList()
+        val server = AdbServerClient()
+        if (!server.isLoopbackAddress()) {
+            server.close()
+            return emptyList()
+        }
+        return ProcessAdbExecutor(location.path, server = server).use { adb ->
             val found = linkedSetOf<String>()
             for (manager in managers) {
                 try {
@@ -145,6 +204,8 @@ object MuMuDeviceDiscovery {
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { /* Existing registered devices remain discoverable. */ }
             }
+            if (found.isEmpty()) return@use emptyList()
+            val listed = adb.execute(listOf("devices", "-l"), timeoutMillis = 3_000).requireSuccess().text().let(DeviceParsers::devices)
             register(found, listed, { adb.execute(listOf("connect", it), timeoutMillis = 3_000) }, onEvent,
                 { adb.execute(listOf("disconnect", it), timeoutMillis = 3_000) })
         }

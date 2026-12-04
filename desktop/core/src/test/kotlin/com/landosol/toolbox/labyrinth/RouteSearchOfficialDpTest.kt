@@ -2,6 +2,10 @@ package com.landosol.toolbox.labyrinth
 
 import com.landosol.toolbox.labyrinth.kernel.planning.toPlanningRouteGraph
 
+import com.landosol.toolbox.labyrinth.kernel.planning.ScoreTargetGateConfig
+import com.landosol.toolbox.labyrinth.kernel.planning.ShopPlanningPolicy
+import com.landosol.toolbox.labyrinth.kernel.planning.evaluateOfficialScoreRoute
+import com.landosol.toolbox.labyrinth.kernel.planning.evaluateOpeningScoreTarget
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes as Node
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
 import kotlinx.serialization.json.Json
@@ -38,7 +42,7 @@ class RouteSearchOfficialDpTest {
         val expected = mapOf(
             LabyrinthThirdBlockChoice.RELIC to Node.RELIC,
             LabyrinthThirdBlockChoice.EVENT to Node.EVENT,
-            LabyrinthThirdBlockChoice.EITHER to Node.RELIC,
+            LabyrinthThirdBlockChoice.EITHER to Node.EVENT,
         )
         for ((choice, type) in expected) {
             val route = found(search(map, policy.copy(thirdBlockChoice = choice)))
@@ -133,6 +137,7 @@ class RouteSearchOfficialDpTest {
             area3BossIds = emptyList(),
             area5BossIds = emptyList(),
             nodes = map.filter { it.row == 1 }.map(::snapshotNode),
+            shopPolicy = ShopPlanningPolicy(refreshFromArea = 1),
             allNodes = map.map(::snapshotNode),
             routeEvaluationMode = policy.evaluationMode.name,
         )
@@ -143,9 +148,13 @@ class RouteSearchOfficialDpTest {
         assertEquals(policy.evaluationMode, decoded.evaluationMode)
         assertEquals("官方高分路线", preview.modeLabel)
         assertTrue(preview.issues.toString(), preview.topologyVerified)
-        assertEquals(3000.0, requireNotNull(preview.expectedScore), 0.0)
-        assertEquals(3000L, requireNotNull(preview.hardUpperBound))
-        assertTrue(preview.note.contains("3000"))
+        assertEquals(snapshot.shopPolicy, decoded.shopPolicy)
+        val path = map.filter { it.row == 1 }.map { node -> node.copy(nextBlockIds = node.nextBlockIds.filter { it in decoded.blockIds }) }
+        val expected = evaluateOfficialScoreRoute(path.toPlanningRouteGraph(), 1, guildId = 1,
+            config = ScoreTargetGateConfig(shopPolicy = snapshot.shopPolicy)).dp
+        assertEquals(expected.expectedScore, requireNotNull(preview.expectedScore), 1e-9)
+        assertEquals(expected.hardUpperBound, preview.hardUpperBound)
+        assertTrue(preview.note.contains(expected.expectedScore.toLong().toString()))
     }
 
     @Test
@@ -208,6 +217,57 @@ class RouteSearchOfficialDpTest {
     }
 
     @Test
+    fun `six EX opening with a rare 50000 point finish uses the selected gate`() {
+        val map = (1..5).flatMap { area ->
+            val types = listOf(Node.START) + List(if (area == 4) 2 else 1) { Node.EX_BATTLE } +
+                List(4) { Node.LINK } + listOfNotNull(Node.BOSS.takeIf { area == 3 || area == 5 })
+            types.mapIndexed { i, type ->
+                val next = if (i < types.lastIndex) intArrayOf(i + 2) else intArrayOf()
+                node(area, i + 1, type, *next, questId = if (type != Node.BOSS) null else if (area == 3) 770330401 else 770530301)
+            }
+        }
+        val settings = LabyrinthRerollSettings(routeEvaluationMode = LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP,
+            thirdBlockChoice = LabyrinthThirdBlockChoice.EITHER, perfectStart = false, difficulty = 5, targetScore = 50_000)
+        fun match(strict: Boolean) = LabyrinthOpeningRouteMatcher().search(7, map, 5,
+            settings.copy(strictProbabilityScreening = strict).toConfig(1).routePolicy, guildId = 1, enhanceNodeIds = emptySet())
+        val accepted = match(false)
+        assertTrue(accepted.toString(), accepted is RouteSearchResult.Found)
+        assertEquals(6, found(accepted).nodes.count { it.blockType == Node.EX_BATTLE })
+        val strict = match(true) as RouteSearchResult.Rejected
+        assertFalse(strict.fatal)
+        assertTrue(strict.message, strict.message.contains("概率"))
+    }
+
+    @Test
+    fun `both opening modes accept the 36 node map with eight unknown events and six EX`() {
+        val eventBlocks = setOf(103L, 202L, 204L, 303L, 402L, 404L, 503L, 505L)
+        val map = LabyrinthRoutePolicy.AREA_REQUIREMENTS.flatMap { (area, columns) ->
+            columns.map { (col, type) ->
+                val id = area * 100L + col
+                val next = if (col < columns.size) intArrayOf(col + 1) else intArrayOf()
+                node(area, col, if (id in eventBlocks) Node.EVENT else type, *next,
+                    questId = if (type != Node.BOSS) null else if (area == 3) 770330401 else 770530301)
+            }
+        }
+        assertEquals(36, map.size)
+        assertEquals(8, map.count { it.blockType == Node.EVENT })
+        val enhancements = setOf(11, 21, 31, 41)
+        val bound = evaluateOpeningScoreTarget(map.toPlanningRouteGraph(), 5, 52_000, guildId = 3,
+            enhanceNodeIds = enhancements, maxStates = 0)
+        assertEquals(69_800L, bound.hardUpperBound)
+        assertEquals(map.map { it.blockId }, bound.bestRoute.map { it.blockId })
+        for (mode in listOf(LabyrinthRouteEvaluationMode.VALUE_ROUTE, LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP)) {
+            val result = LabyrinthOpeningRouteMatcher().search(7, map, 5,
+                policy.copy(evaluationMode = mode, targetScore = 52_000, perfectStart = false),
+                guildId = 3, enhanceNodeIds = enhancements)
+            assertTrue("$mode $result", result is RouteSearchResult.Found)
+            val route = found(result)
+            assertEquals(map.map { it.blockId }, route.nodes.map { it.blockId })
+            assertEquals(6, route.nodes.count { it.blockType == Node.EX_BATTLE })
+        }
+    }
+
+    @Test
     fun `six EX must share one legal clear including the explicit cross-floor connector`() {
         fun tile(area: Int, col: Int, id: Long, type: Int, vararg next: Long, quest: Int? = null) =
             LabyrinthMapNode(area, col, 1, id, type, quest, next.toList(), false)
@@ -250,13 +310,13 @@ class RouteSearchOfficialDpTest {
     }
 
     @Test
-    fun `official score route search converts state budget overflow into fatal rejection preserving opening`() {
+    fun `strict official score route search preserves opening on state budget overflow`() {
         val map = fiveAreaMap()
         val result = LabyrinthOpeningRouteMatcher().search(
             enterId = 7L,
             nodes = map,
             difficulty = 5,
-            policy = policy.copy(targetScore = 1L),
+            policy = policy.copy(targetScore = 1L, strictProbabilityScreening = true),
             guildId = 3,
             maxOfficialStates = 2,
         )

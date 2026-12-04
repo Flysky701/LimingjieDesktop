@@ -8,6 +8,12 @@ import kotlinx.serialization.Serializable
 
 /** Immutable T2 request, borrowed only for the lifetime of a synchronous vision root. */
 object LabyrinthBalancedVisionContext {
+    data class OcrEvidence(
+        val eventSubmittedAt: Long = Long.MIN_VALUE,
+        val roleRewardRound: Long = 0L,
+        val roleRewardInputAt: Long = Long.MIN_VALUE,
+    )
+
     data class RequestSnapshot(
         val finalBossOnly: Boolean,
         val skipJoinedCharacters: Boolean,
@@ -23,25 +29,38 @@ object LabyrinthBalancedVisionContext {
         val shopEvidenceVersion: Long = 0,
         val initial1088RefinementContext: LabyrinthInitial1088RefinementContext? = null,
         val fastObservation: LabyrinthFastFrameObservation? = null,
+        val ocrEvidence: OcrEvidence = OcrEvidence(),
+    )
+    private data class LegacyRequest(
+        val refinement: LabyrinthInitial1088RefinementContext,
+        val ocrEvidence: OcrEvidence,
     )
     private val local = ThreadLocal<RequestSnapshot?>()
     private val query = ThreadLocal<Boolean?>()
     private val owner = ThreadLocal<WorkToken?>()
-    private val initialRefinement = ThreadLocal<LabyrinthInitial1088RefinementContext?>()
-    private val initialRefinementOwner = ThreadLocal<WorkToken?>()
+    private val legacyRequest = ThreadLocal<LegacyRequest?>()
+    private val legacyOwner = ThreadLocal<WorkToken?>()
     fun current(): RequestSnapshot? = if (owner.get() === LabyrinthFourThreadRuntime.currentToken()) local.get() else null
-    /** Non-balanced recognition freezes only this permission; unrelated callbacks stay unchanged. */
+    private fun currentLegacyRequest(): LegacyRequest? =
+        legacyRequest.get().takeIf { legacyOwner.get() === LabyrinthFourThreadRuntime.currentToken() }
+
     fun currentInitial1088RefinementContext(): LabyrinthInitial1088RefinementContext? =
-        current()?.initial1088RefinementContext ?: if (initialRefinementOwner.get() === LabyrinthFourThreadRuntime.currentToken())
-            initialRefinement.get() else null
-    fun <T> withInitial1088RefinementContext(context: LabyrinthInitial1088RefinementContext, body: () -> T): T {
-        val previous = initialRefinement.get()
-        val previousOwner = initialRefinementOwner.get()
-        initialRefinement.set(context)
-        initialRefinementOwner.set(LabyrinthFourThreadRuntime.currentToken())
+        current()?.initial1088RefinementContext ?: currentLegacyRequest()?.refinement
+
+    internal fun currentOcrEvidence(): OcrEvidence? = current()?.ocrEvidence ?: currentLegacyRequest()?.ocrEvidence
+
+    fun <T> withInitial1088RefinementContext(
+        context: LabyrinthInitial1088RefinementContext,
+        ocrEvidence: OcrEvidence = OcrEvidence(),
+        body: () -> T,
+    ): T {
+        val previous = legacyRequest.get()
+        val previousOwner = legacyOwner.get()
+        legacyRequest.set(LegacyRequest(context, ocrEvidence))
+        legacyOwner.set(LabyrinthFourThreadRuntime.currentToken())
         return try { body() } finally {
-            if (previous == null) initialRefinement.remove() else initialRefinement.set(previous)
-            if (previousOwner == null) initialRefinementOwner.remove() else initialRefinementOwner.set(previousOwner)
+            if (previous == null) legacyRequest.remove() else legacyRequest.set(previous)
+            if (previousOwner == null) legacyOwner.remove() else legacyOwner.set(previousOwner)
         }
     }
     fun markNodeScanQuery() { if (current() != null) query.set(true) }

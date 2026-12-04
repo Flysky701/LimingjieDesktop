@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.labyrinth.kernel.planning.ShopPlanningPolicy
 import kotlinx.serialization.Serializable
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -68,6 +69,7 @@ data class LabyrinthUiState(
     val rerollUntilFound: Boolean = true,
     val retireExisting: Boolean = true,
     val targetScore: Long = LabyrinthRerollOptions.DEFAULT_TARGET_SCORE,
+    val strictProbabilityScreening: Boolean = false,
     val isWorking: Boolean = false,
     val progress: String? = null,
     val startedAtMillis: Long? = null,
@@ -100,6 +102,7 @@ private data class LabyrinthChromeState(
     val rerollUntilFound: Boolean = true,
     val retireExisting: Boolean = true,
     val targetScore: Long = LabyrinthRerollOptions.DEFAULT_TARGET_SCORE,
+    val strictProbabilityScreening: Boolean = false,
     val isWorking: Boolean = false,
     val progress: String? = null,
     val startedAtMillis: Long? = null,
@@ -172,6 +175,7 @@ internal fun labyrinthReusableOpeningSnapshotCheck(
     top: com.landosol.toolbox.protocol.labyrinth.LabyrinthTop,
     resume: com.landosol.toolbox.protocol.labyrinth.LabyrinthResume,
     route: LabyrinthRouteJson?,
+    shopPolicy: ShopPlanningPolicy = ShopPlanningPolicy(),
 ): com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpeningCheck {
     val staleReason = when {
         top.enterId != opening.enterId || resume.enterId != opening.enterId -> "服务端当前 Enter ID 已变化"
@@ -181,6 +185,8 @@ internal fun labyrinthReusableOpeningSnapshotCheck(
         resume.map.isEmpty() -> "服务端未返回完整地图"
         route == null || route.enterId != opening.enterId -> "本机没有该开局的已保存路线"
         route.guildId != opening.guildId -> "本机路线与服务端公会不一致"
+        (route.targetScore > 0L || route.evaluationMode == LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP) &&
+            route.shopPolicy != shopPolicy -> "商店策略已变化，需要重新评估开局"
         route.blockIds.isEmpty() || !resume.map.mapTo(hashSetOf()) { it.blockId }.containsAll(route.blockIds) ->
             "服务端地图与本机保存路线不一致"
         else -> null
@@ -232,6 +238,8 @@ class LabyrinthController(
     private val afterStandaloneReroll: suspend (accountId: Long) -> Unit = {},
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main),
     private val configurationGate: com.landosol.toolbox.automation.TaskConfigurationGate = com.landosol.toolbox.automation.TaskConfigurationGate(),
+    private val shopPlanningPolicy: (useTaskStrategy: Boolean) -> ShopPlanningPolicy = { ShopPlanningPolicy() },
+    private val clientClosedForReroll: () -> Boolean = { false },
 ) {
     // 缺少国服游戏包时，首页构造本 Controller 不应触发 BilibiliSDK 的包查询。
     // 协调器改为按需解析：仅在登录/验证码等真实操作走到时才求值。
@@ -326,6 +334,7 @@ class LabyrinthController(
             rerollUntilFound = current.rerollUntilFound,
             retireExisting = current.retireExisting,
             targetScore = current.targetScore,
+            strictProbabilityScreening = current.strictProbabilityScreening,
             isWorking = current.isWorking,
             progress = current.progress,
             startedAtMillis = current.startedAtMillis,
@@ -472,7 +481,7 @@ class LabyrinthController(
             reportMessage("$failurePrefix：当前账号已变化")
             return false
         }
-        val config = parseConfig(account.id) ?: return false
+        val config = parseConfig(account.id, useTaskStrategy = true) ?: return false
         // 沿用同一次启动里临时选的公会；没有记录或记录失效时才退回保存的设置。
         val carriedGuildId = lastStandaloneGuildId
             ?.takeIf { lastStandaloneGuildAccountId == account.id }
@@ -541,7 +550,7 @@ class LabyrinthController(
         if (account == null || account.id != accountId || account.id != settingsAccountId) {
             return failure("当前账号已变化")
         }
-        val base = parseConfig(account.id) ?: return failure(chrome.value.message ?: "刷开局配置无效")
+        val base = parseConfig(account.id, useTaskStrategy = true) ?: return failure(chrome.value.message ?: "刷开局配置无效")
         // The batch has already recorded the previous run (cleared or lost); whatever the server
         // still holds is that run and must be retired, never resumed as "a matching opening".
         val config = labyrinthBatchRerollConfig(base, guildId, difficulty)
@@ -559,8 +568,7 @@ class LabyrinthController(
                 )
                 val result = workflow.run(config) { progress ->
                     chrome.update {
-                        val limit = if (progress.rerollUntilFound) "不限" else progress.maxAttempts.toString()
-                        it.copy(progress = "批量 ${progress.attempt}/$limit · ${progress.stage}")
+                        it.copy(progress = progress.status(clientClosed = true))
                     }
                 }
                 when (result) {
@@ -654,7 +662,7 @@ class LabyrinthController(
         }
         val store = RoomLabyrinthRouteStore(database)
         val route = store.loadLatest(accountId)
-        val checked = labyrinthReusableOpeningSnapshotCheck(opening, top, resume, route)
+        val checked = labyrinthReusableOpeningSnapshotCheck(opening, top, resume, route, shopPlanningPolicy(true))
         if (checked == com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpeningCheck.Valid) {
             val saved = store.updateOpeningRelics(accountId, enterId,
                 com.landosol.toolbox.protocol.labyrinth.LabyrinthOpeningRelicState(opening.guildId, top.enhanceNodeIds))
@@ -691,8 +699,7 @@ class LabyrinthController(
                     )
                     val workflowResult = workflow.run(config) { progress ->
                         chrome.update {
-                            val limit = if (progress.rerollUntilFound) "不限" else progress.maxAttempts.toString()
-                            it.copy(progress = "${progress.attempt}/$limit · ${progress.stage}")
+                            it.copy(progress = progress.status(clientClosedForReroll()))
                         }
                     }
                     when (val result = workflowResult) {
@@ -1291,14 +1298,15 @@ class LabyrinthController(
             customNodePlan = settings.customNodePlan,
             selectedArea3BossIds = settings.area3BossIds, selectedArea5BossIds = settings.area5BossIds,
             maxAttempts = settings.maxAttempts, rerollUntilFound = settings.rerollUntilFound,
-            retireExisting = settings.retireExisting, targetScore = settings.targetScore, settingsReady = true) }
+            retireExisting = settings.retireExisting, targetScore = settings.targetScore,
+            strictProbabilityScreening = settings.strictProbabilityScreening, settingsReady = true) }
     }
 
     fun dismissMessage() {
         chrome.update { it.copy(message = null) }
     }
 
-    private fun parseConfig(accountId: Long): LabyrinthRerollConfig? {
+    private fun parseConfig(accountId: Long, useTaskStrategy: Boolean = false): LabyrinthRerollConfig? {
         val current = chrome.value
         val maxAttempts = current.maxAttempts.toIntOrNull()
         val error = when {
@@ -1314,7 +1322,7 @@ class LabyrinthController(
             chrome.update { it.copy(message = error) }
             return null
         }
-        return uiSettings().toConfig(accountId)
+        return uiSettings().toConfig(accountId, shopPlanningPolicy(useTaskStrategy))
     }
 
     private fun currentRoutePolicy(): LabyrinthRoutePolicy = chrome.value.let { current ->
@@ -1327,6 +1335,8 @@ class LabyrinthController(
             area3BossIds = current.selectedArea3BossIds,
             area5BossIds = current.selectedArea5BossIds,
             targetScore = current.targetScore,
+            strictProbabilityScreening = current.strictProbabilityScreening,
+            shopPolicy = shopPlanningPolicy(false),
         )
     }
 
@@ -1446,6 +1456,7 @@ class LabyrinthController(
             rerollUntilFound = it.rerollUntilFound,
             retireExisting = it.retireExisting,
             targetScore = it.targetScore,
+            strictProbabilityScreening = it.strictProbabilityScreening,
         )
     }
 

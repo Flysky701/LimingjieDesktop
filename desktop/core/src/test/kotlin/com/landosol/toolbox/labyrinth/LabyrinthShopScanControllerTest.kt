@@ -192,6 +192,41 @@ class LabyrinthShopScanControllerTest {
         }
     }
 
+    @Test fun measuredScrollbarAboveBottomKeepsSearchingAfterTwoIdenticalSwipeReceipts() {
+        val driver = Driver()
+        val top = shop(top = true, position = 0, fingerprint = 41)
+        val middle = shop(position = 838, fingerprint = 42)
+            .copy(viewport = LabyrinthShopViewport(false, false, 838, scrollOffsetPixels = 320.0))
+        driver.stable(top)
+        assertSwipe(driver.controller.advance(top, driver.now), true)
+        driver.swipe(true, top, middle)
+        repeat(2) {
+            assertSwipe(driver.controller.advance(middle, driver.now), true)
+            driver.swipe(true, middle, middle)
+        }
+        assertSwipe(driver.controller.advance(middle, driver.now), true)
+        assertEquals(LabyrinthShopScanController.Phase.BROWSE, driver.controller.phase)
+        assertFalse(driver.controller.complete)
+    }
+
+    @Test fun fluctuatingPaidFramesCannotRestartTheSecondFrameGracePeriod() {
+        val transaction = LabyrinthShopRefreshTransaction(timeoutMillis = 1_000)
+        val before = shop(top = true, position = 0, fingerprint = 1).copy(
+            coinBalance = 5_000, coinBalanceConfirmed = true, refreshButtonEnabledEvidence = 0.9,
+        )
+        assertTrue(transaction.begin(100L, before, requireNotNull(transaction.quote())))
+        val paid = before.copy(coinBalance = 4_700, items = listOf(item().copy(roleImprintLabel = "治疗型职能印记")))
+        for (at in listOf(1_100L, 3_000L, 4_100L)) {
+            assertEquals(LabyrinthShopRefreshOutcome.UNRESOLVED,
+                transaction.observe(paid.copy(visualFingerprint = at), at, at))
+            assertEquals(1, requireNotNull(transaction.pending).stableFrames)
+        }
+        val tooLate = paid.copy(visualFingerprint = 4_100L)
+        assertEquals(LabyrinthShopRefreshOutcome.UNRESOLVED, transaction.observe(tooLate, 4_101L, 4_101L))
+        assertEquals(0, requireNotNull(transaction.pending).stableFrames)
+        assertEquals(0, transaction.committedRefreshes)
+    }
+
     @Test fun receiptsRevokeOldInputsWithoutForcingReturnTop() {
         for (purchase in listOf(false, true)) {
             val driver = Driver()
@@ -249,6 +284,22 @@ class LabyrinthShopScanControllerTest {
         val frozen = stalled.now
         assertTrue(stalled.controller.observe(ready, frozen + LabyrinthShopScanController.ITEM_READ_TIMEOUT + 1,
             frozen) is LabyrinthShopScanController.Step.Stop)
+    }
+
+    @Test fun completedShelfTimesANewUnreadStreakFromItsFirstMissingFrame() {
+        val driver = Driver(aggregate = true)
+        val known = shop(top = true, bottom = true, position = 0, fingerprint = 1)
+        driver.stable(known)
+        driver.controller.advance(known, driver.now)
+        assertTrue(driver.next(known) is LabyrinthShopScanController.Step.Evaluate)
+        driver.now += 17 * 60_000L
+        val missing = known.copy(items = listOf(item().copy(status = LabyrinthShopItemStatus.UNKNOWN)))
+        assertTrue(driver.next(missing) is LabyrinthShopScanController.Step.Wait)
+        assertTrue(driver.controller.wholeShelfItems(missing).isEmpty())
+        assertTrue((driver.next(known) as LabyrinthShopScanController.Step.Evaluate).complete)
+        assertTrue(driver.next(missing) is LabyrinthShopScanController.Step.Wait)
+        driver.now += LabyrinthShopScanController.ITEM_READ_TIMEOUT
+        assertTrue(driver.next(missing) is LabyrinthShopScanController.Step.Stop)
     }
 
     @Test fun failedInputsUnknownViewsAndMovingSearchNeverAuthorizeRefresh() {

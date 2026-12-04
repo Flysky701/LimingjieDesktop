@@ -27,6 +27,7 @@ data class LabyrinthShopRefreshPending(
     val observedVisual: Long? = null,
     val stableFrames: Int = 0,
     val reason: String = "等待刷新确认弹窗；尚未扣费",
+    val firstPaidEvidenceAt: Long? = null,
 ) {
     val expectedFee: Int get() = quote.expectedFee
 }
@@ -145,7 +146,14 @@ class LabyrinthShopRefreshTransaction(
         val timedOut = now - (receipt.confirmedAt ?: receipt.requestedAt) >= timeoutMillis
         val newFrame = capturedAt > (receipt.lastCapturedAt ?: receipt.requestedAt) && capturedAt <= now
         val afterAction = capturedAt > (receipt.confirmedAt ?: receipt.requestedAt)
+        val paid = shop?.coinBalanceConfirmed == true && shop.coinBalance == receipt.coinsBefore - receipt.expectedFee
+        if (paid && newFrame && afterAction && receipt.firstPaidEvidenceAt == null) {
+            receipt = receipt.copy(firstPaidEvidenceAt = capturedAt)
+        }
+        val firstPaidAt = receipt.firstPaidEvidenceAt
+        val paidGraceExpired = timedOut && firstPaidAt != null && now - firstPaidAt > PAID_SECOND_FRAME_GRACE_MILLIS
         if (!newFrame || !afterAction) {
+            if (paidGraceExpired) receipt = receipt.copy(stableFrames = 0)
             return if (timedOut) unresolved(receipt, "刷新超时；没有可结算的新截图")
             else LabyrinthShopRefreshOutcome.WAIT
         }
@@ -165,10 +173,14 @@ class LabyrinthShopRefreshTransaction(
             lastCapturedAt = capturedAt,
             observedCoins = shop.coinBalance,
             observedVisual = shop.visualFingerprint,
-            stableFrames = if (sameEvidence) receipt.stableFrames + 1 else 1,
+            // Once the paid recheck expires, changed pixels cannot start a new two-frame streak.
+            stableFrames = when {
+                paid && paidGraceExpired -> 0
+                sameEvidence -> receipt.stableFrames + 1
+                else -> 1
+            },
         )
         pending = receipt
-        val paid = shop.coinBalance == receipt.coinsBefore - receipt.expectedFee
         val fresh = stock.differsAtSameViewport(requireNotNull(baseline))
         if (paid && fresh && receipt.stableFrames >= 2) {
             lastSettled = receipt.copy(reason = "可信余额扣除预期费用，两个新截图稳定，刷新提交一次")
@@ -184,6 +196,7 @@ class LabyrinthShopRefreshTransaction(
             return LabyrinthShopRefreshOutcome.CANCELLED
         }
         if (timedOut) return unresolved(receipt, when {
+            paid && paidGraceExpired -> "扣费后未在限定时间内核实稳定新库存；停止并核对"
             paid -> "预期费用已扣除，但尚未核对同一视口的新库存；停止并核对"
             shop.coinBalance == receipt.coinsBefore -> "余额未扣费，但库存视觉变化或未稳定；不能把滚动当刷新"
             else -> "余额变化与预期刷新费用不符；停止并核对"
@@ -199,5 +212,9 @@ class LabyrinthShopRefreshTransaction(
     private fun unresolved(receipt: LabyrinthShopRefreshPending, reason: String): LabyrinthShopRefreshOutcome {
         pending = receipt.copy(phase = LabyrinthShopRefreshPhase.UNRESOLVED, reason = reason)
         return LabyrinthShopRefreshOutcome.UNRESOLVED
+    }
+
+    private companion object {
+        const val PAID_SECOND_FRAME_GRACE_MILLIS = 3_000L
     }
 }

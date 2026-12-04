@@ -1,5 +1,8 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.labyrinth.kernel.planning.OfficialRouteSolverBudgetExceededException
+import com.landosol.toolbox.labyrinth.kernel.planning.degradation
+import com.landosol.toolbox.labyrinth.kernel.planning.walletCurve
 import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext
 import com.landosol.toolbox.labyrinth.kernel.planning.PlanningState
 import com.landosol.toolbox.labyrinth.kernel.planning.REVIVE_RELIC_ID
@@ -19,17 +22,20 @@ import kotlin.math.abs
 internal fun LabyrinthRunPlanningContext.planningState(acquiredIds: Set<String>) = PlanningState(
     difficulty, currentArea, acquiredIds, observedRelicIds, markStacks, remainingShops,
     enhanceNode21, reviveAvailable, alphaRupee, targetScore = targetScore, enhanceNodeIds = enhanceNodeIds,
-    walletEvidence = walletEvidence, cursorBlockId = cursorBlockId, openShop = openShop,
+    confirmedAreaIds = confirmedAreaIds, walletEvidence = walletEvidence, cursorBlockId = cursorBlockId, openShop = openShop,
     confirmedPts = confirmedPts, scoreRemainder = scoreRemainder, guildId = guildId,
     reviveUsed = maxOf(reviveUsed, if (!reviveAvailable && REVIVE_RELIC_ID in observedRelicIds) 1 else 0),
 )
 
 internal fun pathBSource(usedModel: Boolean) = if (usedModel) "PathB-NN" else "PathB-官方分"
 
-internal fun <T> tryPathB(evaluate: () -> T): T? = try {
+internal fun <T> tryPathB(onBudget: (OfficialRouteSolverBudgetExceededException) -> Unit = { throw it }, evaluate: () -> T): T? = try {
     evaluate()
 } catch (cancelled: CancellationException) {
     throw cancelled
+} catch (limit: OfficialRouteSolverBudgetExceededException) {
+    onBudget(limit)
+    null
 } catch (_: Exception) {
     null
 }
@@ -152,14 +158,15 @@ class LabyrinthRoleRewardChoicePlanner(
         )
         return when (choice) {
             is LabyrinthOneRoleDecision.Ready -> {
+                var degraded: String? = null
                 val best = pathBChoice(planningContext, canonicalAcquiredIds - candidateIds.toSet(),
-                    choice.rankings.map { it.characterId })
+                    choice.rankings.map { it.characterId }) { degraded = it.degradation("选角") }
                 toSelection(
                     chosen = best?.let { knownProfiles.getValue(it.characterId) } ?: choice.chosen,
                     reasons = best?.let {
                         listOf(it.explain()) + choice.reasons.filter { reason -> reason.startsWith("画面候选") }
-                    } ?: choice.reasons,
-                    planningSource = best?.let { pathBSource(it.usedModel) } ?: "规则回退",
+                    } ?: listOfNotNull(degraded) + choice.reasons,
+                    planningSource = degraded ?: best?.let { pathBSource(it.usedModel) } ?: "规则回退",
                     candidates = safeCandidates,
                     frameWidth = frameWidth,
                     frameHeight = frameHeight,
@@ -219,7 +226,8 @@ class LabyrinthRoleRewardChoicePlanner(
             .thenBy { it.match.screenRect.top }.thenBy { it.match.screenRect.left })
         val scorable = ranked.filter { it.score != null }
         val preferred = ranked.firstOrNull { it.profile.characterId == preferredCharacterId }
-        val pathB = if (preferred == null) pathBChoice(planningContext, owned, ranked.map { it.profile.characterId }) else null
+        var degraded: String? = null
+        val pathB = if (preferred == null) pathBChoice(planningContext, owned, ranked.map { it.profile.characterId }) { degraded = it.degradation("自由选角") } else null
         val best = preferred ?: pathB?.let { result -> ranked.first { it.profile.characterId == result.characterId } }
             ?: scorable.firstOrNull()
         if (best == null) {
@@ -238,13 +246,13 @@ class LabyrinthRoleRewardChoicePlanner(
             displayName = best.profile.displayName,
             buttonRect = addRect,
             explanation = pathB?.let { listOf(it.explain(), "本页可识别未获得角色${ranked.size}名") } ?: listOfNotNull(
-                "当前页最高分：${best.profile.displayName} ${"%.1f".format(best.score)}",
+                degraded, "当前页最高分：${best.profile.displayName} ${"%.1f".format(best.score)}",
                 runnerUp?.let { "次选${it.profile.displayName} ${"%.1f".format(it.score)}" },
                 "本页可识别未获得角色${scorable.size}名",
             ),
             actionSafe = true,
             safetyNote = null,
-            planningSource = pathB?.let { pathBSource(it.usedModel) } ?: "规则回退",
+            planningSource = degraded ?: pathB?.let { pathBSource(it.usedModel) } ?: "规则回退",
         )
     }
 
@@ -258,16 +266,15 @@ class LabyrinthRoleRewardChoicePlanner(
         planningContext: LabyrinthRunPlanningContext?,
         owned: Set<String>,
         ruleOrder: List<String>,
+        onBudget: (OfficialRouteSolverBudgetExceededException) -> Unit,
     ): RoleChoiceEval? {
         val planning = planningContext?.takeIf { it.enabled } ?: return null
         if (ruleOrder.isEmpty()) return null
         val ruleRank = ruleOrder.withIndex().associate { it.value to it.index }
-        val ranked = tryPathB {
+        val ranked = tryPathB(onBudget) {
             evaluateRoleChoices(planning.planningState(owned), ruleOrder, planning.selectedExams,
                 planning.passEstimator, planning.scoreSettings,
-                shelfModel = com.landosol.toolbox.labyrinth.kernel.planning.ShopShelfModel.forOwnedRelics(
-                    planning.observedRelicIds,
-                ))
+                shopCurve = planning.walletCurve()::value)
         }?.takeIf { results ->
             results.all { it.totalScore.isFinite() } &&
                 (results.all { it.usedModel } || results.none { it.usedModel })

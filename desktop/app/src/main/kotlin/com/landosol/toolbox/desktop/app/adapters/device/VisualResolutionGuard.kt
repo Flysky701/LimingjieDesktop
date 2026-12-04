@@ -105,7 +105,7 @@ class VisualResolutionGuard(private val device: DeviceService) {
     private fun statusFor(width: Int, height: Int) = VisualResolutionStatus(width, height,
         if ((width == 1920 && height == 1080) || (width == 1280 && height == 720))
             "实际截图：$width × $height，符合自动执行要求。" + if (width == 1280) "720p 已开放测试。" else ""
-        else "当前实际截图为 $width × $height；自动执行支持 1920 × 1080 或 1280 × 720 横屏。请在模拟器中调整后重新启动任务。")
+        else "当前实际截图为 $width × $height。$EMULATOR_RESOLUTION_HINT 调整后请重新启动任务。")
 
     companion object { const val UNCHECKED = "自动执行支持 1920 × 1080 或 1280 × 720 横屏，任务启动时检查实际截图尺寸。" }
 }

@@ -28,7 +28,7 @@ class AdbDeviceService internal constructor(
     private val verifiedPackageCache: Path,
     backgroundDispatcher: CoroutineDispatcher,
     private val clockNanos: () -> Long,
-    private val fastCaptureFactory: suspend (String, String, Pair<Int, Int>, (String) -> Unit) -> FastCaptureBackend? = { _, _, _, _ -> null },
+    private val fastCaptureFactory: suspend (String, String, Pair<Int, Int>, String?, (String) -> Unit) -> FastCaptureBackend? = { _, _, _, _, _ -> null },
 ) : DeviceService {
     constructor(
         adb: AdbExecutor,
@@ -43,8 +43,10 @@ class AdbDeviceService internal constructor(
     ) : this(
         adb, dataDirectory, gamePackages, onEvent, onLost, touchFactory, leases, expectedBootId, verifiedPackageCache,
         backgroundDispatcher = Dispatchers.IO, clockNanos = System::nanoTime,
-        fastCaptureFactory = { serial, executable, size, emit ->
-            if (adb is ProcessAdbExecutor) MuMuRendererCapture.tryOpen(serial, executable, size, emit) else null
+        fastCaptureFactory = { serial, executable, size, androidRelease, emit ->
+            if (adb is ProcessAdbExecutor && adb.isLocalAdbServer) {
+                MuMuRendererCapture.tryOpen(serial, executable, size, androidRelease, emit)
+            } else null
         },
     )
 
@@ -200,7 +202,7 @@ class AdbDeviceService internal constructor(
         if (!bootCompleted) throw DeviceOperationException("模拟器未完成启动")
         val sdk = adb.shell(serial, listOf("getprop", "ro.build.version.sdk")).requireSuccess().text().trim().toIntOrNull()
             ?: throw DeviceOperationException("无法读取 Android 版本")
-        if (sdk < 26) throw DeviceOperationException("不支持 Android 8 以下的模拟器")
+        if (sdk < 26) throw DeviceOperationException(EMULATOR_ANDROID_HINT)
         if (initial) mutableState.value = DeviceConnectionState.Verifying(serial, "核验游戏安装信息（首次较慢）")
         val size = DeviceParsers.screenSize(adb.shell(serial, listOf("wm", "size")).requireSuccess().text())
         val bootId = readBootId(serial)
@@ -213,14 +215,15 @@ class AdbDeviceService internal constructor(
             val identity = identities.read(serial, size)
             emit("设备信息与游戏签名检查：${(System.nanoTime() - identityStarted) / 1_000_000} ms")
             val awake = DeviceParsers.awake(adb.shell(serial, listOf("dumpsys", "power")).requireSuccess().text())
-            val fastBackend = fastCaptureFactory(serial, adb.executable, size, ::emit)
+            val fastBackend = fastCaptureFactory(serial, adb.executable, size, identity.release, ::emit)
             capturer = ScreenCapturer(adb, serial, fastBackend)
             if (initial) mutableState.value = DeviceConnectionState.Verifying(serial, "测试截图速度")
             val (timing, selected) = capturer.benchmark(::emit)
             timing.forEach { emit("截图 ${it.mode}：p50 ${it.p50Millis} ms，p95 ${it.p95Millis} ms") }
             emit("已选择截图方式：$selected")
             if (timing.first { it.mode == selected }.p95Millis > ScreenCapturer.SLOW_CAPTURE_MILLIS) emit("截图耗时较长，可尝试调整模拟器渲染模式或关闭高帧率")
-            if (maxOf(size.first, size.second) != 1920 || minOf(size.first, size.second) != 1080) emit("上游只在 1920×1080 下验证过")
+            val landscapeSize = maxOf(size.first, size.second) to minOf(size.first, size.second)
+            if (landscapeSize != (1920 to 1080) && landscapeSize != (1280 to 720)) emit(EMULATOR_RESOLUTION_HINT)
             if (!awake) emit("模拟器屏幕已休眠，请先在模拟器中唤醒")
             if (initial) mutableState.value = DeviceConnectionState.Verifying(serial, "连接触控服务")
             verifyBoot(readBootId(serial), bootId)
@@ -373,9 +376,13 @@ class AdbDeviceService internal constructor(
 
     private fun finishCleanup(value: Cleanup) {
         pendingCleanup.add(value)
-        runCatching { value.capturer?.close() }
-        value.touch?.close()
-        value.lease.close()
+        // Release touch channel and OS lease first so a stalled native capturer can never block lease teardown.
+        try {
+            value.touch?.close()
+            value.lease.close()
+        } finally {
+            runCatching { value.capturer?.close() }
+        }
         pendingCleanup.remove(value)
     }
 
@@ -402,18 +409,35 @@ class AdbDeviceService internal constructor(
                 }
                 if (value.failureSince == 0L) value.failureSince = started
                 value.failures++
-                val backup = ScreenCapturer.selectCaptureTiming(value.ready.timing.filter { it.mode != mode })?.mode
-                val (recoveredMode, recoveredFrame) = recoverCapture(value, mode, backup, kind, failure)
+                val backups = value.ready.timing
+                    .filter { it.mode != mode }
+                    .sortedWith(compareBy<CaptureTiming> { it.p95Millis > ScreenCapturer.SLOW_CAPTURE_MILLIS }
+                        .thenBy { it.p50Millis })
+                    .map { it.mode }
+                val (recoveredMode, recoveredFrame) = recoverCapture(value, mode, backups, kind, failure)
                 mode = recoveredMode
                 recoveredFrame
             } finally {
                 value.lastCaptureCompleted = clockNanos()
             }
             requireCurrent(value)
+            val fastTiming = if (mode != CaptureMode.MuMu) value.capturer.retryFastValidation(frame, ::emit) else null
+            requireCurrent(value)
             if (value.capturePaused) acceptRecoveredFrame(value, mode, frame)
             else {
                 if (value.checkingTransport) lifecycle.withLock { requireCurrent(value) }
                 value.frameSize = frame.width to frame.height
+            }
+            if (fastTiming != null) {
+                lifecycle.withLock {
+                    requireCurrent(value)
+                    val ready = value.ready
+                    val currentTiming = ready.timing.first { it.mode == ready.selectedMode }
+                    val selected = ScreenCapturer.selectCaptureTiming(listOf(currentTiming, fastTiming))!!.mode
+                    value.ready = ready.copy(timing = ready.timing + fastTiming, selectedMode = selected)
+                    mutableState.value = DeviceConnectionState.Ready(value.ready)
+                    emit("MuMu 渲染画面核验通过：p50 ${fastTiming.p50Millis} ms，p95 ${fastTiming.p95Millis} ms，当前使用 $selected")
+                }
             }
             value.failures = 0
             value.failureSince = 0
@@ -442,7 +466,7 @@ class AdbDeviceService internal constructor(
     private suspend fun recoverCapture(
         value: Session,
         primary: CaptureMode,
-        backup: CaptureMode?,
+        backups: List<CaptureMode>,
         kind: AdbFailureKind?,
         firstFailure: String,
     ): Pair<CaptureMode, DeviceFrame> {
@@ -455,9 +479,10 @@ class AdbDeviceService internal constructor(
             // Transport recovery can take up to 30s; do not count that outage against the post-recovery window.
             value.failureSince = clockNanos()
         }
-        val mode = if (preservePrimary || backup == null) primary else backup
+        val firstBackup = backups.firstOrNull()
+        val mode = if (preservePrimary || firstBackup == null) primary else firstBackup
         val usingBackup = mode != primary
-        emit("设备在线，启动身份一致。" + if (usingBackup) "尝试备用截图 $mode" else if (backup == null) "无已验证备用方式，重试 $mode" else "重试 $mode")
+        emit("设备在线，启动身份一致。" + if (usingBackup) "尝试备用截图 $mode" else if (firstBackup == null) "无已验证备用方式，重试 $mode" else "重试 $mode")
         val started = clockNanos()
         return try {
             mode to value.capturer.capture(mode)
@@ -472,22 +497,39 @@ class AdbDeviceService internal constructor(
                 lose(value, "无法获取模拟器画面，任务已停止。$firstFailure；$failure", retry = false)
                 throw error
             }
-            if (preservePrimary && mode == primary && backup != null && retryKind !in transientTransportFailures) {
-                val backupStarted = clockNanos()
-                emit("原截图 $primary 失败且非传输中断，尝试备用截图 $backup")
-                try {
-                    return backup to value.capturer.capture(backup)
-                } catch (backupError: IOException) {
-                    currentCoroutineContext().ensureActive()
-                    requireCurrent(value)
-                    lastError = backupError
-                    val backupFailure = captureFailure(backup, backupStarted, backupError)
-                    emit("备用截图恢复失败：$backupFailure")
-                    failure = "$failure；$backupFailure"
-                    retryKind = (backupError as? DeviceOperationException)?.adbFailure
-                    if (retryKind == AdbFailureKind.ServerVersionConflict) {
-                        lose(value, "无法获取模拟器画面，任务已停止。$firstFailure；$failure", retry = false)
-                        throw backupError
+            val remainingBackups = if (mode == primary) backups else backups.drop(1)
+            val allowBackupSweep = if (mode == primary) {
+                preservePrimary && (
+                    retryKind !in transientTransportFailures ||
+                        (retryKind == AdbFailureKind.Timeout && !transportRecovered)
+                    )
+            } else {
+                retryKind !in setOf(AdbFailureKind.DeviceOffline, AdbFailureKind.DeviceNotFound, AdbFailureKind.ConnectionRefused)
+            }
+            if (allowBackupSweep) {
+                for (fallbackMode in remainingBackups) {
+                    val backupStarted = clockNanos()
+                    emit(
+                        if (mode == primary) "原截图 $primary 失败且非传输中断，尝试备用截图 $fallbackMode"
+                        else "备用截图 $mode 失败，尝试下一备用截图 $fallbackMode",
+                    )
+                    try {
+                        return fallbackMode to value.capturer.capture(fallbackMode)
+                    } catch (backupError: IOException) {
+                        currentCoroutineContext().ensureActive()
+                        requireCurrent(value)
+                        lastError = backupError
+                        val backupFailure = captureFailure(fallbackMode, backupStarted, backupError)
+                        emit("备用截图恢复失败：$backupFailure")
+                        failure = "$failure；$backupFailure"
+                        retryKind = (backupError as? DeviceOperationException)?.adbFailure
+                        if (retryKind == AdbFailureKind.ServerVersionConflict) {
+                            lose(value, "无法获取模拟器画面，任务已停止。$firstFailure；$failure", retry = false)
+                            throw backupError
+                        }
+                        if (retryKind in setOf(AdbFailureKind.DeviceOffline, AdbFailureKind.DeviceNotFound, AdbFailureKind.ConnectionRefused)) {
+                            break
+                        }
                     }
                 }
             }

@@ -133,12 +133,9 @@ internal fun labyrinthSingleChoiceEventButtonRect(
     eventCustomizationEnabled: Boolean = false,
 ): EntryPixelRect? {
     if (result.observation.state != LabyrinthEntryPageState.EVENT_CHOICE) return null
-    if (eventCustomizationEnabled) {
-        val diagnostic = result.eventOcrDiagnostics
-        if ((diagnostic?.completeLayoutCount ?: 0) >= 2) return null
-        if (diagnostic?.status?.startsWith("TITLE_") == true) return null
-        if (diagnostic?.status == "WAITING_OCR") return null
-    }
+    val diagnostic = result.eventOcrDiagnostics
+    if (diagnostic?.status == "WAITING_OCR" || diagnostic?.status?.startsWith("TITLE_") == true) return null
+    if (eventCustomizationEnabled && (diagnostic?.completeLayoutCount ?: 0) >= 2) return null
     val scores = result.observation.anchorScores
     if (scores[EntryAnchorId.EVENT_SINGLE_CHOICE_TRIGGER_TITLE] < minimumScore) return null
     val match = result.anchorMatches[EntryAnchorId.EVENT_SINGLE_CHOICE_SELECT_BUTTON] ?: return null
@@ -881,6 +878,7 @@ internal const val SPECIAL_EQUIPMENT_STEP_TIMEOUT_MILLIS = 8_000L
  * 形态。间隔取 3 秒：3 次派发至少铺开 6 秒，仍在 8 秒等待上限之内。
  */
 internal const val SPECIAL_EQUIPMENT_STEP_RETRY_INTERVAL_MILLIS = 3_000L
+internal const val SPECIAL_EQUIPMENT_LAST_ATTEMPT_GRACE_MILLIS = 1_500L
 
 /**
  * 「装备确定」的两态判定要求**连续这么多帧同类证据**。
@@ -1047,7 +1045,9 @@ internal fun labyrinthSpecialEquipmentDecision(
     }
     val dialog = observation?.stage
     val observed = dialog?.let { "当前弹窗=${it.name}" } ?: "当前无弹窗"
-    if (stepAttempts >= maxStepAttempts || stepElapsedMillis >= stepTimeoutMillis) {
+    val awaitingLastResponse = stepAttempts >= maxStepAttempts &&
+        sinceLastStepDispatchMillis < SPECIAL_EQUIPMENT_LAST_ATTEMPT_GRACE_MILLIS
+    if (stepElapsedMillis >= stepTimeoutMillis || (stepAttempts >= maxStepAttempts && !awaitingLastResponse)) {
         // 只要当前开着的那一层弹窗给出可信的「取消」矩形，就点它退回上一层；否则只给可诊断消息，
         // 并且本轮照样结束、照样放行开战。弹窗2 的「确认」永远不是逃生目标。
         val escape = if (observation?.cancelButtonRect != null) {
@@ -1070,6 +1070,18 @@ internal fun labyrinthSpecialEquipmentDecision(
             abandoned = true,
         )
     }
+    if (awaitingLastResponse) {
+        val responseArrived = when (stage) {
+            LabyrinthSpecialEquipmentFlowStage.AWAIT_MAIN_DIALOG,
+            LabyrinthSpecialEquipmentFlowStage.AWAIT_SECOND_MAIN_DIALOG -> dialog == LabyrinthSpecialEquipmentStage.MAIN_DIALOG
+            LabyrinthSpecialEquipmentFlowStage.AWAIT_AUTO_DIALOG -> dialog == LabyrinthSpecialEquipmentStage.AUTO_DIALOG
+            LabyrinthSpecialEquipmentFlowStage.AWAIT_ACK_CANCEL,
+            LabyrinthSpecialEquipmentFlowStage.AWAIT_ACK_EQUIP -> dialog == null
+            else -> false
+        }
+        if (!responseArrived) return waitFor(stage, "特别装备：等待最后一次点击的响应（$observed）")
+    }
+    val retryReady = stepAttempts == 0 || sinceLastStepDispatchMillis >= SPECIAL_EQUIPMENT_STEP_RETRY_INTERVAL_MILLIS
     return when (stage) {
         LabyrinthSpecialEquipmentFlowStage.AWAIT_ENTRY -> when (dialog) {
             // 入口点击已经生效，弹窗1 直接出现了。
@@ -1108,10 +1120,7 @@ internal fun labyrinthSpecialEquipmentDecision(
             // [SPECIAL_EQUIPMENT_STEP_RETRY_INTERVAL_MILLIS] 才重试「自动装备」——按会话动作间隔重试
             // 会把 3 次预算一秒多烧完，8 秒的时间上限根本轮不到。
             LabyrinthSpecialEquipmentStage.MAIN_DIALOG ->
-                if (
-                    stepAttempts == 0 ||
-                    sinceLastStepDispatchMillis >= SPECIAL_EQUIPMENT_STEP_RETRY_INTERVAL_MILLIS
-                ) {
+                if (retryReady) {
                     autoButtonDecision(observation)
                 } else {
                     waitFor(
@@ -1125,7 +1134,8 @@ internal fun labyrinthSpecialEquipmentDecision(
 
         LabyrinthSpecialEquipmentFlowStage.AWAIT_SECOND_MAIN_DIALOG -> when (dialog) {
             LabyrinthSpecialEquipmentStage.MAIN_DIALOG -> equipDecision(observation, equipConfirmEnabled)
-            LabyrinthSpecialEquipmentStage.AUTO_DIALOG -> autoConfirmDecision(observation)
+            LabyrinthSpecialEquipmentStage.AUTO_DIALOG -> if (retryReady) autoConfirmDecision(observation)
+                else waitFor(stage, "特别装备：已点弹窗2「确认」，等待返回弹窗1")
             null -> LabyrinthSpecialEquipmentDecision(
                 stage = LabyrinthSpecialEquipmentFlowStage.DONE,
                 tap = null,
@@ -1151,7 +1161,9 @@ internal fun labyrinthSpecialEquipmentDecision(
 
         LabyrinthSpecialEquipmentFlowStage.AWAIT_ACK_CANCEL -> when (dialog) {
             // 3.1 已经决定「不点装备确定」，这一支**只允许**重复点「取消」。
-            LabyrinthSpecialEquipmentStage.MAIN_DIALOG -> if (observation.cancelButtonRect != null) {
+            LabyrinthSpecialEquipmentStage.MAIN_DIALOG -> if (!retryReady) {
+                waitFor(stage, "特别装备：已点「取消」，等待返回编组页")
+            } else if (observation.cancelButtonRect != null) {
                 LabyrinthSpecialEquipmentDecision(
                     stage = stage,
                     tap = LabyrinthSpecialEquipmentTap.CANCEL,

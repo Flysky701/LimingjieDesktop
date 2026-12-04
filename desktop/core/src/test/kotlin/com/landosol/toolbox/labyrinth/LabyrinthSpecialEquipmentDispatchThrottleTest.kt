@@ -1,11 +1,14 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.automation.AutomationAction
+import com.landosol.toolbox.automation.AutomationActionBackend
 import com.landosol.toolbox.automation.AutomationBackendResult
 import com.landosol.toolbox.automation.AutomationMode
 import com.landosol.toolbox.automation.AutomationSessionId
 import com.landosol.toolbox.automation.AutomationSessionManager
 import com.landosol.toolbox.automation.AutomationSessionStartResult
 import com.landosol.toolbox.automation.SessionBoundActionExecutor
+import com.landosol.toolbox.labyrinth.concurrent.LabyrinthFourThreadRuntime
 import com.landosol.toolbox.labyrinth.vision.EntryAnchorId
 import com.landosol.toolbox.labyrinth.vision.EntryAnchorMatch
 import com.landosol.toolbox.labyrinth.vision.EntryPixelRect
@@ -18,12 +21,15 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleTeamRecognitionState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryFrameResult
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
+import com.landosol.toolbox.labyrinth.vision.LabyrinthFastFrameObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthSpecialEquipmentObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthSpecialEquipmentStage
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -266,6 +272,93 @@ class LabyrinthSpecialEquipmentDispatchThrottleTest {
     }
 
     @Test
+    fun `fast captures of popup two do not consume the remaining confirm attempts`() {
+        val session = session(LabyrinthCombatKind.NORMAL, settingsFor(LabyrinthCombatKind.NORMAL))
+        setFlowStage(session, LabyrinthSpecialEquipmentFlowStage.AWAIT_AUTO_DIALOG)
+        val auto = teamFrame(autoDialogObservation())
+        assertTrue(flowFrame(session, auto, 0L))
+        assertEquals("特别装备：点击弹窗2「确认」", frameActionLabel(session))
+        awaitActionLatch(session)
+
+        for (at in ((100L..1_000L step 100) + listOf(480L, 925L)).sorted()) {
+            assertTrue(flowFrame(session, auto, at))
+            assertNull("duplicate confirm at ${at}ms", frameActionLabel(session))
+            assertEquals(1, stepAttempts(session))
+            assertEquals(LabyrinthSpecialEquipmentFlowStage.AWAIT_SECOND_MAIN_DIALOG, flowStage(session))
+        }
+        val main = teamFrame(mainDialogObservation(enabled = true))
+        assertTrue(flowFrame(session, main, 1_047L))
+        assertNull(frameActionLabel(session))
+        assertTrue(flowFrame(session, main, 1_505L))
+        assertEquals("特别装备：点击「装备确定」", frameActionLabel(session))
+        assertEquals(LabyrinthSpecialEquipmentFlowStage.AWAIT_ACK_EQUIP, flowStage(session))
+        awaitActionLatch(session)
+    }
+
+    @Test
+    fun `newer fast modal evidence revokes a confirm waiting at native dispatch`() = runBlocking {
+        for (next in listOf(mainDialogObservation(true), teamPageObservation())) {
+            val pending = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val tapped = AtomicBoolean(false)
+            val backend = object : AutomationActionBackend {
+                override suspend fun execute(action: AutomationAction): AutomationBackendResult {
+                    tapped.set(true)
+                    return AutomationBackendResult.Completed
+                }
+                override suspend fun executeGuarded(action: AutomationAction, permit: () -> Boolean): AutomationBackendResult {
+                    check(permit())
+                    pending.complete(Unit)
+                    release.await()
+                    return super.executeGuarded(action, permit)
+                }
+            }
+            val session = session(LabyrinthCombatKind.NORMAL, settingsFor(LabyrinthCombatKind.NORMAL), backend)
+            suspend fun fast(observed: LabyrinthSpecialEquipmentObservation, at: Long) {
+                val frame = teamFrame(observed)
+                val fast = LabyrinthFastFrameObservation(frame.observation, at, at, 1920, 1080, 0L, specialEquipment = observed)
+                withContext(LabyrinthFourThreadRuntime.controlDispatcher) { invoke(session, "observeBalancedFast", SESSION_ID, fast) }
+            }
+            val auto = autoDialogObservation()
+            fast(auto, 1_000L)
+            setFlowStage(session, LabyrinthSpecialEquipmentFlowStage.AWAIT_AUTO_DIALOG)
+            try {
+                assertTrue(flowFrame(session, teamFrame(auto), 1_000L))
+                withTimeout(5_000) { pending.await() }
+                fast(next, 1_100L)
+            } finally {
+                release.complete(Unit)
+            }
+            awaitActionLatch(session)
+            assertFalse("stale confirm reached the native tap", tapped.get())
+            assertEquals(0, session.state.value.actionCount)
+            assertEquals(0, stepAttempts(session))
+            assertEquals(LabyrinthSpecialEquipmentFlowStage.AWAIT_AUTO_DIALOG, flowStage(session))
+        }
+    }
+
+    @Test
+    fun `escape can cancel a re-exposed main dialog and return to the team page`() {
+        val session = session(LabyrinthCombatKind.NORMAL, settingsFor(LabyrinthCombatKind.NORMAL))
+        setFlowStage(session, LabyrinthSpecialEquipmentFlowStage.AWAIT_SECOND_MAIN_DIALOG)
+        setField(session, "specialEquipmentStepAttempts", MAX_SPECIAL_EQUIPMENT_STEP_ATTEMPTS)
+        val main = teamFrame(mainDialogObservation(enabled = false))
+        val auto = teamFrame(autoDialogObservation())
+        for ((index, layer) in listOf(main, auto, main).withIndex()) {
+            val at = 1_000L + index * 1_000L
+            assertTrue(flowFrame(session, layer, at))
+            assertEquals("特别装备：点击「取消」", frameActionLabel(session))
+            awaitActionLatch(session)
+            assertTrue(flowFrame(session, layer, at + BATTLE_TEAM_ACTION_INTERVAL_MILLIS))
+            assertNull(frameActionLabel(session))
+        }
+        assertFalse(flowFrame(session, teamFrame(teamPageObservation()), 3_500L))
+        assertNull(pendingEscape(session))
+        assertNull(frameActionLabel(session))
+        assertEquals(3, session.state.value.actionCount)
+    }
+
+    @Test
     fun `an escape decided on popup 1 is never replayed on popup 2 that appears afterwards`() {
         val session = session(LabyrinthCombatKind.NORMAL, settingsFor(LabyrinthCombatKind.NORMAL))
         setFlowStage(session, LabyrinthSpecialEquipmentFlowStage.AWAIT_SECOND_MAIN_DIALOG)
@@ -428,6 +521,7 @@ class LabyrinthSpecialEquipmentDispatchThrottleTest {
     private fun session(
         kind: LabyrinthCombatKind?,
         settings: LabyrinthStrategySettings?,
+        backend: AutomationActionBackend = AutomationActionBackend { AutomationBackendResult.Completed },
     ): LabyrinthEntryRecognitionSession {
         val manager = AutomationSessionManager()
         val started = runBlocking {
@@ -437,7 +531,7 @@ class LabyrinthSpecialEquipmentDispatchThrottleTest {
         val created = LabyrinthEntryRecognitionSession(
             sessionManager = manager,
             processorFactory = { { error("测试不投喂帧") } },
-            actionExecutor = SessionBoundActionExecutor(manager) { AutomationBackendResult.Completed },
+            actionExecutor = SessionBoundActionExecutor(manager, backend),
             actionsAvailable = { true },
         )
         setField(created, "activeSessionId", SESSION_ID)

@@ -16,18 +16,20 @@ import java.util.concurrent.atomic.AtomicReference
 
 /** A producer mailbox owns each offered handle even when publication throws. */
 internal class LabyrinthBalancedMailbox<T : Any> {
-    private val latest = AtomicReference<RefCountedFrameLease<T>?>(null)
+    internal data class Entry<T : Any>(val handle: RefCountedFrameLease<T>, val sequence: Long)
+    private val latest = AtomicReference<Entry<T>?>(null)
     private val closed = AtomicBoolean(false)
-    fun offer(handle: RefCountedFrameLease<T>): Boolean {
+    fun offer(handle: RefCountedFrameLease<T>, sequence: Long = 0L): Boolean {
         if (closed.get()) { handle.close(); return false }
-        val replaced = latest.getAndSet(handle)
-        replaced?.close()
-        if (closed.get()) latest.getAndSet(null)?.close()
+        val replaced = latest.getAndSet(Entry(handle, sequence))
+        replaced?.handle?.close()
+        if (closed.get()) latest.getAndSet(null)?.handle?.close()
         return replaced != null
     }
-    fun take(): RefCountedFrameLease<T>? = latest.getAndSet(null)
+    fun takeEntry(): Entry<T>? = latest.getAndSet(null)
+    fun take(): RefCountedFrameLease<T>? = takeEntry()?.handle
     val hasPending: Boolean get() = latest.get() != null
-    fun close() { closed.set(true); latest.getAndSet(null)?.close() }
+    fun close() { closed.set(true); latest.getAndSet(null)?.handle?.close() }
 }
 
 internal data class LabyrinthBalancedVisionResult(
@@ -35,6 +37,7 @@ internal data class LabyrinthBalancedVisionResult(
     val visionMillis: Long,
     val workerStartedMillis: Long,
     val queryUsed: Boolean,
+    val forcedByOcr: Boolean = false,
 )
 
 /**
@@ -62,12 +65,19 @@ internal class LabyrinthBalancedFramePipeline<F : Any>(
     private val mailbox = LabyrinthBalancedMailbox<F>()
     private val observationScheduled = AtomicBoolean(false)
     private val forceNextDetail = AtomicBoolean(false)
+    private val offeredSequence = AtomicLong(0L)
+    private val forceAfterSequence = AtomicLong(Long.MIN_VALUE)
     private val fastReplacements = AtomicLong()
     val fastReplacementCount get() = fastReplacements.get()
     @Volatile private var closed = false
     private var latestFastFrame: RefCountedFrameLease<F>? = null
     private var pending: RefCountedFrameLease<F>? = null
-    private class Flight<F : Any>(val lease: RefCountedFrameLease<F>, val snapshot: LabyrinthBalancedVisionContext.RequestSnapshot) {
+    private var pendingSequence = 0L
+    private class Flight<F : Any>(
+        val lease: RefCountedFrameLease<F>,
+        val snapshot: LabyrinthBalancedVisionContext.RequestSnapshot,
+        val forcedByOcr: Boolean,
+    ) {
         var handle: WorkHandle<LabyrinthBalancedVisionResult>? = null
         var result: Result<LabyrinthBalancedVisionResult>? = null
         var quiesced = false
@@ -87,7 +97,7 @@ internal class LabyrinthBalancedFramePipeline<F : Any>(
         try {
             handle = RefCountedFrameLease.create(frame, recycle)
             if (closed || !admitted()) { handle.close(); return }
-            if (mailbox.offer(handle)) fastReplacements.incrementAndGet()
+            if (mailbox.offer(handle, offeredSequence.incrementAndGet())) fastReplacements.incrementAndGet()
             handle = null
             scheduleObservation()
         } catch (_: Throwable) { handle?.close() }
@@ -98,7 +108,8 @@ internal class LabyrinthBalancedFramePipeline<F : Any>(
         scope.launch {
             try {
                 while (true) {
-                    val input = mailbox.take() ?: break
+                    val entry = mailbox.takeEntry() ?: break
+                    val input = entry.handle
                     try {
                         if (!closed && admitted()) {
                             if (!foregroundReady()) {
@@ -114,6 +125,7 @@ internal class LabyrinthBalancedFramePipeline<F : Any>(
                                 if (pending != null) replacements++
                                 pending?.close()
                                 pending = input.retain()
+                                pendingSequence = entry.sequence
                                 pump()
                                 changed()
                             }
@@ -152,16 +164,20 @@ internal class LabyrinthBalancedFramePipeline<F : Any>(
         changed()
     }
 
-    /** Allows the next freshly captured frame to bypass intervalMillis once new OCR evidence lands. */
+    /** Allows the next newly observed frame after this call to bypass intervalMillis once new OCR evidence lands. */
     fun requestImmediateDetailOnNextFrame() {
-        if (!closed) forceNextDetail.set(true)
+        if (!closed) {
+            forceAfterSequence.set(offeredSequence.get())
+            forceNextDetail.set(true)
+        }
     }
 
     private fun pump() {
         if (closed || !admitted() || !foregroundReady() || active != null || actorBusy) return
         val input = pending ?: return
+        val seq = pendingSequence
         pending = null
-        val forced = forceNextDetail.compareAndSet(true, false)
+        val forced = forceNextDetail.get() && seq > forceAfterSequence.get() && forceNextDetail.compareAndSet(true, false)
         if (!forced && lastDetailAt != Long.MIN_VALUE && timestampMillis(input.value) - lastDetailAt < intervalMillis()) {
             input.close(); return
         }
@@ -169,7 +185,7 @@ internal class LabyrinthBalancedFramePipeline<F : Any>(
         val requestSnapshot = try { snapshot(input.value) } catch (error: Throwable) {
             input.close(); failure(error); return
         }
-        val flight = Flight(input, requestSnapshot)
+        val flight = Flight(input, requestSnapshot, forced)
         active = flight
         try {
             flight.handle = LabyrinthFourThreadRuntime.submitWork(
@@ -187,7 +203,7 @@ internal class LabyrinthBalancedFramePipeline<F : Any>(
                     val started = System.nanoTime()
                     val result = detailProcessor(flight.lease.value)
                     LabyrinthBalancedVisionResult(result, (System.nanoTime() - started) / 1_000_000,
-                        workerStarted, LabyrinthBalancedVisionContext.nodeScanQueryUsed())
+                        workerStarted, LabyrinthBalancedVisionContext.nodeScanQueryUsed(), flight.forcedByOcr)
                 }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {

@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.labyrinth.kernel.strategy.BATTLE_MODEL_GOLD_CAP
 import com.landosol.toolbox.labyrinth.kernel.planning.BattleEncounterOrigin
 import com.landosol.toolbox.labyrinth.kernel.planning.ModelBattlePassEstimator
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleModelDecisionStatus
@@ -107,6 +108,9 @@ internal data class BattleModelInputs(
     val origin: BattleEncounterOrigin = BattleEncounterOrigin.MAP,
     val enhanceNodeIds: Set<Int>? = null,
 ) {
+    val modelCacheKey: BattleModelInputs get() =
+        if (alphaRupee != null && alphaRupee > BATTLE_MODEL_GOLD_CAP) copy(alphaRupee = BATTLE_MODEL_GOLD_CAP) else this
+
     fun valueContext(
         acquiredCharacterIds: List<String>,
         profiles: Map<String, LabyrinthRoleProfile>,

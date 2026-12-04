@@ -264,8 +264,10 @@ class DesktopLabyrinthEntryFrameProcessor private constructor(
             lastShopEvidenceVersion = shopVersion
         }
         val pixels = capturePixels ?: capturedFramePixelImage(frame)
-        val fastObservation = com.landosol.toolbox.labyrinth.LabyrinthBalancedVisionContext.current()
-            ?.fastObservation
+        val visionContext = com.landosol.toolbox.labyrinth.LabyrinthBalancedVisionContext
+        val visionRequest = visionContext.current()
+        val ocrEvidence = visionContext.currentOcrEvidence()
+        val fastObservation = visionRequest?.fastObservation
             ?.takeIf {
                 it.frameSequence == frame.frameSequence &&
                     it.timestampMillis == frame.timestampMillis &&
@@ -281,11 +283,17 @@ class DesktopLabyrinthEntryFrameProcessor private constructor(
         val resolvedStarted = System.nanoTime()
         val exResolved = exEncounterResolver.resolve(frame.bitmap, result)
         val exResolvedAt = System.nanoTime()
-        val eventResolved = eventChoiceResolver?.resolve(frame.bitmap, exResolved) ?: exResolved
-        val shopResolved = shopItemResolver.resolve(frame.bitmap, eventResolved)
+        val eventResolved = eventChoiceResolver?.resolve(
+            frame.bitmap, exResolved, sceneEpoch = visionRequest?.sceneEpoch ?: 0L,
+            submittedAt = ocrEvidence?.eventSubmittedAt ?: Long.MIN_VALUE, capturedAt = frame.timestampMillis,
+        ) ?: exResolved
+        val shopResolved = shopItemResolver.resolve(frame.bitmap, eventResolved, frame.timestampMillis)
         val coinResolved = shopCoinResolver.resolve(frame.bitmap, shopResolved)
         val dialogResolved = shopRefreshResolver.resolve(frame.bitmap, coinResolved, frame.timestampMillis)
-        val roleResolved = roleRewardNameResolver.resolve(frame.bitmap, dialogResolved)
+        val rewardInputAt = ocrEvidence?.roleRewardInputAt ?: Long.MIN_VALUE
+        val roleResolved = if (frame.timestampMillis > rewardInputAt) {
+            roleRewardNameResolver.resolve(frame.bitmap, dialogResolved, ocrEvidence?.roleRewardRound ?: 0L, rewardInputAt)
+        } else dialogResolved
         val relicStarted = System.nanoTime()
         val evidenceVersion = relicEvidenceVersion()
         val rewardResolved = relicRewardResolver.resolve(frame.bitmap, pixels, roleResolved, frame.timestampMillis)

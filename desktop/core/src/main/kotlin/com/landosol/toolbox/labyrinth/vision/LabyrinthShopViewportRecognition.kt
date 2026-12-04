@@ -119,6 +119,26 @@ object LabyrinthShopViewportRecognition {
     private fun map(frame: PixelImage, rect: EntryReferenceRect): EntryPixelRect? =
         ReferenceFitMapper.map(frame.width, frame.height, REFERENCE, rect)
 
+    internal fun goodsLines(frame: PixelImage): List<Int> {
+        val clip = LabyrinthShopVisibleLayout.clip(frame) ?: return emptyList()
+        val columns = IntArray(33) { clip.left + (it + 1) * clip.width / 34 }
+        return List(clip.height) { row ->
+            val start = (clip.top + row) * frame.width
+            fun light(x: Int): Int {
+                val rgb = frame.pixels[start + x]
+                return ((rgb ushr 16 and 255) + 2 * (rgb ushr 8 and 255) + (rgb and 255)) / 4
+            }
+            var bits = 0
+            var previous = light(columns.first())
+            for (i in 1 until columns.size) {
+                val next = light(columns[i])
+                bits = (bits shl 1) or (if (next > previous + 8) 1 else 0)
+                previous = next
+            }
+            bits
+        }
+    }
+
     private fun isBlueThumb(color: Int): Boolean {
         val red = color ushr 16 and 0xff
         val green = color ushr 8 and 0xff

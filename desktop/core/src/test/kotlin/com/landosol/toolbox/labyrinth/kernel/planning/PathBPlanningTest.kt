@@ -86,6 +86,24 @@ class PathBPlanningTest {
         assertEquals(400.0, retain(11_170).expectedPts, 0.0)
     }
 
+    @Test fun walletCurveSharesEquivalentRolesAndRespectsEachVisitAndNextFee() {
+        val regular = ShopShelfModel(listOf(1.0 to listOf(random)))
+        val special = ShopShelfModel(listOf(1.0 to listOf(cheap)))
+        val visits = listOf(ReachableShop(1, 4, 0), ReachableShop(2, 5, 2, refreshesUsed = 1))
+        val curve = PlanningWalletCurve(official, regular, visits, special)
+        val wallet = baseState.copy(remainingShops = 2, enhanceNode21 = false, alphaRupee = 1800 + 2 * 1200 + 600)
+        val payout = curve.payouts(wallet)
+        assertEquals(mapOf(800L to 1.0), payout)
+        assertSame(payout, curve.payouts(wallet.copy(ownedCharacterIds = setOf("unrelated"))))
+        assertEquals(mapOf(600L to 1.0), curve.payouts(wallet.copy(alphaRupee = wallet.alphaRupee!! - 1)))
+        assertThrows(OfficialRouteSolverBudgetExceededException::class.java) {
+            shopScoreDistribution(5000, 1, maxStates = 1)
+        }
+        assertThrows(java.util.concurrent.CancellationException::class.java) {
+            shopScoreDistribution(5000, 1, checkCancelled = { throw java.util.concurrent.CancellationException() })
+        }
+    }
+
     @Test fun namedImprintsAndFractionalRewardsShareOneFinalFloor() {
         val named = random.copy(characterId = "6001")
         val namedShelf = ShopShelfModel(listOf(1.0 to listOf(named)))

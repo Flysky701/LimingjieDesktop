@@ -20,7 +20,7 @@ class ManagedDeviceService(
         AdbDeviceService(ProcessAdbExecutor(location.path, server = AdbServerClient()), directory, GameServer.entries.map { it.packageName }.toSet(), onEvent, onLost,
             verifiedPackageCache = UserRuntimeDirectory.resolve().resolve("verified-packages"))
     },
-    private val registerEmulators: suspend (AdbLocation) -> Unit = { MuMuDeviceDiscovery.registerRunning(it, onEvent) },
+    private val registerEmulators: suspend (AdbLocation) -> List<String> = { EmulatorDeviceDiscovery.registerRunning(it, onEvent) },
 ) : DeviceService {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutex = Mutex()
@@ -33,7 +33,9 @@ class ManagedDeviceService(
     private val current = MutableStateFlow<DeviceConnectionState>(DeviceConnectionState.Disconnected)
     override val state = current.asStateFlow()
     override val foregroundPackage get() = delegate?.foregroundPackage
-    override val discoveryNotice get() = delegate?.discoveryNotice
+    @Volatile private var emulatorNotices = emptyList<String>()
+    override val discoveryNotice get() = (emulatorNotices + listOfNotNull(delegate?.discoveryNotice))
+        .joinToString("\n").takeIf { it.isNotBlank() }
     private suspend fun service(refresh: Boolean = false): DeviceService = mutex.withLock {
         check(!closed) { "设备服务已关闭" }
         val selectedPath = configuredPath()?.trim()?.takeIf { it.isNotEmpty() }
@@ -66,8 +68,9 @@ class ManagedDeviceService(
     suspend fun prepare(): AdbLocation { service(refresh = true); return checkNotNull(location) }
     private fun connected() = checkNotNull(delegate) { "请先连接设备" }
     override suspend fun discover(): List<DeviceDescriptor> {
+        emulatorNotices = emptyList()
         val active = service()
-        registerEmulators(mutex.withLock { checkNotNull(location) })
+        emulatorNotices = registerEmulators(mutex.withLock { checkNotNull(location) })
         return active.discover()
     }
     override suspend fun resolveDevice(serial: String) = service().resolveDevice(serial)

@@ -54,9 +54,11 @@ class RecoveryAndSettlementDomainTest {
         assertEquals(3, recovery.blockStableFrames)
         assertEquals(0, recovery.returnTitleStableFrames)
         assertTrue(evaluateBlock(reconnect, 400).decision is KernelDecision.Wait)
+        assertTrue(evaluateBlock(reconnect, 500).decision is KernelDecision.Wait)
+        assertTrue(evaluateBlock(reconnect, 600).decision is KernelDecision.Wait)
 
         repeat(6) { index ->
-            val at = 500L + index * 1_500
+            val at = 650L + index * 1_500
             val proposal = evaluateBlock(reconnect, at)
             assertTrue(proposal.blocked)
             assertTrue(proposal.decision is KernelDecision.Act)
@@ -101,12 +103,12 @@ class RecoveryAndSettlementDomainTest {
     fun shopTransitionClearsRecoveryAndSuppressesOnlyWithinItsGuard() {
         val result = reconnect()
         evaluateBlock(result, 100)
-        val proposal = evaluateBlock(result, 200)
+        val proposal = evaluateBlock(result, 350)
         val suppressed = evaluateBlock(result, 4_000, Page.SHOP_PURCHASE_COMPLETE, LabyrinthNodeTypes.SHOP, 1_000)
         assertFalse(suppressed.blocked)
         assertEquals(SessionBlockKind.NONE, recovery.lastBlockKind)
         assertEquals(0, recovery.blockStableFrames)
-        assertFalse(requireNotNull(proposal.permit).isCurrent(200))
+        assertFalse(requireNotNull(proposal.permit).isCurrent(350))
         assertEquals("shop_transition", requireNotNull(suppressed.event).reasonCode)
 
         val expired = evaluateBlock(result, 4_001, Page.SHOP_PURCHASE_COMPLETE, LabyrinthNodeTypes.SHOP, 1_000)
@@ -128,17 +130,19 @@ class RecoveryAndSettlementDomainTest {
         assertTrue(evaluateBlock(outOfBounds, 300).decision is KernelDecision.Wait)
         assertTrue(evaluateBlock(reconnect(), 400, dryRun = true).decision is KernelDecision.Wait)
         val proposal = evaluateBlock(reconnect(), 500)
+        assertTrue(proposal.decision is KernelDecision.Act)
         val channel = evaluateBlock(reconnect(), 600, channelPromptActive = true)
         assertTrue(channel.blocked)
         assertTrue(channel.decision is KernelDecision.Wait)
         assertNull(recovery.recordReturnTitleDispatched(proposal, 600))
 
-        val dispatch = requireNotNull(recovery.recordReturnTitleDispatched(evaluateBlock(reconnect(), 700), 700))
+        assertTrue(evaluateBlock(reconnect(), 700).decision is KernelDecision.Wait)
+        val dispatch = requireNotNull(recovery.recordReturnTitleDispatched(evaluateBlock(reconnect(), 950), 950))
         val rejected = AutomationActionResult.Rejected(executed.action, GAME_NOT_FOREGROUND_REASON)
         assertCausalChain(requireNotNull(recovery.recordReturnTitleReceipt(dispatch, rejected)))
         assertEquals(0, recovery.returnTitleAttempts)
         assertEquals(Long.MIN_VALUE, recovery.lastReturnTitleActionAt)
-        assertTrue(evaluateBlock(reconnect(), 701).decision is KernelDecision.Act)
+        assertTrue(evaluateBlock(reconnect(), 951).decision is KernelDecision.Act)
     }
 
     @Test
@@ -169,7 +173,7 @@ class RecoveryAndSettlementDomainTest {
     fun settlementFinishesOnlyAfterScoreChestItemAndStableIdleHome() {
         val page = Page.RUN_CLEAR_RESULT
         val frameEvent = runtime.emit(KernelDomain.ENTRY, K.FRAME_OBSERVED, FrameObservedPayload(page.name, 1_000), root)
-        val observed = settlement.onPageObserved(page, 2, 1_000, parentEvent = frameEvent)
+        val observed = settlement.onPageObserved(page, 2, 750, 1_000, parentEvent = frameEvent)
         assertEquals(frameEvent.eventSeq, observed.event?.causeEventSeq)
         val score = settlement.planTap(frame(page), page, WIDTH, HEIGHT, 0, 6, null)
         assertEquals(Stage.SCORE_RESULT, settlement.stage)
@@ -177,36 +181,44 @@ class RecoveryAndSettlementDomainTest {
         val scoreReceipt = commit(score, 1_000)
         assertEquals(Stage.CHEST_SEQUENCE, settlement.stage)
 
-        settlement.onPageObserved(page, 1, 1_050)
+        settlement.onPageObserved(page, 1, 1_050, 1_050)
         assertEquals(Stage.CHEST_SEQUENCE, settlement.stage)
         assertFalse(settlement.chestObserved)
         assertNull(settlement.planTap(frame(page), page, WIDTH, HEIGHT, 0, 6, null).tapPlan)
 
-        val stillScore = observeAndPlan(Page.RUN_CLEAR_RESULT, 1_100)
+        for ((count, at) in listOf(2 to 1_150L, 3 to 1_250L)) {
+            settlement.onPageObserved(page, count, 1_050, at)
+            assertEquals(Stage.CHEST_SEQUENCE, settlement.stage)
+            assertNull(settlement.planTap(frame(page), page, WIDTH, HEIGHT, 0, 6, null).tapPlan)
+        }
+        val stillScore = observeAndPlan(Page.RUN_CLEAR_RESULT, 1_300)
         assertEquals(Stage.SCORE_RESULT, settlement.stage)
         assertEquals(ActionKind.CLOSE_FINAL_SCORE, stillScore.tapPlan?.kind)
-        val chest = observeAndPlan(Page.RUN_CLEAR_CHEST_ANIMATION, 1_200)
-        assertFalse(requireNotNull(stillScore.permit).isCurrent(1_200))
+        val chest = observeAndPlan(Page.RUN_CLEAR_CHEST_ANIMATION, 1_600)
+        assertFalse(requireNotNull(stillScore.permit).isCurrent(1_600))
         assertEquals(Stage.CHEST_SEQUENCE, settlement.stage)
         assertTrue(settlement.chestObserved)
         assertEquals(ActionKind.ADVANCE_FINAL_SETTLEMENT, chest.tapPlan?.kind)
-        commit(chest, 1_200)
+        commit(chest, 1_600)
 
-        assertNull(observeAndPlan(Page.RUN_CLEAR_RESULT, 1_250).tapPlan)
+        assertNull(observeAndPlan(Page.RUN_CLEAR_RESULT, 1_900).tapPlan)
         assertEquals(Stage.CHEST_SEQUENCE, settlement.stage)
 
-        val chestResult = observeAndPlan(Page.RUN_CLEAR_CHEST_RESULT, 1_300)
+        val chestResult = observeAndPlan(Page.RUN_CLEAR_CHEST_RESULT, 2_200)
         assertEquals(LabyrinthFallbackTap.BOTTOM_CENTER.rect(WIDTH, HEIGHT), chestResult.tapPlan?.rect)
-        commit(chestResult, 1_300)
-        val item = observeAndPlan(Page.ITEM_REWARD, 1_400)
+        commit(chestResult, 2_200)
+        val item = observeAndPlan(Page.ITEM_REWARD, 2_500)
         assertEquals(Stage.FINAL_ITEM_REWARD, settlement.stage)
         assertEquals(ActionKind.CLOSE_FINAL_ITEM, item.tapPlan?.kind)
-        val itemReceipt = commit(item, 1_401)
+        val itemReceipt = commit(item, 2_501)
         assertEquals(Stage.WAITING_FOR_DAWN_HOME, settlement.stage)
-        assertEquals(1_401L, settlement.startedAt)
-        assertTrue(settlement.onPageObserved(Page.DAWN_REALM_HOME_ACTIVE, 2, 1_500).decision is KernelDecision.Wait)
-        assertTrue(settlement.onPageObserved(Page.DAWN_REALM_HOME_IDLE, 1, 1_600).decision is KernelDecision.Wait)
-        val finish = settlement.onPageObserved(Page.DAWN_REALM_HOME_IDLE, 2, 1_700)
+        assertEquals(2_501L, settlement.startedAt)
+        assertTrue(settlement.onPageObserved(Page.DAWN_REALM_HOME_ACTIVE, 2, 2_600, 2_850).decision is KernelDecision.Wait)
+        for (count in 1..3) {
+            val at = 2_900L + (count - 1) * 100L
+            assertTrue(settlement.onPageObserved(Page.DAWN_REALM_HOME_IDLE, count, 2_900, at).decision is KernelDecision.Wait)
+        }
+        val finish = settlement.onPageObserved(Page.DAWN_REALM_HOME_IDLE, 4, 2_900, 3_150)
         assertTrue((finish.decision as KernelDecision.FinishRun).cleared)
         val chain = assertCausalChain(requireNotNull(finish.event))
         assertTrue(frameEvent in chain)
@@ -230,9 +242,9 @@ class RecoveryAndSettlementDomainTest {
         val rejectedReceipt = requireNotNull(settlement.recordTapReceipt(firstDispatch, rejected))
         assertEquals(firstDispatch.eventSeq, rejectedReceipt.causeEventSeq)
         assertEquals(Stage.FINAL_ITEM_REWARD, settlement.stage)
-        assertTrue(settlement.onPageObserved(Page.DAWN_REALM_HOME_IDLE, 2, 400).decision is KernelDecision.Wait)
+        assertTrue(settlement.onPageObserved(Page.DAWN_REALM_HOME_IDLE, 1, 400, 400).decision is KernelDecision.Wait)
         val receipt = commit(observeAndPlan(Page.ITEM_REWARD, 500), 500)
-        val finish = settlement.onPageObserved(Page.DAWN_REALM_HOME_IDLE, 2, 600)
+        val finish = settlement.onPageObserved(Page.DAWN_REALM_HOME_IDLE, 2, 600, 850)
         assertTrue((finish.decision as KernelDecision.FinishRun).cleared)
         assertTrue(receipt in assertCausalChain(requireNotNull(finish.event)))
     }
@@ -241,11 +253,11 @@ class RecoveryAndSettlementDomainTest {
     fun settlementReturnHomeTimeoutUsesTheExistingTwentySecondLimit() {
         observeAndPlan(Page.RUN_CLEAR_RESULT, 100)
         val receipt = commit(observeAndPlan(Page.ITEM_REWARD, 200), 200)
-        assertTrue(settlement.onPageObserved(Page.UNKNOWN, 2, 20_200).decision is KernelDecision.Wait)
-        val timeout = settlement.onPageObserved(Page.UNKNOWN, 2, 20_201)
+        assertTrue(settlement.onPageObserved(Page.UNKNOWN, 2, 19_950, 20_200).decision is KernelDecision.Wait)
+        val timeout = settlement.onPageObserved(Page.UNKNOWN, 3, 19_950, 20_201)
         assertEquals("final_home_return_timeout", (timeout.decision as KernelDecision.NeedEvidence).error.code)
         assertTrue(receipt in assertCausalChain(requireNotNull(timeout.event)))
-        assertTrue(settlement.onPageObserved(Page.UNKNOWN, 2, 25_201).decision is KernelDecision.NeedEvidence)
+        assertTrue(settlement.onPageObserved(Page.UNKNOWN, 4, 19_950, 25_201).decision is KernelDecision.NeedEvidence)
     }
 
     @Test
@@ -281,7 +293,7 @@ class RecoveryAndSettlementDomainTest {
         assertEquals(2, settlement.unknownAttempts)
 
         val battle = frame(Page.UNKNOWN, scores = mapOf(EntryAnchorId.BATTLE_IN_PROGRESS_MENU_BUTTON to 0.9))
-        settlement.onPageObserved(Page.UNKNOWN, 2, 700)
+        settlement.onPageObserved(Page.UNKNOWN, 2, 450, 700)
         assertTrue(settlement.planTap(battle, Page.UNKNOWN, WIDTH, HEIGHT, 0, 40, bossNext).decision is KernelDecision.Wait)
         val next = observeAndPlan(Page.UNKNOWN, 800)
         val permit = requireNotNull(next.permit)
@@ -323,7 +335,7 @@ class RecoveryAndSettlementDomainTest {
         maxAttempts: Int = 6,
         bossNext: EntryPixelRect? = null,
     ): SettlementPlan {
-        settlement.onPageObserved(page, 2, at)
+        settlement.onPageObserved(page, 2, at - 250, at)
         return settlement.planTap(frame(page), page, WIDTH, HEIGHT, attempts, maxAttempts, bossNext)
     }
 

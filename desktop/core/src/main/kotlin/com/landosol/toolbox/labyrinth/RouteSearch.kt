@@ -1,10 +1,12 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.labyrinth.kernel.planning.ShopPlanningPolicy
 import com.landosol.toolbox.labyrinth.kernel.planning.DEFAULT_MAX_DP_STATES
 import com.landosol.toolbox.labyrinth.kernel.planning.OfficialRouteSolverBudgetExceededException
 import com.landosol.toolbox.labyrinth.kernel.planning.RouteDpResult
 import com.landosol.toolbox.labyrinth.kernel.planning.withOpeningRequirements
 import com.landosol.toolbox.labyrinth.kernel.planning.RouteGraph
+import com.landosol.toolbox.labyrinth.kernel.planning.ScoreTargetGateConfig
 import com.landosol.toolbox.labyrinth.kernel.planning.ScoreSettings
 import com.landosol.toolbox.labyrinth.kernel.planning.evaluateOfficialScoreRoute
 import com.landosol.toolbox.labyrinth.kernel.planning.evaluateOpeningScoreTarget
@@ -41,6 +43,8 @@ data class LabyrinthRoutePolicy(
     val area5BossIds: Set<Int> = LabyrinthRerollOptions.defaultArea5BossIds,
     val customNodePlan: LabyrinthCustomNodePlan = LabyrinthCustomNodePlan(),
     val targetScore: Long = 0L,
+    val shopPolicy: ShopPlanningPolicy = ShopPlanningPolicy(),
+    val strictProbabilityScreening: Boolean = false,
 ) {
     fun targetAreas(difficulty: Int): List<Int> = if (difficulty == 1) listOf(1, 2, 3) else AREA_REQUIREMENTS.keys.toList()
 
@@ -317,16 +321,21 @@ class LabyrinthOpeningRouteMatcher(
         }
         val settings = ScoreSettings.currentOfficial()
         if (difficulty !in settings.scoreRates) return initial
-        val evaluation = evaluateOpeningScoreTarget(
-            graph = linearScoreTargetGraph(initial.route.nodes),
-            difficulty = difficulty,
-            targetScore = policy.targetScore,
-            settings = settings,
-            guildId = guildId,
-            enhanceNodeIds = enhanceNodeIds,
-            maxStates = maxOfficialStates,
-            checkCancelled = checkCancelled,
-        )
+        val evaluation = try {
+            evaluateOpeningScoreTarget(
+                graph = linearScoreTargetGraph(initial.route.nodes),
+                difficulty = difficulty,
+                targetScore = policy.targetScore,
+                settings = settings,
+                guildId = guildId,
+                enhanceNodeIds = enhanceNodeIds,
+                config = ScoreTargetGateConfig(shopPolicy = policy.shopPolicy, strictProbabilityScreening = policy.strictProbabilityScreening),
+                maxStates = maxOfficialStates,
+                checkCancelled = checkCancelled,
+            )
+        } catch (_: OfficialRouteSolverBudgetExceededException) {
+            return RouteSearchResult.Rejected("刷分路线评估超出状态预算，保留当前开局", fatal = true)
+        }
         return if (evaluation.shouldRetire) {
             RouteSearchResult.Rejected(evaluation.gate.reason, fatal = false)
         } else {
@@ -377,7 +386,7 @@ class LabyrinthOpeningRouteMatcher(
             scoreWithRequiredBlockTypes(
                 graph, settings, difficulty, policy.requiredBlockTypes,
                 if (enforceTarget) policy.targetScore else 0L, guildId, enhanceNodeIds,
-                if (screenSix) 6 else 0, checkCancelled, maxOfficialStates,
+                if (screenSix) 6 else 0, policy, checkCancelled, maxOfficialStates,
             ) ?: return RouteSearchResult.NoRoute
         } catch (_: OfficialRouteSolverBudgetExceededException) {
             return RouteSearchResult.Rejected(
@@ -477,6 +486,7 @@ class LabyrinthOpeningRouteMatcher(
         guildId: Int = 0,
         enhanceNodeIds: Set<Int>? = null,
         requiredEx: Int,
+        policy: LabyrinthRoutePolicy,
         checkCancelled: (() -> Unit)? = null,
         maxOfficialStates: Int = DEFAULT_MAX_DP_STATES,
     ): RequiredBlockScoreResult? {
@@ -495,6 +505,7 @@ class LabyrinthOpeningRouteMatcher(
                 settings = settings,
                 guildId = guildId,
                 enhanceNodeIds = enhanceNodeIds,
+                config = ScoreTargetGateConfig(shopPolicy = policy.shopPolicy, strictProbabilityScreening = policy.strictProbabilityScreening),
                 maxStates = maxOfficialStates,
                 checkCancelled = checkCancelled,
             )
@@ -511,6 +522,7 @@ class LabyrinthOpeningRouteMatcher(
                 settings = settings,
                 guildId = guildId,
                 enhanceNodeIds = enhanceNodeIds,
+                config = ScoreTargetGateConfig(shopPolicy = policy.shopPolicy, strictProbabilityScreening = policy.strictProbabilityScreening),
                 maxStates = maxOfficialStates,
                 checkCancelled = checkCancelled,
                 includeDistribution = false,

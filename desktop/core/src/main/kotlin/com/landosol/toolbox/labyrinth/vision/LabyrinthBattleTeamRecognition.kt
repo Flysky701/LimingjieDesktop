@@ -284,32 +284,10 @@ class LabyrinthBattleTeamRecognizer(
         if (signature == openingStableSignature) {
             openingPendingSignature = null
             openingPendingStableFrames = 0
-            val slotById = layout.visibleSlots.associateBy(Slot::id)
             val refreshed = cached.copy(
                 currentFilter = layout.currentFilter,
                 filters = layout.filters,
-                visibleCharacters = cached.visibleCharacters.map { match ->
-                    val slot = slotById[match.slotId]
-                    val evaluated = if (!match.trusted && slot != null) {
-                        observeSlot(
-                            frame = frame,
-                            slot = slot,
-                            selected = false,
-                            topRow = true,
-                            openingCard = true,
-                            viewport = OPENING_LAYOUT_PROFILE.viewport,
-                            allowInitial1088GeometryRefinement = openingGeometryRefinementMode,
-                        )
-                    } else null
-                    (evaluated ?: match).copy(
-                        selected = isOpeningCardSelected(
-                            frame,
-                            slot?.let { mapSlotRect(frame, it) } ?: match.screenRect,
-                        ),
-                        initial1088RefinementEvidence = (evaluated ?: match).initial1088RefinementEvidence
-                            ?.copy(cacheHit = evaluated == null),
-                    )
-                },
+                visibleCharacters = observeVisibleSlots(frame, layout, openingCard = true, cached.visibleCharacters),
                 scrollbar = layout.scrollbar,
                 recognitionState = LabyrinthBattleTeamRecognitionState.STABLE,
                 viewportRevision = openingViewportRevision,
@@ -389,7 +367,6 @@ class LabyrinthBattleTeamRecognizer(
         if (signature == stableSignature) {
             pendingSignature = null
             pendingStableFrames = 0
-            val slotById = layout.visibleSlots.associateBy(Slot::id)
             val refreshed = cached.copy(
                 currentFilter = layout.currentFilter,
                 filters = layout.filters,
@@ -397,21 +374,7 @@ class LabyrinthBattleTeamRecognizer(
                 // the card, so the structural viewport signature deliberately stays unchanged.
                 // Re-evaluate untrusted visible slots on stationary frames so transient recognition
                 // misses can recover instead of remaining cached forever.
-                visibleCharacters = cached.visibleCharacters.map { match ->
-                    val slot = slotById[match.slotId]
-                    val evaluated = if (!match.trusted && slot != null) {
-                        observeSlot(
-                            frame = frame,
-                            slot = slot,
-                            selected = false,
-                            topRow = true,
-                            openingCard = false,
-                            viewport = layout.viewport,
-                        )
-                    } else null
-                    val current = evaluated ?: match
-                    current.copy(selected = isBattleCardSelected(frame, current.screenRect))
-                },
+                visibleCharacters = observeVisibleSlots(frame, layout, openingCard = false, cached.visibleCharacters),
                 // The bottom current-member strip is the authoritative team state. Unlike the
                 // roster geometry it changes after every selection, so it must be re-read even
                 // while the available-card viewport itself remains unchanged. Per-slot exact pixel
@@ -446,16 +409,7 @@ class LabyrinthBattleTeamRecognizer(
         signature: Long,
     ): LabyrinthBattleTeamObservation {
         viewportRevision = viewportRevision.coerceAtLeast(1L)
-        val visibleCharacters = layout.visibleSlots.mapNotNull { slot ->
-            observeSlot(
-                frame = frame,
-                slot = slot,
-                selected = false,
-                topRow = true,
-                openingCard = false,
-                viewport = layout.viewport,
-            )
-        }
+        val visibleCharacters = observeVisibleSlots(frame, layout, openingCard = false)
         val selectedCharacters = layout.selectedSlots.mapNotNull { slot ->
             observeSlot(
                 frame = frame,
@@ -506,7 +460,12 @@ class LabyrinthBattleTeamRecognizer(
                 allowInitial1088GeometryRefinement = openingGeometryRefinementMode,
             )
             val previous = reusableMatches[slot.id]
-            if (observed?.selected == true && previous?.trusted == true) {
+            if (observed?.selected == true && !observed.trusted && previous?.trusted == true &&
+                previous.characterId != null && previous.screenRect == observed.screenRect &&
+                observed.suspectedCharacterId == previous.characterId &&
+                (observed.characterId == null || observed.characterId == previous.characterId) &&
+                observed.confidence >= minCharacterConfidence
+            ) {
                 observed.copy(
                     characterId = previous.characterId,
                     displayName = previous.displayName,
@@ -843,20 +802,14 @@ class LabyrinthBattleTeamRecognizer(
         // Current-member slots animate and move whenever a role is added or removed. Including
         // them made an otherwise stationary roster look like a new viewport every frame and
         // repeatedly reset the guarded action key.
-        layout.visibleSlots.forEach { slot ->
-            slot.screenRect?.let { rect ->
-                mix((rect.left / SIGNATURE_POSITION_QUANTIZATION).toLong())
-                mix((rect.top / SIGNATURE_POSITION_QUANTIZATION).toLong())
-                mix((rect.width / SIGNATURE_POSITION_QUANTIZATION).toLong())
-                mix((rect.height / SIGNATURE_POSITION_QUANTIZATION).toLong())
-            }
+        val visibleRects = layout.visibleSlots.mapNotNull { mapSlotRect(frame, it) }
+        visibleRects.forEach { rect ->
+            mix((rect.left / SIGNATURE_POSITION_QUANTIZATION).toLong())
+            mix((rect.top / SIGNATURE_POSITION_QUANTIZATION).toLong())
+            mix((rect.width / SIGNATURE_POSITION_QUANTIZATION).toLong())
+            mix((rect.height / SIGNATURE_POSITION_QUANTIZATION).toLong())
         }
-        mix(
-            labyrinthBattleRosterVisualFingerprint(
-                frame,
-                layout.visibleSlots.mapNotNull(Slot::screenRect),
-            ),
-        )
+        mix(labyrinthBattleRosterVisualFingerprint(frame, visibleRects))
         return signature
     }
 
@@ -1067,6 +1020,20 @@ class LabyrinthBattleTeamRecognizer(
         return if (samples == 0) 0.0 else colourful.toDouble() / samples
     }
 
+    private fun observeVisibleSlots(
+        frame: PixelImage,
+        layout: BattleTeamLayout,
+        openingCard: Boolean,
+        cached: List<LabyrinthBattleCharacterMatch> = emptyList(),
+    ): List<LabyrinthBattleCharacterMatch> {
+        val bySlot = cached.associateBy(LabyrinthBattleCharacterMatch::slotId)
+        return layout.visibleSlots.mapNotNull { slot ->
+            observeSlot(frame, slot, selected = false, topRow = true, openingCard = openingCard,
+                viewport = layout.viewport, allowInitial1088GeometryRefinement = openingCard && openingGeometryRefinementMode,
+                cached = bySlot[slot.id])
+        }
+    }
+
     private fun observeSlot(
         frame: PixelImage,
         slot: Slot,
@@ -1075,6 +1042,7 @@ class LabyrinthBattleTeamRecognizer(
         openingCard: Boolean,
         viewport: EntryReferenceRect,
         allowInitial1088GeometryRefinement: Boolean = false,
+        cached: LabyrinthBattleCharacterMatch? = null,
     ): LabyrinthBattleCharacterMatch? {
         val screenRect = mapSlotRect(frame, slot) ?: return null
         val recognitionRect = slot.recognitionRect ?: screenRect
@@ -1105,6 +1073,15 @@ class LabyrinthBattleTeamRecognizer(
         val allowsViewportClip = slot.allowTopClip || slot.allowBottomClip
         val presenceRect = if (allowsViewportClip) visibleScreenRect else screenRect
         if (cardPresence(frame, presenceRect) < CARD_PRESENCE_MIN_SCORE) return null
+        val openingSelected = openingCard && isOpeningCardSelected(frame, screenRect)
+        if (cached?.trusted == true && cached.screenRect == visibleScreenRect &&
+            (!openingCard || cached.selected == openingSelected)
+        ) {
+            return cached.copy(
+                selected = openingSelected || (!openingCard && isBattleCardSelected(frame, visibleScreenRect)),
+                initial1088RefinementEvidence = cached.initial1088RefinementEvidence?.copy(cacheHit = true),
+            )
+        }
         val iconRect = EntryPixelRect(
             left = recognitionRect.left + ICON_CARD_INSET_LEFT,
             top = recognitionRect.top + ICON_CARD_INSET_TOP,
@@ -1119,7 +1096,6 @@ class LabyrinthBattleTeamRecognizer(
         val visibleTopRatio =
             (visibleRecognitionRect.top - recognitionRect.top).toDouble() / recognitionRect.height.toDouble()
         val visibleHeightRatio = visibleRecognitionRect.height.toDouble() / recognitionRect.height.toDouble()
-        val openingSelected = openingCard && isOpeningCardSelected(frame, screenRect)
         val characterMask = LabyrinthCharacterIconMask(
             // Current members have the same level label and right-edge UI as roster cards.
             // Mask that chrome on both strips instead of penalizing only selected portraits.
@@ -1773,8 +1749,8 @@ class LabyrinthBattleTeamRecognizer(
     private companion object {
         const val ROSTER_OVERSIZE_RATIO = 1.25
         val STANDARD_REFERENCE = EntryReferenceSize(1920, 1080)
-        // Covers opening/battle/boss viewports, scrollbar tracks, and primary/secondary row scans.
-        val GEOMETRY_HASH_BAND = EntryReferenceRect(40, 175, 1840, 725)
+        // Covers opening/battle/boss viewports, scrollbar tracks, and full secondary-row scan (up to y=924).
+        val GEOMETRY_HASH_BAND = EntryReferenceRect(40, 175, 1840, 760)
         val FILTERS = listOf(
             FilterDefinition(LabyrinthBattleElementFilter.ALL, EntryReferenceRect(70, 140, 150, 80)),
             FilterDefinition(LabyrinthBattleElementFilter.FIRE, EntryReferenceRect(220, 140, 146, 80)),

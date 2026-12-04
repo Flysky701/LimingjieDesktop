@@ -202,6 +202,7 @@ data class LabyrinthConfigImportPlan(
             "area3BossIds" to "区域 3 Boss", "area5BossIds" to "区域 5 Boss", "maxAttempts" to "最大尝试次数",
             "rerollUntilFound" to "刷到出", "retireExisting" to "允许彻底撤退当前开局",
             "targetScore" to "刷分目标",
+            "strictProbabilityScreening" to "严格概率筛图",
         )
     }
 }

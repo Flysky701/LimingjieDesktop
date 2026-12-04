@@ -264,6 +264,8 @@ class GameSessionResetWorkflowTest {
 
             foreground = true
             invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.DAWN_REALM_HOME_IDLE), planner)
+            testScheduler.advanceTimeBy(250L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.DAWN_REALM_HOME_IDLE), planner)
             testScheduler.advanceUntilIdle()
             assertEquals(GameSessionResetStage.READY_FOR_NEXT_ROUND, session.state.value.stage)
             assertEquals(GameSessionResetStatus.STOPPED, session.state.value.status)
@@ -292,10 +294,12 @@ class GameSessionResetWorkflowTest {
             invokeObservation(session, started.sessionId, title, planner)
             testScheduler.runCurrent()
             assertEquals(1, session.state.value.actionCount)
-            invokeObservation(
-                session, started.sessionId, title, planner,
-                SessionBlockKind.RECONNECT_PROMPTED,
-            )
+            repeat(3) {
+                invokeObservation(session, started.sessionId, title, planner, SessionBlockKind.RECONNECT_PROMPTED)
+                testScheduler.advanceTimeBy(100L)
+                assertEquals(0, backend.terminateCalls)
+            }
+            invokeObservation(session, started.sessionId, title, planner, SessionBlockKind.RECONNECT_PROMPTED)
             testScheduler.advanceTimeBy(500L)
             assertEquals(1, backend.terminateCalls)
             assertEquals(0, backend.relaunchCalls)
@@ -305,7 +309,14 @@ class GameSessionResetWorkflowTest {
             invokeObservation(session, started.sessionId, title, planner)
             testScheduler.runCurrent()
             assertEquals(2, session.state.value.actionCount)
-            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.DAWN_REALM_HOME_IDLE), planner)
+            val dawn = frame(LabyrinthEntryPageState.DAWN_REALM_HOME_IDLE)
+            repeat(3) {
+                invokeObservation(session, started.sessionId, dawn, planner)
+                testScheduler.advanceTimeBy(100L)
+                assertEquals(GameSessionResetStage.WAITING_LOGIN, session.state.value.stage)
+                assertEquals(2, session.state.value.actionCount)
+            }
+            invokeObservation(session, started.sessionId, dawn, planner)
             testScheduler.advanceUntilIdle()
             assertEquals(GameSessionResetStage.READY_FOR_NEXT_ROUND, session.state.value.stage)
             assertEquals(GameSessionResetStatus.STOPPED, session.state.value.status)
@@ -331,6 +342,8 @@ class GameSessionResetWorkflowTest {
             assertEquals(0, backend.terminateCalls)
 
             repeat(2) { attempt ->
+                invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.UNKNOWN), planner, reconnect)
+                testScheduler.advanceTimeBy(250L)
                 invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.UNKNOWN), planner, reconnect)
                 testScheduler.advanceTimeBy(500L)
                 assertEquals(attempt + 1, backend.terminateCalls)

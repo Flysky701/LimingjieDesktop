@@ -10,7 +10,8 @@ package com.landosol.toolbox.labyrinth.vision
  * were marked EXHAUSTED, closing the shop after just one or two purchases.
  */
 internal class LabyrinthShopCategoryResolution {
-    private data class State(val fingerprint: Long, var attempt: Int = 0, var variantStartedAt: Long)
+    private data class State(val fingerprint: Long, var attempt: Int = 0, var variantStartedAt: Long,
+        var lastRead: RelicOcrScheduler.Read? = null)
     private data class JitterState(val firstSeenAt: Long, var lastFingerprint: Long, var transitions: Int = 0) {
         fun record(fingerprint: Long) {
             if (lastFingerprint == fingerprint) return
@@ -80,6 +81,8 @@ internal class LabyrinthShopCategoryResolution {
     fun isJitterExhausted(slot: String, now: Long): Boolean =
         jitter[slot]?.isExhausted(now) == true || variant2Churn[slot]?.isExhausted(now) == true
 
+    fun exhaustedRead(slot: String): RelicOcrScheduler.Read? = slots[slot]?.lastRead
+
     /**
      * Retire the current variant and move to the next only when its OCR actually finished
      * ([completed]), or when the OCR engine itself has gone silent for
@@ -99,11 +102,14 @@ internal class LabyrinthShopCategoryResolution {
         completed: Boolean,
         engineLastCompletedAt: Long,
         now: Long,
+        engineLastStartedAt: Long = Long.MIN_VALUE,
+        read: RelicOcrScheduler.Read? = null,
     ) {
         val state = slots[slot]?.takeIf { it.fingerprint == fingerprint } ?: return
         if (variant != state.attempt || state.attempt >= MAX_ATTEMPTS) return
-        val lastProgress = maxOf(state.variantStartedAt, engineLastCompletedAt)
+        val lastProgress = maxOf(state.variantStartedAt, engineLastCompletedAt, engineLastStartedAt)
         if (completed || now - lastProgress >= ENGINE_SILENT_BACKSTOP_MILLIS) {
+            state.lastRead = read
             state.attempt++
             state.variantStartedAt = now
         }
@@ -134,22 +140,22 @@ internal class LabyrinthShopCategoryResolution {
         )
     }
 
-    private companion object {
+    companion object {
         const val MAX_ATTEMPTS = 3
-        const val MAX_FINGERPRINT_TRANSITIONS = 3
-        const val SLOT_JITTER_BUDGET_MILLIS = 10_000L
+        private const val MAX_FINGERPRINT_TRANSITIONS = 3
+        private const val SLOT_JITTER_BUDGET_MILLIS = 10_000L
         /**
          * How long the whole OCR engine may produce nothing before a waiting title gives up its
          * current crop. Roughly three times the slowest single read observed on the reporting
          * device (6.4 s), so only a genuinely stalled engine trips it.
          */
-        const val ENGINE_SILENT_BACKSTOP_MILLIS = 20_000L
+        private const val ENGINE_SILENT_BACKSTOP_MILLIS = 20_000L
         /**
          * How long a nameless imprint keeps its crop variants in play. Two banner reads (2-5 s
          * each) plus the queue wait have to fit, but a visit must never park on a title the OCR
          * simply cannot read: the 2026-11-09 bundle showed 职能印记 with no role name, which used
          * to close the shop with coins and a purchasable imprint still on the shelf.
          */
-        const val LABEL_GRACE_MILLIS = 12_000L
+        private const val LABEL_GRACE_MILLIS = 12_000L
     }
 }

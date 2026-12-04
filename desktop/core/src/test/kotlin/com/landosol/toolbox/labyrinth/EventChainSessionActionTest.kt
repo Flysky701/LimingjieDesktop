@@ -293,6 +293,11 @@ class EventChainSessionActionTest {
                 f.set("eventChoiceCommittedChoiceId", "11121")
                 f.set("lastPostEntryActionAt", Long.MIN_VALUE)
                 f.set("lastPostEntryActionLandedAt", Long.MIN_VALUE)
+                val awaitingFreshOcr = f.frame(f.observed(trusted = false, stable = 1))
+                f.invoke("handlePostEntryPage", f.id, awaitingFreshOcr, 1280, 720, at)
+                assertTrue(f.get("eventChoiceCommitted") as Boolean)
+                assertEquals(emptySet<String>(), f.get("eventChoiceRejectedIds"))
+                assertEquals(0, f.calls.get())
                 f.invoke("handlePostEntryPage", f.id, f.frame(), 1280, 720, at)
                 @Suppress("UNCHECKED_CAST") val rejected = f.get("eventChoiceRejectedIds") as Set<String>
                 assertTrue(rejected.contains("11121"))

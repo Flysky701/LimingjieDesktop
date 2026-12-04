@@ -7,6 +7,8 @@ internal class LabyrinthEventOcrCache {
         val rect: EntryPixelRect,
         /** Request-source metadata only; generic cache similarity remains unchanged. */
         val titleFingerprint: Long? = null,
+        val textFingerprint: Long? = null,
+        val singleChoiceAnchored: Boolean = false,
     )
     private data class Request(val id: Long, val key: Key, val startedAt: Long)
     private data class Result(val request: Request, val text: String, val completedAt: Long)
@@ -16,14 +18,27 @@ internal class LabyrinthEventOcrCache {
         val diagnostics: LabyrinthEventOcrCacheDiagnostics,
         /** Comes from the request that produced cached text, never from the current lookup. */
         val requestTitleFingerprint: Long? = null,
+        val sameInput: Boolean = false,
+        val sameSingleChoiceTitle: Boolean = false,
     )
 
     private var sequence = 0L
     private var pending: Request? = null
     private var cached: Result? = null
     private var lastCompletion: Completion? = null
+    private var consumedRequestId: Long? = null
 
     fun read(key: Key, now: Long): String? = lookup(key, now).text
+
+    /** A completed OCR request can contribute to stability at most once. */
+    fun consumeFresh(lookup: Lookup): Boolean {
+        val id = lookup.diagnostics.cachedRequestId ?: return false
+        if (lookup.text == null ||
+            id == consumedRequestId || id != cached?.request?.id
+        ) return false
+        consumedRequestId = id
+        return true
+    }
 
     fun lookup(key: Key, now: Long): Lookup {
         val result = cached
@@ -37,6 +52,8 @@ internal class LabyrinthEventOcrCache {
             requireNotNull(distance) > 8 -> "FINGERPRINT_CHANGED"
             else -> "HIT"
         }
+        val source = result?.request?.key
+        val sameTitle = status == "HIT" && source?.titleFingerprint == key.titleFingerprint
         return Lookup(result?.text?.takeIf { status == "HIT" }, LabyrinthEventOcrCacheDiagnostics(
             status = status,
             ageMillis = age,
@@ -50,7 +67,10 @@ internal class LabyrinthEventOcrCache {
             lastResultTextLength = lastCompletion?.textLength,
             lastResultStatus = lastCompletion?.status,
             cacheLifetimeMillis = CACHE_LIFETIME_MILLIS,
-        ), requestTitleFingerprint = result?.request?.key?.titleFingerprint)
+        ), requestTitleFingerprint = source?.titleFingerprint,
+            sameInput = status == "HIT" && source == key,
+            sameSingleChoiceTitle = sameTitle && key.titleFingerprint != null &&
+                key.singleChoiceAnchored && source?.singleChoiceAnchored == true)
     }
 
     fun begin(key: Key, now: Long): Long? {
@@ -69,7 +89,7 @@ internal class LabyrinthEventOcrCache {
                 else -> "TEXT"
             },
         )
-        cached = normalized?.let { Result(request, it, now) }
+        if (normalized != null) cached = Result(request, normalized, now)
         return true
     }
 
@@ -79,8 +99,8 @@ internal class LabyrinthEventOcrCache {
         lastCompletion = null
     }
 
-    private companion object {
-        const val CACHE_LIFETIME_MILLIS = 5_000L
+    companion object {
+        private const val CACHE_LIFETIME_MILLIS = 5_000L
         const val REQUEST_TIMEOUT_MILLIS = 5_000L
     }
 }

@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.labyrinth.kernel.planning.ShopPlanningPolicy
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
@@ -18,8 +19,9 @@ data class LabyrinthRerollSettings(
     val retireExisting: Boolean = true,
     val customNodePlan: LabyrinthCustomNodePlan = LabyrinthCustomNodePlan(),
     val targetScore: Long = LabyrinthRerollOptions.DEFAULT_TARGET_SCORE,
+    val strictProbabilityScreening: Boolean = false,
 ) {
-    fun toConfig(accountId: Long): LabyrinthRerollConfig {
+    fun toConfig(accountId: Long, shopPolicy: ShopPlanningPolicy = ShopPlanningPolicy()): LabyrinthRerollConfig {
         require(validationError() == null)
         return LabyrinthRerollConfig(accountId = accountId, guildId = guildId, difficulty = difficulty,
             maxAttempts = maxAttempts.toInt(), retireExisting = retireExisting,
@@ -29,7 +31,7 @@ data class LabyrinthRerollSettings(
                 thirdBlockChoice = thirdBlockChoice,
                 area3BossIds = area3BossIds.toSet(), area5BossIds = area5BossIds.toSet(),
                 customNodePlan = customNodePlan,
-                targetScore = targetScore))
+                strictProbabilityScreening = strictProbabilityScreening, targetScore = targetScore, shopPolicy = shopPolicy))
     }
 
     fun validationError(): String? = when {
@@ -59,7 +61,12 @@ fun LabyrinthUiState.rerollSettings() = LabyrinthRerollSettings(
     rerollUntilFound = rerollUntilFound,
     retireExisting = retireExisting,
     targetScore = targetScore,
+    strictProbabilityScreening = strictProbabilityScreening,
 )
+
+fun highScoreTargetHint(targetScore: Long): String? = if (targetScore > 50_000L)
+    "目标超过 50,000 分，需要好图配合商店和事件的高收益，可能多次协议筛图，或在局内确认无法达标后重开。"
+else null
 
 interface LabyrinthRerollSettingsStore {
     fun load(accountId: Long): LabyrinthRerollSettings

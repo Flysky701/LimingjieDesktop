@@ -3,6 +3,9 @@ package com.landosol.toolbox.labyrinth
 import com.landosol.toolbox.automation.capture.FrameQueueSnapshot
 import kotlinx.serialization.Serializable
 
+/** Desktop capture target when using the regular ADB path. */
+internal const val LABYRINTH_ADB_FRAME_INTERVAL_MILLIS = 250L
+
 /** All elapsed fields are diagnostic-only; session handling includes persistence/planning/overlay. */
 @Serializable
 data class LabyrinthFrameTiming(

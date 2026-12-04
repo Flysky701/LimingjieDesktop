@@ -2,6 +2,8 @@ package com.landosol.toolbox.labyrinth.vision
 
 import com.landosol.toolbox.core.MonotonicClock
 import com.landosol.toolbox.vision.NativeBitmap
+import com.landosol.toolbox.labyrinth.labyrinthIsRoleRewardPage
+import com.landosol.toolbox.labyrinth.labyrinthRoleRewardIdentityIsActionSafe
 import com.landosol.toolbox.labyrinth.labyrinthRoleRewardNeedsNameVerification
 import kotlin.math.roundToInt
 
@@ -18,25 +20,26 @@ class LabyrinthRoleRewardNameResolver(
     private var remainingNewOcrRuns = 0
     private var generation = 0L
     private val startedAt = mutableMapOf<String, Long>()
-    private val resolvedPortraits = mutableMapOf<String, Pair<Long, LabyrinthCharacterMatch>>()
+    private val resolvedPortraits = mutableMapOf<String, CachedPortrait>()
+    private var rewardRound: Pair<Long, Long>? = null
 
     @Synchronized
     fun resolve(
         bitmap: NativeBitmap,
         result: LabyrinthEntryFrameResult,
+        round: Long = 0L,
+        rewardInputAt: Long = Long.MIN_VALUE,
     ): LabyrinthEntryFrameResult {
-        if (!com.landosol.toolbox.labyrinth.labyrinthIsRoleRewardPage(result)) {
-            // Every role-reward page is separated by another page/state in the live flow. Clearing
-            // here avoids carrying a perceptual-hash hit into a later reward choice while keeping
-            // the cache useful for a stationary page.
+        val currentRound = if (labyrinthIsRoleRewardPage(result)) round to rewardInputAt else null
+        if (currentRound != rewardRound) {
             cache.clear()
             pending.clear()
             startedAt.clear()
             resolvedPortraits.clear()
             generation++
-            return result
+            rewardRound = currentRound
         }
-        if (result.characterMatches.isEmpty()) return result
+        if (currentRound == null || result.characterMatches.isEmpty()) return result
 
         // Schedule all three name rows together; reuse completed OCR on subsequent frames.
         remainingNewOcrRuns = MAX_NEW_OCR_RUNS_PER_FRAME
@@ -56,14 +59,19 @@ class LabyrinthRoleRewardNameResolver(
         val text = readCachedOrSchedule(bitmap, match.slotId, rect)
         if (text == null && clock() - (startedAt[match.slotId] ?: clock()) < 2_500L) return match
         return roleRewardTextFirstMatch(text.orEmpty(), names, match) {
-            val hash = differenceHash(bitmap, rect)
-            resolvedPortraits[match.slotId]?.let { (previous, resolved) ->
-                if (java.lang.Long.bitCount(previous xor hash) <= MAX_CACHE_HASH_DISTANCE) return@roleRewardTextFirstMatch resolved
+            val nameHash = differenceHash(bitmap, rect)
+            // Deferred reward slots carry the same mapped portrait rect used by the icon matcher.
+            val portraitRect = match.screenRect
+            val portraitHash = relicRoiFingerprint(bitmap, portraitRect)
+            resolvedPortraits[match.slotId]?.let { cached ->
+                if (cached.rect == portraitRect && cached.fingerprint == portraitHash &&
+                    java.lang.Long.bitCount(cached.nameHash xor nameHash) <= MAX_CACHE_HASH_DISTANCE
+                ) return@roleRewardTextFirstMatch cached.match
             }
             val portrait = recognizePortrait?.invoke(bitmap, match.slotId) ?: match
             val resolved = resolveMatch(bitmap, portrait)
-            if (com.landosol.toolbox.labyrinth.labyrinthRoleRewardIdentityIsActionSafe(resolved)) {
-                resolvedPortraits[match.slotId] = hash to resolved
+            if (labyrinthRoleRewardIdentityIsActionSafe(resolved)) {
+                resolvedPortraits[match.slotId] = CachedPortrait(portraitRect, portraitHash, nameHash, resolved)
             }
             resolved
         }
@@ -216,6 +224,9 @@ class LabyrinthRoleRewardNameResolver(
     }
 
     private data class CachedOcr(val fingerprint: Long, val text: String)
+    private data class CachedPortrait(
+        val rect: EntryPixelRect, val fingerprint: Long, val nameHash: Long, val match: LabyrinthCharacterMatch,
+    )
 
     private companion object {
         val STANDARD_REFERENCE = EntryReferenceSize(1920, 1080)

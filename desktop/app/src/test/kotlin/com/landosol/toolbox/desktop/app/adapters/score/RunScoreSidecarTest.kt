@@ -182,6 +182,34 @@ class RunScoreSidecarTest {
         assertFalse(isScoreDetailsTitle("RESULT"))
     }
 
+    @Test fun minFrameSpanRejectsShortCountUpPlateauAndAcceptsSpacedFrames() = runBlocking {
+        val saved = mutableListOf<Pair<String, Long>>()
+        val sidecar = RunScoreSidecar(
+            save = { id, value -> saved += id to value },
+            notice = {},
+            engineFactory = { FakeEngine() },
+            minFrameSpanMillis = 250L,
+        )
+        val image = NativeBitmap.create(1920, 1080)
+        try {
+            // Only 100 ms apart -> rejected to avoid committing a count-up plateau.
+            sidecar.observe("short-span", LabyrinthEntryPageState.RUN_CLEAR_RESULT, image, 1_000L)
+            sidecar.observe("short-span", LabyrinthEntryPageState.RUN_CLEAR_RESULT, image, 1_100L)
+            sidecar.observe("short-span", LabyrinthEntryPageState.UNKNOWN, image, 1_200L)
+
+            // >= 250 ms span across 100 ms frames -> accepted.
+            sidecar.observe("valid-span", LabyrinthEntryPageState.RUN_CLEAR_RESULT, image, 2_000L)
+            sidecar.observe("valid-span", LabyrinthEntryPageState.RUN_CLEAR_RESULT, image, 2_100L)
+            sidecar.observe("valid-span", LabyrinthEntryPageState.RUN_CLEAR_RESULT, image, 2_200L)
+            sidecar.observe("valid-span", LabyrinthEntryPageState.RUN_CLEAR_RESULT, image, 2_300L)
+            sidecar.observe("valid-span", LabyrinthEntryPageState.UNKNOWN, image, 2_400L)
+        } finally {
+            sidecar.closeAndJoin()
+            image.recycle()
+        }
+        assertEquals(listOf("valid-span" to 46_000L), saved)
+    }
+
     private open class FakeEngine : OcrEngine {
         override val status = MutableStateFlow<OcrEngineStatus>(OcrEngineStatus.Ready)
         override fun warmUp() {}

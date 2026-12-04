@@ -7,9 +7,8 @@ import com.landosol.toolbox.vision.NativeBitmap
  * Reads the wallet balance shown at the shop bottom bar (「持有阿尔法金币 <N>」).
  *
  * The balance gates every purchase/refresh decision, so a single noisy OCR read must never be
- * trusted: this resolver keeps re-reading the same crop (its cache is retired when a read is not
- * confirmed) and only reports [LabyrinthShopObservation.coinBalanceConfirmed] once two independent
- * reads agree. Until then the policy waits instead of clicking.
+ * trusted: this resolver only reports [LabyrinthShopObservation.coinBalanceConfirmed] once
+ * OCR reads of two differently padded crops agree.
  */
 class LabyrinthShopCoinResolver(
     submitTextRead: (NativeBitmap, (String?) -> Unit) -> Unit = DesktopChineseRoleNameOcr::readSingleLineAsync,
@@ -39,11 +38,12 @@ class LabyrinthShopCoinResolver(
             referenceRect = COIN_ROI,
         ) ?: return result
         val rect = tightenToInk(bitmap, rawRect)
-        // Dual preprocessing redundancy: compare distinct scale/padding variants rather than
-        // repeating the exact same deterministic CPU ORT crop twice.
-        val read1 = ocr.read(bitmap, "shop-coin-s2", rect, scale = 1)
+        val crossCheckRect = padded(rect, bitmap, 2)
+        val read1 = ocr.read(bitmap, "shop-coin-primary", rect)
         val val1 = parseCoinBalance(read1?.text)
-        val read2 = if (read1 != null) ocr.read(bitmap, "shop-coin-s3", rect, scale = 2) else null
+        val read2 = if (read1 != null && crossCheckRect != rect) {
+            ocr.read(bitmap, "shop-coin-cross-check", crossCheckRect)
+        } else null
         val val2 = parseCoinBalance(read2?.text)
         if (val1 != null && val2 == val1) {
             return result.copy(
@@ -51,12 +51,10 @@ class LabyrinthShopCoinResolver(
             )
         }
         val read3 = if (read1 != null && read2 != null) {
-            val padLeft = (rect.left - 4).coerceAtLeast(0)
-            val padTop = (rect.top - 4).coerceAtLeast(0)
-            val padRight = (rect.left + rect.width + 4).coerceAtMost(bitmap.width)
-            val padBottom = (rect.top + rect.height + 4).coerceAtMost(bitmap.height)
-            val padded = EntryPixelRect(padLeft, padTop, padRight - padLeft, padBottom - padTop)
-            ocr.read(bitmap, "shop-coin-s4", padded, scale = 2)
+            val tieBreakRect = padded(rect, bitmap, 4)
+            if (tieBreakRect != rect && tieBreakRect != crossCheckRect) {
+                ocr.read(bitmap, "shop-coin-tie-break", tieBreakRect)
+            } else null
         } else null
         val val3 = parseCoinBalance(read3?.text)
         val agreed = listOfNotNull(val1, val2, val3)
@@ -69,6 +67,14 @@ class LabyrinthShopCoinResolver(
                 coinBalanceConfirmed = agreed != null,
             ),
         )
+    }
+
+    private fun padded(rect: EntryPixelRect, bitmap: NativeBitmap, margin: Int): EntryPixelRect {
+        val left = (rect.left - margin).coerceAtLeast(0)
+        val top = (rect.top - margin).coerceAtLeast(0)
+        val right = (rect.left + rect.width + margin).coerceAtMost(bitmap.width)
+        val bottom = (rect.top + rect.height + margin).coerceAtMost(bitmap.height)
+        return EntryPixelRect(left, top, right - left, bottom - top)
     }
 
     private fun tightenToInk(bitmap: NativeBitmap, rect: EntryPixelRect): EntryPixelRect {

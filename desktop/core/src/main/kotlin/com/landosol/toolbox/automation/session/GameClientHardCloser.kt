@@ -97,6 +97,8 @@ data class GameClientHardCloseTicket(val accountId: Long, val packageName: Strin
 class GameClientHardCloseLedger {
     private val ticket = AtomicReference<GameClientHardCloseTicket?>(null)
 
+    val hasPendingClose: Boolean get() = ticket.get() != null
+
     fun clear() {
         ticket.set(null)
     }

@@ -40,7 +40,12 @@ class LabyrinthAlphaRupeeLedgerAndShadowSampleTest {
         ledger.onShelfObserved(stock, 401, 0, 2, "full")
         assertEquals(stock, ledger.entries.last().shelf)
         assertEquals((0..8).map { "slot:$it" }, ledger.observedShelf(401, 0)?.map { it.itemId })
-        ledger.onShopRefreshCommitted(300, null, 3, blockId = 401)
+        val initial = ledger.observedShelf(401, 0)
+        ledger.onShopPurchaseCommitted(1200, 3, blockId = 401)
+        ledger.onShelfObserved(stock.dropLast(1), 401, 0, 4, "full")
+        assertEquals(8, ledger.observedShelf(401, 0)?.size)
+        assertEquals(initial, ledger.initialShopShelf(401))
+        ledger.onShopRefreshCommitted(300, null, 5, blockId = 401)
         assertNull(ledger.observedShelf(401, 0))
         assertNull(ledger.observedShelf(401, 1))
     }

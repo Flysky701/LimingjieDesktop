@@ -2,6 +2,10 @@ package com.landosol.toolbox.labyrinth
 
 import com.landosol.toolbox.gamedata.EventChoiceResource
 import com.landosol.toolbox.gamedata.EventResource
+import com.landosol.toolbox.labyrinth.kernel.event.GameEventCondition
+import com.landosol.toolbox.labyrinth.kernel.event.GameEventRule
+import com.landosol.toolbox.labyrinth.kernel.event.GameEventRuleAction
+import com.landosol.toolbox.labyrinth.kernel.event.KernelEventExtensionPack
 import com.landosol.toolbox.labyrinth.vision.EntryPixelRect
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEventChoiceObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEventChoiceVisual
@@ -100,6 +104,31 @@ class LabyrinthEventChoicePlannerTest {
         // The button is drawn but dimmed: the note must say so, since that is the observable
         // difference between "no button" and "an option this run cannot afford".
         assertTrue(decision.safetyNote.orEmpty().contains("灰蓝"))
+    }
+
+    @Test
+    fun `paid ranked and custom choices recheck the current wallet with Path B off`() {
+        val slateRule = GameEventRule("custom/slate", 200, GameEventCondition.EventIdIn(setOf("1107")),
+            GameEventRuleAction.SelectByChoiceId("11071"))
+        val configured = planner.withExtensionPack(KernelEventExtensionPack(rules = listOf(slateRule)))
+        for ((id, cost) in listOf("23161" to 2_000, "11071" to 2_000, "33161" to 4_000)) {
+            val choice = EventChoiceResource(id, "继续", slot = if (id == "11071") 3 else 2, conditionType = 1, conditionValue = cost)
+            val event = EventResource(id = id.dropLast(1), name = "付费事件", choices = listOf(choice))
+            val button = LabyrinthEventChoiceVisual(choice, EntryPixelRect(500, 800, 300, 150), 0.9)
+            val observed = LabyrinthEventChoiceObservation(event, listOf(button), event.name, 1.0, 0.2, 2, true)
+            fun evaluate(wallet: Int?) = configured.evaluate(observed, emptySet(), LabyrinthRoleDecisionContext(0),
+                emptyMap(), alphaCoin = wallet).decision as LabyrinthEventChoiceDecision.Select
+            val paid = evaluate(cost)
+            assertEquals(id, paid.choiceId)
+            assertTrue(id, paid.actionSafe)
+            assertFalse(id, evaluate(1_500).actionSafe)
+            fun recheck(wallet: Int?, frame: LabyrinthEventChoiceObservation = observed) =
+                configured.revalidateDecision(paid, frame, emptySet(), emptySet(), balance = wallet) as LabyrinthEventChoiceDecision.Select
+            assertTrue(id, recheck(cost).actionSafe)
+            assertFalse(id, recheck(1_500).actionSafe)
+            assertTrue(id, recheck(null).actionSafe)
+            assertFalse(id, recheck(null, observed.copy(choices = listOf(button.copy(enabledConfidence = 0.0)))).actionSafe)
+        }
     }
 
     @Test
