@@ -1,14 +1,12 @@
 package com.landosol.toolbox
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppVersionTest {
     @Test fun `the shipped version is the one this branch declares`() {
-        assertEquals(BuildConfig.VERSION_NAME, AppVersion.name)
-        assertTrue("versionCode must stay above the C-line start: ${AppVersion.code}",
-            AppVersion.code >= 10060)
+        assertEquals("2.1.1", AppVersion.name)
+        assertEquals(20101, AppVersion.code)
     }
 
     @Test fun `every surface prints one label`() {

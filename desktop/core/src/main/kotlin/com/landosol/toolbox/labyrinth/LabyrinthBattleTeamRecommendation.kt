@@ -659,7 +659,7 @@ class LabyrinthBattleTeamRecommendationPlanner(
         }
         val assessment = result.assessment
         if (!assessment.adopted) {
-            val probability = formatBattleWinProbability(assessment.jointWinProbability ?: assessment.pWin)
+            val probability = formatBattleWinProbability(assessment.jointWinProbability ?: assessment.conservativePWin ?: assessment.pWin)
             val reason = "NN模型未找到稳过队（最高预测胜率 $probability < 50%），已回退规则推荐"
             return ruleResult.withModelFallback(
                 BattleModelTrace(BattleModelDecisionStatus.LOW_CONFIDENCE_FALLBACK, battleValueContext.questId, reason),
@@ -704,7 +704,9 @@ class LabyrinthBattleTeamRecommendationPlanner(
         val remainingTeams = plannedTeams.drop(teamIndex - 1)
         val knownProfiles = profiles.withKnownRoleIdentities(remainingTeams.flatten())
         return modelTeamRecommendation(
-            remainingTeams.map { it.map(knownProfiles::getValue) }, context, assessment.copy(pWin = pWin),
+            remainingTeams.map { it.map(knownProfiles::getValue) }, context, assessment.copy(
+                pWin = pWin, conservativePWin = null, pWinEpistemicStd = null, winRemTimeStd = null, clusterWinProbs = emptyList(),
+            ),
             BattleModelTrace(BattleModelDecisionStatus.ADOPTED, questId, "沿用多队规划第${teamIndex}队"),
         )
     }

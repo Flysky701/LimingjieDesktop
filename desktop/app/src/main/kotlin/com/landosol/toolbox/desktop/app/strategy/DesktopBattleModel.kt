@@ -54,8 +54,8 @@ internal data class BattleBundleLocation(val path: Path, val source: BattleBundl
 }
 
 internal const val BATTLE_DEFAULT_DATA_DIR_ENV = "LIMINGJIE_NN_DEFAULT_DATA_DIR"
-internal const val DEFAULT_BATTLE_BUNDLE_NAME = "r2b_cross_vpi_seed43"
-internal val LEGACY_BATTLE_BUNDLE_NAMES = listOf("s4_m2b_r1_seed43")
+internal const val DEFAULT_BATTLE_BUNDLE_NAME = "r3_v3_a128_b128_dist4_s45"
+internal val LEGACY_BATTLE_BUNDLE_NAMES = listOf("r2b_cross_vpi_seed43", "s4_m2b_r1_seed43")
 
 internal fun resolveBattleBundleLocation(
     configuredPath: String,
@@ -140,17 +140,19 @@ internal class DesktopBattleModel(
         val active = loaded?.bundle
         val loadFailure = fallbackReason
         return object : ContextualBattleValueEstimator {
-            override fun unitAffinities(context: BattleValueContext): Map<Int, Double>? =
+            private fun <T> contextHead(context: BattleValueContext, read: (EncodedBattleContext) -> T?): T? =
                 synchronized(this@DesktopBattleModel) {
-                    if (active != null && active === loaded?.bundle) infer { encode(context, active::encodeContext).unitAffinities }
+                    if (active != null && active === loaded?.bundle) infer { read(encode(context, active::encodeContext)) }
                     else null
                 }
 
-            override fun stateValue(context: BattleValueContext): Double? =
-                synchronized(this@DesktopBattleModel) {
-                    if (active != null && active === loaded?.bundle) infer { encode(context, active::encodeContext).stateValue }
-                    else null
-                }
+            override fun unitAffinities(context: BattleValueContext) = contextHead(context, EncodedBattleContext::unitAffinities)
+
+            override fun unitSpeedAffinities(context: BattleValueContext) = contextHead(context, EncodedBattleContext::unitSpeedAffinities)
+
+            override fun stateValue(context: BattleValueContext) = contextHead(context, EncodedBattleContext::stateValue)
+
+            override fun stateValueRemTime(context: BattleValueContext) = contextHead(context, EncodedBattleContext::stateValueRemTime)
 
             override fun questCatalogMeta(questId: Int): BattleQuestCatalogMeta? =
                 synchronized(this@DesktopBattleModel) {

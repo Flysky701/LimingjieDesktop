@@ -63,7 +63,8 @@ class GraphControlServiceTest {
         )
         assertEquals(old, ControlModelCodec.decode<BattleModelAssessment>(legacy))
         val current = old.copy(firstTeamKillProbability = .9, expectedGold = 2600.0, expectedRealTimeSec = 22.5,
-            rankingReason = "预计首队击杀率 90%")
+            rankingReason = "预计首队击杀率 90%", conservativePWin = .87, pWinEpistemicStd = .08,
+            winRemTimeStd = .1, clusterWinProbs = listOf(.9, .8, .7, .6))
         assertEquals(current, ControlModelCodec.decode<BattleModelAssessment>(ControlModelCodec.encode(current)))
     }
 

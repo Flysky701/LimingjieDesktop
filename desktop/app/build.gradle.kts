@@ -41,14 +41,14 @@ tasks.test {
             }
     }
 }
-val bundledBattleModelName = "r2b_cross_vpi_seed43"
+val bundledBattleModelName = "r3_v3_a128_b128_dist4_s45"
 val bundledBattleModelChecksums = mapOf(
-    "tower_a.onnx" to "0830e2953d847a0acbc7c8e9fc8aa4c02ab6be1bcafa71096b508a8f29c1a108",
-    "tower_b.onnx" to "4c7b6f240e44934e69b0996661ee08318cfa8dd81eb623fd65dde8f54b19217f",
-    "manifest.json" to "30579a05c479d8eba7ff86d862ff4bc2fdbee3fc9b8a42ad85179e484db2899c",
-    "golden_io.json" to "a06734db3ab4e33805cfd6c59928beaed21396e9975c1a05b41b5bb8bd1c2868",
-    "feature_pack.json" to "5a1492aaef32d2588eb5e29a2a9ad740b73118a2965c11484dd841f4e57fded5",
-    "eval_summary.json" to "47eeccdd765d596f40f5f666bc73dc37d059f1ba42d294bcd271fe58799ab039",
+    "tower_a.onnx" to "59855f37f402a69967c5f158f3033720c10ce9c6da64025280db87db610ed078",
+    "tower_b.onnx" to "a8d457ee5d50b7e1f5604f2a3b5fb4f57d905ef01bf3ce0ea1812fb60829a316",
+    "manifest.json" to "903851c7e99c86c22613bc1b2145665f09adefb3683710de5ed0ad4285257a93",
+    "golden_io.json" to "89f9a04e25dc772d22018e726aa0c068cae12c74c747a82248446f9522d2fb48",
+    "feature_pack.json" to "b8c6d76ae0278cd37daa24fd69bbf2ee7b987625af269642f6dda8b362c4b7de",
+    "eval_summary.json" to "e89f27e1166ca5b7b8573f0204e6fe606d2bb158c73207703863ded87c4d327d",
 )
 
 fun sha256Hex(file: File): String {

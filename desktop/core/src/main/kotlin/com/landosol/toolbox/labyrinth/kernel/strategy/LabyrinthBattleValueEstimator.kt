@@ -67,7 +67,16 @@ data class BattleValueContext(
 data class BattleValue(
     val pWin: Double, val pTimeout: Double, val pWipe: Double,
     val damageMean: Double, val damageLogStd: Double, val winRemTime: Double,
+    val winRemTimeStd: Double? = null,
+    val pWinEpistemicStd: Double? = null,
+    val clusterWinProbs: List<Double> = emptyList(),
 )
+
+internal fun BattleValue.conservativeWinProbability(): Double {
+    // Ignore the first two points of spread, then subtract half the excess, capped at five points.
+    val penalty = (((pWinEpistemicStd ?: 0.0) - 0.02) * 0.5).coerceIn(0.0, 0.05)
+    return (pWin - penalty).coerceIn(0.0, 1.0)
+}
 
 internal fun battleTeamUtility(
     value: BattleValue,
@@ -75,7 +84,7 @@ internal fun battleTeamUtility(
     isBossBattle: Boolean,
     reviveAvailable: Boolean,
 ): Double {
-    val p = value.pWin.coerceIn(0.0, 1.0)
+    val p = value.conservativeWinProbability()
     val beta = if (!isBossBattle && reviveAvailable) {
         style.speedUtilityWeight * style.reviveSpeedMultiplier
     } else style.speedUtilityWeight
@@ -84,8 +93,8 @@ internal fun battleTeamUtility(
 
 internal fun combinedMultiTeamPassProb(values: List<BattleValue>): Double {
     if (values.isEmpty()) return 0.0
-    if (values.size == 1) return values[0].pWin.coerceIn(0.0, 1.0)
-    val pIndep = 1.0 - values.fold(1.0) { miss, value -> miss * (1.0 - value.pWin.coerceIn(0.0, 1.0)) }
+    if (values.size == 1) return values[0].conservativeWinProbability()
+    val pIndep = 1.0 - values.fold(1.0) { miss, value -> miss * (1.0 - value.conservativeWinProbability()) }
     val totalDamage = values.sumOf { it.damageMean.coerceIn(0.0, 1.0) }
     val totalVar = values.sumOf {
         val std = exp(it.damageLogStd).coerceIn(0.15, 0.35)
@@ -93,7 +102,7 @@ internal fun combinedMultiTeamPassProb(values: List<BattleValue>): Double {
     }
     val rawDamage = if (totalDamage <= 0.0) 0.0
         else normalCdf((totalDamage - 1.15) / sqrt(totalVar)).coerceAtMost(0.98)
-    val pDamage = if (values.size == 2 && values.maxOf { it.pWin.coerceIn(0.0, 1.0) } < 0.20) {
+    val pDamage = if (values.size == 2 && values.maxOf { it.conservativeWinProbability() } < 0.20) {
         rawDamage.coerceAtMost(0.68)
     } else rawDamage
     return maxOf(pIndep, pDamage).coerceIn(0.0, 1.0)
@@ -169,7 +178,7 @@ internal class OrderedBattlePackEvaluator(
         }
         return PassEstimate(
             passed, expectedTeams, values.map { it.pWin }, teams.map { it.unitIds }, source = BattleValueSource.MODEL,
-            firstTeamKillProb = if (startingTeamIndex == 1) values.first().pWin else 0.0,
+            firstTeamKillProb = if (startingTeamIndex == 1) values.first().conservativeWinProbability() else 0.0,
             predictedWinRemRatio = if (startingTeamIndex == 1) values.first().winRemTime.coerceIn(0.0, 1.0) else continuationWinRemRatio,
             outcomes = outcomes,
             expectedGold = outcomes.sumOf { it.probability * (it.goldEstimate ?: 0) },
@@ -311,6 +320,10 @@ data class BattleModelAssessment(
     val expectedGold: Double? = null,
     val expectedRealTimeSec: Double? = null,
     val rankingReason: String? = null,
+    val conservativePWin: Double? = null,
+    val pWinEpistemicStd: Double? = null,
+    val winRemTimeStd: Double? = null,
+    val clusterWinProbs: List<Double> = emptyList(),
 )
 
 data class BattleValueEstimate(
@@ -322,7 +335,9 @@ data class BattleValueEstimate(
 interface ContextualBattleValueEstimator : LabyrinthBattleValueEstimator {
     fun estimateWithSource(context: BattleValueContext, candidates: List<List<Int>>): BattleValueEstimate
     fun unitAffinities(context: BattleValueContext): Map<Int, Double>? = null
+    fun unitSpeedAffinities(context: BattleValueContext): Map<Int, Double>? = null
     fun stateValue(context: BattleValueContext): Double? = null
+    fun stateValueRemTime(context: BattleValueContext): Double? = null
     fun questCatalogMeta(questId: Int): BattleQuestCatalogMeta? = null
     override fun estimate(context: BattleValueContext, candidates: List<List<Int>>): List<BattleValue> =
         estimateWithSource(context, candidates).values

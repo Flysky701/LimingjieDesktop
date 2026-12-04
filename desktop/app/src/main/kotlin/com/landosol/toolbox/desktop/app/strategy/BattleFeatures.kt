@@ -1,7 +1,8 @@
 package com.landosol.toolbox.desktop.app.strategy
 
-import com.landosol.toolbox.labyrinth.kernel.strategy.BATTLE_MODEL_GOLD_CAP
 import ai.onnxruntime.OnnxJavaType
+import com.landosol.toolbox.labyrinth.kernel.planning.BattleExam
+import com.landosol.toolbox.labyrinth.kernel.strategy.BATTLE_MODEL_GOLD_CAP
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValueContext
 import kotlin.math.abs
 
@@ -24,8 +25,13 @@ private fun floats(values: List<Double>, vararg shape: Int) =
     BattleFeature(OnnxJavaType.FLOAT, shape.toList(), values.toDoubleArray())
 private fun List<Int>.pad(size: Int) = List(size) { getOrElse(it) { 0 } }
 
-internal class BattleFeaturizer(val catalog: BattleFeatureCatalog, val rosterLength: Int, val relicLength: Int) {
-    init { require(rosterLength >= 1 && relicLength >= 0) }
+internal class BattleFeaturizer(
+    val catalog: BattleFeatureCatalog,
+    val rosterLength: Int,
+    val relicLength: Int,
+    val relicFeatDim: Int = catalog.relicFeatureNames.size,
+) {
+    init { require(rosterLength >= 1 && relicLength >= 0 && relicFeatDim >= 0) }
 
     private fun width(id: Int) = catalog.units[id]?.width ?: 1_000_000_000
     private val positions = compareBy<Int>({ width(it) }, { it })
@@ -52,8 +58,9 @@ internal class BattleFeaturizer(val catalog: BattleFeatureCatalog, val rosterLen
 
     private fun contextFeatures(context: BattleValueContext, roster: List<Int>): ContextFeatures {
         val catalogWave = catalog.quests[context.questId]
-        val wave = context.enemyIds ?: catalogWave
-            ?: throw IllegalArgumentException("Unknown quest ${context.questId} in battle catalog")
+        val wave = context.enemyIds ?: catalogWave ?: if (catalog.schemaVersion == 2 && context.questId == BattleExam.UNRECOGNIZED_QUEST) {
+            emptyList()
+        } else throw IllegalArgumentException("Unknown quest ${context.questId} in battle catalog")
         require(catalogWave == null || wave == catalogWave) { "Observed wave differs from catalog" }
         val enemies = wave.pad(5)
         val relicIds = context.relicIds.toList()
@@ -85,22 +92,29 @@ internal class BattleFeaturizer(val catalog: BattleFeatureCatalog, val rosterLen
             add(relicIds.isEmpty().numeric())
             add(context.reviveAvailable.numeric())
         }
-        val enemyDim = BattleFeatureCatalog.ENEMY_FEATURES
-        val unitDim = BattleFeatureCatalog.UNIT_FEATURES
-        val inputs = mapOf(
-            "quest_idx" to indices(listOf(catalog.questIndex[context.questId] ?: 0), scalar = true),
-            "area_idx" to indices(listOf(maxOf(0, context.area)), scalar = true),
-            "difficulty_idx" to indices(listOf(maxOf(0, context.difficulty)), scalar = true),
-            "enemy_ids" to indices(enemies.map { catalog.enemyIndex[it] ?: 0 }),
-            "enemy_mask" to mask(enemies),
-            "enemy_feats" to floats(enemies.flatMap { catalog.enemies[it] ?: List(enemyDim) { 0.0 } }, 5, enemyDim),
-            "roster_unit_ids" to indices(roster.map { catalog.unitIndex[it] ?: 0 }),
-            "roster_mask" to mask(roster),
-            "roster_unit_feats" to floats(roster.flatMap { catalog.units[it]?.features ?: List(unitDim) { 0.0 } }, rosterLength, unitDim),
-            "relic_ids" to indices(relics.map { catalog.relicIndex[it] ?: 0 }),
-            "relic_mask" to mask(relics),
-            "global_feats" to floats(global, global.size),
-        )
+        val enemyDim = catalog.enemyFeatureNames.size
+        val unitDim = catalog.unitFeatureNames.size
+        val inputs = buildMap {
+            put("quest_idx", indices(listOf(catalog.questIndex[context.questId] ?: 0), scalar = true))
+            put("area_idx", indices(listOf(maxOf(0, context.area)), scalar = true))
+            put("difficulty_idx", indices(listOf(maxOf(0, context.difficulty)), scalar = true))
+            put("enemy_ids", indices(enemies.map { catalog.enemyIndex[it] ?: 0 }))
+            put("enemy_mask", mask(enemies))
+            put("enemy_feats", floats(enemies.flatMap { catalog.enemies[it] ?: List(enemyDim) { 0.0 } }, 5, enemyDim))
+            put("roster_unit_ids", indices(roster.map { catalog.unitIndex[it] ?: 0 }))
+            put("roster_mask", mask(roster))
+            put("roster_unit_feats", floats(roster.flatMap { catalog.units[it]?.features ?: List(unitDim) { 0.0 } }, rosterLength, unitDim))
+            put("relic_ids", indices(relics.map { catalog.relicIndex[it] ?: 0 }))
+            put("relic_mask", mask(relics))
+            put("global_feats", floats(global, global.size))
+            if (relicFeatDim > 0) {
+                val zero = List(relicFeatDim) { 0.0 }
+                put("relic_feats", floats(
+                    relics.flatMap { catalog.relics[it]?.features?.takeIf { row -> row.isNotEmpty() } ?: zero },
+                    relicLength, relicFeatDim,
+                ))
+            }
+        }
         val rosterPositions = buildMap {
             roster.forEachIndexed { index, id -> if (id != 0) put(id, index) }
         }

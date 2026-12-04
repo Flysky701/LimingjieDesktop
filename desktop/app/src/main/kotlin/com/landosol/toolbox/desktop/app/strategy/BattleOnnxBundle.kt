@@ -2,6 +2,7 @@ package com.landosol.toolbox.desktop.app.strategy
 
 import ai.onnxruntime.*
 import com.landosol.toolbox.desktop.ocr.DesktopOrtEnvironment
+import com.landosol.toolbox.labyrinth.kernel.planning.BattleExam
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleQuestCatalogMeta
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValue
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValueContext
@@ -18,7 +19,8 @@ import kotlin.math.ln
 
 internal const val BATTLE_BUNDLE_FORMAT_V1 = "limingjie_twotower_onnx_v1"
 internal const val BATTLE_BUNDLE_FORMAT_V2 = "limingjie_twotower_onnx_v2"
-internal val SUPPORTED_BATTLE_BUNDLE_FORMATS = setOf(BATTLE_BUNDLE_FORMAT_V1, BATTLE_BUNDLE_FORMAT_V2)
+internal const val BATTLE_BUNDLE_FORMAT_V3 = "limingjie_twotower_onnx_v3"
+internal val SUPPORTED_BATTLE_BUNDLE_FORMATS = setOf(BATTLE_BUNDLE_FORMAT_V1, BATTLE_BUNDLE_FORMAT_V2, BATTLE_BUNDLE_FORMAT_V3)
 
 internal fun modelPath(key: String): String? =
     sequenceOf(System.getProperty(key), System.getenv(key), System.getenv(key.uppercase().replace('.', '_')))
@@ -74,18 +76,21 @@ internal data class EncodedBattleContext(
     val rosterCtx: FloatArray,
     val contextSummary: FloatArray,
     val unitAffinities: Map<Int, Double>,
-    val dModel: Int,
+    val dTeam: Int,
     val envTokens: FloatArray? = null,
     val envMask: ByteArray? = null,
     val envSlots: Int = 0,
     val stateValue: Double? = null,
+    val unitSpeedAffinities: Map<Int, Double>? = null,
+    val stateValueRemTime: Double? = null,
 )
 
 internal class BattleOnnxBundle private constructor(
     val format: String,
     val features: BattleFeaturizer,
-    private val dModel: Int,
+    private val dTeam: Int,
     private val envSlots: Int,
+    private val numNormalClusters: Int,
     private val bucketCalibration: BucketCalibration?,
     private val towerA: OrtSession,
     private val towerB: OrtSession,
@@ -121,24 +126,111 @@ internal class BattleOnnxBundle private constructor(
             verified("golden_io.json")
             val catalog = BattleFeatureCatalog.load(catalogPath, manifest.string("catalog_sha256"))
             val dims = manifest.getValue("dimensions").jsonObject
+            val v3 = format == BATTLE_BUNDLE_FORMAT_V3
+            val v1 = format == BATTLE_BUNDLE_FORMAT_V1
+            val catalogVersion = if (v3) dims.int("catalog_schema_version") else dims["catalog_schema_version"]?.jsonPrimitive?.int ?: 1
+            require(catalogVersion == (if (v3) 2 else 1) && catalogVersion == catalog.schemaVersion) {
+                "Unexpected dimension catalog_schema_version"
+            }
+            val relicFeatDim = if (v3) dims.int("relic_feat_dim") else dims["relic_feat_dim"]?.jsonPrimitive?.int ?: 0
+            require(relicFeatDim == catalog.relicFeatureNames.size) { "Unexpected dimension relic_feat_dim" }
             val sizes = mapOf("num_units" to catalog.units.size + 1, "num_enemies" to catalog.enemies.size + 1,
                 "num_quests" to catalog.quests.size + 1, "num_relics" to catalog.relics.size + 1,
                 "team_slots" to 5, "enemy_slots" to 5, "num_outcome_classes" to 3, "team_pos_channels" to 3,
-                "unit_feat_dim" to BattleFeatureCatalog.UNIT_FEATURES, "enemy_feat_dim" to BattleFeatureCatalog.ENEMY_FEATURES,
+                "unit_feat_dim" to catalog.unitFeatureNames.size, "enemy_feat_dim" to catalog.enemyFeatureNames.size,
                 "global_feat_dim" to BattleFeatureCatalog.GLOBAL_FEATURES, "team_synergy_dim" to BattleFeatureCatalog.SYNERGY_FEATURES)
             sizes.forEach { (key, size) -> require(dims.int(key) == size) { "Unexpected dimension $key" } }
-            val features = BattleFeaturizer(catalog, dims.int("roster_max_len"), dims.int("relic_max_len"))
-            val dModel = dims.int("d_model")
-            require(dModel > 0) { "Unexpected dimension d_model" }
+            fun positive(key: String) = dims.int(key).also { require(it > 0) { "Invalid dimension $key" } }
+            val config = manifest["config"]?.jsonObject
+            fun modelDimension(key: String, inheritedKey: String? = null): Int {
+                val dimension = positive(key)
+                val configured = config?.get(key)?.jsonPrimitive?.int?.let {
+                    if (it == 0 && inheritedKey != null) config.int(inheritedKey) else it
+                }
+                require(configured == null || configured == dimension) { "$key differs between dimensions and config" }
+                return dimension
+            }
+            val relicLength = dims.int("relic_max_len")
+            require(!v3 || relicLength > 0) { "Unexpected dimension relic_max_len" }
+            val features = BattleFeaturizer(catalog, positive("roster_max_len"), relicLength, relicFeatDim)
+            val dModel = modelDimension("d_model")
+            require(dModel % modelDimension("n_heads") == 0) { "Unexpected dimension n_heads" }
+            require(positive("max_areas") >= catalog.maxArea && positive("max_difficulties") >= catalog.maxDifficulty) {
+                "Catalog area or difficulty exceeds model capacity"
+            }
+            if (!v1) modelDimension("n_relic_queries")
+            val dTeam = if (v3) modelDimension("d_team", "d_model") else dModel
+            if (v3) require(dTeam % modelDimension("n_team_heads", "n_heads") == 0) {
+                "Unexpected dimension n_team_heads"
+            }
+            val numNormalClusters = if (v3) positive("num_normal_clusters") else 0
+            val hasCrossRerank = v3 || (!v1 && "env_slots" in dims)
+            val envSlots = if (hasCrossRerank) positive("env_slots") else 0
+            require(!hasCrossRerank || envSlots == 5 + features.relicLength) { "Unexpected dimension env_slots" }
+            val hasStateValue = v3 || (!v1 && "state_value" in manifest.getValue("tower_a").jsonObject.strings("output_names"))
+
+            val aInputs = buildMap {
+                for (name in listOf("quest_idx", "area_idx", "difficulty_idx")) put(name, battleTensor(OnnxJavaType.INT64))
+                put("enemy_ids", battleTensor(OnnxJavaType.INT64, 5))
+                put("enemy_mask", battleTensor(OnnxJavaType.BOOL, 5))
+                put("roster_unit_ids", battleTensor(OnnxJavaType.INT64, features.rosterLength))
+                put("roster_mask", battleTensor(OnnxJavaType.BOOL, features.rosterLength))
+                put("relic_ids", battleTensor(OnnxJavaType.INT64, features.relicLength))
+                put("relic_mask", battleTensor(OnnxJavaType.BOOL, features.relicLength))
+                put("enemy_feats", battleTensor(OnnxJavaType.FLOAT, 5, catalog.enemyFeatureNames.size, optional = v1))
+                put("roster_unit_feats", battleTensor(OnnxJavaType.FLOAT, features.rosterLength, catalog.unitFeatureNames.size,
+                    optional = v1))
+                put("global_feats", battleTensor(OnnxJavaType.FLOAT, BattleFeatureCatalog.GLOBAL_FEATURES, optional = v1))
+                if (v3) put("relic_feats", battleTensor(OnnxJavaType.FLOAT, features.relicLength, relicFeatDim))
+            }
+            val roster = battleTensor(OnnxJavaType.FLOAT, features.rosterLength, dTeam)
+            val summary = battleTensor(OnnxJavaType.FLOAT, dTeam)
+            val envMask = battleTensor(OnnxJavaType.BOOL, envSlots)
+            val aOutputs = buildMap {
+                put("roster_ctx", roster)
+                put("unit_affinity", battleTensor(OnnxJavaType.FLOAT, features.rosterLength))
+                put("context_summary", summary)
+                if (hasCrossRerank) {
+                    put("env_tokens", battleTensor(OnnxJavaType.FLOAT, envSlots, dTeam, allowDynamicSlots = true))
+                    put("env_mask", envMask.copy(allowDynamicSlots = true))
+                }
+                if (hasStateValue) put("state_value", battleTensor(OnnxJavaType.FLOAT, 1))
+                if (v3) {
+                    put("unit_affinity_speed", battleTensor(OnnxJavaType.FLOAT, features.rosterLength))
+                    put("state_value_rem_time", battleTensor(OnnxJavaType.FLOAT, 1))
+                }
+            }
+            val bInputs = buildMap {
+                put("roster_ctx", roster)
+                put("context_summary", summary)
+                put("team_roster_pos", battleTensor(OnnxJavaType.INT64, 5))
+                put("team_slot_mask", battleTensor(OnnxJavaType.BOOL, 5))
+                put("team_pos_matrix", battleTensor(OnnxJavaType.FLOAT, 5, 5, 3, optional = v1))
+                put("team_synergy", battleTensor(OnnxJavaType.FLOAT, BattleFeatureCatalog.SYNERGY_FEATURES, optional = v1))
+                if (hasCrossRerank) {
+                    put("env_tokens", battleTensor(OnnxJavaType.FLOAT, envSlots, dTeam))
+                    put("env_mask", envMask)
+                }
+            }
+            val bOutputs = buildMap {
+                put("outcome_probs", battleTensor(OnnxJavaType.FLOAT, 3))
+                for (name in listOf("damage_mean", "damage_std", "win_rem_time")) put(name, battleTensor(OnnxJavaType.FLOAT, 1))
+                if (v3) {
+                    put("win_rem_time_std", battleTensor(OnnxJavaType.FLOAT, 1))
+                    put("cluster_win_probs", battleTensor(OnnxJavaType.FLOAT, numNormalClusters))
+                    put("p_win_epistemic_std", battleTensor(OnnxJavaType.FLOAT, 1))
+                }
+            }
             val bucketCalibration = BucketCalibration.parse(manifest.getValue("tower_b").jsonObject["bucket_calibration"]?.jsonObject)
-            fun openTower(key: String, options: OrtSession.SessionOptions): OrtSession {
+            fun openTower(key: String, options: OrtSession.SessionOptions,
+                inputs: Map<String, BattleTensorSpec>, outputs: Map<String, BattleTensorSpec>): OrtSession {
                 val spec = manifest.getValue(key).jsonObject
                 val name = "$key.onnx"
                 require(spec.string("file") == name && spec.string("sha256") == files.string(name)) { "$key metadata mismatch" }
                 val session = environment.createSession(verified(name), options)
                 try {
-                    require(session.inputNames.toList() == spec.strings("input_names") &&
-                        session.outputNames.toList() == spec.strings("output_names")) { "$key signature mismatch" }
+                    validateTensors("$key inputs", spec, "input", session.inputInfo, inputs)
+                    validateTensors("$key outputs", spec, "output", session.outputInfo, outputs)
                     return session
                 } catch (error: Throwable) {
                     session.close()
@@ -151,27 +243,14 @@ internal class BattleOnnxBundle private constructor(
                 options.setInterOpNumThreads(1)
                 options.addConfigEntry("session.intra_op.allow_spinning", "0")
                 options.addConfigEntry("session.inter_op.allow_spinning", "0")
-                val a = openTower("tower_a", options)
+                val a = openTower("tower_a", options, aInputs, aOutputs)
                 val opened = mutableListOf<AutoCloseable>(a)
                 try {
-                    val b = openTower("tower_b", options).also { opened.add(it) }
-                    val hasEnvTokensA = "env_tokens" in a.outputNames
-                    val hasEnvMaskA = "env_mask" in a.outputNames
-                    val hasEnvTokensB = "env_tokens" in b.inputNames
-                    val hasEnvMaskB = "env_mask" in b.inputNames
-                    val usesCrossRerank = hasEnvTokensA || hasEnvMaskA || hasEnvTokensB || hasEnvMaskB
-                    val envSlots = if (usesCrossRerank) {
-                        require(format == BATTLE_BUNDLE_FORMAT_V2) { "Cross-rerank tensors require $BATTLE_BUNDLE_FORMAT_V2" }
-                        require(hasEnvTokensA && hasEnvMaskA && hasEnvTokensB && hasEnvMaskB) { "Incomplete cross-rerank signature" }
-                        dims.int("env_slots").also { require(it == 5 + features.relicLength) { "Unexpected dimension env_slots" } }
-                    } else 0
-                    if ("state_value" in a.outputNames) {
-                        require(format == BATTLE_BUNDLE_FORMAT_V2) { "state_value output requires $BATTLE_BUNDLE_FORMAT_V2" }
-                    }
+                    val b = openTower("tower_b", options, bInputs, bOutputs).also { opened.add(it) }
                     val noShrink = OrtSession.RunOptions().also { opened.add(it) }
                     val shrink = OrtSession.RunOptions().also { opened.add(it) }
                     shrink.addRunConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0")
-                    return BattleOnnxBundle(format, features, dModel, envSlots, bucketCalibration, a, b, noShrink, shrink)
+                    return BattleOnnxBundle(format, features, dTeam, envSlots, numNormalClusters, bucketCalibration, a, b, noShrink, shrink)
                 } catch (error: Throwable) {
                     for (resource in opened.asReversed()) {
                         try {
@@ -181,6 +260,45 @@ internal class BattleOnnxBundle private constructor(
                         }
                     }
                     throw error
+                }
+            }
+        }
+
+        private data class BattleTensorSpec(
+            val type: OnnxJavaType,
+            val shape: List<Int>,
+            val optional: Boolean,
+            val allowDynamicSlots: Boolean,
+        ) {
+            fun matchesShape(actual: List<Int>): Boolean = actual.size == shape.size && actual.indices.all { axis ->
+                actual[axis] == shape[axis] || (allowDynamicSlots && axis == 1 && actual[axis] == -1)
+            }
+        }
+
+        private fun battleTensor(
+            type: OnnxJavaType, vararg rowShape: Int, optional: Boolean = false, allowDynamicSlots: Boolean = false,
+        ) = BattleTensorSpec(type, listOf(-1) + rowShape.toList(), optional, allowDynamicSlots)
+
+        private fun validateTensors(
+            label: String, manifest: JsonObject, kind: String,
+            actual: Map<String, NodeInfo>, expected: Map<String, BattleTensorSpec>,
+        ) {
+            val declared = manifest.getValue("${kind}s").jsonArray.map { it.jsonObject }
+            val names = manifest.strings("${kind}_names")
+            require(names == actual.keys.toList() && names == declared.map { it.string("name") } &&
+                names.all(expected::containsKey) && expected.all { (name, contract) -> contract.optional || name in actual }
+            ) { "$label signature mismatch" }
+            for (tensor in declared) {
+                val name = tensor.string("name")
+                val contract = expected.getValue(name)
+                val node = actual.getValue(name).info as? TensorInfo
+                val dtype = "tensor(${contract.type.name.lowercase()})"
+                val shape = tensor.getValue("shape").jsonArray.map { axis ->
+                    if (axis.jsonPrimitive.isString) -1 else axis.jsonPrimitive.int
+                }
+                require(tensor.string("dtype") == dtype && contract.matchesShape(shape) &&
+                    node?.type == contract.type && node.shape.toList() == shape.map(Int::toLong)) {
+                    "$label/$name shape or type mismatch"
                 }
             }
         }
@@ -208,30 +326,40 @@ internal class BattleOnnxBundle private constructor(
             val options = if (canShrink(lastContextShrinkAt)) shrinkOptions else noShrinkOptions
             towerA.run(inputs, options).use { result ->
                 if (options === shrinkOptions) lastContextShrinkAt = System.nanoTime()
-                val roster = result.floatOutput("roster_ctx", 1, features.rosterLength, dModel).copyValues()
-                val summary = result.floatOutput("context_summary", 1, dModel).copyValues()
+                val roster = result.floatOutput("roster_ctx", 1, features.rosterLength, dTeam).copyValues()
+                val summary = result.floatOutput("context_summary", 1, dTeam).copyValues()
                 val affinity = result.floatOutput("unit_affinity", 1, features.rosterLength)
                 val affinities = contextFeatures.rosterPosByUnitId.mapValues { (_, index) ->
                     affinity.get(index).toDouble().also { require(it.isFinite()) { "Invalid unit affinity" } }
                 }
                 val envTokens = if ("env_tokens" in towerA.outputNames) {
-                    result.floatOutput("env_tokens", 1, envSlots, dModel).copyValues()
+                    result.floatOutput("env_tokens", 1, envSlots, dTeam).copyValues()
                 } else null
                 val envMask = if ("env_mask" in towerA.outputNames) {
                     result.boolOutput("env_mask", 1, envSlots).copyValues()
                 } else null
-                val stateValue = if ("state_value" in towerA.outputNames) {
-                    result.floatOutput("state_value", 1, 1).get().toDouble().also {
-                        require(it.isFinite() && it in 0.0..1.0) { "Invalid state_value" }
-                    }
+                fun probability(name: String) = if (name in towerA.outputNames) {
+                    result.floatOutput(name, 1, 1).get().toDouble().also { require(it in 0.0..1.0) { "Invalid $name" } }
                 } else null
-                EncodedBattleContext(contextFeatures, roster, summary, affinities, dModel, envTokens, envMask, envSlots, stateValue)
+                val speedAffinities = if (format == BATTLE_BUNDLE_FORMAT_V3) {
+                    // Speed affinities are signed logits, including the values at padded roster positions.
+                    val speed = result.floatOutput("unit_affinity_speed", 1, features.rosterLength).copyValues()
+                    require(speed.all(Float::isFinite)) { "Invalid unit_affinity_speed" }
+                    contextFeatures.rosterPosByUnitId.mapValues { (_, index) -> speed[index].toDouble() }
+                } else null
+                EncodedBattleContext(contextFeatures, roster, summary, affinities, dTeam, envTokens, envMask, envSlots,
+                    probability("state_value"), speedAffinities, probability("state_value_rem_time"))
             }
         }
     }
 
-    fun calibrate(value: BattleValue, questId: Int): BattleValue =
-        bucketCalibration?.apply(value, questCatalogMeta(questId)?.bucket) ?: value
+    fun calibrate(value: BattleValue, questId: Int): BattleValue {
+        val calibration = bucketCalibration ?: return value
+        val bucket = questCatalogMeta(questId)?.bucket ?: "unknown_normal".takeIf {
+            questId == BattleExam.UNRECOGNIZED_QUEST && questId !in features.catalog.quests
+        }
+        return calibration.apply(value, bucket)
+    }
 
     fun scoreTeams(
         encoded: EncodedBattleContext,
@@ -267,9 +395,9 @@ internal class BattleOnnxBundle private constructor(
     ): List<BattleValue> =
         withInputs(towerB.inputNames, { name ->
             when (name) {
-                "roster_ctx" -> repeatTensor(encoded.rosterCtx, rows.size, features.rosterLength, encoded.dModel)
-                "context_summary" -> repeatTensor(encoded.contextSummary, rows.size, encoded.dModel)
-                "env_tokens" -> repeatTensor(requireNotNull(encoded.envTokens), rows.size, encoded.envSlots, encoded.dModel)
+                "roster_ctx" -> repeatTensor(encoded.rosterCtx, rows.size, features.rosterLength, encoded.dTeam)
+                "context_summary" -> repeatTensor(encoded.contextSummary, rows.size, encoded.dTeam)
+                "env_tokens" -> repeatTensor(requireNotNull(encoded.envTokens), rows.size, encoded.envSlots, encoded.dTeam)
                 "env_mask" -> repeatBoolTensor(requireNotNull(encoded.envMask), rows.size, encoded.envSlots)
                 else -> tensor(rows.map { it.getValue(name) })
             }
@@ -354,6 +482,12 @@ internal class BattleOnnxBundle private constructor(
         val damage = result.floatOutput("damage_mean", batchSize, 1)
         val spread = result.floatOutput("damage_std", batchSize, 1)
         val time = result.floatOutput("win_rem_time", batchSize, 1)
+        val timeStd = if (numNormalClusters > 0) result.floatOutput("win_rem_time_std", batchSize, 1) else null
+        val clusterWins = if (numNormalClusters > 0) result.floatOutput("cluster_win_probs", batchSize, numNormalClusters) else null
+        val epistemicStd = if (numNormalClusters > 0) result.floatOutput("p_win_epistemic_std", batchSize, 1) else null
+        fun FloatBuffer.nextStd(name: String) = get().toDouble().also {
+            require(it.isFinite() && it >= 0.0) { "Invalid $name" }
+        }
         return List(batchSize) {
             val win = probs.get().toDouble()
             val timeout = probs.get().toDouble()
@@ -363,7 +497,16 @@ internal class BattleOnnxBundle private constructor(
             val remaining = time.get().toDouble()
             require(listOf(win, timeout, wipe, mean, remaining).all { it in 0.0..1.0 } &&
                 abs(win + timeout + wipe - 1) < 1e-4 && std.isFinite() && std > 0) { "Invalid battle predictions" }
-            BattleValue(win, timeout, wipe, mean, ln(std), remaining)
+            BattleValue(
+                win, timeout, wipe, mean, ln(std), remaining,
+                winRemTimeStd = timeStd?.nextStd("win_rem_time_std"),
+                pWinEpistemicStd = epistemicStd?.nextStd("p_win_epistemic_std"),
+                clusterWinProbs = clusterWins?.let { buffer ->
+                    List(numNormalClusters) {
+                        buffer.get().toDouble().also { require(it in 0.0..1.0) { "Invalid cluster_win_probs" } }
+                    }
+                }.orEmpty(),
+            )
         }
     }
 

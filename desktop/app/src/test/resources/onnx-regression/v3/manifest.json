@@ -1,0 +1,105 @@
+{
+  "format": "limingjie_twotower_onnx_v3",
+  "outcome_names": ["win", "timeout", "wipe"],
+  "catalog_sha256": "a2f9c6d37447798c798e0a813af3162aaebad10c5df2db70290973bb8b14d181",
+  "dimensions": {
+    "num_units": 2,
+    "num_enemies": 2,
+    "num_quests": 2,
+    "num_relics": 1,
+    "unit_feat_dim": 49,
+    "enemy_feat_dim": 14,
+    "global_feat_dim": 41,
+    "team_synergy_dim": 17,
+    "team_pos_channels": 3,
+    "d_model": 256,
+    "n_heads": 4,
+    "relic_max_len": 32,
+    "roster_max_len": 5,
+    "max_areas": 5,
+    "max_difficulties": 5,
+    "team_slots": 5,
+    "enemy_slots": 5,
+    "num_outcome_classes": 3,
+    "d_team": 192,
+    "n_team_heads": 4,
+    "n_relic_queries": 4,
+    "env_slots": 37,
+    "relic_feat_dim": 24,
+    "catalog_schema_version": 2,
+    "num_normal_clusters": 4
+  },
+  "files": {
+    "tower_a.onnx": "7950b36c69a3508edaf1ae4fd086c0c3f5e7e3b5838c7da48bdcb2df09c54c63",
+    "tower_b.onnx": "fb04ef02924c444f5cc2a7a5f6f3a38b85b01a47e0dbf90358ffa5321032a1ef",
+    "golden_io.json": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+  },
+  "tower_a": {
+    "file": "tower_a.onnx",
+    "sha256": "7950b36c69a3508edaf1ae4fd086c0c3f5e7e3b5838c7da48bdcb2df09c54c63",
+    "input_names": ["quest_idx", "area_idx", "difficulty_idx", "enemy_ids", "enemy_mask", "roster_unit_ids", "roster_mask", "relic_ids", "relic_mask", "enemy_feats", "roster_unit_feats", "global_feats", "relic_feats"],
+    "output_names": ["roster_ctx", "unit_affinity", "context_summary", "env_tokens", "env_mask", "state_value", "unit_affinity_speed", "state_value_rem_time"],
+    "inputs": [
+      {"name": "quest_idx", "dtype": "tensor(int64)", "shape": ["batch"]},
+      {"name": "area_idx", "dtype": "tensor(int64)", "shape": ["batch"]},
+      {"name": "difficulty_idx", "dtype": "tensor(int64)", "shape": ["batch"]},
+      {"name": "enemy_ids", "dtype": "tensor(int64)", "shape": ["batch", 5]},
+      {"name": "enemy_mask", "dtype": "tensor(bool)", "shape": ["batch", 5]},
+      {"name": "roster_unit_ids", "dtype": "tensor(int64)", "shape": ["batch", 5]},
+      {"name": "roster_mask", "dtype": "tensor(bool)", "shape": ["batch", 5]},
+      {"name": "relic_ids", "dtype": "tensor(int64)", "shape": ["batch", 32]},
+      {"name": "relic_mask", "dtype": "tensor(bool)", "shape": ["batch", 32]},
+      {"name": "enemy_feats", "dtype": "tensor(float)", "shape": ["batch", 5, 14]},
+      {"name": "roster_unit_feats", "dtype": "tensor(float)", "shape": ["batch", 5, 49]},
+      {"name": "global_feats", "dtype": "tensor(float)", "shape": ["batch", 41]},
+      {"name": "relic_feats", "dtype": "tensor(float)", "shape": ["batch", 32, 24]}
+    ],
+    "outputs": [
+      {"name": "roster_ctx", "dtype": "tensor(float)", "shape": ["batch", 5, 192]},
+      {"name": "unit_affinity", "dtype": "tensor(float)", "shape": ["batch", 5]},
+      {"name": "context_summary", "dtype": "tensor(float)", "shape": ["batch", 192]},
+      {"name": "env_tokens", "dtype": "tensor(float)", "shape": ["batch", 37, 192]},
+      {"name": "env_mask", "dtype": "tensor(bool)", "shape": ["batch", 37]},
+      {"name": "state_value", "dtype": "tensor(float)", "shape": ["batch", 1]},
+      {"name": "unit_affinity_speed", "dtype": "tensor(float)", "shape": ["batch", 5]},
+      {"name": "state_value_rem_time", "dtype": "tensor(float)", "shape": ["batch", 1]}
+    ]
+  },
+  "tower_b": {
+    "file": "tower_b.onnx",
+    "sha256": "fb04ef02924c444f5cc2a7a5f6f3a38b85b01a47e0dbf90358ffa5321032a1ef",
+    "input_names": ["roster_ctx", "context_summary", "team_roster_pos", "team_slot_mask", "team_pos_matrix", "team_synergy", "env_tokens", "env_mask"],
+    "output_names": ["outcome_probs", "damage_mean", "damage_std", "win_rem_time", "win_rem_time_std", "cluster_win_probs", "p_win_epistemic_std"],
+    "inputs": [
+      {"name": "roster_ctx", "dtype": "tensor(float)", "shape": ["batch", 5, 192]},
+      {"name": "context_summary", "dtype": "tensor(float)", "shape": ["batch", 192]},
+      {"name": "team_roster_pos", "dtype": "tensor(int64)", "shape": ["batch", 5]},
+      {"name": "team_slot_mask", "dtype": "tensor(bool)", "shape": ["batch", 5]},
+      {"name": "team_pos_matrix", "dtype": "tensor(float)", "shape": ["batch", 5, 5, 3]},
+      {"name": "team_synergy", "dtype": "tensor(float)", "shape": ["batch", 17]},
+      {"name": "env_tokens", "dtype": "tensor(float)", "shape": ["batch", 37, 192]},
+      {"name": "env_mask", "dtype": "tensor(bool)", "shape": ["batch", 37]}
+    ],
+    "outputs": [
+      {"name": "outcome_probs", "dtype": "tensor(float)", "shape": ["batch", 3]},
+      {"name": "damage_mean", "dtype": "tensor(float)", "shape": ["batch", 1]},
+      {"name": "damage_std", "dtype": "tensor(float)", "shape": ["batch", 1]},
+      {"name": "win_rem_time", "dtype": "tensor(float)", "shape": ["batch", 1]},
+      {"name": "win_rem_time_std", "dtype": "tensor(float)", "shape": ["batch", 1]},
+      {"name": "cluster_win_probs", "dtype": "tensor(float)", "shape": ["batch", 4]},
+      {"name": "p_win_epistemic_std", "dtype": "tensor(float)", "shape": ["batch", 1]}
+    ],
+    "bucket_calibration": {
+      "global": {
+        "temperature": 1.0,
+        "bias": 0.0
+      },
+      "buckets": {
+        "unknown_normal": {
+          "temperature": 1.0,
+          "bias": 1.0986122886681098
+        }
+      }
+    }
+  }
+}

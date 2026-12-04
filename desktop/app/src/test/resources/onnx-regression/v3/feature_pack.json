@@ -1,0 +1,37 @@
+{
+  "catalog_sha256": "a2f9c6d37447798c798e0a813af3162aaebad10c5df2db70290973bb8b14d181",
+  "schema_version": 2,
+  "max_area": 5,
+  "max_difficulty": 5,
+  "units": {
+    "600101": {
+      "atk_type": 2,
+      "has_6star": true,
+      "mech_flags": {
+        "aoe_dmg": true
+      },
+      "panel_hp": 3.0,
+      "role_id": 1,
+      "search_area_width": 500,
+      "static_feats": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+      "talent_id": 1
+    }
+  },
+  "enemies": {
+    "42": {
+      "has_cc_resist": true,
+      "hp": 8.0,
+      "level": 50,
+      "static_feats": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    }
+  },
+  "quests": {
+    "11": {
+      "enemy_ids": [42]
+    }
+  },
+  "relics": {},
+  "unit_feat_names": ["unit_0", "unit_1", "unit_2", "unit_3", "unit_4", "unit_5", "unit_6", "unit_7", "unit_8", "unit_9", "unit_10", "unit_11", "unit_12", "unit_13", "unit_14", "unit_15", "unit_16", "unit_17", "unit_18", "unit_19", "unit_20", "unit_21", "unit_22", "unit_23", "unit_24", "unit_25", "unit_26", "unit_27", "unit_28", "unit_29", "unit_30", "unit_31", "unit_32", "unit_33", "unit_34", "unit_35", "unit_36", "unit_37", "unit_38", "unit_39", "unit_40", "unit_41", "unit_42", "unit_43", "unit_44", "unit_45", "unit_46", "unit_47", "unit_48"],
+  "enemy_feat_names": ["enemy_0", "enemy_1", "enemy_2", "enemy_3", "enemy_4", "enemy_5", "enemy_6", "enemy_7", "enemy_8", "enemy_9", "enemy_10", "enemy_11", "enemy_12", "enemy_13"],
+  "relic_feat_names": ["relic_0", "relic_1", "relic_2", "relic_3", "relic_4", "relic_5", "relic_6", "relic_7", "relic_8", "relic_9", "relic_10", "relic_11", "relic_12", "relic_13", "relic_14", "relic_15", "relic_16", "relic_17", "relic_18", "relic_19", "relic_20", "relic_21", "relic_22", "relic_23"]
+}

@@ -1382,7 +1382,8 @@ private class OfficialRouteSolver(
                     relicIds = pos.assets.relics, alphaRupee = pos.gold, enhanceNodeIds = enhancements,
                     reviveAvailable = pos.revive, reviveUsed = pos.reviveUsed, markStacks = pos.assets.marks,
                     checkCancelled = checkCancelled)
-                estimates[key] = estimator.estimate(battleState, exam)
+                estimates[key] = (estimator as? ModelBattlePassEstimator)?.estimateRouteState(battleState, exam)
+                    ?: estimator.estimate(battleState, exam)
             }
             estimates[key]?.also { usedModel = true }
         } else null

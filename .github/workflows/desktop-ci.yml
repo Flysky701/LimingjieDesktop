@@ -87,7 +87,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $archive = Join-Path $env:RUNNER_TEMP 'battle-model.zip'
           $bundle = Join-Path $env:RUNNER_TEMP 'battle-model'
-          $modelCommit = '6ee56aa1adaa5f121620dd22e010e6aafeb38045'
+          $modelCommit = '10d1a95a068a0728bbfcee8946a4ca51f930ba02'
           $useDefaultBundle = -not $env:MODEL_URL
           $source = if ($useDefaultBundle) {
             "https://codeload.github.com/Flysky701/LimingjieNN/zip/$modelCommit"
@@ -97,7 +97,7 @@ jobs:
           Invoke-WebRequest -Uri $source -OutFile $archive
           Expand-Archive -LiteralPath $archive -DestinationPath $bundle
           if ($useDefaultBundle) {
-            $bundle = Join-Path $bundle "LimingjieNN-$modelCommit/models/r2b_cross_vpi_seed43"
+            $bundle = Join-Path $bundle "LimingjieNN-$modelCommit/models/r3_v3_a128_b128_dist4_s45"
           }
           "bundle=$bundle" >> $env:GITHUB_OUTPUT
       - name: Run selected checks and build requested ZIP

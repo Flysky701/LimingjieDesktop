@@ -10,12 +10,15 @@ import com.landosol.toolbox.labyrinth.canonicalLabyrinthRoleId
 import com.landosol.toolbox.labyrinth.hasEligibleVanguardAtActualFront
 import com.landosol.toolbox.labyrinth.isEligibleBattleVanguard
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleRosterUnit
+import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValue
+import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValueContext
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValueSource
 import com.landosol.toolbox.labyrinth.kernel.strategy.ContextualBattleValueEstimator
 import com.landosol.toolbox.labyrinth.kernel.strategy.EvaluatedTeam
 import com.landosol.toolbox.labyrinth.kernel.strategy.OrderedBattlePackEvaluator
 import com.landosol.toolbox.labyrinth.kernel.strategy.battleTeamIdOrder
 import com.landosol.toolbox.labyrinth.kernel.strategy.buildBattleValueContext
+import com.landosol.toolbox.labyrinth.kernel.strategy.conservativeWinProbability
 
 class ModelBattlePassEstimator(
     private val estimator: ContextualBattleValueEstimator,
@@ -24,7 +27,7 @@ class ModelBattlePassEstimator(
     private val requireLeadVanguard: Boolean = true,
     private val timing: BattleTimingModel = BattleTimingModel(),
 ) : SeedAwareBattlePassEstimator {
-    override fun estimate(state: PlanningState, exam: BattleExam, seedTeams: List<List<Int>>): PassEstimate? {
+    private fun context(state: PlanningState, exam: BattleExam): BattleValueContext? {
         checkPlanningCancellation(state.checkCancelled)
         val owned = state.ownedCharacterIds.map(::canonicalLabyrinthRoleId).distinct().sorted()
         if (owned.size < TEAM_SIZE || owned.any { it !in profiles } || exam.maxTeams < 1) return null
@@ -41,21 +44,40 @@ class ModelBattlePassEstimator(
             currentArea = exam.area,
             frontlineSurvivalGateEnabled = requireLeadVanguard,
         )
-        val context = buildBattleValueContext(
+        return buildBattleValueContext(
             owned, profiles, exam.questId, exam.area, state.difficulty, rule,
             state.relicIds.sorted(), state.markStacks, state.alphaRupee, state.reviveAvailable,
             isBossBattle = exam.isBoss, isExBattle = exam.isEx, isFinalBoss = exam.isFinalBoss,
             origin = exam.origin, enhanceNodeIds = state.enhanceNodeIds,
-        ) ?: return null
+        )
+    }
+
+    /** Cheap state-only estimate for ordinary route battles, where no formation is selected. */
+    internal fun estimateRouteState(state: PlanningState, exam: BattleExam): PassEstimate? {
+        if (exam.isBoss || exam.isEx || exam.origin != BattleEncounterOrigin.MAP) return null
+        val context = context(state, exam) ?: return null
+        if (context.ownedUnits.size <= TEAM_SIZE) return null
+        val remainingRatio = estimator.stateValueRemTime(context)?.takeIf { it in 0.0..1.0 } ?: return null
+        val pWin = estimator.stateValue(context)?.takeIf { it in 0.0..1.0 } ?: return null
+        if (requireLeadVanguard && candidates(context.ownedUnits, context.ruleContext, 1, emptySet()).isEmpty()) return null
+
+        // The state heads have no timeout/wipe split. Use the route solver's wipe prior for a loss.
+        val value = BattleValue(pWin, 0.0, 1.0 - pWin, 0.0, 0.0, remainingRatio)
+        return packEvaluator(state, exam).evaluate(listOf(EvaluatedTeam(emptyList(), value))).copy(selectedTeams = emptyList())
+    }
+
+    override fun estimate(state: PlanningState, exam: BattleExam, seedTeams: List<List<Int>>): PassEstimate? {
+        val context = context(state, exam) ?: return null
+        val rule = context.ruleContext
         val affinities = estimator.unitAffinities(context).orEmpty()
         var remaining = context.ownedUnits.sortedWith(
             compareByDescending<BattleRosterUnit> { affinities[it.unitId] ?: Double.NEGATIVE_INFINITY }
                 .thenBy { it.unitId },
         )
-        val teamCount = if (exam.isBoss) minOf(exam.maxTeams, owned.size / TEAM_SIZE, 3) else 1
+        val teamCount = if (exam.isBoss) minOf(exam.maxTeams, remaining.size / TEAM_SIZE, 3) else 1
         val evaluated = linkedMapOf<List<Int>, EvaluatedTeam>()
         val byId = context.ownedUnits.associateBy { it.unitId }
-        val evaluator = OrderedBattlePackEvaluator(exam, EnhancementEffects(state.enhanceNodeIds, state.relicIds), timing)
+        val evaluator = packEvaluator(state, exam)
         // Reserve inference budget for disjoint continuations; the provisional lead only seeds the next round.
         for (index in 0 until teamCount) {
             checkPlanningCancellation(state.checkCancelled)
@@ -71,7 +93,7 @@ class ModelBattlePassEstimator(
             }
             val available = remaining.mapTo(hashSetOf()) { it.unitId }
             val best = evaluated.values.filter { team -> team.unitIds.all { it in available } }.minWithOrNull(
-                compareByDescending<EvaluatedTeam> { it.value.pWin }.thenByDescending { it.value.winRemTime }
+                compareByDescending<EvaluatedTeam> { it.value.conservativeWinProbability() }.thenByDescending { it.value.winRemTime }
                     .thenByDescending { it.value.damageMean }.then(battleTeamIdOrder),
             ) ?: return null
             val selected = best.unitIds.toSet()
@@ -83,6 +105,9 @@ class ModelBattlePassEstimator(
         } else null
         return evaluator.select(evaluated.values.toList(), teamCount, legalLeads, withinTier = false, checkCancelled = state.checkCancelled)
     }
+
+    private fun packEvaluator(state: PlanningState, exam: BattleExam) =
+        OrderedBattlePackEvaluator(exam, EnhancementEffects(state.enhanceNodeIds, state.relicIds), timing)
 
     private fun candidates(
         ranked: List<BattleRosterUnit>,
