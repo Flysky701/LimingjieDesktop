@@ -394,20 +394,26 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
     }
 
     fun onAssetsConfirmed(units: Collection<String>, relics: Collection<String>, timestampMillis: Long,
-                          blockId: Long?, initial: Boolean = false) {
+                          blockId: Long?, initial: Boolean = false): Boolean {
+        var added = false
         for (unit in units.map(::canonicalLabyrinthRoleId)) {
-            commit(LedgerEntry("unit:$unit", LedgerKind.UNIT, timestampMillis, blockId, itemId = unit, initial = initial))
+            if (commit(LedgerEntry("unit:$unit", LedgerKind.UNIT, timestampMillis, blockId, itemId = unit, initial = initial))) {
+                added = true
+            }
         }
         for (relic in relics) {
-            commit(LedgerEntry("relic:$relic", LedgerKind.RELIC, timestampMillis, blockId, itemId = relic, initial = initial))
+            if (commit(LedgerEntry("relic:$relic", LedgerKind.RELIC, timestampMillis, blockId, itemId = relic, initial = initial))) {
+                added = true
+            }
         }
+        return added
     }
 
-    fun onBlockCleared(blockId: Long, area: Int, blockType: Int, areaEnd: Boolean, timestampMillis: Long) {
-        if (LabyrinthNodeTypes.isClickable(blockType)) {
-            commit(LedgerEntry("clear:$blockId", LedgerKind.BLOCK_CLEARED, timestampMillis, blockId, area, blockType))
-            if (areaEnd) commit(LedgerEntry("area:$area", LedgerKind.AREA_CLEARED, timestampMillis, blockId, area))
-        }
+    fun onBlockCleared(blockId: Long, area: Int, blockType: Int, areaEnd: Boolean, timestampMillis: Long): Boolean {
+        if (!LabyrinthNodeTypes.isClickable(blockType)) return false
+        val firstClear = commit(LedgerEntry("clear:$blockId", LedgerKind.BLOCK_CLEARED, timestampMillis, blockId, area, blockType))
+        if (areaEnd) commit(LedgerEntry("area:$area", LedgerKind.AREA_CLEARED, timestampMillis, blockId, area))
+        return firstClear
     }
 
     fun confirmedCounts(): ScoreCounts {

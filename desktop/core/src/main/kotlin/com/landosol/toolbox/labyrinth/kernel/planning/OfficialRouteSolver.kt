@@ -794,6 +794,20 @@ private class OfficialRouteSolver(
     private fun modelAssets(assets: Assets) = estimator != null &&
         (assets.concrete || (assets.roles.size >= 5 && assets.relics.hasCoinBattleRelic()))
 
+    private fun battleExam(node: LabyrinthMapNode): BattleExam? {
+        val boss = node.blockType == Node.BOSS
+        val questId = node.questId ?: BattleExam.UNRECOGNIZED_QUEST.takeIf {
+            node.blockType == Node.NORMAL_BATTLE && estimator?.supportsUnknownNormal == true
+        } ?: return null
+        return BattleExam(questId, node.area, boss, isEx = node.blockType == Node.EX_BATTLE,
+            maxTeams = if (boss) 3 else 1, isFinalBoss = boss && node.area == 5)
+    }
+
+    private fun canEstimateBattle(exam: BattleExam, pos: Position): Boolean =
+        state != null && modelAssets(pos.assets) &&
+            (pos.assets.roles.size >= 5 || exam.questId == BattleExam.UNRECOGNIZED_QUEST && pos.assets.roles.isNotEmpty()) &&
+            (state.currentArea == exam.area || pos.assets.roles != currentRoles || pos.assets.relics.hasCoinBattleRelic())
+
     private fun estimateKey(exam: BattleExam, pos: Position) =
         exam to pos.copy(ticks = 0, gold = pos.gold.coerceIn(0, BATTLE_MODEL_GOLD_CAP))
 
@@ -1238,10 +1252,8 @@ private class OfficialRouteSolver(
             val final = boss && n.area == 5
             val kind = if (boss) LabyrinthCombatKind.BOSS else if (ex) LabyrinthCombatKind.EX else LabyrinthCombatKind.NORMAL
             val effects = EnhancementEffects(enhancements, pos.assets.relics)
-            val exam = n.questId?.let { BattleExam(it, n.area, boss, isEx = ex, maxTeams = if (boss) 3 else 1, isFinalBoss = final) }
-            val canEstimate = state != null && modelAssets(pos.assets) && pos.assets.roles.size >= 5 &&
-                (state.currentArea == n.area || pos.assets.roles != currentRoles || pos.assets.relics.hasCoinBattleRelic())
-            val estimate = if (estimator != null && exam != null && canEstimate) estimates[estimateKey(exam, pos)] else null
+            val exam = battleExam(n)
+            val estimate = if (exam != null && canEstimateBattle(exam, pos)) estimates[estimateKey(exam, pos)] else null
             val fallbackP = when {
                 boss -> if (state == null) config.openingBossWinProb else config.midRunBossWinProb
                 ex -> if (state == null) config.openingExWinProb else config.midRunExWinProb
@@ -1371,10 +1383,8 @@ private class OfficialRouteSolver(
         val final = boss && n.area == 5
         val kind = if (boss) LabyrinthCombatKind.BOSS else if (ex) LabyrinthCombatKind.EX else LabyrinthCombatKind.NORMAL
         val effects = EnhancementEffects(enhancements, pos.assets.relics)
-        val exam = n.questId?.let { BattleExam(it, n.area, boss, isEx = ex, maxTeams = if (boss) 3 else 1, isFinalBoss = final) }
-        val canEstimate = state != null && modelAssets(pos.assets) && pos.assets.roles.size >= 5 &&
-            (state.currentArea == n.area || pos.assets.roles != currentRoles || pos.assets.relics.hasCoinBattleRelic())
-        val estimate = if (estimator != null && exam != null && canEstimate) {
+        val exam = battleExam(n)
+        val estimate = if (estimator != null && exam != null && canEstimateBattle(exam, pos)) {
             val key = estimateKey(exam, pos)
             if (key !in estimates) {
                 budget.reserve()
@@ -1678,9 +1688,12 @@ fun evaluateOfficialScoreRoute(
     checkCancelled: (() -> Unit)? = null,
     allowCeilingShortCircuit: Boolean = false,
     includeDistribution: Boolean = true,
+    ceilingOnly: Boolean = false,
 ): OfficialScoreRouteEval {
-    val hardGateOnly = allowCeilingShortCircuit && targetScore > 0L && !config.strictProbabilityScreening && !includeDistribution
+    val hardGateOnly = !ceilingOnly && allowCeilingShortCircuit && targetScore > 0L &&
+        !config.strictProbabilityScreening && !includeDistribution
     val policyTarget = if (hardGateOnly) 0L else targetScore
+    val estimator = passEstimator.takeUnless { ceilingOnly }
     val state = planningState
     val known = state?.enhanceNodeIds ?: enhanceNodeIds
     val alternatives = enhancementAlternatives(known, state)
@@ -1697,7 +1710,7 @@ fun evaluateOfficialScoreRoute(
     }.orEmpty()
 
     fun newSolver(ids: Set<Int>, routeGraph: RouteGraph = graph) = OfficialRouteSolver(
-        routeGraph, settings, difficulty, policyTarget, config, state, ids, passEstimator, shelves, zeroRewardNodeIds,
+        routeGraph, settings, difficulty, policyTarget, config, state, ids, estimator, shelves, zeroRewardNodeIds,
         // An explicitly supplied uniform shelf remains usable by offline fixtures.
         area4Shelves = config.shopPolicy.area4ShelfModel ?: shelfModel ?: ShopShelfModel.unseenArea4, maxStates = maxStates,
         checkCancelled = checkCancelled, collectDistribution = includeDistribution,
@@ -1741,12 +1754,12 @@ fun evaluateOfficialScoreRoute(
         val balancePlans = balances.map { gold ->
             val revive = state?.reviveAvailable == true || canInferRevive(state, assets.relics)
             val pos = Position(startTicks, gold, revive, assets, state?.reviveUsed ?: 0)
-            val key = if (state == null && zeroRewardNodeIds.isEmpty() && shelfModel == null)
+            val key = if (!ceilingOnly && state == null && zeroRewardNodeIds.isEmpty() && shelfModel == null)
                 OpeningKey(graph.nodes, graph.children, graph.starts, graph.areaEnds, graph.clearEnds, settings,
                     difficulty, gold, startTicks, (if (21 in ids) 25 else 0) + (if (40003 in assets.relics) 10 else 0), 41 in ids,
                     40009 in assets.relics, pos.revive, targetScore, config,
                     if (config.shopPolicy.area4ShelfModel == null) emptySet() else assets.relics, includeDistribution, hardGateOnly) else null
-            val economics = EconomyKey(pos, 21 in ids, 41 in ids, ids.takeIf { passEstimator != null })
+            val economics = EconomyKey(pos, 21 in ids, 41 in ids, ids.takeIf { estimator != null })
             val cached = evaluated[economics] ?: key?.let { k ->
                 synchronized(openingResults) {
                     openingResults[k] ?: if (!includeDistribution) openingResults[k.copy(includeDistribution = true)] else null
@@ -1759,7 +1772,7 @@ fun evaluateOfficialScoreRoute(
 
     val buckets = scoreGcd(settings, difficulty).toDouble()
     var fullCeiling: Long? = null
-    if (allowCeilingShortCircuit && targetScore > 0L) {
+    if (ceilingOnly || (allowCeilingShortCircuit && targetScore > 0L)) {
         val ceilingCache = mutableMapOf<EconomyKey, FeasibleCeiling>()
         var maxBound = 0L
         for (plan in plans) {
@@ -1776,6 +1789,13 @@ fun evaluateOfficialScoreRoute(
             }
         }
         fullCeiling = maxBound
+        if (ceilingOnly) {
+            val bounds = plans.flatMap { plan -> plan.balances.map { bp ->
+                RouteDpResult(emptyList(), emptyMap(), Double.NaN, 0.0, Double.NaN, 0.0,
+                    bp.upperBound, 300, buckets, emptyMap())
+            } }
+            return OfficialScoreRouteEval(bounds.maxBy { it.hardUpperBound }, false, confirmed, bounds)
+        }
         if (maxBound < targetScore) {
             for (plan in plans) {
                 val conditional = mutableMapOf<Int, RouteDpResult>()
@@ -1839,7 +1859,8 @@ fun evaluateOfficialScoreRoute(
                 val legal = plans.flatMap { it.balances }.maxBy { it.upperBound }
                 val witness = legal.cached ?: RouteDpResult(requireNotNull(legal.ceiling).route, emptyMap(),
                     Double.NaN, 0.0, Double.NaN, 0.0, legal.upperBound, 300, buckets, emptyMap())
-                return OfficialScoreRouteEval(witness, model, confirmed)
+                val alternatives = plans.flatMap { plan -> plan.balances.map { witness.copy(hardUpperBound = it.upperBound) } }
+                return OfficialScoreRouteEval(witness, false, confirmed, alternatives)
             }
             model = model || policy.usedModel
             val result = RouteDpResult(v.route, v.distribution, v.score, v.clear,

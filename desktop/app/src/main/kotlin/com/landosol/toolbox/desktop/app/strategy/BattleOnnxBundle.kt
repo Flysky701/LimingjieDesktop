@@ -97,6 +97,7 @@ internal class BattleOnnxBundle private constructor(
     private val noShrinkOptions: OrtSession.RunOptions,
     private val shrinkOptions: OrtSession.RunOptions,
 ) : AutoCloseable {
+    val supportsUnknownNormal: Boolean get() = format == BATTLE_BUNDLE_FORMAT_V3 && features.catalog.schemaVersion == 2
     val towerAOutputs: Set<String> get() = towerA.outputNames
     private var lastContextShrinkAt: Long? = null
     private var lastScoreShrinkAt: Long? = null

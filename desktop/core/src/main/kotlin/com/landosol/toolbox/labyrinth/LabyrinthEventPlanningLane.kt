@@ -5,6 +5,7 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthEventChoiceObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEventOcrDiagnostics
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEventVisualIdentity
 import com.landosol.toolbox.labyrinth.vision.canRetainEventCalculationDuringOcrExpiry
+import com.landosol.toolbox.labyrinth.vision.isSameEventVisualDuringRefresh
 import kotlinx.serialization.Serializable
 import kotlinx.coroutines.CoroutineScope
 import com.landosol.toolbox.labyrinth.kernel.event.GameEventRuleEvaluation
@@ -114,7 +115,9 @@ internal class LabyrinthEventPlanningLane(
         // A candidate is not a calculation request or a live action. After a genuine soft refresh,
         // a same-key stable-1 frame may keep work; any different evidence hard-invalidates it.
         if (!observation.trusted || observation.stableFrames < 2) {
-            if (!refreshAwaitingConfirmation || key != trustedKey || visual == null || visual != trustedVisual) {
+            if (!refreshAwaitingConfirmation || key != trustedKey || visual == null ||
+                !isSameEventVisualDuringRefresh(trustedVisual, visual)
+            ) {
                 invalidate("EVENT_NOT_CONFIRMED_OR_INPUT_CHANGED")
             }
             phase = "WAITING_CONFIRMATION"

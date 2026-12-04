@@ -7,6 +7,11 @@ import com.landosol.toolbox.automation.SessionBoundActionExecutor
 import com.landosol.toolbox.automation.TaskConfigurationGate
 import com.landosol.toolbox.automation.capture.CaptureFrameBus
 import com.landosol.toolbox.labyrinth.batch.LabyrinthRunTerminalEvent
+import com.landosol.toolbox.labyrinth.node.LabyrinthNodeSession
+import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes as Node
+import com.landosol.toolbox.labyrinth.node.NodeTemplateSet
+import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
+import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -16,10 +21,12 @@ import kotlinx.coroutines.test.runCurrent
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.lang.reflect.InvocationTargetException
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
 import kotlin.coroutines.resume
@@ -27,6 +34,84 @@ import kotlin.coroutines.resumeWithException
 import kotlin.coroutines.suspendCoroutine
 
 class LabyrinthEntryRecognitionSessionTest {
+    @Test fun `fork review waits for a meaningful change and shares its score gate`() = runTest {
+        fun node(id: Long, column: Int, type: Int, vararg next: Long) =
+            LabyrinthMapNode(1, column, if (id < 10) 1 else 2, id, type, null, next.toList(), next.isEmpty())
+        val start = node(1, 1, Node.START, 2, 12)
+        val normal = node(2, 2, Node.NORMAL_BATTLE, 3)
+        val fork = node(3, 3, Node.NORMAL_BATTLE, 4, 14)
+        val planned = node(4, 4, Node.NORMAL_BATTLE, 5, 15)
+        val deviation = node(14, 4, Node.NORMAL_BATTLE, 5, 15)
+        val routeNodes = listOf(start, normal, fork, planned, node(5, 5, Node.NORMAL_BATTLE))
+        val fullMap = routeNodes + listOf(node(12, 2, Node.NORMAL_BATTLE, 3), deviation, node(15, 5, Node.NORMAL_BATTLE))
+        val nodeSession = LabyrinthNodeSession().apply { initialize(fullMap, routeNodes, NodeTemplateSet(emptyMap())) }
+        val host = LabyrinthEntryRecognitionSession(sessionManager = AutomationSessionManager(),
+            actionScope = this, captureActive = { true }, captureStop = {}, processorFactory = { { error("offline fixture") } })
+        fun field(name: String) = host.javaClass.getDeclaredField(name).apply { isAccessible = true }
+        fun call(name: String, vararg args: Any) = host.javaClass.declaredMethods.single {
+            it.name.substringBefore('-') == name
+        }.apply { isAccessible = true }.invoke(host, *args)
+        fun review() { call("maybeDynamicReplanAtFork", 1L, nodeSession, nodeSession.getState()) }
+        val route = LabyrinthRouteJson(1, 1, 1, 1, false, false, LabyrinthThirdBlockChoice.EITHER.name,
+            emptyList(), emptyList(), routeNodes.map { it.toLabyrinthNodeJson() }, fullMap.map { it.toLabyrinthNodeJson() },
+            routeEvaluationMode = LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP.name)
+        try {
+            field("validatedRoute").set(host, route)
+            field("nodeSession").set(host, nodeSession)
+            field("activeRunTargetScore").setLong(host, 500L)
+            field("openingRelicBaselineKnown").setBoolean(host, true)
+            val roster = (1001..1005).map(Int::toString)
+            @Suppress("UNCHECKED_CAST")
+            (field("pendingAcquiredCharacterIds").get(host) as MutableSet<String>).addAll(roster)
+            (field("alphaRupeeLedger").get(host) as LabyrinthAlphaRupeeLedger)
+                .onAssetsConfirmed(roster, emptyList(), 0L, blockId = null)
+            val dirty = field("forkReviewDirty").get(host) as AtomicBoolean
+            val cache = field("lastScoreTargetEvaluation")
+
+            review()
+            nodeSession.afterClick(normal.blockId)
+            call("recordBattleVictory", 100L, LabyrinthCombatKind.NORMAL, false)
+            nodeSession.afterClick(fork.blockId)
+            repeat(2) { review() }
+            assertFalse(dirty.get())
+            assertNull(cache.get(host))
+
+            field("eventCompletionPendingSettle").setBoolean(host, true)
+            call("synchronizeKernelEncounter", LabyrinthEntryPageState.NODE_SELECTION, 1000L)
+            call("synchronizeKernelEncounter", LabyrinthEntryPageState.NODE_SELECTION, 4000L)
+            assertTrue(dirty.get())
+            review()
+            assertFalse(dirty.get())
+            val reviewedGate = requireNotNull(cache.get(host))
+            call("evaluateMidRunScoreTargetIfNeeded", 1L, nodeSession.getState())
+            review()
+            assertSame(reviewedGate, cache.get(host))
+
+            val purchase = host.javaClass.declaredClasses.single { it.simpleName == "LedgerPurchase" }
+                .declaredConstructors.single().apply { isAccessible = true }.newInstance("offline-purchase", "40001", false)
+            field("ledgerPurchase").set(host, purchase)
+            call("commitLedgerPurchase", 5000L)
+            assertTrue(dirty.get())
+            review()
+            assertFalse(dirty.get())
+
+            call("completeLedgerAttempt", 1, 6000L)
+            assertTrue(dirty.get())
+            review()
+            assertFalse(dirty.get())
+
+            field("pendingNodeTransition").set(host, PendingNodeTransition(deviation.blockId, deviation.blockType,
+                "普通战", 7000L, confirmationDispatchedAtMillis = 7100L))
+            call("confirmPendingNodeTransition", 1L, LabyrinthEntryPageState.BATTLE_CHALLENGE, 7200L)
+            assertEquals(deviation.blockId, nodeSession.getState().currentNodeId)
+            assertTrue(dirty.get())
+            review()
+            assertFalse(dirty.get())
+            assertEquals(listOf(1L, 2L, 3L, 14L), nodeSession.plannedRoute.take(4).map { it.blockId })
+            assertTrue(nodeSession.currentRouteTarget()?.blockId in deviation.nextBlockIds)
+        } finally { host.stop() }
+    }
+
     @Test fun `transfer refuses vision startup before capture and strategy reads`() = runTest {
         val gate = TaskConfigurationGate()
         val manager = AutomationSessionManager()

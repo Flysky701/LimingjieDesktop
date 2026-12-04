@@ -105,11 +105,60 @@ class EventChainOcrRefreshGuardTest {
     }
 
     @Test
-    fun `any fingerprint distance other than exact zero rejects retention`() {
-        listOf<Int?>(null, -1, 1, 8, 9, Int.MAX_VALUE).forEach { distance ->
+    fun `title probe expiry permits up to two bits of noise and rejects larger distances`() {
+        listOf(0, 1, 2).forEach { distance ->
+            assertTrue("distance=$distance", retain(expiry.copy(cache =
+                requireNotNull(expiry.cache).copy(fingerprintDistance = distance))))
+        }
+        listOf<Int?>(null, -1, 3, 8, 9, Int.MAX_VALUE).forEach { distance ->
             assertFalse("distance=$distance", retain(expiry.copy(cache =
                 requireNotNull(expiry.cache).copy(fingerprintDistance = distance))))
         }
+    }
+
+    @Test
+    fun `full animated event expiry retains calculation within eight-bit HIT tolerance when title matches`() {
+        val fullCrop = EntryPixelRect(115, 108, 1689, 734)
+        val trustedDiag = expiry.copy(
+            status = "TRUSTED_MATCH",
+            cropRect = fullCrop,
+            fingerprint = "e898caa6e6944970",
+            titleFingerprint = "0e6a48a0096c93a0",
+            completeLayoutCount = 3,
+            buttonConfidencesByOptionCount = mapOf(3 to listOf(0.8, 0.8, 0.8)),
+        )
+        val previous = requireNotNull(identity(trustedDiag, frameWidth = 1920, frameHeight = 1080))
+        val jitterDiag = trustedDiag.copy(
+            status = "WAITING_OCR",
+            fingerprint = "e898caa6e6944932", // 2 bits different from previous
+            cache = requireNotNull(expiry.cache).copy(
+                cachedCropRect = fullCrop,
+                fingerprintDistance = 2,
+            ),
+        )
+        val jitterVisual = requireNotNull(identity(jitterDiag, frameWidth = 1920, frameHeight = 1080))
+        assertTrue(retain(jitterDiag, lastTrusted = previous, current = jitterVisual))
+
+        val maxHitDiag = jitterDiag.copy(
+            fingerprint = "e898caa6e694498f", // 8 bits different from e898caa6e6944970
+            cache = requireNotNull(jitterDiag.cache).copy(fingerprintDistance = 8),
+        )
+        assertTrue(retain(maxHitDiag, lastTrusted = previous, current = identity(maxHitDiag, frameWidth = 1920, frameHeight = 1080)))
+
+        val nineBitsDiag = jitterDiag.copy(
+            fingerprint = "e898caa6e694488f", // 9 bits different
+            cache = requireNotNull(jitterDiag.cache).copy(fingerprintDistance = 9),
+        )
+        assertFalse(retain(nineBitsDiag, lastTrusted = previous, current = identity(nineBitsDiag, frameWidth = 1920, frameHeight = 1080)))
+
+        val changedTitleDiag = jitterDiag.copy(titleFingerprint = "0e6a48a0096c93a7") // 3 bits different title
+        assertFalse(retain(changedTitleDiag, lastTrusted = previous, current = identity(changedTitleDiag, frameWidth = 1920, frameHeight = 1080)))
+
+        // First candidate frame after expiry grace keeps the calculation under the same visual tolerance.
+        assertTrue(isSameEventVisualDuringRefresh(previous, jitterVisual))
+        assertTrue(isSameEventVisualDuringRefresh(previous, identity(maxHitDiag, frameWidth = 1920, frameHeight = 1080)))
+        assertFalse(isSameEventVisualDuringRefresh(previous, identity(nineBitsDiag, frameWidth = 1920, frameHeight = 1080)))
+        assertFalse(isSameEventVisualDuringRefresh(previous, identity(changedTitleDiag, frameWidth = 1920, frameHeight = 1080)))
     }
 
     @Test

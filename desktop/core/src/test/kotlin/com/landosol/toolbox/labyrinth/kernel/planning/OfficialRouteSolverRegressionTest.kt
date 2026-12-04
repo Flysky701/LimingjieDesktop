@@ -264,7 +264,7 @@ class OfficialRouteSolverRegressionTest {
         assertTrue(result.gate.reason, "超出状态预算" in result.gate.reason)
     }
 
-    @Test fun overBudgetDagPreservesRunAndOnlyMissingGraphReturnsNull() {
+    @Test fun ceilingOnlyDagIgnoresPolicyBudgetAndOnlyMissingGraphReturnsNull() {
         val nodes = route(Node.START, Node.LINK)
         val state = PlanningState(1, 1, emptySet(), emptySet(), emptyMap(), 0, false, false,
             alphaRupee = 0, enhanceNodeIds = emptySet())
@@ -279,7 +279,9 @@ class OfficialRouteSolverRegressionTest {
         assertEquals(PlanningDecision.ACCEPT, result.gate.decision)
         assertFalse(result.shouldRetire)
         assertFalse(result.retireLive(dryRun = false))
-        assertEquals(listOf(1L, 2L), result.bestRoute.map { it.blockId })
+        assertTrue(result.bestRoute.isEmpty())
+        assertTrue(result.expectedScore.isNaN())
+        assertTrue(result.gate.reason.contains("已达到目标"))
         assertNull(evaluate(99))
     }
 

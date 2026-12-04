@@ -57,6 +57,7 @@ import com.landosol.toolbox.automation.session.CompositeSessionResetBackend
 import com.landosol.toolbox.automation.session.GameClientRelaunchResult
 import com.landosol.toolbox.automation.session.GameSessionResetStartResult
 import com.landosol.toolbox.automation.session.GameSessionResetStatus
+import com.landosol.toolbox.automation.session.GameSessionResetStage
 import com.landosol.toolbox.automation.session.GameSessionResetWorkflow
 import com.landosol.toolbox.automation.session.Relauncher
 import com.landosol.toolbox.automation.session.SessionBlockClassifier
@@ -694,10 +695,7 @@ class DesktopAppGraph(
                             ?: labyrinthEntryRecognitionSession.allowInitial1088GeometryRefinement()
                     },
                     allowUnknownDifficultyExOcr = { labyrinthEntryRecognitionSession.isActiveCombatContextEx() },
-                    allowMapMoveDialogOcr = {
-                        automationSessionManager.currentSnapshot()?.mode ==
-                            com.landosol.toolbox.automation.AutomationMode.SESSION_RESET
-                    },
+                    isShopRefreshPending = labyrinthEntryRecognitionSession::isShopRefreshPending,
                 )::processDesktopFrame
             },
             fastProcessorFactory = {
@@ -952,7 +950,7 @@ class DesktopAppGraph(
         return validateLabyrinthExecution(route, checkpoint, top = null)
     }
 
-    val gameSessionResetWorkflow by lazy {
+    val gameSessionResetWorkflow: GameSessionResetWorkflow by lazy {
         val frameTracker = SessionExpiryFrameTracker()
         val presence = AccessibilityForegroundPresenceObserver(
             gamePackageName = { actionTargetPackageName },
@@ -1028,7 +1026,11 @@ class DesktopAppGraph(
                 // The reset only needs page/dialog anchors. 2026-09-18 live: with the default
                 // map-node scan on, one map frame behind the expiry popup took 6.9 s, the frame
                 // tracker saw nothing for 10 s and the terminator timed out on a visible popup.
-                val processor = DesktopLabyrinthEntryFrameProcessor.create(context, nodeScanRequested = { false })
+                val processor = DesktopLabyrinthEntryFrameProcessor.create(
+                    context,
+                    nodeScanRequested = { false },
+                    readSessionExpiryDialog = { gameSessionResetWorkflow.state.value.stage == GameSessionResetStage.TERMINATING },
+                )
                 val processFrame: (CapturedFrame) -> LabyrinthEntryFrameResult = { frame ->
                     frameTracker.trackFrame(frame.bitmap.width, frame.bitmap.height)
                     processor.processDesktopFrame(frame).also(frameTracker::record)

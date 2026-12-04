@@ -144,8 +144,14 @@ class LabyrinthEventChoiceResolver(
         } == true
         val currentTitleFingerprint = (if (singleChoiceAnchored) 1 else completeLayoutCount)
             ?.let { layoutMapper.titleBounds(it, bitmap.width, bitmap.height) }
-            ?.let { inkFingerprint(bitmap, it) }
-        if (currentTitleFingerprint != visibleTitleFingerprint) {
+            ?.let { titleTextSignature(bitmap, it) }
+        val previousTitle = visibleTitleFingerprint
+        val titleChanged = when {
+            currentTitleFingerprint == null && previousTitle == null -> false
+            currentTitleFingerprint == null || previousTitle == null -> true
+            else -> !LabyrinthEventOcrCache.isSimilarTitleFingerprint(currentTitleFingerprint, previousTitle)
+        }
+        if (titleChanged) {
             clearPageState()
             visibleTitleFingerprint = currentTitleFingerprint
         }
@@ -167,11 +173,12 @@ class LabyrinthEventChoiceResolver(
         ) ?: return result.copy(eventOcrDiagnostics = LabyrinthEventOcrDiagnostics("INVALID_CROP"))
         val customTitleScope = titleOnly
         val fingerprint = if (titleOnly) {
-            currentTitleFingerprint ?: inkFingerprint(bitmap, cropRect)
+            currentTitleFingerprint ?: titleTextSignature(bitmap, cropRect)
         } else differenceHash(bitmap, cropRect)
         val key = LabyrinthEventOcrCache.Key(
-            fingerprint, cropRect, currentTitleFingerprint,
-            textFingerprint = if (titleOnly) null else inkFingerprint(bitmap, cropRect),
+            fingerprint = fingerprint,
+            rect = cropRect,
+            titleFingerprint = currentTitleFingerprint,
             singleChoiceAnchored = singleChoiceAnchored,
         )
         val lookup = ocrCache.lookup(key, elapsedMillis())
@@ -179,6 +186,7 @@ class LabyrinthEventChoiceResolver(
             status = "CACHE_LOOKUP",
             cropRect = cropRect,
             fingerprint = java.lang.Long.toHexString(fingerprint),
+            titleFingerprint = currentTitleFingerprint?.let(java.lang.Long::toHexString),
             completeLayoutCount = completeLayoutCount,
             buttonConfidencesByOptionCount = confidencesByOptionCount,
             cache = lookup.diagnostics,
@@ -187,18 +195,39 @@ class LabyrinthEventChoiceResolver(
         val titleMatch = if (customTitleScope) {
             lookup.text?.let { recognizer.recognizeCustomTitle(it, customTitleEvents) }
         } else null
-        // A single centered button also overlaps the three-choice calibration. Blue
-        // background in its outer slots must not invalidate a catalog-confirmed sole choice.
-        val catalogMatch = if (!titleOnly && (lookup.sameInput || lookup.sameSingleChoiceTitle)) lookup.text?.let { text ->
+        // Full-crop OCR tolerates animated Chibi/background jitter within cache HIT (<=8-bit dHash)
+        // whenever the event title signature matches. A single centered button also overlaps the
+        // three-choice calibration; blue scenery in side slots must not invalidate a sole choice.
+        val fullOcrReusable = !titleOnly && (
+            lookup.sameEventTitle ||
+                lookup.sameSingleChoiceTitle ||
+                (currentTitleFingerprint == null && lookup.sameInput)
+        )
+        val catalogMatch = if (fullOcrReusable) lookup.text?.let { text ->
             lastFullMatch?.takeIf { it.first == text }?.second ?: recognizer.recognize(text).also {
                 lastFullMatch = text to it
             }
         } else null
         val sameSingleChoice = lookup.sameSingleChoiceTitle && catalogMatch?.trusted == true &&
             catalogMatch.event?.id in recognizer.uniqueSingleChoiceIds
+        val matchedEvent = catalogMatch?.event
+        val fullLayoutConsistent = when {
+            titleOnly -> false
+            sameSingleChoice -> true
+            matchedEvent == null -> true
+            // Single-choice events must prove the centered anchor (or exact frame match)
+            // rather than bypassing singleChoiceAnchored via completeLayoutCount == 1.
+            matchedEvent.choices.size == 1 -> lookup.sameInput
+            completeLayoutCount != null -> matchedEvent.choices.size == completeLayoutCount
+            else -> lookup.sameInput
+        }
         val observedText = lookup.text.takeIf {
-            // Similar crops can provide a cache hit while the next event is already visible.
-            (lookup.sameInput || sameSingleChoice) &&
+            val inputAccepted = if (titleOnly) {
+                lookup.sameInput || lookup.sameEventTitle
+            } else {
+                fullOcrReusable && fullLayoutConsistent
+            }
+            inputAccepted &&
                 canReuseLabyrinthEventOcrText(lookup, customTitleScope, currentTitleFingerprint, titleMatch)
         }
         if (observedText == null) {
@@ -376,10 +405,10 @@ class LabyrinthEventChoiceResolver(
             nextSlotRead = 0
         }
         val now = elapsedMillis()
-        val keys = rects.map { LabyrinthEventOcrCache.Key(inkFingerprint(bitmap, it), it) }
+        val keys = rects.map { LabyrinthEventOcrCache.Key(differenceHash(bitmap, it), it) }
         val texts = keys.mapIndexed { slot, key ->
             val lookup = slotCaches[slot].lookup(key, now)
-            lookup.text.takeIf { lookup.diagnostics.fingerprintDistance == 0 }
+            lookup.text.takeIf { lookup.diagnostics.status == "HIT" }
         }
         // One extra submission per detail frame, only for a policy which needs slot-local text.
         for (offset in rects.indices) {
@@ -435,16 +464,63 @@ class LabyrinthEventChoiceResolver(
     private fun blueButtonConfidence(bitmap: NativeBitmap, rect: EntryPixelRect): Double =
         labyrinthEventBlueButtonConfidence(rect, bitmap::getPixel)
 
-    /** Sample the text mask so sparse dHash collisions in titles and choices require another read. */
-    private fun inkFingerprint(bitmap: NativeBitmap, rect: EntryPixelRect): Long {
-        var hash = -3750763034362895579L
-        for (y in rect.top until rect.top + rect.height step 2) {
-            for (x in rect.left until rect.left + rect.width step 2) {
-                val ink = if (luminance(bitmap.getPixel(x, y)) < 135) 1L else 0L
-                hash = (hash xor ink) * 1099511628211L
+    /**
+     * Block-averaged dark-ink gradient over the inner title pill band. Excludes the top banner
+     * overlap and translucent rounded corners so animated cavern sparkles do not reset the page,
+     * while distinct title text changes flip many bits.
+     */
+    private fun titleTextSignature(bitmap: NativeBitmap, rect: EntryPixelRect): Long {
+        val insetLeft = (rect.left + (rect.width * TITLE_INSET_HORIZONTAL_RATIO).roundToInt())
+            .coerceIn(rect.left, rect.left + rect.width - 1)
+        val insetRight = (rect.left + rect.width - (rect.width * TITLE_INSET_HORIZONTAL_RATIO).roundToInt())
+            .coerceIn(insetLeft + 1, rect.left + rect.width)
+        val insetTop = (rect.top + (rect.height * TITLE_INSET_TOP_RATIO).roundToInt())
+            .coerceIn(rect.top, rect.top + rect.height - 1)
+        val insetBottom = (rect.top + rect.height - (rect.height * TITLE_INSET_BOTTOM_RATIO).roundToInt())
+            .coerceIn(insetTop + 1, rect.top + rect.height)
+        val width = insetRight - insetLeft
+        val height = insetBottom - insetTop
+        val cells = IntArray(TITLE_HASH_ROWS * TITLE_HASH_COLUMNS)
+        val stepY = if (height >= 16) 2 else 1
+        val stepX = if (width >= TITLE_HASH_COLUMNS * 2) 2 else 1
+        for (row in 0 until TITLE_HASH_ROWS) {
+            val y0 = insetTop + row * height / TITLE_HASH_ROWS
+            val y1 = (insetTop + (row + 1) * height / TITLE_HASH_ROWS)
+                .coerceAtLeast(y0 + 1)
+                .coerceAtMost(insetBottom)
+            for (col in 0 until TITLE_HASH_COLUMNS) {
+                val x0 = insetLeft + col * width / TITLE_HASH_COLUMNS
+                val x1 = (insetLeft + (col + 1) * width / TITLE_HASH_COLUMNS)
+                    .coerceAtLeast(x0 + 1)
+                    .coerceAtMost(insetRight)
+                var inkSum = 0
+                var count = 0
+                var y = y0
+                while (y < y1) {
+                    var x = x0
+                    while (x < x1) {
+                        val ink = TITLE_INK_CEILING - luminance(bitmap.getPixel(x, y))
+                        if (ink > 0) inkSum += ink
+                        count++
+                        x += stepX
+                    }
+                    y += stepY
+                }
+                cells[row * TITLE_HASH_COLUMNS + col] = if (count > 0) (inkSum / count) / 2 else 0
             }
         }
-        return hash
+        var output = 0L
+        var bit = 0
+        for (row in 0 until TITLE_HASH_ROWS) {
+            val rowOffset = row * TITLE_HASH_COLUMNS
+            for (col in 0 until TITLE_HASH_COLUMNS - 1) {
+                if (cells[rowOffset + col] > cells[rowOffset + col + 1]) {
+                    output = output or (1L shl bit)
+                }
+                bit++
+            }
+        }
+        return output
     }
 
     private fun differenceHash(bitmap: NativeBitmap, rect: EntryPixelRect): Long {
@@ -497,6 +573,12 @@ class LabyrinthEventChoiceResolver(
         const val REQUIRED_STABLE_FRAMES = 2
         const val HASH_COLUMNS = 9
         const val HASH_ROWS = 8
+        const val TITLE_HASH_COLUMNS = 33
+        const val TITLE_HASH_ROWS = 2
+        const val TITLE_INSET_HORIZONTAL_RATIO = 0.06
+        const val TITLE_INSET_TOP_RATIO = 0.22
+        const val TITLE_INSET_BOTTOM_RATIO = 0.12
+        const val TITLE_INK_CEILING = 160
         const val MINIMUM_EVENT_BUTTON_CANDIDATE = 0.12
         const val MIN_OCR_RETRY_INTERVAL_MILLIS = 1_500L
         const val MAX_DIAGNOSTIC_TEXT_LENGTH = 2_000
