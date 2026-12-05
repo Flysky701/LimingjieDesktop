@@ -28,6 +28,7 @@ internal class LabyrinthBalancedPlanningSlot<K : Any, T : Any>(
     private class Request<K, T>(
         val id: Long, val queuedAtNanos: Long,
         val key: K, val body: () -> T, val recover: ((Throwable) -> T)?, val onConsumed: ((T) -> Unit)?,
+        val logFailure: Boolean,
     ) {
         var submitting = true
         var handle: WorkHandle<T>? = null
@@ -96,11 +97,11 @@ internal class LabyrinthBalancedPlanningSlot<K : Any, T : Any>(
     fun request(key: K, body: () -> T): T? = request(key, null, null, body)
 
     fun request(key: K, timeoutMillis: Long?, recover: ((Throwable) -> T)?, body: () -> T): T? =
-        request(key, timeoutMillis, recover, null, body)
+        request(key, timeoutMillis, recover, null, body = body)
 
     fun request(
         key: K, timeoutMillis: Long?, recover: ((Throwable) -> T)?,
-        onConsumed: ((T) -> Unit)?, body: () -> T,
+        onConsumed: ((T) -> Unit)?, logFailure: Boolean = true, body: () -> T,
     ): T? {
         if (terminalFailureKey == key) return null
         terminalFailureKey = null
@@ -125,7 +126,7 @@ internal class LabyrinthBalancedPlanningSlot<K : Any, T : Any>(
                 pending = null
                 active?.let { cancel(it, "PLANNING_TIMEOUT") }
                 val failure = TimeoutException("规划超过 ${timeoutMillis}ms")
-                if (!timeoutReported) {
+                if (logFailure && !timeoutReported) {
                     AppLogger.w("LabyrinthPlanning", "slot=$slotId 规划超时，等待 ${timeoutMillis}ms", failure)
                     timeoutReported = true
                 }
@@ -139,7 +140,7 @@ internal class LabyrinthBalancedPlanningSlot<K : Any, T : Any>(
         if (active?.key == key && active?.obsolete == false) return null
         if (pending?.key == key) return null
         requestCount++
-        val request = Request(requestCount, nanoTime(), key, body, recover, onConsumed)
+        val request = Request(requestCount, nanoTime(), key, body, recover, onConsumed, logFailure)
         val running = active
         if (running == null) start(request) else {
             pending = request
@@ -182,8 +183,14 @@ internal class LabyrinthBalancedPlanningSlot<K : Any, T : Any>(
 
     /** The worker already degraded this visit. Re-evaluate the current shelf under the same frame fence. */
     fun recheckFallback(key: K, failure: Throwable, onConsumed: ((T) -> Unit)?, recover: (Throwable) -> T): T? {
-        check(hasReady && desired != key)
-        if (waitingSinceNanos != null) keyChanges++
+        if (key == readyKey) return ready
+        if (terminalFailureKey == key) return null
+        terminalFailureKey = null
+        terminalFailureMessage = null
+        if (desired != null && desired != key && waitingSinceNanos != null) keyChanges++
+        val keepFrameFence = hasReady
+        pending = null
+        active?.let { cancel(it, "LOCAL_FALLBACK") }
         desired = key
         ready = null
         readyKey = null
@@ -191,7 +198,9 @@ internal class LabyrinthBalancedPlanningSlot<K : Any, T : Any>(
         return runRecover(key, failure, recover)?.also {
             ready = it
             readyKey = key
+            if (!keepFrameFence) readyAt = now()
             onReadyConsumed = onConsumed
+            changed()
         }
     }
 
@@ -255,7 +264,7 @@ internal class LabyrinthBalancedPlanningSlot<K : Any, T : Any>(
                 publish(request.key, outcome.getOrThrow(), request.onConsumed)
             } else {
                 val rejectedOnSubmit = failure is RejectedExecutionException && request.startedAt == null
-                if (!rejectedOnSubmit && previousFailure != lastFailureMessage) {
+                if (request.logFailure && !rejectedOnSubmit && previousFailure != lastFailureMessage) {
                     val elapsed = (request.endedAt ?: now()) - (request.startedAt ?: now())
                     AppLogger.w("LabyrinthPlanning", "slot=$slotId 后台规划失败，耗时 ${elapsed}ms：$lastFailureMessage", failure)
                 }
@@ -301,7 +310,7 @@ internal class LabyrinthBalancedPlanningSlot<K : Any, T : Any>(
             rejectionReason = null
         } catch (rejected: RejectedExecutionException) {
             val reason = rejected.message ?: rejected.javaClass.simpleName
-            if (reason != rejectionReason) AppLogger.w("LabyrinthPlanning", "slot=$slotId 规划队列拒绝提交：$reason", rejected)
+            if (request.logFailure && reason != rejectionReason) AppLogger.w("LabyrinthPlanning", "slot=$slotId 规划队列拒绝提交：$reason", rejected)
             rejectionReason = reason
             // The runtime has already cancelled and quiesced the task. Keep the rejection as its cause.
             request.outcome = Result.failure(rejected)

@@ -1191,6 +1191,62 @@ class LabyrinthEntryRecognitionPolicyTest {
     }
 
     @Test
+    fun `unconfirmed battle rewards cancel the tap and leave the cursor on its source`() {
+        val event = LabyrinthNodeTypes.EVENT
+        val relic = LabyrinthNodeTypes.RELIC
+        val rewards = listOf(
+            LabyrinthEntryPageState.RELIC_CHOICE, LabyrinthEntryPageState.ITEM_REWARD,
+            LabyrinthEntryPageState.CHARACTER_JOINED, LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION,
+        )
+        for (source in listOf(LabyrinthNodeTypes.EX_BATTLE, LabyrinthNodeTypes.NORMAL_BATTLE, LabyrinthNodeTypes.BOSS)) {
+            for (page in rewards) {
+                assertTrue(labyrinthShouldCancelUnconfirmedTapOnDelayedBattleReward(source, event, page, 0))
+                assertFalse(labyrinthShouldCancelUnconfirmedTapOnDelayedBattleReward(source, event, page, 1))
+                assertFalse(labyrinthShouldCancelUnconfirmedTapOnDelayedBattleReward(source, relic, page, 0))
+            }
+            assertFalse(labyrinthShouldAdvanceCursorOnTypeMismatch(event, relic, source))
+            assertTrue(labyrinthShouldAdvanceCursorOnTypeMismatch(event, relic, source, confirmationAttempts = 1))
+            assertTrue(labyrinthShouldAdvanceCursorOnTypeMismatch(relic, relic, source))
+            assertFalse(labyrinthShouldCancelUnconfirmedTapOnDelayedBattleReward(source, event, LabyrinthEntryPageState.EVENT_CHOICE, 0))
+        }
+        assertTrue(labyrinthCanConfirmNodeEntryForPending(relic, LabyrinthEntryPageState.RELIC_CHOICE, false))
+        assertFalse(labyrinthShouldCancelUnconfirmedTapOnDelayedBattleReward(event, event, LabyrinthEntryPageState.RELIC_CHOICE, 0))
+        assertTrue(labyrinthShouldAdvanceCursorOnTypeMismatch(event, relic, currentNodeBlockType = null))
+        assertFalse(labyrinthShouldAdvanceCursorOnTypeMismatch(
+            event, relic, currentNodeBlockType = event, confirmedSourceBlockType = LabyrinthNodeTypes.EX_BATTLE,
+        ))
+    }
+
+    @Test
+    fun `missing node rectangles cannot accumulate click stability`() {
+        val rect = EntryPixelRect(800, 350, 280, 350)
+        assertFalse(labyrinthNodeClickRectsAreStable(null, null))
+        assertFalse(labyrinthNodeClickRectsAreStable(null, rect))
+        assertFalse(labyrinthNodeClickRectsAreStable(rect, null))
+        assertTrue(labyrinthNodeClickRectsAreStable(rect, rect.copy(left = rect.left + 1)))
+    }
+
+    @Test
+    fun `nudge waits grow and stay at the longest interval after a rearm`() {
+        assertEquals(listOf(900L, 1_300L, 1_800L, 2_400L, 2_400L),
+            (0..4).map { labyrinthNodeRecoveryNudgeIntervalMillis(it, rearmCount = 0) })
+        assertEquals(2_400L, labyrinthNodeRecoveryNudgeIntervalMillis(nudgeCount = 0, rearmCount = 1))
+    }
+
+    @Test
+    fun `only the first two LINK to RELIC mismatch frames are debug noise`() {
+        val link = LabyrinthNodeTypes.LINK
+        val relicPage = LabyrinthEntryPageState.RELIC_CHOICE
+        for (confirmed in listOf(false, true)) {
+            assertFalse(labyrinthShouldLogNodeEntryMismatchAsWarning(link, relicPage, 1, confirmed))
+            assertFalse(labyrinthShouldLogNodeEntryMismatchAsWarning(link, relicPage, 2, confirmed))
+            assertTrue(labyrinthShouldLogNodeEntryMismatchAsWarning(link, relicPage, 3, confirmed))
+            assertTrue(labyrinthShouldLogNodeEntryMismatchAsWarning(LabyrinthNodeTypes.EVENT, relicPage, 1, confirmed))
+            assertTrue(labyrinthShouldLogNodeEntryMismatchAsWarning(link, LabyrinthEntryPageState.SHOP, 1, confirmed))
+        }
+    }
+
+    @Test
     fun `event completion waits for settle window and consecutive NODE_SELECTION frames`() {
         assertFalse(labyrinthEventCompletionReady(Long.MIN_VALUE, 2, 10_000L))
         assertFalse(labyrinthEventCompletionReady(1_000L, 1, 5_000L))

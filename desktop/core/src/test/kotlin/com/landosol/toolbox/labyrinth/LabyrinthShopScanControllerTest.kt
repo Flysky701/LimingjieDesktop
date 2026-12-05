@@ -530,6 +530,128 @@ class LabyrinthShopScanControllerTest {
             is LabyrinthShopScanController.Step.Stop)
     }
 
+    @Test fun completedShopIgnoresTitleTextChurnAndShimmerWithinToleranceWithoutReacquire() {
+        fun rowView(
+            items: List<LabyrinthShopItemMatch>,
+            top: Boolean,
+            bottom: Boolean,
+            position: Int,
+            scrollOffset: Double,
+            fingerprint: Long,
+        ) = LabyrinthShopObservation(
+            items = items.mapIndexed { column, item ->
+                val rect = EntryPixelRect(column * 500, 500, 200, 50)
+                item.copy(slotId = "shop_item_" + (column + 1), screenRect = rect, buyButtonRect = rect)
+            },
+            coinBalance = 9_500,
+            coinBalanceConfirmed = true,
+            rowPitchPixels = 381,
+            visualFingerprint = fingerprint,
+            viewport = LabyrinthShopViewport(top, bottom, position, scrollOffset),
+        )
+        val driver = Driver(aggregate = true)
+        val top = rowView(
+            listOf(
+                relicItem("30001").copy(observedPrice = 1_200, titleText = "命运沙漏"),
+                item().copy(observedPrice = 780, titleText = "攻击型职能的随机印记"),
+                item().copy(observedPrice = 780, titleText = "攻击型职能的随机印记"),
+            ),
+            top = true, bottom = false, position = 0, scrollOffset = 0.0, fingerprint = 101,
+        )
+        val bottom = rowView(
+            List(3) { item().copy(observedPrice = 780, titleText = "治疗型职能的随机印记") },
+            top = false, bottom = true, position = 1000, scrollOffset = 381.0, fingerprint = 102,
+        )
+        assertFalse((driver.stable(top) as LabyrinthShopScanController.Step.Evaluate).complete)
+        assertSwipe(driver.controller.advance(top, driver.now), true)
+        assertFalse((driver.swipe(true, top, bottom) as LabyrinthShopScanController.Step.Evaluate).complete)
+        assertTrue(driver.controller.advance(bottom, driver.now) is LabyrinthShopScanController.Step.Wait)
+        assertSwipe(driver.next(bottom), false)
+        assertTrue((driver.swipe(false, bottom, top) as LabyrinthShopScanController.Step.Evaluate).complete)
+
+        // Raw OCR titleText noise + minor visualFingerprint shimmer + <= 15px jitter must NOT reacquire.
+        val noisyReturned = top.copy(
+            visualFingerprint = 999L,
+            viewport = LabyrinthShopViewport(atTop = true, atBottom = false, position = 14, scrollOffsetPixels = 0.0),
+            items = top.items.mapIndexed { i, entry ->
+                if (i == 0) entry.copy(titleText = "命运沙漏OCR噪声") else entry
+            },
+        )
+        val evaluated = driver.next(noisyReturned) as LabyrinthShopScanController.Step.Evaluate
+        assertTrue(evaluated.complete)
+        assertEquals("0", driver.controller.diagnostics()["escalationTier"])
+        assertEquals(6, driver.controller.wholeShelfItems(noisyReturned).size)
+
+        // A single-frame semantic glitch holds in place (Step.Wait) instead of immediately clearing coverage;
+        // once the next frame recovers, coverage and escalationTier remain intact.
+        val singleGlitch = noisyReturned.copy(
+            items = noisyReturned.items.mapIndexed { i, entry ->
+                if (i == 0) relicItem("30002").copy(slotId = entry.slotId, screenRect = entry.screenRect,
+                    buyButtonRect = entry.buyButtonRect, observedPrice = 1_200) else entry
+            },
+        )
+        assertTrue(driver.next(singleGlitch) is LabyrinthShopScanController.Step.Wait)
+        assertTrue(driver.controller.complete)
+        assertTrue((driver.stable(noisyReturned) as LabyrinthShopScanController.Step.Evaluate).complete)
+        assertEquals("0", driver.controller.diagnostics()["escalationTier"])
+
+        // Same-ViewKey single-frame semantic glitch also holds in place and recovers in 1 frame.
+        val sameKeyGlitch = top.copy(
+            items = top.items.mapIndexed { i, entry ->
+                if (i == 0) relicItem("30002").copy(slotId = entry.slotId, screenRect = entry.screenRect,
+                    buyButtonRect = entry.buyButtonRect, observedPrice = 1_200) else entry
+            },
+        )
+        assertTrue(driver.next(sameKeyGlitch) is LabyrinthShopScanController.Step.Wait)
+        assertTrue(driver.controller.complete)
+        assertTrue((driver.next(noisyReturned) as LabyrinthShopScanController.Step.Evaluate).complete)
+        assertEquals("0", driver.controller.diagnostics()["escalationTier"])
+    }
+
+    @Test fun repeatedReacquireProgressivelyEscalatesSettleWithoutTighteningFrameGateOrStopping() {
+        val driver = Driver(aggregate = true)
+        val expectedSettle = listOf(700L, 1_100L, 1_600L, 2_200L, 3_000L)
+        assertEquals("0", driver.controller.diagnostics()["escalationTier"])
+        assertEquals("700", driver.controller.diagnostics()["effectiveSettleMillis"])
+
+        for (tier in 1..4) {
+            val basePos = tier * 100
+            val settled = shop(top = true, bottom = true, position = basePos, fingerprint = 200L + tier)
+            // Keep the 2-frame match gate unchanged at every escalation tier so noisy views stay recoverable.
+            val lastStep = driver.stable(settled)
+            assertTrue("tier=${tier - 1} expected Evaluate after 2 frames, got $lastStep",
+                lastStep is LabyrinthShopScanController.Step.Evaluate)
+            assertTrue(driver.controller.advance(settled, driver.now) is LabyrinthShopScanController.Step.Wait)
+
+            // Two consecutive differing frames trigger Reacquire and escalate settle millis without hard-stopping.
+            val moved = shop(top = true, bottom = true, position = basePos + 30, fingerprint = 300L + tier)
+            assertTrue(driver.next(moved) is LabyrinthShopScanController.Step.Wait)
+            val reacquire = driver.next(moved)
+            assertTrue("tier=$tier must Reacquire rather than hard-stop, got $reacquire",
+                reacquire is LabyrinthShopScanController.Step.Reacquire)
+
+            val diag = driver.controller.diagnostics()
+            assertEquals(tier.toString(), diag["escalationTier"])
+            assertEquals(expectedSettle[tier].toString(), diag["effectiveSettleMillis"])
+            assertTrue(diag["lastReacquireReason"].orEmpty().contains("pos:$basePos->${basePos + 30}"))
+
+            // Verify swipeExecuted honors escalated settle millis.
+            val anchor = shop(top = true, bottom = true, position = basePos + 30, fingerprint = 400L + tier)
+            val swipeId = driver.controller.submitSwipe(true, anchor, driver.now)
+            val completedAt = driver.now + 10
+            assertTrue(driver.controller.swipeExecuted(swipeId, completedAt))
+            assertTrue(driver.controller.observe(anchor, completedAt + expectedSettle[tier], completedAt + expectedSettle[tier])
+                is LabyrinthShopScanController.Step.Wait)
+            driver.now = completedAt + expectedSettle[tier] + 1
+        }
+
+        // New visit reset clears escalation back to tier 0 (700ms).
+        driver.controller.reset(driver.now)
+        assertEquals("0", driver.controller.diagnostics()["escalationTier"])
+        assertEquals("700", driver.controller.diagnostics()["effectiveSettleMillis"])
+        assertEquals("none", driver.controller.diagnostics()["lastReacquireReason"])
+    }
+
     private class Driver(private val aggregate: Boolean = false) {
         val controller = LabyrinthShopScanController()
         var now = 1_000L

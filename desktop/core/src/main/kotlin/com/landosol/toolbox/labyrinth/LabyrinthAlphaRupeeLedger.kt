@@ -409,11 +409,25 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
         return added
     }
 
+    @Synchronized
     fun onBlockCleared(blockId: Long, area: Int, blockType: Int, areaEnd: Boolean, timestampMillis: Long): Boolean {
         if (!LabyrinthNodeTypes.isClickable(blockType)) return false
         val firstClear = commit(LedgerEntry("clear:$blockId", LedgerKind.BLOCK_CLEARED, timestampMillis, blockId, area, blockType))
         if (areaEnd) commit(LedgerEntry("area:$area", LedgerKind.AREA_CLEARED, timestampMillis, blockId, area))
         return firstClear
+    }
+
+    /** Retracts optimistic entry/clear records when cursor rollback proves a node was never reached. */
+    @Synchronized
+    fun rollbackUnplayedBlock(blockId: Long): Boolean {
+        var removed = false
+        if (book.remove("enter:$blockId") != null) removed = true
+        if (book.remove("clear:$blockId") != null) removed = true
+        val areaKeys = book.entries.filter { it.value.kind == LedgerKind.AREA_CLEARED && it.value.blockId == blockId }.map { it.key }
+        for (key in areaKeys) {
+            if (book.remove(key) != null) removed = true
+        }
+        return removed
     }
 
     fun confirmedCounts(): ScoreCounts {

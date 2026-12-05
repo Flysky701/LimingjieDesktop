@@ -136,6 +136,7 @@ class LabyrinthNodeSession(
      */
     fun processClassifications(
         classifications: List<NodeClassification>,
+        allowInactiveFallback: Boolean = true,
     ): NodeAction {
         if (state.isComplete) {
             return NodeAction.Complete
@@ -153,7 +154,7 @@ class LabyrinthNodeSession(
 
         logNodeDebugInfo(matchResult)
 
-        return planner.planAction(matchResult)
+        return planner.planAction(matchResult, allowInactiveFallback = allowInactiveFallback)
     }
 
     /**

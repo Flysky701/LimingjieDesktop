@@ -409,6 +409,37 @@ class LabyrinthEntryRecognitionSession(
         }
     }
 
+    private fun clearBattleCompletionSettle() {
+        battleCompletionPendingSettle = false
+        battleCompletionFirstNodeSelectionAt = Long.MIN_VALUE
+    }
+
+    private fun observeBattleCompletion() {
+        val sourceType = nodeSession?.currentNode()?.blockType ?: currentLedgerNode()?.blockType
+        if (combatContextFor(activeNodeType) != null || combatContextFor(sourceType) != null) {
+            if (!battleCompletionPendingSettle) {
+                battleCompletionPendingSettle = true
+                battleCompletionFirstNodeSelectionAt = Long.MIN_VALUE
+            }
+        }
+    }
+
+    private fun observeBattleSettlementFrame(result: LabyrinthEntryFrameResult, timestampMillis: Long) {
+        val page = result.observation.state
+        if (page == LabyrinthEntryPageState.BATTLE_RESULT) observeBattleCompletion()
+        if (!battleCompletionPendingSettle) return
+        when {
+            page == LabyrinthEntryPageState.RELIC_CHOICE || labyrinthIsDelayedGenericRewardPage(page) ->
+                clearBattleCompletionSettle()
+            page == LabyrinthEntryPageState.NODE_SELECTION -> {
+                if (battleCompletionFirstNodeSelectionAt == Long.MIN_VALUE) battleCompletionFirstNodeSelectionAt = timestampMillis
+                if (result.nodeClassifications.any { it.isClickable } ||
+                    timestampMillis - battleCompletionFirstNodeSelectionAt >= BATTLE_COMPLETION_GRACE_MILLIS
+                ) clearBattleCompletionSettle()
+            }
+        }
+    }
+
     private fun clearEventCompletionSettle() {
         eventCompletionPendingSettle = false
         eventCompletionFirstNodeSelectionAt = Long.MIN_VALUE
@@ -418,6 +449,7 @@ class LabyrinthEntryRecognitionSession(
     private fun resetKernelRoute(reason: String) {
         battleDomain.exitNestedBattleIfActive(reason, kernelRouteCause)
         encounterStack.clear(reason)
+        clearBattleCompletionSettle()
         clearEventCompletionSettle()
         resetNodeSelectionSteady()
         synchronized(cursorRollbackAttemptedKeys) { cursorRollbackAttemptedKeys.clear() }
@@ -1209,7 +1241,7 @@ class LabyrinthEntryRecognitionSession(
     private var relicFocusMark by shopDomain::focusMark
     /** Latest game-visible "当前：N" values. These override history-derived stacks when known. */
     private var relicStackLedger = LabyrinthRelicStackLedger()
-    private val relicIdentityGate = LabyrinthRelicIdentityGate()
+    private val relicIdentityGate = LabyrinthRelicIdentityGate(allowSpecial = true)
     private val relicRewardIdentityGate = LabyrinthRelicIdentityGate(allowSpecial = true)
     private var relicRewardHoldSince = Long.MIN_VALUE
     private var relicRewardRows = emptySet<String>()
@@ -1263,6 +1295,7 @@ class LabyrinthEntryRecognitionSession(
     private var nodeScrollAttempts = 0
     /** Completed scan -> nudge -> scan cycles for the current target; bounds an unwinnable search. */
     private var nodeSearchRearmCount = 0
+    private var nodePendingSegmentedScanAfterRearm = false
     @Volatile
     private var nodeRecoveryNudgeBlockId = Long.MIN_VALUE
     @Volatile
@@ -1281,6 +1314,8 @@ class LabyrinthEntryRecognitionSession(
     private var lastNodeActionAt = Long.MIN_VALUE
     @Volatile
     private var pendingNodeTransition: PendingNodeTransition? = null
+    private var battleCompletionPendingSettle = false
+    private var battleCompletionFirstNodeSelectionAt = Long.MIN_VALUE
     private var nodeSelectionSteadyFirstAt = Long.MIN_VALUE
     private var nodeSelectionSteadyFrames = 0
     // Semantic receipt survives page-local invalidation during title/loading re-entry.
@@ -2525,6 +2560,7 @@ class LabyrinthEntryRecognitionSession(
         if (!current.dryRun) {
             // Destination recognition may confirm the just-dispatched node before its page-local
             // proposal is invalidated below.
+            observeBattleSettlementFrame(result, timestampMillis)
             confirmPendingNodeTransition(sessionId, pageState, timestampMillis)
             observeLedgerEventOutcome(result, timestampMillis)
             synchronizeKernelEncounter(pageState, timestampMillis)
@@ -4287,7 +4323,8 @@ class LabyrinthEntryRecognitionSession(
         if (!pathBPlanningEnabled) return null
         val route = validatedRoute ?: return null
         val current = _state.value
-        val relicIds = current.observedRelics.mapNotNull { it.relicId.toIntOrNull() }.toSet()
+        val relicIds = (current.observedRelics.map { it.relicId } + relicStackLedger.ownedRelicIds())
+            .mapNotNull(String::toIntOrNull).toSet()
         return LabyrinthRunPlanningContext.fromRoute(
             enabled = true,
             route = route,
@@ -4384,6 +4421,7 @@ class LabyrinthEntryRecognitionSession(
     }
 
     private fun recordBattleVictory(now: Long, kind: LabyrinthCombatKind?, bossClear: Boolean = false) {
+        observeBattleCompletion()
         completeLedgerAttempt(0, now)
         val current = currentLedgerNode()
         val node = if (kind == LabyrinthCombatKind.BOSS && current?.blockType != LabyrinthNodeTypes.BOSS) {
@@ -5585,12 +5623,12 @@ class LabyrinthEntryRecognitionSession(
             _state.value.observedRelics, relicMarkStackCalibration, relicIdentityGate,
             ::prepareRelicAcquisition, ::cancelShopRelicAcquisition, width, height, timestampMillis,
             cause = eventDomain.currentFrame, purchaseAlreadyObserved = true,
-            nowMillis = clock(), capturedAt = shopCapturedAt(timestampMillis)).also {
-            if (!shopDomain.refreshOwnsWallet()) result.shopObservation?.let { shop ->
-                val stock = shopDomain.shopScan.wholeShelfItems(shop)
-                if (stock.isNotEmpty()) observeLedgerShelf(shop, currentLedgerNode()?.blockId, timestampMillis, stock)
-            }
-        }
+            nowMillis = clock(), capturedAt = shopCapturedAt(timestampMillis),
+            onWholeShelfObserved = { shop, stock ->
+                if (!shopDomain.refreshOwnsWallet() && stock.isNotEmpty()) {
+                    observeLedgerShelf(shop, currentLedgerNode()?.blockId, timestampMillis, stock)
+                }
+            })
 
     @Synchronized
     private fun invalidateShopEvidence(
@@ -5650,7 +5688,7 @@ class LabyrinthEntryRecognitionSession(
                     is AutomationActionResult.Executed -> {
                         val landed = clock()
                         if (!shopScan.swipeExecuted(id, landed)) return@launchGuardedAction
-                        invalidateShopEvidence(preserveShopPlanning = true)
+                        invalidateShopEvidence(settleMillis = shopScan.effectiveSettleMillis, preserveShopPlanning = true)
                         lastPostEntryActionAt = landed
                         lastPostEntryActionLandedAt = landed
                         resetPostEntryStall()
@@ -8964,7 +9002,7 @@ class LabyrinthEntryRecognitionSession(
                     resetPostEntryStall()
                     lastPostEntryActionLandedAt = clock()
                     if (shopDispatch != null) {
-                        invalidateShopEvidence()
+                        invalidateShopEvidence(settleMillis = shopScan.effectiveSettleMillis)
                         if (kind == LabyrinthPostEntryActionKind.SHOP_CLOSE_PURCHASE_COMPLETE) {
                             lastPublishedShopPathBTarget = null
                         }
@@ -8984,7 +9022,7 @@ class LabyrinthEntryRecognitionSession(
                         }
                     } else if (kind == LabyrinthPostEntryActionKind.CLOSE_CHARACTER_JOINED && activeNodeType == LabyrinthNodeTypes.SHOP) {
                         shopDomain.onPurchaseCompacted(lastPostEntryActionLandedAt)
-                        invalidateShopEvidence()
+                        invalidateShopEvidence(settleMillis = shopScan.effectiveSettleMillis)
                         if (ledgerPurchase?.choiceImprint != null) commitLedgerPurchase(lastPostEntryActionLandedAt)
                     }
                     if (kind == LabyrinthPostEntryActionKind.EVENT_FREE_ROLE_SELECT && eventFreeRoleCandidateId != null) {
@@ -9231,6 +9269,8 @@ class LabyrinthEntryRecognitionSession(
     }
 
     private fun resetNodeExecutionState() {
+        clearBattleCompletionSettle()
+        nodeMoveConfirmationInFlightBlockId = null
         battleRelicReviveConsumed = false
         forkReviewDirty.set(false)
         lastPseudoForkNodeId = null
@@ -9538,7 +9578,12 @@ class LabyrinthEntryRecognitionSession(
         if (result.nodeSearchMode == NODE_SEARCH_MODE_DEFERRED) return
         // Bind any current-frame ordinary-node evidence. The final-Boss-only fast path supplies
         // none: observing that empty mapping also invalidates old camera coordinates after a pan.
-        val rawNodeAction = session.processClassifications(result.nodeClassifications)
+        val rawNodeAction = session.processClassifications(
+            result.nodeClassifications, allowInactiveFallback = !battleCompletionPendingSettle,
+        )
+        if (nodePendingSegmentedScanAfterRearm && nodeRecoveryNudgeBlockId != session.getLastMatchResult()?.nextNode?.blockId) {
+            nodePendingSegmentedScanAfterRearm = false
+        }
         val conflictTargetId = (rawNodeAction as? NodeAction.TypeConflict)?.blockId
         val visuallyPlannedAction = if (nodeActionEvidence.isCurrentFrame(timestampMillis)) {
             nodeConflictRecovery.resolve(
@@ -9824,7 +9869,13 @@ class LabyrinthEntryRecognitionSession(
         if (_state.value.dryRun) return
 
         val rect = action.screenRect
-        if (rect != null && !nodeActionEvidence.isCurrentFrame(timestampMillis)) {
+        if (rect == null) {
+            resetPendingNodeClickStability()
+            nodeLog("node-target-offscreen target=$label viewport=$viewportSignature")
+            searchMissingNodeTarget(sessionId, session, action.blockId, label, frameWidth, frameHeight, timestampMillis, viewportSignature)
+            return
+        }
+        if (!nodeActionEvidence.isCurrentFrame(timestampMillis)) {
             resetPendingNodeClickStability()
             nodeConflictRecovery.reset()
             traceReject("node-current-frame-unverified")
@@ -9890,7 +9941,7 @@ class LabyrinthEntryRecognitionSession(
                 return
             }
         }
-        if (strongOrdered && rect != null) {
+        if (strongOrdered) {
             strongRouteTargetBindingBlockId = action.blockId
             strongRouteTargetBindingRect = rect
             strongRouteTargetBindingAtMillis = timestampMillis
@@ -9917,7 +9968,6 @@ class LabyrinthEntryRecognitionSession(
             return
         }
         val invalidRectReason = when {
-            rect == null -> "null"
             rect.left < 0 || rect.top < 0 -> "negative"
             rect.left + rect.width > frameWidth || rect.top + rect.height > frameHeight ->
                 "out-of-bounds"
@@ -9930,77 +9980,14 @@ class LabyrinthEntryRecognitionSession(
                 warning = true,
             )
 
-            if (
-                pendingNodeScrollBlockId == action.blockId &&
-                pendingNodeScrollViewportSignature == viewportSignature
-            ) {
-                pendingNodeScrollStableFrames++
-            } else {
-                pendingNodeScrollBlockId = action.blockId
-                pendingNodeScrollViewportSignature = viewportSignature
-                pendingNodeScrollStableFrames = 1
-                pendingNodeScrollStartedAt = timestampMillis
-            }
-
-            val routeTarget = session.getLastMatchResult()?.nextNode
-            if (routeTarget != null && nodeViewportScanner.targetLikelyVisible(routeTarget.column)) {
-                val elapsed = if (pendingNodeScrollStartedAt == Long.MIN_VALUE) 0L
-                    else timestampMillis - pendingNodeScrollStartedAt
-                if (
-                    pendingNodeScrollStableFrames >= NODE_TARGET_VISIBLE_MAX_WAIT_FRAMES &&
-                    elapsed >= NODE_TARGET_VISIBLE_MAX_WAIT_MILLIS
-                ) {
-                    requestNodeMapNudge(
-                        sessionId = sessionId,
-                        label = label,
-                        targetBlockId = action.blockId,
-                        frameWidth = frameWidth,
-                        frameHeight = frameHeight,
-                        timestampMillis = timestampMillis,
-                        viewportSignature = viewportSignature,
-                        avoidRects = lastNodeSwipeAvoidRects,
-                        reason = "target-geometry-visible-but-classification-missing",
-                    )
-                } else if (activeSessionId == sessionId) {
-                    _state.value = _state.value.copy(
-                        message = "${label}按地图几何应在当前画面，先保持镜头并复识别；持续失败将左右轻微移动制造新背景（" +
-                            "$pendingNodeScrollStableFrames/$NODE_TARGET_VISIBLE_MAX_WAIT_FRAMES）",
-                    )
-                }
-                return
-            }
-
-            val elapsed = if (pendingNodeScrollStartedAt == Long.MIN_VALUE) 0L
-                else timestampMillis - pendingNodeScrollStartedAt
-            if (
-                pendingNodeScrollStableFrames < NODE_SCROLL_CURRENT_VIEW_STABLE_FRAMES ||
-                elapsed < NODE_SCROLL_CURRENT_VIEW_MIN_WAIT_MILLIS
-            ) {
-                if (activeSessionId == sessionId) {
-                    _state.value = _state.value.copy(
-                        message = "暂未找到可点击的$label，优先保持当前地图并继续识别（" +
-                            "$pendingNodeScrollStableFrames/$NODE_SCROLL_CURRENT_VIEW_STABLE_FRAMES）",
-                    )
-                }
-                return
-            }
-            requestNodeMapScroll(
-                sessionId,
-                label,
-                frameWidth,
-                frameHeight,
-                timestampMillis,
-                viewportSignature,
-                lastNodeSwipeAvoidRects,
-            )
+            searchMissingNodeTarget(sessionId, session, action.blockId, label, frameWidth, frameHeight, timestampMillis, viewportSignature)
             return
         }
         resetNodeScrollSearchGate()
-        val clickRect = rect ?: return
         val nodePermit = nodeActionEvidence.capture(timestampMillis) ?: return
         val nodeEvidenceSource = _state.value.lastResult?.nodeEvidenceSource
         if (!beginGuardedAction()) return
-        val authorization = authorizeMapAction(MapActionKind.NODE_CLICK, label, timestampMillis, action.blockId, clickRect)
+        val authorization = authorizeMapAction(MapActionKind.NODE_CLICK, label, timestampMillis, action.blockId, rect)
         if (authorization == null) {
             endGuardedAction()
             return
@@ -10013,11 +10000,11 @@ class LabyrinthEntryRecognitionSession(
             // pixel the game already refused can only be refused again (2026-09-20 bundle 163307:
             // three taps at 988,350, all rejected, 29 s).
             val (clickX, clickY) = nodeActionPlanner.getBaseClickPosition(
-                rect = clickRect,
+                rect = rect,
                 retry = nodeTapAttempts,
             )
             nodeLog(
-                "node-tap target=$label rect=$clickRect tap=$clickX,$clickY " +
+                "node-tap target=$label rect=$rect tap=$clickX,$clickY " +
                     "frame=${frameWidth}x${frameHeight} evidence=$nodeEvidenceSource capturedAt=$timestampMillis " +
                     "display=${CaptureStateRegistry.gestureDisplayId()} " +
                     "attempt=${nodeTapAttempts + 1}/$MAX_NODE_TAP_ATTEMPTS " +
@@ -10045,6 +10032,8 @@ class LabyrinthEntryRecognitionSession(
                         // 区域号以节点编号为准：routeProgress 在区域边界会提前翻页，编号不会。
                         ?: labyrinthNodeAreaOf(action.blockId)
                         ?: _state.value.routeProgress?.currentArea
+                    nodePendingSegmentedScanAfterRearm = false
+                    val sourceBlockType = session.currentNode()?.blockType
                     prepareNodeTransitionContext(action.blockType, targetArea, action.blockId)
                     // Dense-map recognition can consume most of the timeout before the tap.
                     val transition = mapDomain.acceptRouteClick(MapNodeTarget(action.blockId, action.blockType), clock())
@@ -10053,6 +10042,7 @@ class LabyrinthEntryRecognitionSession(
                         blockType = transition.nodeType,
                         label = label,
                         dispatchedAtMillis = transition.startedAtMillis,
+                        confirmedSourceBlockType = sourceBlockType,
                     )
                     resetPendingNodeClickStability()
                     if (activeSessionId == sessionId) {
@@ -10082,6 +10072,81 @@ class LabyrinthEntryRecognitionSession(
         }
     }
 
+    private fun searchMissingNodeTarget(
+        sessionId: AutomationSessionId,
+        session: LabyrinthNodeSession,
+        targetBlockId: Long,
+        label: String,
+        frameWidth: Int,
+        frameHeight: Int,
+        timestampMillis: Long,
+        viewportSignature: String,
+    ) {
+        if (
+            pendingNodeScrollBlockId == targetBlockId &&
+            pendingNodeScrollViewportSignature == viewportSignature
+        ) {
+            pendingNodeScrollStableFrames++
+        } else {
+            pendingNodeScrollBlockId = targetBlockId
+            pendingNodeScrollViewportSignature = viewportSignature
+            pendingNodeScrollStableFrames = 1
+            pendingNodeScrollStartedAt = timestampMillis
+        }
+
+        val routeTarget = session.getLastMatchResult()?.nextNode
+        if (routeTarget != null && nodeViewportScanner.targetLikelyVisible(routeTarget.column)) {
+            val elapsed = if (pendingNodeScrollStartedAt == Long.MIN_VALUE) 0L
+                else timestampMillis - pendingNodeScrollStartedAt
+            if (
+                pendingNodeScrollStableFrames >= NODE_TARGET_VISIBLE_MAX_WAIT_FRAMES &&
+                elapsed >= NODE_TARGET_VISIBLE_MAX_WAIT_MILLIS
+            ) {
+                requestNodeMapNudge(
+                    sessionId = sessionId,
+                    label = label,
+                    targetBlockId = targetBlockId,
+                    frameWidth = frameWidth,
+                    frameHeight = frameHeight,
+                    timestampMillis = timestampMillis,
+                    viewportSignature = viewportSignature,
+                    avoidRects = lastNodeSwipeAvoidRects,
+                    reason = "target-geometry-visible-but-classification-missing",
+                )
+            } else if (activeSessionId == sessionId) {
+                _state.value = _state.value.copy(
+                    message = "${label}按地图几何应在当前画面，先保持镜头并复识别；持续失败将左右轻微移动制造新背景（" +
+                        "$pendingNodeScrollStableFrames/$NODE_TARGET_VISIBLE_MAX_WAIT_FRAMES）",
+                )
+            }
+            return
+        }
+
+        val elapsed = if (pendingNodeScrollStartedAt == Long.MIN_VALUE) 0L
+            else timestampMillis - pendingNodeScrollStartedAt
+        if (
+            pendingNodeScrollStableFrames < NODE_SCROLL_CURRENT_VIEW_STABLE_FRAMES ||
+            elapsed < NODE_SCROLL_CURRENT_VIEW_MIN_WAIT_MILLIS
+        ) {
+            if (activeSessionId == sessionId) {
+                _state.value = _state.value.copy(
+                    message = "暂未找到可点击的$label，优先保持当前地图并继续识别（" +
+                        "$pendingNodeScrollStableFrames/$NODE_SCROLL_CURRENT_VIEW_STABLE_FRAMES）",
+                )
+            }
+            return
+        }
+        requestNodeMapScroll(
+            sessionId,
+            label,
+            frameWidth,
+            frameHeight,
+            timestampMillis,
+            viewportSignature,
+            lastNodeSwipeAvoidRects,
+        )
+    }
+
     private fun recoverPendingNodeTransitionFromMoveConfirmation(
         sessionId: AutomationSessionId,
         session: LabyrinthNodeSession,
@@ -10092,12 +10157,14 @@ class LabyrinthEntryRecognitionSession(
         confidence: Double,
     ) {
         val label = "${LabyrinthNodeTypes.labelOf(blockType)}#$blockId"
+        val sourceBlockType = session.currentNode()?.blockType
         prepareNodeTransitionContext(blockType, area, blockId)
         pendingNodeTransition = PendingNodeTransition(
             blockId = blockId,
             blockType = blockType,
             label = label,
             dispatchedAtMillis = timestampMillis,
+            confirmedSourceBlockType = sourceBlockType,
         )
         nodeTapAttempts = 0
         resetPendingNodeClickStability()
@@ -10223,6 +10290,9 @@ class LabyrinthEntryRecognitionSession(
         return true
     }
 
+    @Volatile
+    private var nodeMoveConfirmationInFlightBlockId: Long? = null
+
     private fun dispatchNodeMoveConfirmation(
         sessionId: AutomationSessionId,
         pending: PendingNodeTransition,
@@ -10235,7 +10305,10 @@ class LabyrinthEntryRecognitionSession(
             return
         }
         traceAction("确认移动 ${pending.label}")
-        launchRouteInput(authorization) {
+        nodeMoveConfirmationInFlightBlockId = pending.blockId
+        launchRouteInput(authorization, onSuppressed = {
+            if (nodeMoveConfirmationInFlightBlockId == pending.blockId) nodeMoveConfirmationInFlightBlockId = null
+        }) {
             val tap = AutomationAction.Tap(
                 ScreenPoint(
                     x = rect.left + rect.width / 2f,
@@ -10249,10 +10322,14 @@ class LabyrinthEntryRecognitionSession(
                     "display=${CaptureStateRegistry.gestureDisplayId()}",
             )
             val executor = actionExecutor
-            val result = if (executor == null) {
-                AutomationActionResult.Rejected(tap, "动作执行器不可用")
-            } else {
-                executeBalancedAction(executor, sessionId, tap)
+            val result = try {
+                if (executor == null) {
+                    AutomationActionResult.Rejected(tap, "动作执行器不可用")
+                } else {
+                    executeBalancedAction(executor, sessionId, tap)
+                }
+            } finally {
+                if (nodeMoveConfirmationInFlightBlockId == pending.blockId) nodeMoveConfirmationInFlightBlockId = null
             }
             recordRouteReceipt(authorization, result, nodeTransition = true)
             when (result) {
@@ -10405,17 +10482,38 @@ class LabyrinthEntryRecognitionSession(
                     "source=${recoveredReceipt?.sourceId}",
             )
         }
-        if (pending.confirmationDispatchedAtMillis == null && labyrinthIsDelayedGenericRewardPage(pageState)) {
-            nodeLog(
-                "node-entry-ignored-delayed-reward target=${pending.label} page=${pageState.name} moveConfirmed=false",
-                warning = true,
+        val confirmedSourceBlockType = pending.confirmedSourceBlockType ?: session.currentNode()?.blockType
+        val confirmationInFlight = nodeMoveConfirmationInFlightBlockId == pending.blockId
+        val delayedGenericReward = pending.confirmationDispatchedAtMillis == null && !confirmationInFlight &&
+            labyrinthIsDelayedGenericRewardPage(pageState)
+        val delayedBattleReward = !confirmationInFlight && pending.confirmationDispatchedAtMillis == null &&
+            labyrinthShouldCancelUnconfirmedTapOnDelayedBattleReward(
+                confirmedSourceBlockType, pending.blockType, pageState, pending.confirmationAttempts,
             )
+        fun cancelDelayedBattleReward(reason: String, restoreSource: Boolean) {
+            nodeLog("$reason target=${pending.label} page=${pageState.name} moveConfirmed=false", warning = true)
+            if (restoreSource) {
+                activeNodeType = confirmedSourceBlockType
+                activeNodeArea = session.currentNode()?.area
+                activeShopBlockId = null
+                combatContext = combatContextFor(confirmedSourceBlockType)
+                _state.value = _state.value.copy(combatContext = combatContext)
+                mapDomain.discardRouteClick()
+                kernelNodeReceipt = null
+                nodeTapAttempts = 0
+            }
             pendingNodeTransition = null
             confirmedNodeEntryReceipt = null
             nodeEntryMismatchFrames = 0
             nodeEntryMismatchPage = null
             resetPendingNodeClickStability()
             moveConfirmation.resetConfirmation()
+        }
+        if (delayedGenericReward) {
+            cancelDelayedBattleReward(
+                if (delayedBattleReward) "node-entry-ignored-delayed-battle-reward" else "node-entry-ignored-delayed-reward",
+                restoreSource = delayedBattleReward,
+            )
             return
         }
         if (!labyrinthNodeEntryMatchesExpectedType(pending.blockType, pageState)) {
@@ -10436,7 +10534,9 @@ class LabyrinthEntryRecognitionSession(
                 "node-entry-mismatch target=${pending.label} expected=" +
                     "${LabyrinthNodeTypes.labelOf(pending.blockType)} actual=${pageState.name} " +
                     "frames=$nodeEntryMismatchFrames/$NODE_ENTRY_MISMATCH_STABLE_FRAMES",
-                warning = true,
+                warning = labyrinthShouldLogNodeEntryMismatchAsWarning(
+                    pending.blockType, pageState, nodeEntryMismatchFrames, pending.confirmationDispatchedAtMillis != null,
+                ),
             )
             if (nodeEntryMismatchFrames < NODE_ENTRY_MISMATCH_STABLE_FRAMES ||
                 timestampMillis - nodeEntryMismatchSinceMillis < NODE_ENTRY_MISMATCH_STABLE_MILLIS) {
@@ -10445,6 +10545,10 @@ class LabyrinthEntryRecognitionSession(
                         message = "节点${pending.label}进入页面识别为${pageState.name}，等待后续帧确认",
                     )
                 }
+                return
+            }
+            if (delayedBattleReward) {
+                cancelDelayedBattleReward("node-entry-ignored-delayed-battle-reward", restoreSource = true)
                 return
             }
             val observedType = labyrinthObservedDestinationType(pageState, pending.blockType)
@@ -10458,7 +10562,11 @@ class LabyrinthEntryRecognitionSession(
             }
             val currentNodeBlockType = session.currentNode()?.blockType
             forkReviewDirty.set(true)
-            if (!labyrinthShouldAdvanceCursorOnTypeMismatch(pending.blockType, observedType, currentNodeBlockType)) {
+            if (!labyrinthShouldAdvanceCursorOnTypeMismatch(
+                    pending.blockType, observedType, currentNodeBlockType,
+                    confirmationAttempts = pending.confirmationAttempts, confirmedSourceBlockType = confirmedSourceBlockType,
+                )
+            ) {
                 nodeLog(
                     "node-entry-mismatch-blocked-cursor-advance target=${pending.label} " +
                         "expected=${LabyrinthNodeTypes.labelOf(pending.blockType)} actual=${pageState.name} " +
@@ -10613,7 +10721,7 @@ class LabyrinthEntryRecognitionSession(
         }
     }
 
-    private fun combatContextFor(blockType: Int): LabyrinthCombatContext? = when (blockType) {
+    private fun combatContextFor(blockType: Int?): LabyrinthCombatContext? = when (blockType) {
         LabyrinthNodeTypes.NORMAL_BATTLE -> LabyrinthCombatContext(LabyrinthCombatKind.NORMAL)
         LabyrinthNodeTypes.EX_BATTLE -> LabyrinthCombatContext(LabyrinthCombatKind.EX)
         LabyrinthNodeTypes.BOSS -> LabyrinthCombatContext(LabyrinthCombatKind.BOSS)
@@ -10644,6 +10752,7 @@ class LabyrinthEntryRecognitionSession(
 
     private fun resetNodeRecoveryNudgeTracking() {
         nodeRecoveryNudgeBlockId = Long.MIN_VALUE
+        nodePendingSegmentedScanAfterRearm = false
         nodeRecoveryNudgeCount = 0
         nodeConflictRecovery.reset()
     }
@@ -10667,23 +10776,30 @@ class LabyrinthEntryRecognitionSession(
         reason: String,
     ) {
         if (nodeRecoveryNudgeBlockId != targetBlockId) {
+            nodePendingSegmentedScanAfterRearm = false
             nodeRecoveryNudgeBlockId = targetBlockId
             nodeRecoveryNudgeCount = 0
             nodeSearchRearmCount = 0
             nodeConflictRecovery.reset()
         }
+        if (nodePendingSegmentedScanAfterRearm) {
+            requestNodeMapScroll(sessionId, label, frameWidth, frameHeight, timestampMillis, viewportSignature, avoidRects)
+            return
+        }
         if (labyrinthNodeRecoveryNudgeExhausted(nodeRecoveryNudgeCount)) {
-            if (reason == "persistent-type-conflict") {
+            if (reason == "persistent-type-conflict" || reason == "route-target-visible-but-not-active") {
                 val activeNodeSession = nodeSession
                 val currentNode = activeNodeSession?.currentNode()
                 val nextNode = activeNodeSession?.currentRouteTarget()
                 val previousNode = activeNodeSession?.previousSameAreaRouteNode()
                 val lastMatch = activeNodeSession?.getLastMatchResult()
                 val rollbackKey = currentNode?.area?.let { it to targetBlockId }
-                val conflictDetectedType = lastMatch?.conflicts
-                    ?.filter { it.blockId == targetBlockId && it.sourceClickable }
-                    ?.maxByOrNull { it.confidence }
-                    ?.detectedBlockType
+                val conflicts = lastMatch?.conflicts.orEmpty()
+                val targetConflict = conflicts.filter { it.blockId == targetBlockId }
+                    .maxWithOrNull(compareBy({ it.sourceClickable }, { it.confidence }))
+                val conflictDetectedType = targetConflict?.detectedBlockType ?: conflicts.firstOrNull {
+                    it.blockId / 100 == targetBlockId / 100 && it.sourceClickable
+                }?.detectedBlockType
                 val alreadyRolledBack = rollbackKey == null ||
                     synchronized(cursorRollbackAttemptedKeys) { rollbackKey in cursorRollbackAttemptedKeys }
                 if (activeNodeSession != null &&
@@ -10694,6 +10810,7 @@ class LabyrinthEntryRecognitionSession(
                         lastMatch = lastMatch,
                         conflictDetectedBlockType = conflictDetectedType,
                         alreadyRolledBack = alreadyRolledBack,
+                        reason = reason,
                     )
                 ) {
                     val restored = activeNodeSession.rollbackCurrentNodeOneStep()
@@ -10702,6 +10819,11 @@ class LabyrinthEntryRecognitionSession(
                         synchronized(cursorRollbackAttemptedKeys) { cursorRollbackAttemptedKeys += requireNotNull(rollbackKey) }
                         val route = validatedRoute
                         validatedRoute = route?.copy(currentBlockId = restored.blockId)
+                        alphaRupeeLedger.rollbackUnplayedBlock(currentNode.blockId)
+                        ledgerNode = restored
+                        activeNodeType = restored.blockType
+                        activeNodeArea = restored.area
+                        combatContext = combatContextFor(restored.blockType)
                         if (!_state.value.dryRun) {
                             val accountId = activeRunAccountId
                             val saver = routeReplanSaver
@@ -10731,6 +10853,7 @@ class LabyrinthEntryRecognitionSession(
                         )
                         if (activeSessionId == sessionId) {
                             _state.value = _state.value.copy(
+                                combatContext = combatContext,
                                 message = "${label}持续类型冲突且上一列仍可点，已将游标回退至#${restored.blockId}并重对下一节点#${currentNode.blockId}",
                             )
                             overlayCoordinator.update(sessionId, buildOverlayPresentation(sessionId))
@@ -10757,6 +10880,7 @@ class LabyrinthEntryRecognitionSession(
                 return
             }
             nodeScrollAttempts = 0
+            nodePendingSegmentedScanAfterRearm = true
             nodeViewportScanner.reset()
             if (activeSessionId == sessionId) {
                 _state.value = _state.value.copy(
@@ -10766,7 +10890,7 @@ class LabyrinthEntryRecognitionSession(
             return
         }
         if (lastNodeActionAt != Long.MIN_VALUE &&
-            timestampMillis - lastNodeActionAt < NODE_RECOVERY_NUDGE_INTERVAL_MILLIS
+            timestampMillis - lastNodeActionAt < labyrinthNodeRecoveryNudgeIntervalMillis(nodeRecoveryNudgeCount, nodeSearchRearmCount)
         ) return
         val direction = labyrinthNodeRecoveryNudgeDirection(nodeRecoveryNudgeCount)
         val swipe = labyrinthMapNudge(frameWidth, frameHeight, direction, avoidRects) ?: return
@@ -10858,6 +10982,7 @@ class LabyrinthEntryRecognitionSession(
             return
         }
         if (nodeScrollAttempts >= MAX_NODE_SCROLL_ATTEMPTS) {
+            nodePendingSegmentedScanAfterRearm = false
             logNodeScrollTerminalDiagnostics(
                 label = label,
                 reason = "MAX_ATTEMPTS_SWITCH_TO_LOCAL_RECOVERY",
@@ -10899,6 +11024,7 @@ class LabyrinthEntryRecognitionSession(
             )
         }
         if (scanPlan == null) {
+            nodePendingSegmentedScanAfterRearm = false
             logNodeScrollTerminalDiagnostics(
                 label = label,
                 reason = "${nodeViewportScanner.exhaustionReason()}:switch-to-local-recovery",
@@ -11536,9 +11662,9 @@ class LabyrinthEntryRecognitionSession(
         const val MAX_NODE_SCROLL_ATTEMPTS = 6
         const val NODE_CONFLICT_NUDGE_STREAK = 4
         const val NODE_WAIT_NUDGE_STREAK = 8
-        const val NODE_RECOVERY_NUDGE_INTERVAL_MILLIS = 1_500L
+        const val BATTLE_COMPLETION_GRACE_MILLIS = 2_500L
         /** Full scan+nudge rounds before the node is declared unrecognisable. */
-        const val MAX_NODE_SEARCH_REARMS = 3
+        const val MAX_NODE_SEARCH_REARMS = 5
         const val NODE_SCROLL_CURRENT_VIEW_STABLE_FRAMES = 5
         const val NODE_SCROLL_CURRENT_VIEW_MIN_WAIT_MILLIS = 1_500L
         const val NODE_TARGET_VISIBLE_MAX_WAIT_FRAMES = 12

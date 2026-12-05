@@ -16,6 +16,8 @@ import com.landosol.toolbox.labyrinth.node.LabyrinthNodeScanPlan
 import com.landosol.toolbox.labyrinth.node.labyrinthReferenceColumnPitch
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes
 import com.landosol.toolbox.labyrinth.node.NodeClassification
+import com.landosol.toolbox.labyrinth.node.NodeMatchResult
+import com.landosol.toolbox.labyrinth.node.NodePositionConflictReason
 import com.landosol.toolbox.labyrinth.node.NodePositionMapping
 import com.landosol.toolbox.labyrinth.node.NodeTopologyBindingKind
 
@@ -359,6 +361,14 @@ internal fun labyrinthNodeRecoveryNudgeExhausted(
 /** Whole nudge cycles (multiple of 4) before the search falls back to scrolling again. */
 internal const val MAX_NODE_RECOVERY_NUDGES = 8
 
+/** A rearmed scan has already completed a nudge cycle for this target. */
+internal fun labyrinthNodeRecoveryNudgeIntervalMillis(nudgeCount: Int, rearmCount: Int): Long = when {
+    rearmCount > 0 || nudgeCount >= 3 -> 2_400L
+    nudgeCount == 2 -> 1_800L
+    nudgeCount == 1 -> 1_300L
+    else -> 900L
+}
+
 internal fun labyrinthNodeRecoveryNudgeDirection(completedNudges: Int): LabyrinthMapScanDirection {
     require(completedNudges >= 0)
     return when (completedNudges % 4) {
@@ -509,6 +519,20 @@ internal fun labyrinthIsDelayedGenericRewardPage(state: LabyrinthEntryPageState)
         state == LabyrinthEntryPageState.ITEM_REWARD ||
         state == LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION
 
+private val battleNodeTypes = setOf(LabyrinthNodeTypes.NORMAL_BATTLE, LabyrinthNodeTypes.EX_BATTLE, LabyrinthNodeTypes.BOSS)
+
+private fun isUnconfirmedMoveFromBattle(confirmedSourceBlockType: Int?, confirmationAttempts: Int): Boolean =
+    confirmationAttempts == 0 && confirmedSourceBlockType in battleNodeTypes
+
+internal fun labyrinthShouldCancelUnconfirmedTapOnDelayedBattleReward(
+    confirmedSourceBlockType: Int?,
+    expectedTargetBlockType: Int,
+    observedPage: LabyrinthEntryPageState,
+    confirmationAttempts: Int,
+): Boolean = isUnconfirmedMoveFromBattle(confirmedSourceBlockType, confirmationAttempts) &&
+    expectedTargetBlockType != LabyrinthNodeTypes.RELIC &&
+    (observedPage == LabyrinthEntryPageState.RELIC_CHOICE || labyrinthIsDelayedGenericRewardPage(observedPage))
+
 internal fun labyrinthCanConfirmNodeEntryForPending(
     expectedBlockType: Int,
     pageState: LabyrinthEntryPageState,
@@ -522,24 +546,31 @@ internal fun labyrinthCanConfirmNodeEntryForPending(
 internal fun labyrinthShouldAdvanceCursorOnTypeMismatch(
     expectedBlockType: Int,
     observedType: Int,
-    currentNodeBlockType: Int?,
+    currentNodeBlockType: Int? = null,
+    confirmationAttempts: Int = 0,
+    confirmedSourceBlockType: Int? = currentNodeBlockType,
 ): Boolean {
     if (observedType == expectedBlockType) return true
-    val expectedBattle = expectedBlockType in setOf(
-        LabyrinthNodeTypes.NORMAL_BATTLE,
-        LabyrinthNodeTypes.EX_BATTLE,
-        LabyrinthNodeTypes.BOSS,
-    )
-    val observedBattle = observedType in setOf(
-        LabyrinthNodeTypes.NORMAL_BATTLE,
-        LabyrinthNodeTypes.EX_BATTLE,
-        LabyrinthNodeTypes.BOSS,
-    )
+    if (observedType == LabyrinthNodeTypes.RELIC && isUnconfirmedMoveFromBattle(confirmedSourceBlockType, confirmationAttempts)) {
+        return false
+    }
+    val expectedBattle = expectedBlockType in battleNodeTypes
+    val observedBattle = observedType in battleNodeTypes
     if (expectedBattle && !observedBattle) return false
     if (observedBattle && !expectedBattle && expectedBlockType != LabyrinthNodeTypes.EVENT) return false
     if (currentNodeBlockType != null && observedType == currentNodeBlockType) return false
     return true
 }
+
+/** MOVE_CONFIRM acknowledges the tap; LINK and RELIC can still share the first two animation frames. */
+@Suppress("UNUSED_PARAMETER")
+internal fun labyrinthShouldLogNodeEntryMismatchAsWarning(
+    expectedBlockType: Int,
+    actualPage: LabyrinthEntryPageState,
+    frames: Int,
+    confirmedMove: Boolean,
+): Boolean = expectedBlockType != LabyrinthNodeTypes.LINK ||
+    actualPage != LabyrinthEntryPageState.RELIC_CHOICE || frames !in 1..2
 
 internal fun labyrinthEventCompletionReady(
     firstNodeSelectionAtMillis: Long,
@@ -565,15 +596,31 @@ internal fun labyrinthShouldRollbackCursorOnTypeConflict(
     currentNode: LabyrinthMapNode?,
     nextNode: LabyrinthMapNode?,
     previousNode: LabyrinthMapNode?,
-    lastMatch: com.landosol.toolbox.labyrinth.node.NodeMatchResult?,
+    lastMatch: NodeMatchResult?,
     conflictDetectedBlockType: Int?,
     alreadyRolledBack: Boolean,
+    reason: String = "persistent-type-conflict",
 ): Boolean {
     if (alreadyRolledBack || currentNode == null || nextNode == null || previousNode == null) return false
     if (currentNode.area != nextNode.area || previousNode.area != currentNode.area) return false
     if (currentNode.column != nextNode.column - 1) return false
+    if (reason == "route-target-visible-but-not-active") {
+        if (currentNode.blockType == nextNode.blockType || lastMatch == null) return false
+        // Block ids share an area/column prefix. Also require the crops to agree on the
+        // visual column so an active conflict elsewhere on screen cannot corroborate the target.
+        val columnConflicts = lastMatch.conflicts.filter { conflict ->
+            conflict.reason == NodePositionConflictReason.TYPE_CONFLICT &&
+                conflict.detectedBlockType == currentNode.blockType &&
+                conflict.blockId / 100 == nextNode.blockId / 100
+        }
+        return columnConflicts.any { target ->
+            target.blockId == nextNode.blockId &&
+                columnConflicts.any { it.sourceClickable && it.visualColumn == target.visualColumn }
+        }
+    }
+    if (reason != "persistent-type-conflict") return false
     val prevColStillClickable = lastMatch?.topologyMappings.orEmpty().any { mapping ->
-        mapping.bindingKind == com.landosol.toolbox.labyrinth.node.NodeTopologyBindingKind.FULL_COLUMN &&
+        mapping.bindingKind == NodeTopologyBindingKind.FULL_COLUMN &&
             mapping.topologyConfidence >= 0.90 &&
             mapping.isClickable &&
             mapping.logicalColumn == currentNode.column
@@ -726,7 +773,7 @@ internal fun labyrinthNodeClickRectsAreStable(
     previous: EntryPixelRect?,
     current: EntryPixelRect?,
 ): Boolean {
-    if (previous == null || current == null) return previous == current
+    if (previous == null || current == null) return false
     val previousCenterX = previous.left + previous.width / 2
     val previousCenterY = previous.top + previous.height / 2
     val currentCenterX = current.left + current.width / 2

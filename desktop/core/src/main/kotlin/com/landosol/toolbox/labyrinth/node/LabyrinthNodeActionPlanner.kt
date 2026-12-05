@@ -43,9 +43,10 @@ class LabyrinthNodeActionPlanner {
     /**
      * 规划下一步操作
      * @param matchResult 节点匹配结果
+     * @param allowInactiveFallback 战斗结算期间可关闭未激活节点的拓扑回退
      * @return 操作建议
      */
-    fun planAction(matchResult: NodeMatchResult): NodeAction {
+    fun planAction(matchResult: NodeMatchResult, allowInactiveFallback: Boolean = true): NodeAction {
         // 已完成当前区域
         if (matchResult.isComplete) {
             return NodeAction.Complete
@@ -256,14 +257,6 @@ class LabyrinthNodeActionPlanner {
         // The fallback requires route ID + semantic type + strong topology + strong visual match;
         // partial/reachable columns additionally need a second correctly typed sibling proving the
         // vertical ordering. The session still requires consecutive stable click frames afterwards.
-        if (
-            targetMappings.isNotEmpty() &&
-            activeTargetMappings.isEmpty() &&
-            inactiveRouteTopologyFallback == null
-        ) {
-            return NodeAction.WaitForLoad
-        }
-
         // 地图平移后逻辑列与屏幕列并不相等；没有视觉匹配时绝不合成坐标盲点。
         val screenRect = activeTargetMappings
             .asSequence()
@@ -279,7 +272,11 @@ class LabyrinthNodeActionPlanner {
                     .thenBy { it.confidence },
             )
             ?.screenRect
-            ?: inactiveRouteTopologyFallback?.screenRect
+            ?: when {
+                allowInactiveFallback && inactiveRouteTopologyFallback != null -> inactiveRouteTopologyFallback.screenRect
+                inactiveRouteTopologyFallback != null || targetMappings.isNotEmpty() -> return NodeAction.WaitForLoad
+                else -> null
+            }
 
         return NodeAction.ClickNode(
             blockId = nextNode.blockId,

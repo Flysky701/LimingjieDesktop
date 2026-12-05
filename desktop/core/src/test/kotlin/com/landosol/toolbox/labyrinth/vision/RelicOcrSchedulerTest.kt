@@ -25,12 +25,12 @@ class RelicOcrSchedulerTest {
         for (empty in listOf(null, "  ")) {
             scheduler.clear()
             val first = requireNotNull(scheduler.request("title", 1))
-            assertFalse(scheduler.complete(first, empty))
-            now += 400
+            assertFalse("attempt 1 must keep retry budget open", scheduler.complete(first, empty))
+            now += 2_000
             val last = requireNotNull(scheduler.request("title", 1))
             assertTrue(scheduler.complete(last, empty))
             assertFalse(scheduler.complete(last, "duplicate"))
-            now += 400
+            now += 2_000
         }
         scheduler.clear()
         val valid = requireNotNull(scheduler.request("title", 1))
@@ -177,24 +177,68 @@ class RelicOcrSchedulerTest {
         assertNull(scheduler.request("a", 1))
     }
 
-    @Test fun `failures use bounded retry budget without poisoning cache with null read`() {
+    @Test fun `failures exhaust at maximumAttempts for crop switching while escalating spacing`() {
         val first = requireNotNull(scheduler.request("a", 1))
         scheduler.complete(first, null)
         assertFalse(scheduler.isExhaustedWithoutRead("a", 1))
         assertNull(scheduler.cached("a", 1))
 
-        now = 350
+        now += 349
+        assertNull("must respect retry gap 350ms", scheduler.request("a", 1))
+        now += 1
         val retry = requireNotNull(scheduler.request("a", 1))
         assertFalse(scheduler.isExhaustedWithoutRead("a", 1))
         scheduler.complete(retry, null)
         assertTrue(scheduler.isExhaustedWithoutRead("a", 1))
         assertFalse(scheduler.isExhaustedWithoutRead("a", 2))
 
-        now = 700
+        // Consecutive empty completions widen retry spacing on the next crop variant too.
+        now += 1
+        val nextVariant = requireNotNull(scheduler.request("a", 2))
+        scheduler.complete(nextVariant, null)
+        now += 1_199
+        assertNull("3 consecutive empty completions must widen spacing to 1200ms", scheduler.request("a", 2))
+        now += 1
+        val nextVariantRetry = requireNotNull(scheduler.request("a", 2))
+        scheduler.complete(nextVariantRetry, null)
+        assertTrue(scheduler.isExhaustedWithoutRead("a", 2))
+
+        now += 2_000
         assertNotNull(scheduler.request("b", 1))
-        assertTrue(scheduler.isExhaustedWithoutRead("a", 1))
-        assertNull(scheduler.request("a", 1))
-        assertNull(scheduler.cached("a", 1))
+        assertTrue(scheduler.isExhaustedWithoutRead("a", 2))
+        assertNull(scheduler.request("a", 2))
+        assertNull(scheduler.cached("a", 2))
+    }
+
+    @Test fun `progressive spacing steps back to base after clean read and recovers from transient blank or disagreements`() {
+        // Recover from a blank first read, confirm on the extra look, and step back to 350ms on clean read.
+        scheduler.complete(requireNotNull(scheduler.request("slot", 1)), null)
+        now += 350
+        val clean = requireNotNull(scheduler.request("slot", 1))
+        scheduler.complete(clean, "守护")
+        assertEquals(1, scheduler.cached("slot", 1)?.confirmations)
+
+        // Base spacing (350ms) is restored immediately after clean read and buys the confirming look.
+        now += 350
+        val confirm = requireNotNull(scheduler.request("slot", 1))
+        scheduler.complete(confirm, "守护")
+        assertEquals(2, scheduler.cached("slot", 1)?.confirmations)
+        now += 2_000
+        assertNull(scheduler.request("slot", 1))
+
+        // Multiple disagreements recover up to 5 attempts with progressively wider spacing and confirm once two reads agree.
+        scheduler.complete(requireNotNull(scheduler.request("disagree", 2)), "A")
+        now += 350
+        scheduler.complete(requireNotNull(scheduler.request("disagree", 2)), "B")
+        now += 350
+        scheduler.complete(requireNotNull(scheduler.request("disagree", 2)), "C")
+        now += 699
+        assertNull(scheduler.request("disagree", 2))
+        now += 1
+        scheduler.complete(requireNotNull(scheduler.request("disagree", 2)), "C")
+        assertEquals(2, scheduler.cached("disagree", 2)?.confirmations)
+        now += 2_000
+        assertNull(scheduler.request("disagree", 2))
     }
 
     @Test fun `timed out pending callback self heals instead of deadlocking scheduler`() {

@@ -69,6 +69,22 @@ class LabyrinthGlobalShopPolicyTest {
         assertTrue(decide(policy, offers, context.copy(alphaRupee = 100), 0) is LabyrinthShopDecision.Close)
     }
 
+    @Test fun wholeShelfAdmitsZeroBonusSpecialRelicsAndSkipsMalformedMarks() {
+        val route = listOf(node(501, 5, Node.SHOP, 502), node(502, 5, Node.BOSS))
+        val ctx = context(5, 4000, route)
+        val item = relic()
+        val match = requireNotNull(item.relicMatch)
+        val special = item.copy(slotId = "special", relicMatch = match.copy(relicId = "30001", attribute = "特殊", attributeBonus = "0"))
+        for ((attribute, bonus) in listOf("守备" to "0", "守备" to "-1", "未知" to "1", "特殊" to "1", "特殊" to "")) {
+            val malformed = item.copy(observedPrice = 1, relicMatch = match.copy(attribute = attribute, attributeBonus = bonus))
+            val policy = LabyrinthShopPolicy()
+            val buy = decide(policy, listOf(malformed, special), ctx, 0) as LabyrinthShopDecision.BuyRelic
+            assertEquals("special", buy.item.slotId)
+            assertEquals(pathBSource(false), buy.planningSource)
+            assertTrue(decide(policy, listOf(malformed), ctx, 0) is LabyrinthShopDecision.Close)
+        }
+    }
+
     @Test fun wholeShelfUsesTheConfiguredRefreshBudgetAtTheNextShop() {
         val route = listOf(node(401, 4, Node.SHOP, 501), node(501, 5, Node.SHOP, 502), node(502, 5, Node.BOSS))
         val nextShelf = ShopShelfModel(listOf(1.0 to listOf(ShopItem("next", ShopItemKind.RELIC_1STAR, 1800))))
@@ -322,7 +338,7 @@ class LabyrinthGlobalShopPolicyTest {
         assertNull(buy.preferredCharacterId)
     }
 
-    @Test fun anonymousImprintPreservesCoinRelicBattleInputsAndCapsOnlyTheModelKey() {
+    @Test fun anonymousImprintUsesTheSameRepresentativeWalletForTheModelAndItsCache() {
         val route = listOf(node(501, 5, Node.SHOP, 502), node(502, 5, Node.BOSS))
         val roles = (1001..1005).mapTo(sortedSetOf()) { it.toString() }
         for (relic in listOf(50003, 50009)) {
@@ -340,7 +356,8 @@ class LabyrinthGlobalShopPolicyTest {
             assertTrue(forecast(13_000).usedBattleModel)
             assertEquals(forecast(13_000).expectedScore, forecast(12_000).expectedScore, 0.0)
             assertTrue(forecast(9000).expectedScore < forecast(12_000).expectedScore)
-            assertEquals(listOf(13_000, 9000), wallets)
+            listOf(4320, 4360, 4400, 4500).forEach { forecast(it) }
+            assertEquals(listOf(10_000, 9000, 4000, 4500), wallets)
         }
     }
 
@@ -374,20 +391,103 @@ class LabyrinthGlobalShopPolicyTest {
                 val ctx = context(area, 9400, suffix).copy(confirmedPts = 18_200, targetScore = 50_000,
                     guildId = 3, enhanceNode21 = true, enhanceNodeIds = (1..41).toSet() - 31,
                     observedRelicIds = setOfNotNull(40003, coinRelic), passEstimator = estimator)
-                val choice = LabyrinthShopPolicy(finalArea = 3).decide(area, stock, emptyList(),
+                val choice = LabyrinthShopPolicy(finalArea = 3, planningNanoTime = System::nanoTime).decide(area, stock, emptyList(),
                     refreshAvailable = true, coinBalance = ctx.alphaRupee, planningContext = ctx, acquiredCharacterIds = roles)
                 assertFalse(choice is LabyrinthShopDecision.Wait)
                 assertTrue("area=$area relic=$coinRelic calls=${calls.size}", calls.size <= SHOP_MODEL_ESTIMATE_LIMIT)
+                if (coinRelic != null) assertEquals("area=$area relic=$coinRelic calls=${calls.size} decision=$choice",
+                    pathBSource(true), choice.planningSource)
                 if (area == 3 && coinRelic != null) {
                     assertTrue(calls.any { it.questId == 770331901 })
                     assertTrue(calls.any { it.questId == 770532001 })
                     assertEquals(setOf(4, 5), calls.filter { it.questId == 0 }.map { it.area }.toSet())
-                    assertTrue(choice.planningSource.orEmpty().contains("模型估算超预算"))
                 } else if (coinRelic == null) {
                     assertFalse(calls.any { it.area != area })
                 }
             }
         }
+    }
+
+    @Test fun distantExamsShareGoldWithoutCoinRelicsAndCurrentAreaKeepsExactModelGold() {
+        val roles = (1001..1005).mapTo(sortedSetOf()) { it.toString() }
+        for (bossArea in listOf(4, 5)) {
+            val wallets = mutableListOf<Int>()
+            val route = listOf(node(401, 4, Node.SHOP, 501), node(501, bossArea, Node.BOSS))
+            val ctx = context(4, 4500, route).copy(passEstimator = BattlePassEstimator { state, _ ->
+                wallets += requireNotNull(state.alphaRupee)
+                win(30.0)
+            })
+            val model = requireNotNull(officialShopContinuationModel(ctx, ctx.planningState(roles), ScoreTargetGateConfig()))
+            for (gold in listOf(4320, 4360, 4400)) {
+                val forecast = model.evaluate(ShopExitState(gold, 0L, roles + "100601", emptySet(), emptyMap(), false))
+                assertTrue(forecast.usedBattleModel)
+            }
+            assertEquals(if (bossArea == 4) listOf(4320, 4360, 4400) else listOf(4000), wallets)
+        }
+    }
+
+    @Test fun areaThreeAndFourFinishTheShelfAndSaveTheCoinRelicWalletForTheBoss() {
+        for (area in 3..4) for (relicId in listOf(50003, 50009)) {
+            val route = listOf(node(301, area, Node.SHOP, 501), node(501, 5, Node.SHOP, 502), node(502, 5, Node.BOSS))
+            val wallets = mutableListOf<Int>()
+            val ctx = context(area, 4490, route).copy(observedRelicIds = setOf(relicId),
+                regularShopShelfModel = ShopShelfModel(listOf(1.0 to listOf(ShopItem("future", ShopItemKind.ROLE_IMPRINT, 1200)))),
+                passEstimator = BattlePassEstimator { state, _ ->
+                    val gold = requireNotNull(state.alphaRupee)
+                    wallets += gold
+                    PassEstimate(if (gold >= 4000) 1.0 else 0.1, 1.0)
+                })
+            val stock = listOf(imprint("A").copy(observedPrice = 1100), imprint("B").copy(observedPrice = 1150))
+            val policy = LabyrinthShopPolicy(finalArea = 3, planningNanoTime = System::nanoTime)
+            val close = decide(policy, stock, ctx, 0, enabled = true) as LabyrinthShopDecision.Close
+            assertEquals(pathBSource(true), close.planningSource)
+            assertTrue(close.reason, close.reason.contains("预计结算"))
+            assertTrue("area=$area relic=$relicId wallets=$wallets", wallets.size in 2..SHOP_MODEL_ESTIMATE_LIMIT)
+            assertTrue(wallets.all { it % 500 == 0 })
+        }
+    }
+
+    @Test fun everyShopSearchPublishesOnlyCompletedRootPlansBeforeAndAfterRefresh() {
+        val settings = ScoreSettings.currentOfficial()
+        val initial = ShopExitState(2000, 0, emptySet(), emptySet(), emptyMap(), false)
+        for ((rootId, refreshId) in listOf(11001 to null, 40003 to null, 11001 to 11002)) {
+            val root = ShopItem("root", ShopItemKind.RELIC_1STAR, 1200, relicId = rootId)
+            val fresh = ShopItem("fresh", ShopItemKind.RELIC_1STAR, 700, relicId = refreshId, collectionCount = 2)
+            val updates = mutableListOf<GlobalShopPlan>()
+            val result = planGlobalShopVisit(listOf(root), initial, settings, 5, { ShopDiscountModel() },
+                ShopShelfModel(listOf(1.0 to listOf(fresh))), ShopStockVersion(1, 0), 0, true, 5, true, 0,
+                config = ScoreTargetGateConfig(shopPolicy = ShopPlanningPolicy(maxRefreshes = 1)),
+                onExit = { exit ->
+                    if (exit.scoreTicks > settings.relicPts.toLong() * settings.scoreRates.getValue(5)) {
+                        assertEquals(ShopFirstAction.Buy("root"), updates.last().firstAction)
+                    }
+                    ShopContinuation(exit.scoreTicks / 100.0, 0.0, 0.0)
+                }, onBestPlan = updates::add)
+            assertEquals(ShopFirstAction.Exit, updates.first().firstAction)
+            assertEquals(ShopFirstAction.Buy("root"), updates[1].firstAction)
+            assertTrue(result.firstAction is ShopFirstAction.Refresh)
+            assertEquals(result.firstAction, updates.last().firstAction)
+            assertEquals(result.value, updates.last().value)
+        }
+    }
+
+    @Test fun completedTwoItemBasketIsPublishedBeforeItsRefreshTimesOut() {
+        val stock = listOf(ShopItem("first", ShopItemKind.RELIC_1STAR, 100, relicId = 11001),
+            ShopItem("second", ShopItemKind.RELIC_1STAR, 100, relicId = 11002))
+        val settings = ScoreSettings.currentOfficial()
+        var best: GlobalShopPlan? = null
+        assertThrows(java.util.concurrent.TimeoutException::class.java) {
+            planGlobalShopVisit(stock, ShopExitState(1000, 0, emptySet(), emptySet(), emptyMap(), false),
+                settings, 5, { ShopDiscountModel() }, ShopShelfModel(listOf(1.0 to emptyList())),
+                ShopStockVersion(1, 0), 0, true, 5, true, 0,
+                config = ScoreTargetGateConfig(shopPolicy = ShopPlanningPolicy(maxRefreshes = 1)),
+                onExit = { exit ->
+                    if (exit.gold == 500) throw java.util.concurrent.TimeoutException()
+                    ShopContinuation(exit.scoreTicks / 100.0, 0.0, 0.0)
+                }, onBestPlan = { best = it })
+        }
+        assertEquals(ShopFirstAction.Buy("first"), best?.firstAction)
+        assertEquals(2.0 * relicDeltaPts(settings, 5), requireNotNull(best).value.expectedScore, 0.0)
     }
 
     @Test fun shopDeadlineUsesElapsedTimeOnlyForLivePlanning() {
@@ -399,6 +499,33 @@ class LabyrinthGlobalShopPolicyTest {
         nanos++
         assertThrows(java.util.concurrent.TimeoutException::class.java) { live.reserveEstimate() }
         offline.reserveEstimate()
+    }
+
+    @Test fun completedPurchaseSurvivesBudgetOrDeadlineAndNextGenerationReplans() {
+        for (timeout in listOf(false, true)) {
+            var nanos = 0L
+            var calls = 0
+            val policy = LabyrinthShopPolicy(planningNanoTime = { nanos })
+            val ctx = context(5, 4500, listOf(node(501, 5, Node.SHOP))).copy(remainingGraph = null,
+                observedRelicIds = setOf(50009), maxPlanningStates = if (timeout) 1000 else 4,
+                upcomingExams = listOf(BattleExam(17, 5, true, isFinalBoss = true)),
+                passEstimator = BattlePassEstimator { _, _ ->
+                    if (++calls == 2 && timeout) nanos += SHOP_PLANNING_TIMEOUT_MS * 1_000_000
+                    win(30.0)
+                })
+            val first = policy.decide(5, listOf(imprint("first"), imprint("second").copy(observedPrice = 2000)),
+                emptyList(), refreshAvailable = true, planningContext = ctx, acquiredCharacterIds = (1..5).map(Int::toString).toSet(),
+                stockVersion = ShopStockVersion(1, 0)) as LabyrinthShopDecision.BuyRoleImprint
+            assertEquals("first", first.item.slotId)
+            assertEquals(pathBSource(true), first.planningSource)
+            assertTrue(first.reason, first.reason.contains("采用已算完"))
+            assertEquals(2, calls)
+            val next = policy.decide(5, emptyList(), emptyList(), refreshAvailable = false, planningContext = ctx.copy(maxPlanningStates = 1000),
+                acquiredCharacterIds = (1..5).map(Int::toString).toSet(), stockVersion = ShopStockVersion(1, 1))
+            assertEquals(pathBSource(true), next.planningSource)
+            assertFalse((next as LabyrinthShopDecision.Close).reason.contains("采用已算完"))
+            assertEquals(3, calls)
+        }
     }
 
     @Test fun aCancelledWorkerCannotMarkTheNextCalculationInTheSameVisitDegraded() {

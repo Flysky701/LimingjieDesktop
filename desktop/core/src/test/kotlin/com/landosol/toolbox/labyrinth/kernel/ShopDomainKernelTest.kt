@@ -14,8 +14,11 @@ import com.landosol.toolbox.labyrinth.LabyrinthObservedRelic
 import com.landosol.toolbox.labyrinth.LabyrinthRouteJson
 import com.landosol.toolbox.labyrinth.LabyrinthPostEntryActionKind
 import com.landosol.toolbox.labyrinth.LabyrinthPostEntryActionKind.*
+import com.landosol.toolbox.labyrinth.Batch2SessionFixture
+import com.landosol.toolbox.labyrinth.LabyrinthAlphaRupeeLedger
 import com.landosol.toolbox.labyrinth.LabyrinthRelicIdentityGate
 import com.landosol.toolbox.labyrinth.LabyrinthRelicMark.ACCELERATION
+import com.landosol.toolbox.labyrinth.LabyrinthRelicStackLedger
 import com.landosol.toolbox.labyrinth.LabyrinthShopDecision
 import com.landosol.toolbox.labyrinth.LabyrinthBalancedPlanningSlot
 import com.landosol.toolbox.labyrinth.concurrent.LabyrinthFourThreadRuntime
@@ -1300,12 +1303,118 @@ class ShopDomainKernelTest {
         }
     }
 
-    private class Fixture(var area: Int = 1, private val policy: LabyrinthShopPolicy = LabyrinthShopPolicy()) {
+    @Test fun areaFourFirstShelfPlansOnceAndPurchasesSpecialRelicThroughSession() =
+        runBlocking(LabyrinthFourThreadRuntime.controlDispatcher) {
+            val block = LabyrinthNodeJson(4, 6, 1, 40601, LabyrinthNodeTypes.SHOP, null, emptyList(), false)
+            val route = LabyrinthRouteJson(1, 1, 5, 1, false, false, "fixture", emptyList(), emptyList(),
+                listOf(block), listOf(block), currentBlockId = block.blockId)
+            val f = Batch2SessionFixture(route = route)
+            val policy = LabyrinthShopPolicy(refreshEnabled = false, planningInputs = {
+                (f.invoke("buildRunPlanningContext", true) as LabyrinthRunPlanningContext) to emptySet()
+            })
+            val slot = LabyrinthBalancedPlanningSlot<List<Any?>, LabyrinthShopDecision>(this, f.clock::get, {})
+            policy.planningSlot = slot
+            val special = relic("30001").copy(attribute = "特殊", attributeBonus = "0", rarity = 3)
+            fun viewport(firstRow: Int): LabyrinthEntryFrameResult {
+                val cards = (0..5).map { index ->
+                    val row = firstRow + index / 3
+                    val col = index % 3
+                    val rect = EntryPixelRect(400 + col * 240, 300 + index / 3 * 200, 120, 60)
+                    val match = if (row == 0 && col == 0) special else relic("22001")
+                    relicItem(match.copy(slotId = "slot-$index")).copy(slotId = "slot-$index", screenRect = rect,
+                        buyButtonRect = rect, observedPrice = if (match == special) 4000 else 1800)
+                }
+                val top = firstRow == 0
+                val frame = shelf(*cards.toTypedArray(), coins = 4000, visual = 71L + firstRow)
+                return frame.copy(shopObservation = requireNotNull(frame.shopObservation).copy(rowPitchPixels = 200,
+                    viewport = LabyrinthShopViewport(top, !top, firstRow * 1000, firstRow * 200.0)))
+            }
+            suspend fun feed(frame: LabyrinthEntryFrameResult) {
+                assertNotNull(f.session.state.value.message, f.session.state.value.sessionId)
+                f.feed(frame, f.clock.get() + 1_500L)
+                f.awaitActions()
+            }
+            suspend fun untilInput(frame: LabyrinthEntryFrameResult) {
+                val before = f.calls.get()
+                repeat(6) {
+                    feed(frame)
+                    if (f.calls.get() > before) return
+                }
+                fail(f.session.state.value.message)
+            }
+            try {
+                f.start()
+                f.set("pathBPlanningEnabled", true)
+                f.set("shopPolicy", policy)
+                (f.get("relicStackLedger") as LabyrinthRelicStackLedger).received("22001", null, 0, 0L, null)
+                val top = viewport(0)
+                untilInput(top)
+                untilInput(viewport(1))
+                repeat(2) { feed(top) }
+                val ledger = f.get("alphaRupeeLedger") as LabyrinthAlphaRupeeLedger
+                val initialShelf = requireNotNull(ledger.initialShopShelf(block.blockId))
+                assertEquals(9, initialShelf.size)
+                assertEquals(initialShelf, requireNotNull(policy.requestedPlanningKey)[18])
+                withTimeout(5_000L) { while (slot.busy) yield() }
+                untilInput(top)
+                assertEquals(1L, slot.submittedCount)
+                untilInput(confirmation(special))
+                untilInput(frame(SHOP_PURCHASE_COMPLETE))
+                val receipts = f.session.kernelRuntime.log.filter(KernelDomain.SHOP, K.ACTION_RECEIPT_OBSERVED)
+                    .map { (it.payload as ActionReceiptPayload).choiceId }
+                assertEquals(listOf(SHOP_BUY_RELIC, SHOP_CONFIRM_RELIC, SHOP_CLOSE_PURCHASE_COMPLETE).map { it.name }, receipts)
+                assertEquals(listOf("30001"), f.session.state.value.observedRelics.map { it.relicId })
+                assertFalse(f.invoke("prepareRelicAcquisition", special) as Boolean)
+                assertTrue((f.get("relicStackLedger") as LabyrinthRelicStackLedger).stacks.isEmpty())
+            } finally { f.close() }
+        }
+
+    @Test fun relicIdentityWaitExplainsUnconfirmedFramesAndRejectedPreparation() {
+        val diagFixture = Fixture(canPrepare = { false })
+        val normalRelic = relic("diag-1")
+        val normalStock = shop(relicItem(normalRelic))
+        val wait1 = diagFixture.plan(normalStock, 2_000L)
+        assertWait(wait1, "2帧身份尚未一致")
+        assertTrue(wait1.waitReason.orEmpty().contains("relicId=diag-1"))
+        assertTrue(wait1.waitReason.orEmpty().contains("attribute=${ACCELERATION.label}"))
+        assertTrue(wait1.waitReason.orEmpty().contains("bonus=2"))
+        val wait2 = diagFixture.plan(normalStock, 2_100L)
+        assertWait(wait2, "台账预登记被拒绝")
+        assertTrue(wait2.waitReason.orEmpty().contains("relicId=diag-1"))
+    }
+
+    @Test fun purchaseCompactionIsIdempotentAcrossCloseAndCharacterJoinedFollowUp() {
+        val f = Fixture()
+        val stock = shop(imprintItem())
+        val initialGen = f.module.shopRefreshTransaction.stockVersion.generation
+
+        f.perform(f.plan(stock, 1_000L).expectAction(SHOP_BUY_IMPRINT), 1_000L)
+        f.perform(f.plan(confirmation(null), 1_100L).expectAction(SHOP_CONFIRM_IMPRINT), 1_100L)
+        f.perform(f.plan(frame(SHOP_PURCHASE_COMPLETE), 1_200L).expectAction(SHOP_CLOSE_PURCHASE_COMPLETE), 1_200L)
+        assertEquals(initialGen + 1, f.module.shopRefreshTransaction.stockVersion.generation)
+
+        // Duplicate follow-up compaction (e.g. CLOSE_CHARACTER_JOINED after choice imprint) must be a no-op.
+        f.module.onPurchaseCompacted(1_500L)
+        assertEquals(initialGen + 1, f.module.shopRefreshTransaction.stockVersion.generation)
+
+        // Next purchase resets compaction guard and compacts once again.
+        f.perform(f.plan(stock, 2_000L).expectAction(SHOP_BUY_IMPRINT), 2_000L)
+        f.perform(f.plan(confirmation(null), 2_100L).expectAction(SHOP_CONFIRM_IMPRINT), 2_100L)
+        f.perform(f.plan(frame(SHOP_PURCHASE_COMPLETE), 2_200L).expectAction(SHOP_CLOSE_PURCHASE_COMPLETE), 2_200L)
+        assertEquals(initialGen + 2, f.module.shopRefreshTransaction.stockVersion.generation)
+    }
+
+    private class Fixture(
+        var area: Int = 1,
+        private val policy: LabyrinthShopPolicy = LabyrinthShopPolicy(),
+        allowSpecial: Boolean = false,
+        private val canPrepare: (LabyrinthRelicMatch) -> Boolean = { true },
+    ) {
         private var now = 0L
         val runtime = KernelRuntime(clock = { now })
         val module = ShopDomainModule(runtime)
         val cancelled = mutableListOf<String?>()
-        private val identity = LabyrinthRelicIdentityGate()
+        private val identity = LabyrinthRelicIdentityGate(allowSpecial = allowSpecial)
 
         init {
             runtime.registerModule(module)
@@ -1317,7 +1426,7 @@ class ShopDomainKernelTest {
                  acquired: List<LabyrinthObservedRelic> = emptyList()): ShopPlanOutcome {
             now = at
             return module.planShopPage(result, result.observation.state, policy, area, acquired,
-                mapOf(ACCELERATION to 6), identity, { true }, { cancelled.add(it) },
+                mapOf(ACCELERATION to 6), identity, canPrepare, { cancelled.add(it) },
                 result.frameWidth, result.frameHeight, at, observedAlphaCoin = coins, scrollStage = scroll,
                 purchaseAlreadyObserved = purchaseAlreadyObserved, capturedAt = capturedAt)
         }

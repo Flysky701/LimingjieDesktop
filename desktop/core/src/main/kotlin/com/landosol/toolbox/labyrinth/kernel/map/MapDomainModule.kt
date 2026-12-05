@@ -89,6 +89,11 @@ class MapDomainModule(
             PendingNodeTransition(target.nodeId, target.nodeType, at, at, encounterId = encounterId).also { pending = it }
         }
 
+    internal fun discardRouteClick() = synchronized(runtime) {
+        pending = null
+        stableFrames = 0
+    }
+
     internal fun acceptRouteConfirmation(targetId: Long, at: Long): PendingNodeTransition? = synchronized(runtime) {
         pending?.takeIf { it.targetNodeId == targetId }?.let {
             it.copy(confirmedAtMillis = at, confirmationAttempts = it.confirmationAttempts + 1).also { next ->

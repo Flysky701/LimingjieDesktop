@@ -138,6 +138,25 @@ class NodeClickAdmissionTest {
         }
     }
 
+    @Test fun `lone Boss platform stays visible without binding or tapping shop 30601`() {
+        val current = node(30501, LabyrinthNodeTypes.EVENT).copy(nextBlockIds = listOf(30601))
+        val shop = node(30601, LabyrinthNodeTypes.SHOP)
+        val platform = classification(LabyrinthNodeTypes.BOSS, 0.99).copy(templateId = "node.boss.platform")
+        val session = LabyrinthNodeSession()
+        session.initialize(listOf(current, shop), listOf(current, shop), NodeTemplateSet(emptyMap()), current.blockId)
+        val action = session.processClassifications(listOf(platform))
+        val match = requireNotNull(session.getLastMatchResult())
+        assertTrue(match.topologyMappings.none { it.blockId == shop.blockId })
+        assertEquals(listOf(platform), session.getLastClassifications())
+        assertTrue(action is NodeAction.TypeConflict && action.detectedBlockType == LabyrinthNodeTypes.BOSS)
+
+        val boss = node(30701, LabyrinthNodeTypes.BOSS)
+        val aligned = NodeTopologyMapper().map(listOf(platform), listOf(shop, boss), current.column,
+            reachableNodeIds = setOf(shop.blockId), preferredNodeId = shop.blockId)
+        assertEquals(boss.blockId, aligned.mappings.single().blockId)
+        assertEquals(NodeTopologyBindingKind.FULL_COLUMN, aligned.mappings.single().bindingKind)
+    }
+
     @Test fun `planner keeps Boss conflict even with a high confidence full mapping`() {
         for ((expected, detected) in listOf(
             LabyrinthNodeTypes.BOSS to LabyrinthNodeTypes.SHOP,

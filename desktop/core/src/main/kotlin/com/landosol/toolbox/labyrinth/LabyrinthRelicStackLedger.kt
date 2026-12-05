@@ -54,6 +54,12 @@ internal class LabyrinthRelicStackLedger {
         it.verifying.putAll(verifying); it.evidenceAfter.putAll(evidenceAfter)
     }
 
+    fun ownedRelicIds(): Set<String> = ownedIds.toSet()
+
+    fun isOwned(relicId: String): Boolean = relicId in ownedIds
+
+    fun prepareSpecial(relicId: String): Boolean = relicId !in ownedIds
+
     fun prepare(relicId: String, mark: LabyrinthRelicMark, bonus: Int, fallbackBefore: Int?): Boolean {
         if (relicId in ownedIds || bonus <= 0) return false
         if (relicId !in acquisitions) {

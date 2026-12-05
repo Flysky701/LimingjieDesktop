@@ -1,6 +1,7 @@
 package com.landosol.toolbox.labyrinth
 
 import com.landosol.toolbox.automation.*
+import com.landosol.toolbox.core.logging.AppLogger
 import com.landosol.toolbox.labyrinth.concurrent.LabyrinthFourThreadRuntime
 import com.landosol.toolbox.labyrinth.node.*
 import com.landosol.toolbox.labyrinth.vision.*
@@ -24,6 +25,7 @@ class NodeClickSessionGuardTest {
         val boss: Boolean = false,
         val balanced: Boolean = true,
         private val blockNative: Boolean = false,
+        val route: LabyrinthRouteJson = route(type, boss),
     ) {
         val manager = AutomationSessionManager()
         val clock = AtomicLong(System.currentTimeMillis())
@@ -41,7 +43,7 @@ class NodeClickSessionGuardTest {
         private var sequence = 0L
         var lastAcceptedAt = 0L
             private set
-        val route = route(type, boss)
+        val savedCursors = java.util.concurrent.CopyOnWriteArrayList<Long>()
         val nodes = LabyrinthNodeSession()
         val backend = object : AutomationActionBackend {
             override suspend fun execute(action: AutomationAction): AutomationBackendResult {
@@ -68,6 +70,8 @@ class NodeClickSessionGuardTest {
             actionsAvailable = { true },
             clock = { clock.get() },
             routeLoader = { route },
+            routeProgressSaver = { _, _, cursor -> savedCursors.add(cursor) },
+            routeReplanSaver = { _, _, _, cursor -> savedCursors.add(cursor) },
             routeExecutionGate = { LabyrinthExecutionGateResult.Allowed(route, "synthetic route admitted") },
             nodeTemplateLoader = { NodeTemplateSet(emptyMap()) },
             nodeSessionFactory = { nodes },
@@ -217,6 +221,133 @@ class NodeClickSessionGuardTest {
                 )
             }
         }
+    }
+
+    private fun areaFourRoute(cursor: Long): LabyrinthRouteJson {
+        fun node(id: Long, type: Int, vararg next: Long) = LabyrinthNodeJson(4, (id / 100 % 100).toInt(),
+            (id % 100).toInt(), id, type, null, next.toList(), false)
+        val nodes = listOf(node(40302, LabyrinthNodeTypes.EX_BATTLE, 40402),
+            node(40402, LabyrinthNodeTypes.EVENT, 40501, 40502), node(40501, LabyrinthNodeTypes.NORMAL_BATTLE))
+        return LabyrinthRouteJson(1, 1, 5, 1, false, false, "fixture", emptyList(), emptyList(),
+            nodes, nodes + listOf(node(40301, LabyrinthNodeTypes.LINK), node(40401, LabyrinthNodeTypes.SHOP),
+                node(40502, LabyrinthNodeTypes.LINK)), currentBlockId = cursor)
+    }
+
+    @Test fun delayedExRewardDiscardsTheUnconfirmedEventTapBeforeSavingAndAllowsRetry() = runBlocking {
+        val f = Fixture(type = LabyrinthNodeTypes.EVENT, balanced = false, route = areaFourRoute(40302))
+        try {
+            f.start()
+            var at = f.clock.get()
+            val base = f.frame()
+            val map = base.copy(nodeClassifications = base.nodeClassifications.map { it.copy(column = 2, row = 1) })
+            suspend fun feed(frame: LabyrinthEntryFrameResult, elapsed: Long = 100) {
+                at += elapsed
+                f.feedFull(frame, at)
+                f.awaitActions()
+            }
+            feed(f.frame(page = LabyrinthEntryPageState.BATTLE_RESULT))
+            assertEquals(true, f.get("battleCompletionPendingSettle"))
+            val emptyMap = map.copy(nodeClassifications = emptyList())
+            feed(emptyMap)
+            // Noisy BATTLE_RESULT flicker must NOT reset the monotonic grace timer once NODE_SELECTION started.
+            feed(f.frame(page = LabyrinthEntryPageState.BATTLE_RESULT), 500)
+            feed(emptyMap, 1_999)
+            assertEquals(true, f.get("battleCompletionPendingSettle"))
+            feed(emptyMap, 1)
+            assertEquals(false, f.get("battleCompletionPendingSettle"))
+            feed(f.frame(page = LabyrinthEntryPageState.BATTLE_RESULT))
+            feed(map, 2_500)
+            repeat(2) { feed(map) }
+            assertEquals(false, f.get("battleCompletionPendingSettle"))
+            val tapped = requireNotNull(f.get("pendingNodeTransition") as? PendingNodeTransition) {
+                "${f.session.state.value.message} ${f.session.state.value.frameTrace}\n" +
+                    AppLogger.snapshot().decodeToString().lines().takeLast(15).joinToString("\n")
+            }
+            assertEquals(40402L, tapped.blockId)
+            assertEquals(LabyrinthNodeTypes.EX_BATTLE, tapped.confirmedSourceBlockType)
+            assertEquals(0, tapped.confirmationAttempts)
+
+            // A single noisy RELIC_CHOICE frame must NOT prematurely erase the pending transition.
+            feed(f.frame(page = LabyrinthEntryPageState.RELIC_CHOICE), 100)
+            assertNotNull(f.get("pendingNodeTransition"))
+            // Sustained RELIC_CHOICE across multi-frame stability (>= 3 frames & >= 450ms) cancels the unconfirmed tap.
+            feed(f.frame(page = LabyrinthEntryPageState.RELIC_CHOICE), 250)
+            feed(f.frame(page = LabyrinthEntryPageState.RELIC_CHOICE), 250)
+            assertNull(f.get("pendingNodeTransition"))
+            assertEquals(40302L, f.nodes.currentNode()?.blockId)
+            assertEquals(LabyrinthNodeTypes.EX_BATTLE, f.get("activeNodeType"))
+            assertEquals(LabyrinthCombatKind.EX, f.session.state.value.combatContext?.kind)
+            assertTrue(f.savedCursors.isEmpty())
+            feed(map, 2_500)
+            repeat(2) { feed(map) }
+            assertEquals(40402L, (f.get("pendingNodeTransition") as PendingNodeTransition).blockId)
+            val dialog = map.copy(nodeMoveConfirmation = LabyrinthNodeMoveConfirmationObservation(1.0,
+                f.rect, f.rect.copy(left = 200)))
+            repeat(2) { feed(dialog, 1_500) }
+            assertEquals(1, (f.get("pendingNodeTransition") as PendingNodeTransition).confirmationAttempts)
+            feed(f.frame(page = LabyrinthEntryPageState.EVENT_CHOICE))
+            assertEquals(40402L, f.nodes.currentNode()?.blockId)
+            withTimeout(2_000L) { while (f.savedCursors.isEmpty()) yield() }
+            assertEquals(listOf(40402L), f.savedCursors)
+        } finally { f.close() }
+    }
+
+    @Test fun offscreenTargetRequestsAScrollWithoutAccumulatingClickStability() = runBlocking {
+        val f = Fixture(balanced = false)
+        try {
+            f.start()
+            val empty = f.frame().copy(nodeClassifications = emptyList())
+            val at = f.clock.get()
+            val before = AppLogger.snapshot().decodeToString().lineSequence().lastOrNull { it.isNotBlank() }
+            repeat(5) { f.feedFull(empty, at + (it + 1) * 400L) }
+            f.awaitActions()
+            assertTrue(f.session.state.value.message, f.lastAction.get() is AutomationAction.Swipe)
+            assertEquals(0, f.get("pendingNodeClickStableFrames"))
+            val snapshot = AppLogger.snapshot().decodeToString()
+            val logs = before?.let { snapshot.substringAfterLast(it) } ?: snapshot
+            assertTrue(logs.contains("node-target-offscreen"))
+            assertTrue(logs.contains("node-scroll-request"))
+            assertFalse(logs.contains("node-target-invalid"))
+        } finally { f.close() }
+    }
+
+    @Test fun inactiveEventConflictWithAnActiveSiblingRollsBackOneStepOnlyThenRearmsAScan() = runBlocking {
+        val f = Fixture(balanced = false, route = areaFourRoute(40402))
+        try {
+            f.start()
+            val target = requireNotNull(f.nodes.currentRouteTarget())
+            val conflict = NodePositionConflict(target.blockId, target.blockType, LabyrinthNodeTypes.EVENT,
+                visualColumn = 2, visualRow = 1, confidence = 0.95, sourceClickable = false)
+            val match = NodeMatchResult(40402, LabyrinthNodeTypes.EVENT, target, emptyList(), isComplete = false,
+                conflicts = listOf(conflict, conflict.copy(blockId = 40502, expectedBlockType = LabyrinthNodeTypes.LINK,
+                    visualRow = 2, sourceClickable = true)))
+            fun nudge() = f.invoke("requestNodeMapNudge", f.id, "target", target.blockId, 1280, 720, f.clock.get(),
+                "", emptyList<EntryPixelRect>(), "route-target-visible-but-not-active")
+            fun exhaust() {
+                f.nodes.javaClass.getDeclaredField("lastMatchResult").apply { isAccessible = true }.set(f.nodes, match)
+                f.set("nodeRecoveryNudgeBlockId", target.blockId)
+                f.set("nodeRecoveryNudgeCount", MAX_NODE_RECOVERY_NUDGES)
+                nudge()
+            }
+            val ledger = f.get("alphaRupeeLedger") as LabyrinthAlphaRupeeLedger
+            ledger.onBlockCleared(40402L, 4, LabyrinthNodeTypes.EVENT, areaEnd = false, timestampMillis = f.clock.get())
+            assertTrue(ledger.entries.any { it.txKey == "clear:40402" })
+            assertEquals(NodeAction.WaitForLoad, LabyrinthNodeActionPlanner().planAction(match))
+            exhaust()
+            assertEquals(40302L, f.nodes.currentNode()?.blockId)
+            assertEquals(40402L, f.nodes.currentRouteTarget()?.blockId)
+            assertFalse("rollback must retract optimistic clear for unplayed 40402",
+                ledger.entries.any { it.txKey == "clear:40402" })
+            f.nodes.afterClick(40402)
+            exhaust()
+            assertEquals(40402L, f.nodes.currentNode()?.blockId)
+            nudge()
+            f.awaitActions()
+            assertTrue(f.lastAction.get() is AutomationAction.Swipe)
+            assertEquals(1, f.get("nodeScrollAttempts"))
+            assertEquals(0, f.get("nodeRecoveryNudgeCount"))
+            assertEquals(listOf(40302L), f.savedCursors)
+        } finally { f.close() }
     }
 
     @Test fun allSixOrdinaryNodeTypesUseTheActualSharedClickPath() = runBlocking {

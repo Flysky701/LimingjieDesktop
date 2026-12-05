@@ -1,6 +1,9 @@
 package com.landosol.toolbox.labyrinth
 
 import com.landosol.toolbox.automation.capture.RefCountedFrameLease
+import com.landosol.toolbox.core.logging.AppLogger
+import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext
+import com.landosol.toolbox.labyrinth.kernel.planning.ShopStockVersion
 import com.landosol.toolbox.labyrinth.concurrent.LabyrinthFourThreadRuntime
 import com.landosol.toolbox.labyrinth.concurrent.LabyrinthHelpingExecutor
 import java.util.concurrent.CountDownLatch
@@ -143,6 +146,38 @@ class Batch5PlanningAndDiagnosticTest {
         assertEquals(1, adopted)
         assertNull(poll(0))
         withTimeout(2_000) { while (slot.busy) yield() }
+    }
+
+    @Test fun degradedShopGenerationsPublishLocallyAfterInvalidationAndLogOneStackPerVisit() = runBlocking(control) {
+        for (area in listOf(2, 4)) {
+            val failure = IllegalStateException("shop-generation-test-$area")
+            val policy = LabyrinthShopPolicy(planningNanoTime = { throw failure })
+            var now = 1000L
+            val slot = LabyrinthBalancedPlanningSlot<List<Any?>, LabyrinthShopDecision>(this, { now }, {})
+            policy.planningSlot = slot
+            val ctx = LabyrinthRunPlanningContext(true, 5, area, emptyList(), 1, false, false,
+                emptySet(), emptyMap(), 1000, passEstimator = null, cacheFingerprint = "")
+            fun poll(generation: Long) = policy.decide(area, emptyList(), emptyList(), refreshAvailable = false,
+                planningContext = ctx, stockVersion = ShopStockVersion(83, generation))
+            assertTrue(poll(0) is LabyrinthShopDecision.Wait)
+            withTimeout(2000) { while (slot.busy) yield() }
+            assertTrue(poll(0) is LabyrinthShopDecision.Close)
+            slot.confirmConsumed(requireNotNull(policy.requestedPlanningKey))
+            for (generation in 1L..3L) {
+                slot.invalidate()
+                now++
+                assertTrue(poll(generation) is LabyrinthShopDecision.Close)
+                val key = requireNotNull(policy.requestedPlanningKey)
+                assertTrue(slot.isReadyFor(key))
+                assertEquals(now, slot.readyAt)
+                slot.confirmConsumed(key)
+                assertFalse(slot.busy)
+            }
+            assertEquals(1L, slot.submittedCount)
+            val lines = AppLogger.snapshot().decodeToString().lines()
+            assertEquals(1, lines.count { it == failure.toString() })
+            assertTrue(lines.count { "W PathB: 区域${area}商店 访次=83" in it } >= 4)
+        }
     }
 
     @Test fun failedRecoveryIsTerminalForItsKeyOnCompletionAndTimeout() = runBlocking(control) {

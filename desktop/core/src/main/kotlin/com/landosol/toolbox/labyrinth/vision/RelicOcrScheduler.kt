@@ -29,7 +29,8 @@ internal class RelicOcrScheduler(
         var attempts: Int = 0,
         var read: Read? = null,
         var touchedAt: Long = Long.MIN_VALUE,
-        var rearmed: Boolean = false,
+        var recoveryActive: Boolean = false,
+        var recoveryFailures: Int = 0,
     )
     private val slots = mutableMapOf<String, Slot>()
     private var epoch = 0L
@@ -39,6 +40,7 @@ internal class RelicOcrScheduler(
     private var lastStart = Long.MIN_VALUE
     private var nextStart = Long.MIN_VALUE
     private var lastCompletionAt = Long.MIN_VALUE
+    private var consecutiveEmptyCompletions = 0
 
     /**
      * When the engine last answered anything, for any slot.
@@ -52,6 +54,7 @@ internal class RelicOcrScheduler(
     @Synchronized fun clear() {
         slots.clear()
         epoch++
+        consecutiveEmptyCompletions = 0
     }
 
     @Synchronized fun cached(slot: String, fingerprint: Long): Read? {
@@ -67,7 +70,7 @@ internal class RelicOcrScheduler(
     @Synchronized fun isExhaustedWithoutRead(slot: String, fingerprint: Long): Boolean {
         val state = slots[slot]?.takeIf { it.fingerprint == fingerprint } ?: return false
         val inFlight = pending?.let { it.slot == slot && it.fingerprint == fingerprint && it.epoch == epoch } == true
-        return !inFlight && state.read == null && state.attempts >= maximumAttempts
+        return !inFlight && state.read == null && state.attempts >= slotBudget(state)
     }
 
     @Synchronized fun request(slot: String, fingerprint: Long, capturedAtMillis: Long = Long.MIN_VALUE): Ticket? {
@@ -78,7 +81,7 @@ internal class RelicOcrScheduler(
             pending = null
             pendingIssuedAt = Long.MIN_VALUE
         }
-        if (pending != null || state.attempts >= maximumAttempts) return null
+        if (pending != null || isConfirmed(state) || state.attempts >= slotBudget(state)) return null
         // Enforce repeat spacing only when re-reading the same slot; distinct unread slots
         // (e.g. 6 shop items or 3 relic cards) dispatch back-to-back across frames without 350 ms
         // dead air, while still preventing multiple synchronous dispatches within the same timestamp.
@@ -100,7 +103,7 @@ internal class RelicOcrScheduler(
         ) return null
         state.attempts++
         lastStart = now
-        nextStart = now + spacingMillis
+        nextStart = now + retrySpacingMillis(state)
         return Ticket(slot, fingerprint, epoch, ++sequence, capturedAtMillis).also {
             pending = it
             pendingIssuedAt = now
@@ -120,21 +123,56 @@ internal class RelicOcrScheduler(
         // A -> B -> A creates a fresh slot for A while its original physical request is pending.
         if (state.attempts == 0) return false
         // Transient OCR errors / dropped requests must never poison the cache with Read(null).
-        val trimmed = text?.trim() ?: return state.attempts >= maximumAttempts
+        // Keep empty/null attempts within maximumAttempts so multi-variant crop callers advance promptly
+        // instead of stalling on one unreadable crop; progressive spacing still widens across retries.
+        val trimmed = text?.trim()
+        if (trimmed == null) {
+            state.recoveryFailures++
+            consecutiveEmptyCompletions++
+            return state.attempts >= slotBudget(state)
+        }
         val previous = state.read
+        if (trimmed.isEmpty()) {
+            state.recoveryFailures++
+            consecutiveEmptyCompletions++
+            state.read = if (previous != null && previous.text == trimmed) {
+                Read(trimmed, ticket.id, previous.confirmations + 1, ticket.capturedAtMillis)
+            } else {
+                Read(trimmed, ticket.id, capturedAtMillis = ticket.capturedAtMillis)
+            }
+            return state.attempts >= slotBudget(state)
+        }
+        // Clean non-blank read: step back consecutive empty completions and spacing to base when agreed/fresh.
+        consecutiveEmptyCompletions = 0
         if (previous != null && previous.text == trimmed) {
+            state.recoveryFailures = 0
+            if (lastStart != Long.MIN_VALUE) nextStart = minOf(nextStart, lastStart + spacingMillis)
             state.read = Read(trimmed, ticket.id, previous.confirmations + 1, ticket.capturedAtMillis)
-            return trimmed.isNotEmpty() || state.attempts >= maximumAttempts
+            return true
         }
+        val disagreed = previous != null && !previous.text.isNullOrEmpty()
         state.read = Read(trimmed, ticket.id, capturedAtMillis = ticket.capturedAtMillis)
-        // Two looks at the same pixels disagreed, so neither is confirmed and the budget is spent.
-        // Buy exactly one more read rather than leaving a caller that waits for agreement waiting
-        // for something that can no longer arrive.
-        if (previous != null && !state.rearmed) {
-            state.rearmed = true
-            state.attempts = maximumAttempts - 1
+        if (disagreed) {
+            state.recoveryActive = true
+            state.recoveryFailures++
+        } else {
+            if (state.attempts >= maximumAttempts) state.recoveryActive = true
+            state.recoveryFailures = 0
+            if (lastStart != Long.MIN_VALUE) nextStart = minOf(nextStart, lastStart + spacingMillis)
         }
-        return trimmed.isNotEmpty() || state.attempts >= maximumAttempts
+        return true
+    }
+
+    private fun slotBudget(state: Slot): Int =
+        if (state.recoveryActive) maxOf(maximumAttempts, RECOVERY_MAX_ATTEMPTS) else maximumAttempts
+
+    private fun isConfirmed(state: Slot): Boolean =
+        state.read?.let { !it.text.isNullOrEmpty() && it.confirmations >= maximumAttempts } == true
+
+    private fun retrySpacingMillis(state: Slot): Long {
+        val tier = maxOf(state.recoveryFailures, consecutiveEmptyCompletions)
+            .coerceIn(0, ESCALATED_SPACINGS.lastIndex)
+        return if (tier == 0) spacingMillis else maxOf(spacingMillis, ESCALATED_SPACINGS[tier])
     }
 
     private companion object {
@@ -146,5 +184,7 @@ internal class RelicOcrScheduler(
          */
         const val ABANDONED_SLOT_MILLIS = 1_500L
         const val DEFAULT_PENDING_TIMEOUT_MILLIS = 60_000L
+        const val RECOVERY_MAX_ATTEMPTS = 5
+        val ESCALATED_SPACINGS = longArrayOf(350L, 700L, 1_200L, 1_800L)
     }
 }

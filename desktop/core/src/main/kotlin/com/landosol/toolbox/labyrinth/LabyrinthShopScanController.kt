@@ -36,9 +36,15 @@ internal class LabyrinthShopScanController {
     private var stableFrames = 0
     private var stabilityStartedAt = Long.MIN_VALUE
     private var viewStartedAt = Long.MIN_VALUE
+    private val titleAttempts = mutableMapOf<String, Int>()
     private var lastReadView: ViewKey? = null
     private var lastReadSemantic: String? = null
     private var lastWasTop = false
+    private var lastWasBottom = false
+    private var mismatchFrames = 0
+    private var instabilityEscalation = 0
+    private var stabilityResets = 0
+    private var lastReacquireReason = "none"
     private var noMotionUp = 0
     private var noMotionDown = 0
     private var directionalSteps = 0
@@ -63,6 +69,9 @@ internal class LabyrinthShopScanController {
     @Synchronized fun reset(capturedAfter: Long = Long.MIN_VALUE) {
         clearCoverage()
         invalidateView(capturedAfter)
+        instabilityEscalation = 0
+        stabilityResets = 0
+        lastReacquireReason = "none"
     }
 
     /** Start another top-to-bottom scan pass from the already-read top viewport. */
@@ -102,18 +111,49 @@ internal class LabyrinthShopScanController {
         val missing = unreadSlots(shop)
         val semantic = if (missing.isEmpty()) semanticKey(shop) else null
         val key = readKey(shop, semantic)
-        if (complete && pendingSlots.isEmpty() && lastReadView == stable && stableFrames >= STABLE_FRAMES &&
+        val requiredStable = effectiveStableFrames()
+        if (complete && pendingSlots.isEmpty() && lastReadView == stable && stableFrames >= requiredStable &&
             (missing.isNotEmpty() || stable != key)) {
             // Begin a new verification window on the first loss of completed evidence.
             viewStartedAt = now
             stabilityStartedAt = now
         }
-        if (missing.isNotEmpty()) pendingSlots = missing
+        if (missing.isNotEmpty()) {
+            pendingSlots = missing
+            if (stable == key && pending == null) {
+                for (item in shop.items) {
+                    if (item.visibility != LabyrinthShopItemVisibility.FULL || item.status != LabyrinthShopItemStatus.AVAILABLE ||
+                        item.categoryState != LabyrinthShopCategoryState.READING) continue
+                    val previous = titleAttempts.getOrPut(item.slotId) { item.categoryAttempt }
+                    if (item.categoryAttempt > previous) {
+                        titleAttempts[item.slotId] = item.categoryAttempt
+                        viewStartedAt = now
+                    }
+                }
+            }
+        }
         if (readTimedOut(now) && missing.isNotEmpty())
             return fail("本页商品读取预算已耗尽，未完成覆盖，不回顶、不刷新")
+        val unexpectedPosition = action == null && lastReadView != null && lastReadView?.position != key.position
+        val unexpectedSemantic = action == null && lastReadView != null &&
+            semantic != null && lastReadSemantic != null && semantic != lastReadSemantic
+        val unexpectedChange = unexpectedPosition || unexpectedSemantic
+        if (unexpectedChange) mismatchFrames++ else mismatchFrames = 0
         if (stabilityStartedAt == Long.MIN_VALUE) stabilityStartedAt = now
-        if (stable == key) stableFrames++ else { stable = key; stableFrames = 1 }
-        if (stableFrames < STABLE_FRAMES) {
+        if (stable == key) {
+            stableFrames++
+        } else {
+            if (stable != null && lastReadView == null) {
+                stabilityResets++
+                if (stabilityResets >= STABILITY_RESETS_PER_ESCALATION) {
+                    stabilityResets = 0
+                    escalateInstability()
+                }
+            }
+            stable = key
+            stableFrames = 1
+        }
+        if (stableFrames < requiredStable) {
             if (now - stabilityStartedAt >= ITEM_READ_TIMEOUT) return fail("商店画面持续不稳定，保留诊断")
             return Step.Wait("等待商店列表位置和画面稳定")
         }
@@ -134,16 +174,21 @@ internal class LabyrinthShopScanController {
             }
             pending = null
             lastReadView = null; lastReadSemantic = null
+            mismatchFrames = 0
             viewStartedAt = now
         }
         if (viewStartedAt == Long.MIN_VALUE) viewStartedAt = now
         // Completed evidence cannot survive unowned scrolling, stock changes or reinterpretation.
-        if (action == null && lastReadView != null &&
-            ((lastReadView?.position != key.position) ||
-                (semantic != null && lastReadSemantic != null && semantic != lastReadSemantic))) {
+        if (unexpectedChange) {
+            if (mismatchFrames < MISMATCH_REACQUIRE_FRAMES) {
+                return Step.Wait("商店画面或商品语义变化，等待连续帧复核")
+            }
+            escalateInstability()
+            stabilityResets = 0
+            lastReacquireReason = buildReacquireReason(lastReadView?.position, key.position, lastReadSemantic, semantic)
             clearCoverage()
             invalidateView(capturedAt)
-            return Step.Reacquire("商店出现非预期位置或库存变化，撤销旧扫描完成证据")
+            return Step.Reacquire("商店出现非预期位置或库存变化（$lastReacquireReason），撤销旧扫描完成证据")
         }
         // Returning passes already covered views; it still must read the recovered top before ending.
         if (phase == Phase.RETURN_TOP && !atTop(shop)) return swipe(false)
@@ -179,6 +224,7 @@ internal class LabyrinthShopScanController {
         lastReadView = key; lastReadSemantic = semantic
         pendingSlots = emptyList()
         lastWasTop = atTop(shop)
+        lastWasBottom = atBottom(shop)
         if (phase != Phase.COMPLETE) {
             if (!wholeShelf || !atBottom(shop) || !shop.hasEdgePartial(top = false)) alignmentAttempts = 0
         } else if (seekTargetKey != null && seekTargetKey in currentOffers) {
@@ -249,7 +295,7 @@ internal class LabyrinthShopScanController {
             lastSwipeUp = action.up
         }
         currentOffers = emptyMap()
-        requiredAfter = completedAt + SETTLE_MILLIS
+        requiredAfter = completedAt + effectiveSettleMillis
         clearStability()
         return true
     }
@@ -267,7 +313,7 @@ internal class LabyrinthShopScanController {
             bottomCovered = false
             completedViews.remove(lastReadView)
         }
-        invalidateView(completedAt + SETTLE_MILLIS)
+        invalidateView(completedAt + effectiveSettleMillis)
     }
 
     @Synchronized fun wholeShelfItems(shop: LabyrinthShopObservation? = null): List<LabyrinthShopItemMatch> {
@@ -425,7 +471,10 @@ internal class LabyrinthShopScanController {
         "stableFrames" to stableFrames.toString(), "position" to (stable?.position?.toString() ?: "unknown"),
         "topRead" to topCovered.toString(), "bottomRead" to bottomCovered.toString(),
         "coveredViews" to completedViews.size.toString(), "unread" to pendingSlots.joinToString("、"),
-        "alignmentAttempts" to alignmentAttempts.toString(), "pendingAction" to (pending?.id?.toString() ?: "none"))
+        "alignmentAttempts" to alignmentAttempts.toString(), "pendingAction" to (pending?.id?.toString() ?: "none"),
+        "escalationTier" to instabilityEscalation.toString(),
+        "effectiveSettleMillis" to effectiveSettleMillis.toString(),
+        "lastReacquireReason" to lastReacquireReason)
 
     @Synchronized fun readingReason(shop: LabyrinthShopObservation): String? =
         unreadSlots(shop).takeIf { it.isNotEmpty() }?.joinToString("、")
@@ -450,12 +499,13 @@ internal class LabyrinthShopScanController {
         .joinToString("|") { if (it.status == LabyrinthShopItemStatus.DISABLED) it.slotId + ":DISABLED"
             else it.slotId + ":" + it.status + ":" + it.categoryState + ":" + it.kind + ":" +
                 (it.relicMatch?.relicId ?: "") + ":" +
-                (it.roleImprintLabel ?: "") + ":" + it.choiceRoleImprint + ":" + (it.titleText ?: "") }
+                (it.roleImprintLabel ?: "") + ":" + it.choiceRoleImprint + ":" + (it.observedPrice?.toString() ?: "") }
     private fun readKey(shop: LabyrinthShopObservation, semantic: String?): ViewKey {
         val position = shop.viewport?.position
         val last = lastReadView
         if (complete && pending == null && last?.position != null && position != null &&
-            last.fingerprint == shop.visualFingerprint && semantic != null && semantic == lastReadSemantic &&
+            semantic != null && semantic == lastReadSemantic &&
+            atTop(shop) == lastWasTop && atBottom(shop) == lastWasBottom &&
             abs(position - last.position) <= COMPLETE_POSITION_TOLERANCE) return last
         return ViewKey(shop.visualFingerprint, position)
     }
@@ -463,7 +513,7 @@ internal class LabyrinthShopScanController {
     private fun invalidateView(capturedAfter: Long) {
         generation++; phase = Phase.BROWSE; pending = null; requiredAfter = capturedAfter
         lastCapturedAt = Long.MIN_VALUE; lastFreshAt = Long.MIN_VALUE
-        lastReadView = null; lastReadSemantic = null; lastWasTop = false
+        lastReadView = null; lastReadSemantic = null; lastWasTop = false; lastWasBottom = false
         noMotionUp = 0; noMotionDown = 0; directionalSteps = 0; alignmentAttempts = 0; seekTargetKey = null; failure = null
         clearStability()
     }
@@ -480,11 +530,39 @@ internal class LabyrinthShopScanController {
     }
     private fun swipe(up: Boolean): Step = if (directionalSteps >= 6) fail("商店搜索达安全上限但未证实边界，保留诊断") else Step.Swipe(up)
     private fun fail(reason: String): Step.Stop { failure = reason; return Step.Stop(reason) }
-    private fun clearStability() { stable = null; stableFrames = 0; stabilityStartedAt = Long.MIN_VALUE; viewStartedAt = Long.MIN_VALUE }
+    private fun clearStability() {
+        stable = null
+        stableFrames = 0
+        stabilityStartedAt = Long.MIN_VALUE
+        viewStartedAt = Long.MIN_VALUE
+        mismatchFrames = 0
+        titleAttempts.clear()
+    }
+    private fun escalateInstability() {
+        if (instabilityEscalation < SETTLE_TIERS.lastIndex) instabilityEscalation++
+    }
+    internal val effectiveSettleMillis: Long @Synchronized get() = SETTLE_TIERS[instabilityEscalation]
+    // Keep the 2-frame match gate unchanged across escalation tiers so noisy captures do not stop on a 20s timeout;
+    // escalation adds settle patience via effectiveSettleMillis instead of tightening frame rejection.
+    private fun effectiveStableFrames(): Int = STABLE_FRAMES
+    private fun buildReacquireReason(oldPos: Int?, newPos: Int?, oldSemantic: String?, newSemantic: String?): String {
+        val parts = mutableListOf<String>()
+        if (oldPos != newPos) parts += "pos:$oldPos->$newPos"
+        if (oldSemantic != null && newSemantic != null && oldSemantic != newSemantic) {
+            val oldSlots = oldSemantic.split('|').associateBy { it.substringBefore(':') }
+            val newSlots = newSemantic.split('|').associateBy { it.substringBefore(':') }
+            val changed = (oldSlots.keys + newSlots.keys).filter { oldSlots[it] != newSlots[it] }
+            parts += "slots:${changed.joinToString(",").ifEmpty { "changed" }}"
+        }
+        return parts.joinToString("; ").ifEmpty { "unknown" }
+    }
     companion object {
         const val SETTLE_MILLIS = 700L
+        private val SETTLE_TIERS = longArrayOf(SETTLE_MILLIS, 1_100L, 1_600L, 2_200L, 3_000L)
         const val ITEM_READ_TIMEOUT = 20_000L
         private const val STABLE_FRAMES = 2
+        private const val MISMATCH_REACQUIRE_FRAMES = 2
+        private const val STABILITY_RESETS_PER_ESCALATION = 3
         private const val COMPLETE_POSITION_TOLERANCE = 15
         private const val ALIGN_WAIT = 1_500L
         private const val MAX_ALIGNMENT_ATTEMPTS = 2

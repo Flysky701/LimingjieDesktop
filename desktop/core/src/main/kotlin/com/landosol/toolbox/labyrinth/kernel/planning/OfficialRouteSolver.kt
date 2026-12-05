@@ -26,7 +26,9 @@ internal fun checkPlanningCancellation(checkCancelled: (() -> Unit)? = null) {
 }
 
 internal const val SHOP_PLANNING_TIMEOUT_MS = 3_000L
-internal const val SHOP_MODEL_ESTIMATE_LIMIT = 24
+internal const val SHOP_MODEL_ESTIMATE_LIMIT = 64
+
+internal fun quantizePlanningGold(gold: Int): Int = gold.coerceIn(0, BATTLE_MODEL_GOLD_CAP) / 500 * 500
 
 class PlanningBudget internal constructor(
     val limit: Int,
@@ -53,15 +55,15 @@ class PlanningBudget internal constructor(
     }
 
     internal companion object {
-        fun forShop(limit: Int, nanoTime: (() -> Long)?, cancelled: (() -> Unit)?): PlanningBudget {
-            if (nanoTime == null) return PlanningBudget(limit, cancelled, SHOP_MODEL_ESTIMATE_LIMIT)
+        fun forShop(limit: Int, nanoTime: (() -> Long)?, cancelled: (() -> Unit)?, modelLimit: Int = SHOP_MODEL_ESTIMATE_LIMIT): PlanningBudget {
+            if (nanoTime == null) return PlanningBudget(limit, cancelled, modelLimit)
             val start = nanoTime()
             return PlanningBudget(limit, {
                 cancelled?.invoke()
                 if (nanoTime() - start >= TimeUnit.MILLISECONDS.toNanos(SHOP_PLANNING_TIMEOUT_MS)) {
                     throw TimeoutException("整店规划超过 ${SHOP_PLANNING_TIMEOUT_MS}ms")
                 }
-            }, SHOP_MODEL_ESTIMATE_LIMIT)
+            }, modelLimit)
         }
     }
 
@@ -212,6 +214,7 @@ private class OfficialRouteSolver(
     private val checkCancelled: (() -> Unit)? = null,
     private val collectDistribution: Boolean = true,
     private val budget: PlanningBudget = PlanningBudget(maxStates, checkCancelled),
+    private val estimates: MutableMap<Pair<BattleExam, Position>, PassEstimate?> = mutableMapOf(),
 ) {
     private var stepCounter = 0
 
@@ -338,7 +341,6 @@ private class OfficialRouteSolver(
     private val segments = mutableMapOf<Pair<Long, Boolean>, Segment?>()
     private val shopThresholdTables = mutableMapOf<Pair<Long, ShopDiscountModel>, ShopThresholdTable>()
     private val baskets = mutableMapOf<ShopDiscountModel, ShopBaskets>()
-    private val estimates = mutableMapOf<Pair<BattleExam, Position>, PassEstimate?>()
     var usedModel = false
         private set
 
@@ -863,9 +865,15 @@ private class OfficialRouteSolver(
             (state.currentArea == exam.area || pos.assets.roles != currentRoles || pos.assets.relics.hasCoinBattleRelic())
 
     // Collection certainty controls admission to inference, but is not an input to the estimate.
-    private fun estimateKey(exam: BattleExam, pos: Position) =
-        exam to pos.copy(ticks = 0, gold = pos.gold.coerceIn(0, BATTLE_MODEL_GOLD_CAP),
+    private fun estimateKey(exam: BattleExam, pos: Position): Pair<BattleExam, Position> {
+        val gold = when {
+            pos.assets.relics.hasCoinBattleRelic() -> quantizePlanningGold(pos.gold)
+            exam.area != state?.currentArea -> quantizePlanningGold(pos.gold)
+            else -> pos.gold.coerceIn(0, BATTLE_MODEL_GOLD_CAP)
+        }
+        return exam to pos.copy(ticks = 0, gold = gold,
             assets = if (pos.assets.concrete) pos.assets.copy(concrete = false) else pos.assets)
+    }
 
     private fun shopLookupState(id: Long, pos: Position, used: Int, mode: Int): ShopLookupState {
         val fixedAssets = !modelAssets(pos.assets)
@@ -1460,7 +1468,7 @@ private class OfficialRouteSolver(
             if (key !in estimates) {
                 budget.reserveEstimate()
                 val battleState = requireNotNull(state).copy(currentArea = n.area, ownedCharacterIds = pos.assets.roles,
-                    relicIds = pos.assets.relics, alphaRupee = pos.gold, enhanceNodeIds = enhancements,
+                    relicIds = pos.assets.relics, alphaRupee = key.second.gold, enhanceNodeIds = enhancements,
                     reviveAvailable = pos.revive, reviveUsed = pos.reviveUsed, markStacks = pos.assets.marks,
                     checkCancelled = checkCancelled)
                 estimates[key] = (estimator as? ModelBattlePassEstimator)?.estimateRouteState(battleState, exam)
@@ -1584,18 +1592,21 @@ internal fun officialShopContinuationModel(
     if (node.blockType != Node.SHOP) return null
     val settings = planning.scoreSettings
     val shelves = planning.regularShopShelfModel ?: ShopShelfModel.forOwnedRelics(planning.observedRelicIds)
-    val alternatives = enhancementAlternatives(planning.enhanceNodeIds, state).map { ids ->
-        val openingRelics = OpeningEconomy.from(planning.guildId, ids).relicIds
-        openingRelics to OfficialRouteSolver(graph, settings, planning.difficulty, planning.targetScore, config,
+    val enhancements = enhancementAlternatives(planning.enhanceNodeIds, state)
+    val estimates = enhancements.associateWith { mutableMapOf<Pair<BattleExam, Position>, PassEstimate?>() }
+    fun solvers(policy: ScoreTargetGateConfig) = enhancements.map { ids ->
+        OpeningEconomy.from(planning.guildId, ids).relicIds to OfficialRouteSolver(graph, settings, planning.difficulty, planning.targetScore, policy,
             state.copy(openShop = null), ids, planning.passEstimator, shelves,
             emptySet(), config.shopPolicy.area4Stock(),
-            maxStates = maxStates, checkCancelled = checkCancelled, collectDistribution = false, budget = budget)
+            maxStates = maxStates, checkCancelled = checkCancelled, collectDistribution = false, budget = budget,
+            estimates = estimates.getValue(ids))
     }
+    val alternatives = solvers(config)
     val blockPts = if (block in planning.confirmedBlockIds) 0 else settings.blockPts.getValue(node.area)
     val areaPts = if (id in graph.areaEnds && node.area !in state.confirmedAreaIds)
         settings.areaClearPts.getValue(node.area) else 0
-    val evaluate: (ShopExitState) -> ShopContinuation = { exit ->
-        val forecasts = alternatives.map { (openingRelics, solver) ->
+    fun evaluate(exit: ShopExitState, solvers: List<Pair<Set<Int>, OfficialRouteSolver>>): ShopContinuation {
+        val forecasts = solvers.map { (openingRelics, solver) ->
             val relics = exit.relics + openingRelics
             val inferredPts = (openingRelics - exit.relics).size.toLong() * settings.relicPts
             val newTicks = (blockPts.toLong() + areaPts + inferredPts) * solver.rate
@@ -1607,7 +1618,7 @@ internal fun officialShopContinuationModel(
         val forecast = forecasts.minBy {
             if (planning.targetScore > 0) it.hit - config.lambdaRate * it.time else it.score
         }
-        ShopContinuation(forecast.score, forecast.hit, forecast.time, alternatives.any { (_, solver) -> solver.usedModel })
+        return ShopContinuation(forecast.score, forecast.hit, forecast.time, solvers.any { (_, solver) -> solver.usedModel })
     }
 
     val allAnonymousStock = alternatives.all { (_, solver) -> solver.isAnonymousStock }
@@ -1702,7 +1713,12 @@ internal fun officialShopContinuationModel(
             }
         } else null
 
+    // Exiting later shops is a feasible policy on the same route. Price it before expanding
+    // their baskets so even a long wallet-sensitive route can publish a completed decision.
+    val exitLaterShops by lazy { solvers(config.copy(shopPolicy = config.shopPolicy.copy(buyRelics = false))) }
     val support = ShopContinuationSupport(
+        boundedExit = if (coinBattleModel && alternatives.any { !it.second.hasNoDownstreamShopsAfter(id) })
+            { exit -> evaluate(exit, exitLaterShops) } else null,
         canonicalizeAnonymousShopState = canonicalizeShopState,
         canonicalizeAnonymousExit = canonicalizeExit,
         affineAnonymousClearProb = affineAnonymousClearProb,
@@ -1710,7 +1726,7 @@ internal fun officialShopContinuationModel(
         rolesMatterForAnonymousExit = coinBattleModel,
         exitUpperBound = exitUpperBound,
     )
-    return OfficialShopContinuationModel(evaluate, support)
+    return OfficialShopContinuationModel({ exit -> evaluate(exit, alternatives) }, support)
 }
 
 /** Reuse the same route memo across all candidate wallets and assets from the open shelf. */

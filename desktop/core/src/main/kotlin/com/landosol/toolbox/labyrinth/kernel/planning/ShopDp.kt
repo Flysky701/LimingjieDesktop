@@ -506,6 +506,8 @@ internal data class ShopContinuationSupport(
     val rolesMatterForAnonymousExit: Boolean = false,
     /** Exact admissible upper bound on objective(onExit(state) + extraTimeSeconds), or null if unavailable. */
     val exitUpperBound: ((ShopExitState, Double) -> Double?)? = null,
+    /** Feasible route policy for the first completed candidates when later shops are expensive. */
+    val boundedExit: ((ShopExitState) -> ShopContinuation)? = null,
 )
 
 /** Live whole-shop policy. Cash matters through onExit even when the current shop can refresh. */
@@ -529,6 +531,7 @@ internal fun planGlobalShopVisit(
     checkCancelled: (() -> Unit)? = null,
     budget: PlanningBudget = PlanningBudget(maxStates, checkCancelled),
     onBestPlan: ((GlobalShopPlan) -> Unit)? = null,
+    onDirectExitsScored: (() -> Unit)? = null,
 ): GlobalShopPlan {
     require(used >= 0 && initial.gold >= 0 && offers.map { it.itemId }.distinct().size == offers.size)
     require(isLastReachableShop || onExit != null)
@@ -574,6 +577,7 @@ internal fun planGlobalShopVisit(
         }
 
     if (!config.shopPolicy.buyRelics) return GlobalShopPlan(ShopFirstAction.Exit, invokeExit(initial), lazyOf(setOf(initial)))
+        .also { onBestPlan?.invoke(it) }
 
     fun exitValue(shopState: ShopExitState): ShopContinuation {
         val state = if (shopState.eligibleOwnedRoles.isEmpty()) shopState else shopState.copy(eligibleOwnedRoles = emptySet())
@@ -638,12 +642,52 @@ internal fun planGlobalShopVisit(
         return if (!nextConcrete && canonShop != null) canonShop(raw) else raw
     }
 
+    var bestPlan: GlobalShopPlan? = null
+    var bestPriority = Int.MAX_VALUE
+    var boundedIncumbent: GlobalShopPlan? = null
+    fun consider(plan: GlobalShopPlan, priority: Int) {
+        val current = bestPlan
+        if (current != null && !better(plan, current)) {
+            val winsTie = priority < bestPriority && abs(objective(plan.value) - objective(current.value)) <= 1e-9 &&
+                abs(plan.value.timeSeconds - current.value.timeSeconds) <= 1e-9
+            if (!winsTie) return
+        }
+        bestPlan = plan
+        bestPriority = priority
+        if (boundedIncumbent?.let { better(it, plan) } != true) onBestPlan?.invoke(plan)
+    }
+
+    val discount0 = discountFor(start)
+    val prices0 = IntArray(offers.size) { i -> offers[i].observedPrice ?: discount0.price(offers[i].basePrice) }
+    val seconds0 = DoubleArray(offers.size) { i -> config.shopPolicy.purchaseTime(offers[i]) }
+    if (onBestPlan != null) {
+        val scoreExit = continuationSupport.boundedExit ?: ::exitValue
+        consider(GlobalShopPlan(ShopFirstAction.Exit, scoreExit(start)), -1)
+        for ((index, item) in offers.withIndex()) {
+            val price = prices0[index]
+            if (price > start.gold || item.relicId in start.relics) continue
+            val role = if (item.choicePool.isEmpty()) item.characterId
+                else item.choicePool.asSequence().filterNot(start.eligibleOwnedRoles::contains).minOrNull() ?: continue
+            if (role in start.eligibleOwnedRoles) continue
+            val value = scoreExit(applyPurchase(start, item, price, role))
+            consider(GlobalShopPlan(ShopFirstAction.Buy(item.itemId, role),
+                value.copy(timeSeconds = value.timeSeconds + seconds0[index])), index)
+        }
+        if (continuationSupport.boundedExit != null) {
+            boundedIncumbent = bestPlan
+            bestPlan = null
+            bestPriority = Int.MAX_VALUE
+        }
+    }
+    onDirectExitsScored?.invoke()
+
     if (!anonymousRefreshes) {
-        fun solveFallback(position: FallbackPosition): GlobalShopPlan {
+        fun solveFallback(position: FallbackPosition, root: Boolean = false): GlobalShopPlan {
             fallbackPlans[position]?.let { return it }
             checkStep(newState = true)
             val (state, shelf, count) = position
             var best = GlobalShopPlan(ShopFirstAction.Exit, exitValue(state))
+            if (root) consider(best, -1)
             val discount = discountFor(state)
             for ((index, item) in shelf.withIndex()) {
                 val price = item.observedPrice ?: discount.price(item.basePrice)
@@ -659,6 +703,7 @@ internal fun planGlobalShopVisit(
                     val buy = GlobalShopPlan(ShopFirstAction.Buy(item.itemId, role),
                         next.value.copy(timeSeconds = next.value.timeSeconds + seconds))
                     if (better(buy, best)) best = buy
+                    if (root) consider(buy, index)
                 }
             }
             val fee = settings.refreshFeeOrNull(count)
@@ -675,11 +720,12 @@ internal fun planGlobalShopVisit(
                 )
                 val refresh = GlobalShopPlan(ShopFirstAction.Refresh(ShopRefreshQuote(stock, count, fee)), value)
                 if (better(refresh, best)) best = refresh
+                if (root) consider(refresh, Int.MAX_VALUE)
             }
             fallbackPlans[position] = best
             return best
         }
-        return solveFallback(FallbackPosition(start, offers, used))
+        return solveFallback(FallbackPosition(start, offers, used), root = true)
     }
 
     data class AnonymousBasket(val price: Int, val base: Long, val seconds: Double, val nonEmpty: Boolean)
@@ -834,11 +880,12 @@ internal fun planGlobalShopVisit(
     val canRefresh0 = used < refreshLimit && refreshButtonEnabled && fee0 != null
 
     if (hasDiscountRelicOnShelf || hasDuplicateRelicIdOnShelf) {
-        fun solveOrderSensitive(state: ShopExitState, shelf: List<ShopItem>): GlobalShopPlan {
+        fun solveOrderSensitive(state: ShopExitState, shelf: List<ShopItem>, root: Boolean = false): GlobalShopPlan {
             val pos = FallbackPosition(state, shelf, used)
             fallbackPlans[pos]?.let { return it }
             checkStep(newState = true)
             var best = GlobalShopPlan(ShopFirstAction.Exit, exitValue(state))
+            if (root) consider(best, -1)
             val discount = discountFor(state)
             for ((index, item) in shelf.withIndex()) {
                 val price = item.observedPrice ?: discount.price(item.basePrice)
@@ -853,6 +900,7 @@ internal fun planGlobalShopVisit(
                     val buy = GlobalShopPlan(ShopFirstAction.Buy(item.itemId, role),
                         next.value.copy(timeSeconds = next.value.timeSeconds + seconds))
                     if (better(buy, best)) best = buy
+                    if (root) consider(buy, index)
                 }
             }
             if (canRefresh0 && fee0!! <= state.gold) {
@@ -860,16 +908,16 @@ internal fun planGlobalShopVisit(
                 val refresh = GlobalShopPlan(ShopFirstAction.Refresh(ShopRefreshQuote(stock, used, fee0)),
                     refVal.copy(timeSeconds = refVal.timeSeconds + 1.0))
                 if (better(refresh, best)) best = refresh
+                if (root) consider(refresh, Int.MAX_VALUE)
             }
             fallbackPlans[pos] = best
             return best
         }
-        return solveOrderSensitive(start, offers)
+        return solveOrderSensitive(start, offers, root = true)
     }
 
     // Without relic 40003 on the shelf, purchase order on the visible shelf does not change cost or state.
     // Explore anonymous-converting items first so bestPlan is seeded cheaply before concrete choice pools.
-    val discount0 = discountFor(initial)
     val anonIndices = mutableListOf<Int>()
     val concreteNoChoiceIndices = mutableListOf<Int>()
     val choiceIndices = mutableListOf<Int>()
@@ -885,26 +933,6 @@ internal fun planGlobalShopVisit(
     val remainingQueries = Array<Set<String>>(ordered.size + 1) { emptySet() }
     for (i in ordered.indices.reversed()) {
         remainingQueries[i] = remainingQueries[i + 1] + offers[ordered[i]].queriedRoles()
-    }
-    val prices0 = IntArray(offers.size) { i -> offers[i].observedPrice ?: discount0.price(offers[i].basePrice) }
-    val seconds0 = DoubleArray(offers.size) { i -> config.shopPolicy.purchaseTime(offers[i]) }
-
-    var bestPlan: GlobalShopPlan? = null
-    var bestPriority = Int.MAX_VALUE
-
-    fun consider(action: ShopFirstAction, value: ShopContinuation, priority: Int) {
-        val current = bestPlan
-        if (current != null) {
-            val diff = objective(value) - objective(current.value)
-            val tied = abs(diff) <= 1e-9
-            val strictlyBetter = diff > 1e-9 || (tied && value.timeSeconds + 1e-9 < current.value.timeSeconds)
-            val winsTie = tied && abs(value.timeSeconds - current.value.timeSeconds) <= 1e-9 && priority < bestPriority
-            if (!strictlyBetter && !winsTie) return
-        }
-        val plan = GlobalShopPlan(action, value)
-        bestPlan = plan
-        bestPriority = priority
-        onBestPlan?.invoke(plan)
     }
 
     fun allRefreshedLevelsBeatBound(afterConcrete: ShopExitState, ub: Double): Boolean {
@@ -938,23 +966,19 @@ internal fun planGlobalShopVisit(
             visitedAnon[key] = accSec to firstOrigIdx
         }
         if (step == ordered.size) {
-            if (canRefresh0 && fee0!! <= state.gold) {
-                val refVal = solveRefreshed(state.copy(gold = state.gold - fee0), used + 1)
-                val total = refVal.copy(timeSeconds = refVal.timeSeconds + 1.0 + accSec)
-                val action = if (firstOrigIdx == Int.MAX_VALUE) ShopFirstAction.Refresh(ShopRefreshQuote(stock, used, fee0))
-                else ShopFirstAction.Buy(offers[firstOrigIdx].itemId, firstRole)
-                val priority = if (firstOrigIdx == Int.MAX_VALUE) Int.MAX_VALUE else firstOrigIdx
-                consider(action, total, priority)
-            }
+            val buy = if (firstOrigIdx == Int.MAX_VALUE) null else ShopFirstAction.Buy(offers[firstOrigIdx].itemId, firstRole)
             val currentBest = bestPlan
             val ub = if (firstOrigIdx != Int.MAX_VALUE && state.concreteAssets && currentBest != null)
                 continuationSupport.exitUpperBound?.invoke(state, accSec) else null
             if (ub == null || ub + 1e-9 >= objective(currentBest!!.value)) {
                 val exitVal = exitValue(state).let { it.copy(timeSeconds = it.timeSeconds + accSec) }
-                val action = if (firstOrigIdx == Int.MAX_VALUE) ShopFirstAction.Exit
-                else ShopFirstAction.Buy(offers[firstOrigIdx].itemId, firstRole)
-                val priority = if (firstOrigIdx == Int.MAX_VALUE) -1 else firstOrigIdx
-                consider(action, exitVal, priority)
+                consider(GlobalShopPlan(buy ?: ShopFirstAction.Exit, exitVal), if (buy == null) -1 else firstOrigIdx)
+            }
+            if (canRefresh0 && fee0!! <= state.gold) {
+                val refVal = solveRefreshed(state.copy(gold = state.gold - fee0), used + 1)
+                val total = refVal.copy(timeSeconds = refVal.timeSeconds + 1.0 + accSec)
+                val action = buy ?: ShopFirstAction.Refresh(ShopRefreshQuote(stock, used, fee0))
+                consider(GlobalShopPlan(action, total), firstOrigIdx)
             }
             return
         }

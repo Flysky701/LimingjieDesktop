@@ -2,6 +2,7 @@ package com.landosol.toolbox.labyrinth
 
 import com.landosol.toolbox.automation.*
 import com.landosol.toolbox.labyrinth.vision.*
+import com.landosol.toolbox.labyrinth.node.NodeTemplateSet
 import java.lang.reflect.InvocationTargetException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -14,7 +15,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 
-internal class Batch2SessionFixture(private val boss: Boolean = false) {
+internal class Batch2SessionFixture(private val boss: Boolean = false, route: LabyrinthRouteJson? = null) {
     val manager = AutomationSessionManager()
     val clock = AtomicLong(0L)
     val calls = AtomicInteger(0)
@@ -29,6 +30,9 @@ internal class Batch2SessionFixture(private val boss: Boolean = false) {
         sessionManager=manager, captureActive={true}, processorFactory={{error("no bitmap input")}},
         actionExecutor=SessionBoundActionExecutor(manager) { calls.incrementAndGet(); outcome.get() },
         actionsAvailable={true}, clock={clock.get()},
+        routeLoader = route?.let { { _ -> it } },
+        routeExecutionGate = route?.let { admitted -> { LabyrinthExecutionGateResult.Allowed(admitted, "offline") } },
+        nodeTemplateLoader = route?.let { { NodeTemplateSet(emptyMap()) } },
         battleTeamRecommendationPlanner=if(boss) planner() else null,
         battleTeamSelectionPlanner=if(boss) LabyrinthBattleTeamSelectionPlanner(profiles,minimumCharacterConfidence=0.0) else null,
     )

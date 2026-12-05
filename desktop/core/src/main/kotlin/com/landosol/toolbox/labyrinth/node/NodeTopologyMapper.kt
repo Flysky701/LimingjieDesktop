@@ -17,8 +17,8 @@ enum class NodeTopologyBindingKind {
 /**
  * A purely geometric/topological binding between one detected screen node and one protocol node.
  *
- * [detectedBlockType] is deliberately retained only as evidence. It does not participate in the
- * blockId binding itself. The caller may use it afterwards as a semantic consistency check.
+ * [detectedBlockType] preserves the visual reading for the caller's semantic consistency check.
+ * A lone Boss platform is excluded from singleton non-Boss columns before geometric alignment.
  */
 @Serializable
 data class NodeTopologyMapping(
@@ -225,8 +225,13 @@ class NodeTopologyMapper {
             choose(visualIndex + 1, logicalStart, selected)
             selected.removeAt(selected.lastIndex)
 
+            val loneBoss = visualColumns[visualIndex].detections.singleOrNull()?.source?.blockType == LabyrinthNodeTypes.BOSS
             for (index in logicalStart until eligibleLogicalColumns.size) {
-                selected += eligibleLogicalColumns[index]
+                val logicalColumn = eligibleLogicalColumns[index]
+                // A singleton has no row order to support overriding the Boss platform anchor.
+                val singleton = logicalColumns.getValue(logicalColumn).singleOrNull()
+                if (loneBoss && singleton != null && singleton.blockType != LabyrinthNodeTypes.BOSS) continue
+                selected += logicalColumn
                 choose(visualIndex + 1, index + 1, selected)
                 selected.removeAt(selected.lastIndex)
             }

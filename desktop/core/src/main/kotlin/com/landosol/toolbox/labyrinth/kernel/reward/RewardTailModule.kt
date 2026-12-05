@@ -5,6 +5,7 @@ import com.landosol.toolbox.labyrinth.LabyrinthRelicChoicePolicy
 import com.landosol.toolbox.labyrinth.LabyrinthRelicMark
 import com.landosol.toolbox.labyrinth.LabyrinthRelicStackLedger
 import com.landosol.toolbox.labyrinth.LabyrinthRoleRewardRound
+import com.landosol.toolbox.labyrinth.isSpecialLabyrinthRelic
 import com.landosol.toolbox.labyrinth.labyrinthEventFreeRoleReconcileSelection
 import com.landosol.toolbox.labyrinth.kernel.FrameObservedPayload
 import com.landosol.toolbox.labyrinth.kernel.KernelDecision
@@ -67,6 +68,7 @@ class RewardTailModule(private val runtime: KernelRuntime) : KernelDomainModule 
     ): Boolean = synchronized(runtime) {
         val relicId = relic.relicId ?: return false
         if (observedRelics.any { it.relicId == relicId }) return false
+        if (isSpecialLabyrinthRelic(relic)) return ledger.prepareSpecial(relicId)
         val mark = LabyrinthRelicMark.fromLabel(relic.attribute) ?: return false
         val bonus = relic.attributeBonus?.trim()?.toIntOrNull()?.takeIf { it > 0 } ?: return false
         val before = if (openingRelicBaselineKnown) policy.markStacks(observedRelics).getValue(mark) else null

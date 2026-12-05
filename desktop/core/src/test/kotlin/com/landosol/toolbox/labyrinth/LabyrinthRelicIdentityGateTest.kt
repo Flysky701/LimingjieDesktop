@@ -37,4 +37,28 @@ class LabyrinthRelicIdentityGateTest {
         gate.clear()
         assertFalse(gate.confirmed(relic))
     }
+
+    @Test fun `special relic helpers and allowSpecial gate accept valid special relics and reject malformed ones`() {
+        val special = LabyrinthRelicMatch("left", "30001", "命运沙漏", "特殊", "0", null, 0.95,
+            EntryPixelRect(0, 0, 10, 10), iconRect = EntryPixelRect(0, 0, 5, 5))
+        assertTrue(isSpecialLabyrinthRelic(special))
+        assertTrue(isAcquirableLabyrinthRelic(special, allowSpecial = true))
+        assertFalse(isAcquirableLabyrinthRelic(special, allowSpecial = false))
+        assertTrue(isAcquirableLabyrinthRelic(relic))
+        assertFalse(isSpecialLabyrinthRelic(relic))
+        assertFalse(isSpecialLabyrinthRelic(special.copy(attributeBonus = "1")))
+        assertFalse(isAcquirableLabyrinthRelic(special.copy(attributeBonus = "1"), allowSpecial = true))
+        assertFalse(isAcquirableLabyrinthRelic(special.copy(displayName = " "), allowSpecial = true))
+
+        val defaultGate = LabyrinthRelicIdentityGate()
+        defaultGate.observe(LabyrinthEntryPageState.SHOP, 1, listOf(special))
+        defaultGate.observe(LabyrinthEntryPageState.SHOP, 2, listOf(special))
+        assertFalse(defaultGate.confirmed(special))
+
+        val specialGate = LabyrinthRelicIdentityGate(allowSpecial = true)
+        specialGate.observe(LabyrinthEntryPageState.SHOP, 1, listOf(special))
+        assertFalse(specialGate.confirmed(special))
+        specialGate.observe(LabyrinthEntryPageState.SHOP, 2, listOf(special))
+        assertTrue(specialGate.confirmed(special))
+    }
 }

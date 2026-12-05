@@ -13,6 +13,7 @@ internal data class PendingNodeTransition(
     val confirmationDispatchedAtMillis: Long? = null,
     val confirmationAttempts: Int = 0,
     val nodeSelectionFramesSinceAction: Int = 0,
+    val confirmedSourceBlockType: Int? = null,
 )
 
 internal class LabyrinthSessionMoveConfirmation(

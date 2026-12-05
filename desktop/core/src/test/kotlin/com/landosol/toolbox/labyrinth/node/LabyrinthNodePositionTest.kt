@@ -1,6 +1,7 @@
 package com.landosol.toolbox.labyrinth.node
 
 import com.landosol.toolbox.vision.PixelImage
+import com.landosol.toolbox.labyrinth.labyrinthShouldRollbackCursorOnTypeConflict
 import com.landosol.toolbox.labyrinth.vision.EntryPixelRect
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
 import org.junit.Assert.assertEquals
@@ -141,6 +142,73 @@ class LabyrinthNodePositionTest {
 
         assertTrue("action=$action", action is NodeAction.ClickNode)
         assertEquals(null, (action as NodeAction.ClickNode).screenRect)
+    }
+
+    @Test
+    fun `post EX settlement waits on the inactive event column until the target lights up`() {
+        val target = node(40402, LabyrinthNodeTypes.EVENT)
+        val topology = listOf(0.879, 0.848, 0.821).mapIndexed { index, score ->
+            NodeTopologyMapping(
+                blockId = 40403L - index, expectedBlockType = target.blockType, logicalColumn = 4,
+                visualColumn = 2, visualRow = index + 1, screenRect = EntryPixelRect(800, 70 + index * 280, 280, 350),
+                detectedBlockType = target.blockType, visualConfidence = score, topologyConfidence = 0.930,
+                isClickable = false, bindingKind = NodeTopologyBindingKind.FULL_COLUMN,
+            )
+        }
+        val middle = topology[1]
+        val mapping = NodePositionMapping(
+            blockId = target.blockId, blockType = target.blockType, column = target.column, row = target.row,
+            confidence = middle.topologyConfidence, screenRect = middle.screenRect, isClickable = false,
+            detectedBlockType = target.blockType, topologyConfidence = middle.topologyConfidence,
+            topologyBindingKind = middle.bindingKind, protocolPromoted = true, visualConfidence = middle.visualConfidence,
+        )
+        val match = NodeMatchResult(
+            currentNodeId = 40302L, currentNodeType = LabyrinthNodeTypes.EX_BATTLE, nextNode = target,
+            visibleNodes = listOf(mapping), topologyMappings = topology,
+            columnNodeCounts = mapOf(NodeColumnKey(4, 4) to 3), isComplete = false,
+        )
+        val planner = LabyrinthNodeActionPlanner()
+        val click = NodeAction.ClickNode(target.blockId, target.blockType, middle.screenRect)
+        for (inactive in listOf(match, match.copy(visibleNodes = emptyList()))) {
+            assertEquals(NodeAction.WaitForLoad, planner.planAction(inactive, allowInactiveFallback = false))
+            assertEquals(click, planner.planAction(inactive, allowInactiveFallback = true))
+            assertEquals(click, planner.planAction(inactive))
+        }
+        val active = match.copy(
+            visibleNodes = listOf(mapping.copy(isClickable = true, protocolPromoted = false)),
+            topologyMappings = topology.map { it.copy(isClickable = it.blockId == target.blockId) },
+        )
+        assertEquals(click, planner.planAction(active, allowInactiveFallback = false))
+    }
+
+    @Test
+    fun `inactive 40501 rolls back 40402 only with matching active conflict in the same column`() {
+        val previous = node(40302, LabyrinthNodeTypes.EX_BATTLE, listOf(40402))
+        val current = node(40402, LabyrinthNodeTypes.EVENT, listOf(40501, 40502))
+        val next = node(40501, LabyrinthNodeTypes.NORMAL_BATTLE)
+        val target = NodePositionConflict(
+            blockId = next.blockId, expectedBlockType = next.blockType, detectedBlockType = current.blockType,
+            visualColumn = 2, visualRow = 3, confidence = 0.93, sourceClickable = false,
+        )
+        val sibling = target.copy(blockId = 40502, expectedBlockType = LabyrinthNodeTypes.LINK, visualRow = 2, sourceClickable = true)
+        fun shouldRollback(vararg conflicts: NodePositionConflict, alreadyRolledBack: Boolean = false) =
+            labyrinthShouldRollbackCursorOnTypeConflict(
+                currentNode = current, nextNode = next, previousNode = previous,
+                lastMatch = NodeMatchResult(
+                    currentNodeId = current.blockId, currentNodeType = current.blockType, nextNode = next,
+                    visibleNodes = emptyList(), conflicts = conflicts.toList(), isComplete = false,
+                ),
+                conflictDetectedBlockType = null, alreadyRolledBack = alreadyRolledBack, reason = "route-target-visible-but-not-active",
+            )
+
+        assertTrue(shouldRollback(target, sibling))
+        assertFalse(shouldRollback(target, sibling, alreadyRolledBack = true))
+        assertFalse(shouldRollback(sibling))
+        assertFalse(shouldRollback(target, sibling.copy(sourceClickable = false)))
+        assertFalse(shouldRollback(target.copy(detectedBlockType = LabyrinthNodeTypes.SHOP), sibling))
+        assertFalse(shouldRollback(target, sibling.copy(detectedBlockType = LabyrinthNodeTypes.SHOP)))
+        assertFalse(shouldRollback(target, sibling.copy(blockId = 40602)))
+        assertFalse(shouldRollback(target, sibling.copy(visualColumn = 1)))
     }
 
     @Test

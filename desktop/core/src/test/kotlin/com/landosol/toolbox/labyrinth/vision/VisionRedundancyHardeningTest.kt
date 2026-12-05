@@ -6,6 +6,7 @@ import com.landosol.toolbox.automation.overlay.AutomationOverlayPresentation
 import com.landosol.toolbox.vision.PixelImage
 import com.landosol.toolbox.labyrinth.LabyrinthEntryRecognitionSessionState
 import com.landosol.toolbox.labyrinth.LabyrinthEntryRecognitionStatus
+import com.landosol.toolbox.labyrinth.LabyrinthShopScanController
 import com.landosol.toolbox.labyrinth.LabyrinthFrameTrace
 import com.landosol.toolbox.labyrinth.debug.LabyrinthDiagnosticsRecorder
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeActionPlanner
@@ -326,7 +327,8 @@ class VisionRedundancyHardeningTest {
             ),
             matchedFeatures = emptyList(),
             elapsedMillis = 1L,
-            shopObservation = LabyrinthShopObservation(items = listOf(soldOut, available)),
+            shopObservation = LabyrinthShopObservation(items = listOf(soldOut, available), visualFingerprint = 1L,
+                viewport = LabyrinthShopViewport(atTop = true, atBottom = true, position = 0)),
         )
         val startedAt = 1_000L
         var now = startedAt
@@ -339,17 +341,25 @@ class VisionRedundancyHardeningTest {
             clock = { now },
         )
         try {
-            val resolved = (0..6).map { step ->
-                now = startedAt + step * 350L
-                val items = requireNotNull(resolver.resolve(shopFrame, frame).shopObservation).items
-                assertEquals(soldOut, items.first())
-                items.last()
+            val scan = LabyrinthShopScanController()
+            val attempts = mutableListOf<Int>()
+            while (true) {
+                val shop = requireNotNull(resolver.resolve(shopFrame, frame).shopObservation)
+                assertEquals(soldOut, shop.items.first())
+                val item = shop.items.last()
+                attempts += item.categoryAttempt
+                val step = scan.observe(shop, now, now, currentArea = 4, aggregate = true)
+                if (item.categoryState == LabyrinthShopCategoryState.EXHAUSTED) {
+                    assertTrue(step is LabyrinthShopScanController.Step.Evaluate)
+                    break
+                }
+                assertEquals(LabyrinthShopCategoryState.READING, item.categoryState)
+                assertTrue(step.toString(), step is LabyrinthShopScanController.Step.Wait)
+                now += 350L
+                assertTrue("title variants did not finish", now - startedAt <= 30_000L)
             }
-            assertEquals(listOf(1, 1, 2, 2, 3, 3, 3), resolved.map { it.categoryAttempt })
-            assertTrue(resolved.dropLast(1).all { it.categoryState == LabyrinthShopCategoryState.READING })
-            assertEquals(LabyrinthShopCategoryState.EXHAUSTED, resolved.last().categoryState)
-            assertTrue(now - startedAt < 5_000L)
-            assertEquals(listOf(32 to 16, 32 to 16, 48 to 24, 48 to 24, 48 to 42, 48 to 42), cropSizes)
+            assertEquals(listOf(1, 2, 3), attempts.distinct())
+            assertEquals(List(2) { 32 to 16 } + List(2) { 48 to 24 } + List(2) { 48 to 42 }, cropSizes)
         } finally {
             shopFrame.recycle()
         }

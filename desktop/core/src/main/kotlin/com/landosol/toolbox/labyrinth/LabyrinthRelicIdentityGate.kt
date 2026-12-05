@@ -3,6 +3,20 @@ package com.landosol.toolbox.labyrinth
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthRelicMatch
 
+internal fun isSpecialLabyrinthRelic(relic: LabyrinthRelicMatch): Boolean =
+    relic.recognized &&
+        !relic.displayName.isNullOrBlank() &&
+        relic.attribute == "特殊" &&
+        relic.attributeBonus?.trim()?.toIntOrNull() == 0
+
+internal fun isAcquirableLabyrinthRelic(relic: LabyrinthRelicMatch, allowSpecial: Boolean = true): Boolean {
+    if (!relic.recognized || relic.displayName.isNullOrBlank()) return false
+    if (allowSpecial && isSpecialLabyrinthRelic(relic)) return true
+    LabyrinthRelicMark.fromLabel(relic.attribute) ?: return false
+    val bonus = relic.attributeBonus?.trim()?.toIntOrNull() ?: return false
+    return bonus > 0
+}
+
 /** Two distinct captured frames must agree on a visible reward before a tap can use its identity. */
 internal class LabyrinthRelicIdentityGate(private val allowSpecial: Boolean = false) {
     private data class Seen(val identity: String, val count: Int)
@@ -38,11 +52,10 @@ internal class LabyrinthRelicIdentityGate(private val allowSpecial: Boolean = fa
         pageStartedAt != Long.MIN_VALUE && nowMillis - pageStartedAt < 6_000L
 
     private fun identity(relic: LabyrinthRelicMatch): String? {
-        if (!relic.recognized || relic.displayName.isNullOrBlank()) return null
-        val mark = LabyrinthRelicMark.fromLabel(relic.attribute)
-        val bonus = relic.attributeBonus?.trim()?.toIntOrNull()
-        if (allowSpecial && relic.attribute == "特殊" && bonus == 0) return "${relic.relicId}:SPECIAL"
-        if (mark == null || bonus == null || bonus <= 0) return null
+        if (!isAcquirableLabyrinthRelic(relic, allowSpecial)) return null
+        if (isSpecialLabyrinthRelic(relic)) return "${relic.relicId}:SPECIAL"
+        val mark = LabyrinthRelicMark.fromLabel(relic.attribute) ?: return null
+        val bonus = relic.attributeBonus?.trim()?.toIntOrNull() ?: return null
         return "${relic.relicId}:${mark.name}:$bonus"
     }
 }
