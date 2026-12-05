@@ -1265,6 +1265,10 @@ class LabyrinthEntryRecognitionPolicyTest {
         assertFalse(labyrinthMidRunPlanningReady("normal", listOf(blockedNode), 3, 1_000L, 2_999L))
         assertTrue(labyrinthMidRunPlanningReady("normal", listOf(blockedNode), 3, 1_000L, 3_000L))
         assertFalse(labyrinthMidRunPlanningReady(NODE_SEARCH_MODE_DEFERRED, listOf(clickableNode), 2, 1_000L, 1_100L))
+        // Direct final boss mode skips nodeClassifications and must still evaluate on steady frame 2 before frame 3 clicks.
+        assertFalse(labyrinthMidRunPlanningReady("normal", emptyList(), 1, 1_000L, 1_100L, hasFinalBossPlatform = true))
+        assertTrue(labyrinthMidRunPlanningReady("normal", emptyList(), 2, 1_000L, 1_100L, hasFinalBossPlatform = true))
+        assertFalse(labyrinthMidRunPlanningReady(NODE_SEARCH_MODE_DEFERRED, emptyList(), 2, 1_000L, 1_100L, hasFinalBossPlatform = true))
     }
 
     @Test

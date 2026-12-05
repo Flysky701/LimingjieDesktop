@@ -18,6 +18,7 @@ internal class UnknownEventPool(private val settings: ScoreSettings, exWinProb: 
     // Apply 40009 to receipts after selecting the branch. Stakes are always paid in full.
     private val tree = officialEventTree(1.0, exWinProb, false)
     private val cache = mutableMapOf<Triple<Int, Boolean, Int>, Map<UnknownEventReward, Double>>()
+    private val ceilingCache = mutableMapOf<Triple<Int, Boolean, Int>, List<UnknownEventReward>>()
 
     fun walletDependent(area: Int, reduced: Boolean) = reduced && 1316 in eventRoots.getValue(area)
 
@@ -30,6 +31,53 @@ internal class UnknownEventPool(private val settings: ScoreSettings, exWinProb: 
             else -> 1800
         }
         return cache.getOrPut(Triple(area, reduced, funds)) { aggregate(area, reduced, funds) }
+    }
+
+    /** Feasible Pareto hull across all legal player choices and branches (independent of pass probabilities). */
+    fun ceilingOutcomes(area: Int, reduced: Boolean, wallet: Int): List<UnknownEventReward> {
+        val roots = eventRoots.getValue(area)
+        val funds = when {
+            1107 in roots -> if (wallet >= 2000) 2000 else 0
+            reduced && 1316 in roots -> when {
+                wallet < 600 -> 0
+                wallet < 1800 -> 600
+                else -> 1800
+            }
+            else -> 0
+        }
+        return ceilingCache.getOrPut(Triple(area, reduced, funds)) { aggregateCeiling(roots, reduced, funds) }
+    }
+
+    private fun aggregateCeiling(roots: List<Int>, reduced: Boolean, funds: Int): List<UnknownEventReward> {
+        val raw = mutableSetOf<UnknownEventReward>()
+        fun coins(receipt: Int) = if (reduced) receipt * 7 / 10 else receipt
+        fun walk(id: Int, base: Long, gold: Int, collection: Boolean) {
+            for (option in tree.getValue(id)) {
+                if (option.conditionValue > funds + gold) continue
+                for (branch in option.branches) {
+                    val collect = branch.newUnits.toLong() * settings.unitPts + branch.newRelics.toLong() * settings.relicPts
+                    val battlePts = when (branch.battleKindWon) {
+                        LabyrinthCombatKind.NORMAL -> settings.normalPts
+                        LabyrinthCombatKind.EX -> settings.exPts
+                        LabyrinthCombatKind.BOSS -> settings.bossPts
+                        null -> 0
+                    }
+                    val points = base + collect + battlePts
+                    val net = gold - option.conditionValue + coins(branch.goldDelta)
+                    val acquired = collection || collect > 0
+                    val next = branch.nextEventId
+                    if (next == null) raw += UnknownEventReward(points, net, acquired)
+                    else walk(next, points, net, acquired)
+                }
+            }
+        }
+        for (id in roots) walk(id, 0L, 0, false)
+        return raw.groupBy { it.collection }.values.flatMap { group ->
+            var bestBase = Long.MIN_VALUE
+            group.sortedWith(compareByDescending<UnknownEventReward> { it.coins }.thenByDescending { it.base }).filter {
+                if (it.base <= bestBase) false else { bestBase = it.base; true }
+            }
+        }
     }
 
     private fun aggregate(area: Int, reduced: Boolean, funds: Int): Map<UnknownEventReward, Double> {

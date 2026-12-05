@@ -160,6 +160,73 @@ class LabyrinthShopRefreshTransactionTest {
         assertEquals(LabyrinthShopRefreshOutcome.COMMITTED, tx.observe(top, 5, 5))
     }
 
+    @Test fun topViewportRefreshAcceptsTopSnapWithinRowSlackWithoutAcceptingSameStockOrLargeShift() {
+        fun row(y: Int, col0: LabyrinthShopItemMatch, col1: LabyrinthShopItemMatch, col2: LabyrinthShopItemMatch) =
+            listOf(350 to col0, 928 to col1, 1506 to col2).mapIndexed { index, (x, item) ->
+                val rect = EntryPixelRect(x, y, 290, 90)
+                item.copy(slotId = "shop_item_${index + 1}", screenRect = rect, buyButtonRect = rect)
+            }
+        val disabled = imprint().copy(status = LabyrinthShopItemStatus.DISABLED, kind = LabyrinthShopItemKind.UNKNOWN,
+            roleImprintLabel = null)
+        val disabledNamedA = imprint().copy(status = LabyrinthShopItemStatus.DISABLED, roleImprintLabel = "攻击型职能印记")
+        val disabledNamedB = imprint().copy(status = LabyrinthShopItemStatus.DISABLED, roleImprintLabel = "治疗型职能印记")
+        val choice = imprint().copy(roleImprintLabel = "破防型职能印记", choiceRoleImprint = true)
+        val restockedItem = imprint().copy(roleImprintLabel = "治疗型职能印记", choiceRoleImprint = false)
+        val topViewport = LabyrinthShopViewport(atTop = true, atBottom = false, position = 0, scrollOffsetPixels = 0.0)
+        val before = LabyrinthShopObservation(
+            items = row(468, choice, disabled, disabledNamedA),
+            dialogState = LabyrinthShopDialogState.NONE,
+            coinBalance = 5_075,
+            coinBalanceConfirmed = true,
+            visualFingerprint = 100L,
+            refreshButtonEnabledEvidence = 0.9,
+            viewport = topViewport,
+            rowPitchPixels = 381,
+        )
+        val tx = LabyrinthShopRefreshTransaction(committedRefreshes = 1)
+        val quote = requireNotNull(tx.quote())
+        assertEquals(600, quote.expectedFee)
+        assertTrue(tx.begin(100, before, quote))
+        assertTrue(tx.confirmed(200))
+
+        // Paying the fee and snapping Y without new stock still cannot settle.
+        val sameStockSnapped = before.copy(
+            coinBalance = 4_475,
+            visualFingerprint = 101L,
+            items = row(480, choice, disabled, disabledNamedA),
+        )
+        for (at in 300L..301L) assertEquals(LabyrinthShopRefreshOutcome.WAIT, tx.observe(sameStockSnapped, at, at))
+        assertEquals(false, tx.pending?.fresh)
+        assertTrue(tx.pending?.freshGate.orEmpty().startsWith("identity_unchanged"))
+
+        // Dimmed-icon change between two DISABLED cards alone cannot settle a charge.
+        val disabledFlicker = sameStockSnapped.copy(
+            visualFingerprint = 104L,
+            items = row(480, choice, disabled, disabledNamedB),
+        )
+        for (at in 302L..303L) assertEquals(LabyrinthShopRefreshOutcome.WAIT, tx.observe(disabledFlicker, at, at))
+        assertEquals(false, tx.pending?.fresh)
+
+        // A shift far beyond top-viewport scroll slack cannot match the prior row.
+        val shiftedFar = sameStockSnapped.copy(
+            visualFingerprint = 102L,
+            items = row(540, restockedItem, restockedItem, restockedItem),
+        )
+        for (at in 304L..305L) assertEquals(LabyrinthShopRefreshOutcome.WAIT, tx.observe(shiftedFar, at, at))
+        assertEquals(false, tx.pending?.fresh)
+        assertTrue(tx.pending?.freshGate.orEmpty().startsWith("no_slot_pair"))
+
+        // Real restocking snaps back to exact top (y=480, 12px from pre-refresh y=468) and commits in 2 frames.
+        val restockedAtTop = sameStockSnapped.copy(
+            visualFingerprint = 103L,
+            items = row(480, restockedItem, restockedItem, restockedItem),
+        )
+        assertEquals(LabyrinthShopRefreshOutcome.WAIT, tx.observe(restockedAtTop, 306, 306))
+        assertEquals(true, tx.pending?.fresh)
+        assertEquals(LabyrinthShopRefreshOutcome.COMMITTED, tx.observe(restockedAtTop, 307, 307))
+        assertEquals(2, tx.committedRefreshes)
+    }
+
     @Test fun `area four pending random imprint waits only above 8000 and area three five gates stay intact`() {
         val policy = LabyrinthShopPolicy(finalArea = 3)
         val pending = imprint().copy(roleImprintLabel = null, imprintLabelPending = true)

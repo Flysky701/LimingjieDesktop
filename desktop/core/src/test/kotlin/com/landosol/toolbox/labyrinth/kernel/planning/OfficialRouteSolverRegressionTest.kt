@@ -314,4 +314,115 @@ class OfficialRouteSolverRegressionTest {
             search { throw kotlinx.coroutines.CancellationException("cancel") }
         }
     }
+
+    @Test fun ceilingConvergesMonotonicallyAcrossAreaFiveSuffixAndCoincidesWithSettledScore() {
+        val settings = ScoreSettings.currentOfficial()
+        val ex = LabyrinthMapNode(5, 6, 1, 506L, Node.EX_BATTLE, 770520101, listOf(507L), false)
+        val shop = LabyrinthMapNode(5, 7, 1, 507L, Node.SHOP, null, listOf(508L), false)
+        val boss = LabyrinthMapNode(5, 8, 1, 508L, Node.BOSS, 770530301, emptyList(), true)
+        val map = listOf(ex, shop, boss)
+        val shelf = ShopShelfModel(listOf(1.0 to listOf(ShopItem("relic-1", ShopItemKind.RELIC_1STAR, 1800, relicId = 11001))))
+
+        val ledger = com.landosol.toolbox.labyrinth.LabyrinthAlphaRupeeLedger()
+        ledger.onShopCoinsObserved(1500, confirmed = true, timestampMillis = 100L)
+        ledger.onAssetsConfirmed((1001..1005).map(Int::toString), listOf("40001"), timestampMillis = 110L, blockId = null)
+
+        fun eval(remaining: List<LabyrinthMapNode>, relics: Set<Int>, gold: Int) = evaluateMidRunScoreTarget(
+            remainingRouteNodes = remaining,
+            confirmedCounts = ledger.confirmedCounts(),
+            difficulty = 5,
+            targetScore = 1L,
+            planningState = PlanningState(5, 5, (1001..1005).map(Int::toString).toSet(), relics, emptyMap(),
+                remaining.count { it.blockType == Node.SHOP }, false, false, alphaRupee = gold,
+                enhanceNodeIds = emptySet(), guildId = 1),
+            settings = settings,
+            config = ScoreTargetGateConfig(shopPolicy = ShopPlanningPolicy(refreshEnabled = false)),
+            shelfModel = shelf,
+        )
+
+        val beforeEx = eval(map, setOf(40001), 1500)
+
+        // Win EX with 50s remaining (+800g -> 2300g), dropping 1 relic + 1 unit (below max 1 relic + 2 units).
+        ledger.onBlockCleared(506L, 5, Node.EX_BATTLE, areaEnd = false, timestampMillis = 200L)
+        ledger.onBattleWon(506L, 5, com.landosol.toolbox.labyrinth.LabyrinthCombatKind.EX, 200L,
+            observedGold = 800, enhanceNodeIds = emptySet(), relicIds = setOf(40001))
+        ledger.onAssetsConfirmed(listOf("1006"), listOf("11002"), timestampMillis = 210L, blockId = 506L)
+        val beforeShop = eval(listOf(shop, boss), setOf(40001, 11002), 2300)
+
+        // Buy 1-star relic at shop (-1800g -> 500g), leaving only final Boss.
+        ledger.onBlockCleared(507L, 5, Node.SHOP, areaEnd = false, timestampMillis = 300L)
+        ledger.onShopPurchaseCommitted(1800, timestampMillis = 310L, blockId = 507L)
+        ledger.onAssetsConfirmed(emptyList(), listOf("11001"), timestampMillis = 320L, blockId = 507L)
+        val beforeBoss = eval(listOf(boss), setOf(40001, 11002, 11001), 500)
+
+        // Clear Area 5 final Boss (+100 block +500 area +1500 boss = +2100 base = +4200 final).
+        ledger.onBlockCleared(508L, 5, Node.BOSS, areaEnd = true, timestampMillis = 400L)
+        ledger.onBattleWon(508L, 5, com.landosol.toolbox.labyrinth.LabyrinthCombatKind.BOSS, 400L,
+            enhanceNodeIds = emptySet(), isFinalBoss = true)
+        val settled = computeFinalScore(settings, 5, ledger.confirmedCounts())
+
+        assertTrue("U0=${beforeEx.hardUpperBound} >= U1=${beforeShop.hardUpperBound}", beforeEx.hardUpperBound >= beforeShop.hardUpperBound)
+        assertTrue("U1=${beforeShop.hardUpperBound} >= U2=${beforeBoss.hardUpperBound}", beforeShop.hardUpperBound >= beforeBoss.hardUpperBound)
+        assertEquals(beforeBoss.confirmedPts + 4200L, beforeBoss.hardUpperBound)
+        assertEquals(settled, beforeBoss.hardUpperBound)
+    }
+
+    @Test fun difficultyOneAreaThreeBossIsFinalBossWithZeroDropsAndZeroBattleCoins() {
+        val boss = LabyrinthMapNode(3, 7, 1, 307L, Node.BOSS, 770330401, emptyList(), true)
+        val diff1 = evaluateOfficialScoreRoute(listOf(boss).toPlanningRouteGraph(), difficulty = 1,
+            enhanceNodeIds = emptySet(), confirmedPts = 1000L).dp
+        // Area 3 final boss on difficulty 1 (100%): block 100 + area 500 + boss 1500 = 2100 (0 drops).
+        assertEquals(3100L, diff1.hardUpperBound)
+        assertEquals(3100.0 * ScoreTargetGateConfig().openingBossWinProb, diff1.expectedScore, 1e-9)
+
+        val diff5 = evaluateOfficialScoreRoute(listOf(boss).toPlanningRouteGraph(), difficulty = 5,
+            enhanceNodeIds = emptySet(), confirmedPts = 1000L).dp
+        // Area 3 boss on difficulty 5 (200%) is NOT final: +2100 base + up to (200 relic + 200 units) = +5000.
+        assertEquals(6000L, diff5.hardUpperBound)
+    }
+
+    @Test fun guildFiveOpeningRandomRelicStaysContinuousAcrossObservation() {
+        val boss = listOf(LabyrinthMapNode(5, 8, 1, 508L, Node.BOSS, 770530301, emptyList(), true)).toPlanningRouteGraph()
+        val opening = evaluateOfficialScoreRoute(boss, difficulty = 5, guildId = 5, enhanceNodeIds = setOf(31)).dp
+        // 5 units (500) + 40005/50005/random 1-star (600) + final boss (2100) = 3200 base -> 6400 at diff 5.
+        assertEquals(6400L, opening.hardUpperBound)
+
+        val beforeEffectState = PlanningState(5, 5, (1001..1005).map(Int::toString).toSet(),
+            setOf(40005, 50005), emptyMap(), 0, false, false, alphaRupee = 0, enhanceNodeIds = setOf(31), guildId = 5,
+            openingRandomRelicObserved = false)
+        val beforeEffect = evaluateOfficialScoreRoute(boss, difficulty = 5, guildId = 5,
+            planningState = beforeEffectState, confirmedPts = 1800L).dp
+        val afterEffectState = beforeEffectState.copy(relicIds = setOf(40005, 50005, 11001), openingRandomRelicObserved = true)
+        val afterEffect = evaluateOfficialScoreRoute(boss, difficulty = 5, guildId = 5,
+            planningState = afterEffectState, confirmedPts = 2200L).dp
+        // If opening RELIC_EFFECT was missed, buying a later 1-star shop relic must not erase the opening credit.
+        val afterShopOnlyState = beforeEffectState.copy(relicIds = setOf(40005, 50005, 11002), openingRandomRelicObserved = false)
+        val afterShopOnly = evaluateOfficialScoreRoute(boss, difficulty = 5, guildId = 5,
+            planningState = afterShopOnlyState, confirmedPts = 2200L).dp
+
+        assertEquals(opening.hardUpperBound, beforeEffect.hardUpperBound)
+        assertEquals(opening.hardUpperBound, afterEffect.hardUpperBound)
+        assertEquals(opening.hardUpperBound + 400L, afterShopOnly.hardUpperBound)
+    }
+
+    @Test fun pendingEvents1108To1112AndCustomSettingsCeilingOutcomesStaySound() {
+        val eventNode = LabyrinthMapNode(3, 3, 1, 303L, Node.EVENT, null, emptyList(), true)
+        val state1112 = PlanningState(1, 3, emptySet(), emptySet(), emptyMap(), 0, false, false,
+            alphaRupee = 0, enhanceNodeIds = emptySet(), cursorBlockId = 303L, pendingEventId = 1112)
+        val resolvedEvent = evaluateOfficialScoreRoute(listOf(eventNode).toPlanningRouteGraph(), difficulty = 1,
+            planningState = state1112, confirmedPts = 1000L, zeroRewardNodeIds = setOf(303L)).dp
+        // Pending 1112 on an already-entered node must not be skipped: 11122 yields up to 5 units (+500).
+        assertEquals(1500L, resolvedEvent.hardUpperBound)
+
+        val highRelic = ScoreSettings.currentOfficial().copy(relicPts = 1200, exPts = 1000)
+        val pool = UnknownEventPool(highRelic, 0.98)
+        assertTrue(pool.ceilingOutcomes(3, reduced = false, wallet = 0).any { it.base == 1200L })
+
+        val highUnit = ScoreSettings.currentOfficial().copy(unitPts = 150, relicPts = 100)
+        val normal = listOf(LabyrinthMapNode(1, 2, 1, 102L, Node.NORMAL_BATTLE, null, emptyList(), true)).toPlanningRouteGraph()
+        val normalEval = evaluateOfficialScoreRoute(normal, difficulty = 1, settings = highUnit,
+            enhanceNodeIds = emptySet(), confirmedPts = 1000L).dp
+        assertTrue("ceiling ${normalEval.hardUpperBound} >= dp max ${normalEval.scoreDistribution.keys.max()}",
+            normalEval.hardUpperBound >= normalEval.scoreDistribution.keys.max())
+    }
 }

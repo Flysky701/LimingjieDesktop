@@ -47,6 +47,7 @@ data class LabyrinthRunPlanningContext(
     val shopPolicy: ShopPlanningPolicy = ShopPlanningPolicy(),
     internal val maxPlanningStates: Int = DEFAULT_MAX_DP_STATES,
     internal val selectedSuccessors: Map<Long, Long> = emptyMap(),
+    val openingRandomRelicObserved: Boolean? = null,
 ) {
     /** Follow one connected suffix. A missing cursor/graph supplies no evidence of a terminal shop. */
     internal fun shopProjection(relics: Set<Int>): ShopProjection? {
@@ -58,6 +59,7 @@ data class LabyrinthRunPlanningContext(
         if (cursorNode.blockType != Node.SHOP) return null
         val shops = mutableListOf<DownstreamShop>()
         val clearedAreas = confirmedAreaIds.toMutableSet()
+        val finalArea = if (difficulty == 1) 3 else 5
         val effects = EnhancementEffects(enhanceNodeIds, relics)
         var income = 0
         var base = if (block in confirmedBlockIds) 0L else scoreSettings.blockPts.getValue(cursorNode.area).toLong()
@@ -78,7 +80,7 @@ data class LabyrinthRunPlanningContext(
                 }
                 if (kind != null) {
                     income += requireNotNull(BattleIncomeRules.goldOnWin(kind, 3, 0.0,
-                        kind == LabyrinthCombatKind.BOSS && node.area == 5, effects))
+                        kind == LabyrinthCombatKind.BOSS && node.area == finalArea, effects))
                     base += when (kind) {
                         LabyrinthCombatKind.NORMAL -> scoreSettings.normalPts
                         LabyrinthCombatKind.EX -> scoreSettings.exPts
@@ -99,7 +101,7 @@ data class LabyrinthRunPlanningContext(
                 ?: children.firstOrNull() ?: break
         }
         return ShopProjection(shops, base * scoreSettings.scoreRates.getValue(difficulty),
-            graph.nodes.getValue(id).area == 5 && id in graph.clearEnds)
+            graph.nodes.getValue(id).area == finalArea && id in graph.clearEnds)
     }
 
     companion object {
@@ -130,6 +132,7 @@ data class LabyrinthRunPlanningContext(
             reviveUsed: Int = 0,
             shopPolicy: ShopPlanningPolicy = route?.shopPolicy ?: ShopPlanningPolicy(),
             forShop: Boolean = false,
+            openingRandomRelicObserved: Boolean? = null,
         ): LabyrinthRunPlanningContext {
             val nodes = allNodes.ifEmpty { route?.toLabyrinthRoute()?.nodes.orEmpty() }
                 .sortedWith(compareBy<LabyrinthMapNode> { it.area }.thenBy { it.column }.thenBy { it.blockId })
@@ -150,6 +153,8 @@ data class LabyrinthRunPlanningContext(
             val exams = mutableListOf<BattleExam>()
             val shops = mutableListOf<ReachableShop>()
             val settings = ScoreSettings.currentOfficial()
+            val difficulty = route?.difficulty ?: 5
+            val finalArea = if (difficulty == 1) 3 else 5
             for (id in graph?.order.orEmpty()) {
                 val node = requireNotNull(graph).nodes.getValue(id)
                 if (node.area < effectiveArea || (resolvedCursor && node.blockId == cursor && node.blockId != openShop?.blockId)) continue
@@ -163,14 +168,13 @@ data class LabyrinthRunPlanningContext(
                 val boss = node.blockType == Node.BOSS
                 val ex = node.blockType == Node.EX_BATTLE
                 if (boss || ex || node.blockType == Node.NORMAL_BATTLE)
-                    exams += BattleExam(node.questId ?: BattleExam.UNRECOGNIZED_QUEST, node.area, boss, isFinalBoss = boss && node.area == 5,
+                    exams += BattleExam(node.questId ?: BattleExam.UNRECOGNIZED_QUEST, node.area, boss, isFinalBoss = boss && node.area == finalArea,
                         maxTeams = if (boss) 3 else 1, isEx = ex, blockId = node.blockId, immediateAssets = immediate)
             }
             val selected = route?.blockIds?.toSet()
             val remainingShops = shops.distinctBy { it.blockId }.count { selected == null || it.blockId in selected }
             val enhanceNodeIds = route?.openingRelics?.enhanceNodeIds
             val enhanceNode21 = 21 in enhanceNodeIds.orEmpty()
-            val difficulty = route?.difficulty ?: 5
             val ticks = baseScore(settings, confirmedCounts) * settings.scoreRates.getValue(difficulty)
             val relics = observedRelicIds.toSortedSet()
             val marks = markStacks.toSortedMap()
@@ -185,7 +189,7 @@ data class LabyrinthRunPlanningContext(
                 append(shopPolicy).append('|').append(targetScore).append('|').append(cursor).append('|').append(openShop).append('|')
                 append(assetFingerprint(ownedCharacterIds, relics)).append('|')
                 append(graph?.hashCode()).append('|').append(visited.sorted()).append('|')
-                append(walletEvidence?.revision).append('|').append(ticks).append('|').append(eventExam)
+                append(walletEvidence?.revision).append('|').append(ticks).append('|').append(eventExam).append('|').append(openingRandomRelicObserved)
             }
             return LabyrinthRunPlanningContext(
                 enabled, difficulty, effectiveArea, exams.distinctBy { it.blockId }, remainingShops, enhanceNode21, reviveAvailable,
@@ -198,6 +202,7 @@ data class LabyrinthRunPlanningContext(
                 selectedExams = exams.filter { selected == null || it.blockId in selected }.distinctBy { it.blockId },
                 confirmedBlockIds = visited, confirmedAreaIds = confirmedCounts.areaIds(settings), reviveUsed = reviveUsed, shopPolicy = shopPolicy,
                 selectedSuccessors = if (forShop) route?.blockIds.orEmpty().zipWithNext().toMap() else emptyMap(),
+                openingRandomRelicObserved = openingRandomRelicObserved,
             )
         }
     }

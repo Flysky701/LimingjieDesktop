@@ -667,6 +667,75 @@ class LabyrinthShopScanControllerTest {
         assertEquals("none", driver.controller.diagnostics()["lastReacquireReason"])
     }
 
+    @Test fun completedShelfToleratesDisabledDimmedRelicFlickerWithoutSpuriousReposition() {
+        fun rowView(
+            items: List<LabyrinthShopItemMatch>,
+            top: Boolean,
+            bottom: Boolean,
+            position: Int,
+            scrollOffset: Double,
+            y: Int,
+            fingerprint: Long,
+        ) = LabyrinthShopObservation(
+            items = items.mapIndexed { column, entry ->
+                val rect = EntryPixelRect(350 + column * 578, y, 290, 90)
+                entry.copy(slotId = "shop_item_" + ((if (bottom) 4 else 1) + column), screenRect = rect, buyButtonRect = rect)
+            },
+            coinBalance = 5_075,
+            coinBalanceConfirmed = true,
+            rowPitchPixels = 381,
+            visualFingerprint = fingerprint,
+            viewport = LabyrinthShopViewport(top, bottom, position, scrollOffset),
+        )
+        val disabledUnknown = item().copy(
+            status = LabyrinthShopItemStatus.DISABLED,
+            kind = LabyrinthShopItemKind.UNKNOWN,
+            relicMatch = null,
+            roleImprintLabel = null,
+            titleText = null,
+        )
+        val disabledRelicA = relicItem("22004", rarity = 2).copy(status = LabyrinthShopItemStatus.DISABLED)
+        val disabledRelicB = relicItem("12003", rarity = 1).copy(status = LabyrinthShopItemStatus.DISABLED)
+        val top = rowView(
+            listOf(item().copy(roleImprintLabel = "破防型职能印记", choiceRoleImprint = true), disabledUnknown, disabledUnknown),
+            top = true, bottom = false, position = 0, scrollOffset = 0.0, y = 480, fingerprint = 201L,
+        )
+        val bottomRecognized = rowView(
+            listOf(disabledRelicA, disabledUnknown, disabledRelicB),
+            top = false, bottom = true, position = 1000, scrollOffset = 98.0, y = 763, fingerprint = 202L,
+        )
+        val bottomFlickered = rowView(
+            listOf(disabledUnknown, disabledUnknown, disabledRelicB),
+            top = false, bottom = true, position = 1000, scrollOffset = 98.0, y = 763, fingerprint = 202L,
+        )
+
+        val driver = Driver(aggregate = true)
+        assertFalse((driver.stable(top, 5) as LabyrinthShopScanController.Step.Evaluate).complete)
+        assertSwipe(driver.controller.advance(top, driver.now), true)
+        assertFalse((driver.swipe(true, top, bottomRecognized, 5) as LabyrinthShopScanController.Step.Evaluate).complete)
+        assertTrue(driver.controller.advance(bottomRecognized, driver.now) is LabyrinthShopScanController.Step.Wait)
+        assertEquals(LabyrinthShopScanController.Phase.COMPLETE, driver.controller.phase)
+
+        // Dimmed relic icon flickering to UNKNOWN on a DISABLED slot must stay evaluated at the bottom,
+        // never triggering a spurious alignment reposition swipe.
+        val evaluated = driver.next(bottomFlickered, 5)
+        assertTrue("expected complete Evaluate, got $evaluated", evaluated is LabyrinthShopScanController.Step.Evaluate && evaluated.complete)
+        assertEquals(6, driver.controller.wholeShelfItems(bottomFlickered).size)
+        assertEquals("0", driver.controller.diagnostics()["alignmentAttempts"])
+
+        // Without geometric location (no scrollOffsetPixels and not atTop), mismatched disabled cards
+        // on a different row must not alias row 0 via the unlocated fallback.
+        val unlocatedDriver = Driver(aggregate = true)
+        val unlocatedTop = top.copy(viewport = LabyrinthShopViewport(atTop = true, atBottom = false, position = 0, scrollOffsetPixels = null))
+        assertFalse((unlocatedDriver.stable(unlocatedTop, 5) as LabyrinthShopScanController.Step.Evaluate).complete)
+        assertSwipe(unlocatedDriver.controller.advance(unlocatedTop, unlocatedDriver.now), true)
+        val unlocatedBottom = rowView(
+            listOf(disabledRelicA, disabledRelicB, disabledUnknown),
+            top = false, bottom = true, position = 1000, scrollOffset = 0.0, y = 763, fingerprint = 203L,
+        ).copy(viewport = LabyrinthShopViewport(atTop = false, atBottom = true, position = 1000, scrollOffsetPixels = null))
+        assertTrue(unlocatedDriver.swipe(true, unlocatedTop, unlocatedBottom, 5) is LabyrinthShopScanController.Step.Reposition)
+    }
+
     private fun threeRowShelf(): List<LabyrinthShopObservation> = listOf(
         listOf(relicItem("11001"), relicItem("11002"), relicItem("11003")),
         listOf(relicItem("21001", rarity = 2), relicItem("21002", rarity = 2), relicItem("21003", rarity = 2)),

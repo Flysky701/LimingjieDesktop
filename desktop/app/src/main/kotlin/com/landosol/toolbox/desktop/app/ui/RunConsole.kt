@@ -221,9 +221,17 @@ internal fun RunConsole(
                                 val pct = formatReachProbability(score.probReachTarget)
                                 val badgeTone = if (score.willRetire) StatusTone.WARN else StatusTone.OK
                                 val suffix = if (score.willRetire) " · 准备撤退" else ""
+                                val upperText = if (score.hardUpperBound == Long.MAX_VALUE) "未确认（超预算）" else score.hardUpperBound.toString()
+                                val parts = buildList {
+                                    add("目标 ${score.targetScore}")
+                                    add("已确认 ${score.confirmedPts}")
+                                    add("上界 $upperText")
+                                    score.expectedScore?.let { add("期望 $it") }
+                                    if (score.probReachTarget != null) add("达标率 $pct")
+                                }
                                 DesktopTooltip(score.reason) {
                                     StatusBadge(
-                                        "目标 ${score.targetScore} · 达标率 $pct · 期望 ${score.expectedScore ?: "未计算"} · 上界 ${score.hardUpperBound}$suffix",
+                                        parts.joinToString(" · ") + suffix,
                                         tone = badgeTone,
                                     )
                                 }

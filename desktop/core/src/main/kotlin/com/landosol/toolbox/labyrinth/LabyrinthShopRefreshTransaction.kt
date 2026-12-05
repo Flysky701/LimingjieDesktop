@@ -28,31 +28,69 @@ data class LabyrinthShopRefreshPending(
     val stableFrames: Int = 0,
     val reason: String = "等待刷新确认弹窗；尚未扣费",
     val firstPaidEvidenceAt: Long? = null,
+    val positionBefore: Int? = null,
+    val observedPosition: Int? = null,
+    val slotYsBefore: String? = null,
+    val observedSlotYs: String? = null,
+    val fresh: Boolean? = null,
+    val freshGate: String? = null,
+    val observedStockAt: Long? = null,
 ) {
     val expectedFee: Int get() = quote.expectedFee
 }
 
 private const val SINGLE_PAGE_POSITION = -1
+private const val SLOT_Y_TOLERANCE_PX = 3
+private const val TOP_VIEWPORT_Y_TOLERANCE_DIVISOR = 8
 
 private data class RefreshStock(
     val position: Int,
+    val atTop: Boolean,
+    val rowPitchPixels: Int?,
     val visual: Long,
     val slots: Map<Pair<Int, Int>, LabyrinthShopOfferIdentity>,
 ) {
-    fun differsAtSameViewport(before: RefreshStock, measuredAtTop: Boolean): Boolean {
+    fun slotYsSummary(): String = slots.keys.map { it.second }.distinct().sorted().joinToString(",")
+
+    fun compareAtSameViewport(before: RefreshStock, measuredAtTop: Boolean): Pair<Boolean, String> {
         // Restocking a single page can bring the scroll thumb back at the top.
-        if (position != before.position && !(before.position == SINGLE_PAGE_POSITION && measuredAtTop)) return false
-        if (visual == before.visual) return false
-        return slots.any { (rect, item) ->
+        if (position != before.position && !(before.position == SINGLE_PAGE_POSITION && measuredAtTop)) {
+            return false to "viewport_mismatch"
+        }
+        if (visual == before.visual) return false to "visual_same"
+        // LabyrinthShopViewportRecognition collapses up to ~10px of top rail gap into atTop/position=0,
+        // so a pre-refresh top viewport can sit several pixels below exact scroll=0 while refreshing snaps
+        // the list back to scroll=0. Allow sub-row Y slack only when both views are measured at top.
+        val sameTopViewport = measuredAtTop && (before.atTop || before.position == SINGLE_PAGE_POSITION)
+        val rowPitch = when {
+            rowPitchPixels != null && before.rowPitchPixels != null -> minOf(rowPitchPixels, before.rowPitchPixels)
+            else -> rowPitchPixels ?: before.rowPitchPixels
+        }
+        val yTolerance = if (sameTopViewport && rowPitch != null && rowPitch > 0) {
+            maxOf(SLOT_Y_TOLERANCE_PX, rowPitch / TOP_VIEWPORT_Y_TOLERANCE_DIVISOR)
+        } else {
+            SLOT_Y_TOLERANCE_PX
+        }
+        var paired = false
+        val changed = slots.any { (rect, item) ->
             before.slots.entries.singleOrNull { (prior, _) -> prior.first == rect.first &&
-                abs(prior.second - rect.second) <= 3 }?.value?.let { previous ->
-                    // A changed price/button after a debit is not itself new stock. A previously
-                    // disabled slot becoming available with less cash is evidence of restocking.
-                    item.name != null && (previous.status == LabyrinthShopItemStatus.DISABLED &&
+                abs(prior.second - rect.second) <= yTolerance }?.value?.let { previous ->
+                    paired = true
+                    // A changed price/button after a debit is not itself new stock, and dimmed icon
+                    // flicker between two DISABLED cards cannot prove restocking. A previously disabled
+                    // slot becoming available with less cash is evidence of restocking.
+                    !(previous.status == LabyrinthShopItemStatus.DISABLED &&
+                        item.status == LabyrinthShopItemStatus.DISABLED) &&
+                        item.name != null && (previous.status == LabyrinthShopItemStatus.DISABLED &&
                         item.status == LabyrinthShopItemStatus.AVAILABLE || previous.name != null &&
                         (item.kind != previous.kind || item.name != previous.name ||
                             item.choiceImprint != previous.choiceImprint || item.rarity != previous.rarity))
                 } == true
+        }
+        return when {
+            changed -> true to "ok(yTol=$yTolerance)"
+            !paired -> false to "no_slot_pair(yTol=$yTolerance)"
+            else -> false to "identity_unchanged(yTol=$yTolerance)"
         }
     }
 }
@@ -78,7 +116,9 @@ private fun LabyrinthShopObservation.refreshStock(allowSinglePage: Boolean): Ref
             else -> null
         }
     }.toMap()
-    return slots.takeIf { it.isNotEmpty() }?.let { RefreshStock(position, visualFingerprint, it) }
+    return slots.takeIf { it.isNotEmpty() }?.let {
+        RefreshStock(position, viewport?.atTop == true, rowPitchPixels, visualFingerprint, it)
+    }
 }
 
 /**
@@ -142,7 +182,14 @@ class LabyrinthShopRefreshTransaction(
         val stock = requireNotNull(before.refreshStock(allowSinglePage))
         baseline = stock
         latest = null
-        pending = LabyrinthShopRefreshPending(requestedAt, coins, stock.visual, quote)
+        pending = LabyrinthShopRefreshPending(
+            requestedAt = requestedAt,
+            coinsBefore = coins,
+            visualBefore = stock.visual,
+            quote = quote,
+            positionBefore = stock.position,
+            slotYsBefore = stock.slotYsSummary(),
+        )
         return true
     }
 
@@ -190,10 +237,16 @@ class LabyrinthShopRefreshTransaction(
 
         val sameEvidence = receipt.observedCoins == shop.coinBalance && latest == stock
         latest = stock
+        val (fresh, freshGate) = stock.compareAtSameViewport(requireNotNull(baseline), shop.viewport?.atTop == true)
         receipt = receipt.copy(
             lastCapturedAt = capturedAt,
             observedCoins = shop.coinBalance,
             observedVisual = shop.visualFingerprint,
+            observedPosition = stock.position,
+            observedSlotYs = stock.slotYsSummary(),
+            fresh = fresh,
+            freshGate = freshGate,
+            observedStockAt = capturedAt,
             // Once the paid recheck expires, changed pixels cannot start a new two-frame streak.
             stableFrames = when {
                 paid && paidGraceExpired -> 0
@@ -202,7 +255,6 @@ class LabyrinthShopRefreshTransaction(
             },
         )
         pending = receipt
-        val fresh = stock.differsAtSameViewport(requireNotNull(baseline), shop.viewport?.atTop == true)
         if (paid && fresh && receipt.stableFrames >= 2) {
             lastSettled = receipt.copy(reason = "可信余额扣除预期费用，两个新截图稳定，刷新提交一次")
             pending = null

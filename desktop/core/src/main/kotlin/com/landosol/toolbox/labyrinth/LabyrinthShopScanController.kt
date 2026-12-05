@@ -396,6 +396,10 @@ internal class LabyrinthShopScanController {
             slot.row >= 0 && when {
                 prior == null -> allowNew
                 prior.stockIdentity() == item.stockIdentity() -> true
+                // Dimmed icon matches on sold/disabled cards can flicker around the relic confidence
+                // threshold; match semanticKey() only when geometry already located this row.
+                prior.status == LabyrinthShopItemStatus.DISABLED && item.status == LabyrinthShopItemStatus.DISABLED ->
+                    located
                 // Only geometry can locate a card whose identification changed across reads.
                 else -> located && shop.rowPitchPixels != null &&
                     (prior.status == LabyrinthShopItemStatus.UNCONFIRMED || item.status == LabyrinthShopItemStatus.UNCONFIRMED ||

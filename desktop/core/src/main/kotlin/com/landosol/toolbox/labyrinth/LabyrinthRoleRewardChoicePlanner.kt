@@ -25,6 +25,7 @@ internal fun LabyrinthRunPlanningContext.planningState(acquiredIds: Set<String>)
     confirmedAreaIds = confirmedAreaIds, walletEvidence = walletEvidence, cursorBlockId = cursorBlockId, openShop = openShop,
     confirmedPts = confirmedPts, scoreRemainder = scoreRemainder, guildId = guildId,
     reviveUsed = maxOf(reviveUsed, if (!reviveAvailable && REVIVE_RELIC_ID in observedRelicIds) 1 else 0),
+    openingRandomRelicObserved = openingRandomRelicObserved,
 )
 
 internal fun pathBSource(usedModel: Boolean) = if (usedModel) "PathB-NN" else "PathB-官方分"

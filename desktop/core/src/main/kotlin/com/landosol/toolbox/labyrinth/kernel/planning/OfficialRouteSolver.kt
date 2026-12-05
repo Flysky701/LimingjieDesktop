@@ -252,6 +252,7 @@ private class OfficialRouteSolver(
     private fun feeAt(id: Long, used: Int): Int? =
         settings.refreshFeeOrNull(used)?.takeIf { used < refreshLimit(id) }
     val rate = settings.scoreRates.getValue(difficulty)
+    private val finalArea = if (difficulty == 1) 3 else 5
     private val currentRoles = state?.ownedCharacterIds?.mapTo(sortedSetOf(), ::canonicalLabyrinthRoleId)
     private val currentRelics = state?.let { it.relicIds + OpeningEconomy.from(it.guildId, enhancements).relicIds }
     private val cashNeeded = mutableSetOf<Long>().apply {
@@ -427,9 +428,9 @@ private class OfficialRouteSolver(
             val scored = !skip && n.blockType !in listOf(Node.CLEAR, Node.UNKNOWN, Node.START)
             val baseTicks = if (!scored) 0L else blockBase(n, id) * rate
             val extraBase = if (!scored) 0L else when (n.blockType) {
-                Node.NORMAL_BATTLE -> settings.normalPts.toLong() + 2L * unit
+                Node.NORMAL_BATTLE -> settings.normalPts.toLong() + maxOf(relic, 2L * unit)
                 Node.EX_BATTLE -> settings.exPts.toLong() + relic + 2L * unit
-                Node.BOSS -> settings.bossPts.toLong() + if (n.area == 5) 0L else relic + 2L * unit
+                Node.BOSS -> settings.bossPts.toLong() + if (n.area == finalArea) 0L else relic + 2L * unit
                 Node.LINK -> 4L * unit
                 Node.RELIC -> relic + 2L * unit
                 Node.EVENT -> unknownEvents.outcomes(n.area, false, 0).keys.maxOf { it.base }
@@ -447,14 +448,14 @@ private class OfficialRouteSolver(
             val selfGoldNo40009 = if (!scored) 0 else when (n.blockType) {
                 Node.NORMAL_BATTLE -> BattleIncomeRules.goldOnWin(LabyrinthCombatKind.NORMAL, 1, 54.0, false, effectsNo40009) ?: 0
                 Node.EX_BATTLE -> BattleIncomeRules.goldOnWin(LabyrinthCombatKind.EX, 1, 54.0, false, effectsNo40009) ?: 0
-                Node.BOSS -> BattleIncomeRules.goldOnWin(LabyrinthCombatKind.BOSS, 1, 54.0, n.area == 5, effectsNo40009) ?: 0
+                Node.BOSS -> BattleIncomeRules.goldOnWin(LabyrinthCombatKind.BOSS, 1, 54.0, n.area == finalArea, effectsNo40009) ?: 0
                 Node.EVENT -> unknownEvents.outcomes(n.area, false, 0).keys.maxOf { it.coins }
                 else -> 0
             }
             val selfGoldWith40009 = if (!scored) 0 else when (n.blockType) {
                 Node.NORMAL_BATTLE -> BattleIncomeRules.goldOnWin(LabyrinthCombatKind.NORMAL, 1, 54.0, false, effectsWith40009) ?: 0
                 Node.EX_BATTLE -> BattleIncomeRules.goldOnWin(LabyrinthCombatKind.EX, 1, 54.0, false, effectsWith40009) ?: 0
-                Node.BOSS -> BattleIncomeRules.goldOnWin(LabyrinthCombatKind.BOSS, 1, 54.0, n.area == 5, effectsWith40009) ?: 0
+                Node.BOSS -> BattleIncomeRules.goldOnWin(LabyrinthCombatKind.BOSS, 1, 54.0, n.area == finalArea, effectsWith40009) ?: 0
                 Node.EVENT -> unknownEvents.outcomes(n.area, true, 1800).keys.maxOf { it.coins }
                 else -> 0
             }
@@ -683,11 +684,11 @@ private class OfficialRouteSolver(
                     when (n.blockType) {
                         Node.LINK -> listOf(reward(pos, 4 * unit))
                         Node.RELIC -> listOf(reward(pos, relic + 2 * unit))
-                        Node.EVENT -> unknownEvents.outcomes(n.area, 40009 in pos.assets.relics, pos.gold).keys.map {
+                        Node.EVENT -> unknownEvents.ceilingOutcomes(n.area, 40009 in pos.assets.relics, pos.gold).map {
                             reward(pos, it.base, it.coins, it.collection)
                         }
                         Node.NORMAL_BATTLE, Node.EX_BATTLE, Node.BOSS -> {
-                            val final = n.blockType == Node.BOSS && n.area == 5
+                            val final = n.blockType == Node.BOSS && n.area == finalArea
                             val kind = when (n.blockType) {
                                 Node.BOSS -> LabyrinthCombatKind.BOSS
                                 Node.EX_BATTLE -> LabyrinthCombatKind.EX
@@ -696,7 +697,7 @@ private class OfficialRouteSolver(
                             val coins = BattleIncomeRules.goldOnWin(kind, 1, 90.0, final,
                                 EnhancementEffects(enhancements, pos.assets.relics)) ?: 0
                             val pts = when (kind) {
-                                LabyrinthCombatKind.NORMAL -> settings.normalPts + relic
+                                LabyrinthCombatKind.NORMAL -> settings.normalPts + maxOf(relic, 2L * unit)
                                 LabyrinthCombatKind.EX -> settings.exPts + relic + 2 * unit
                                 LabyrinthCombatKind.BOSS -> settings.bossPts + if (final) 0L else relic + 2 * unit
                             }
@@ -861,7 +862,7 @@ private class OfficialRouteSolver(
             node.blockType == Node.NORMAL_BATTLE && estimator?.supportsUnknownNormal == true
         } ?: return null
         return BattleExam(questId, node.area, boss, isEx = node.blockType == Node.EX_BATTLE,
-            maxTeams = if (boss) 3 else 1, isFinalBoss = boss && node.area == 5)
+            maxTeams = if (boss) 3 else 1, isFinalBoss = boss && node.area == finalArea)
     }
 
     private fun canEstimateBattle(exam: BattleExam, pos: Position): Boolean =
@@ -1144,7 +1145,7 @@ private class OfficialRouteSolver(
                 if (n.blockType in listOf(Node.NORMAL_BATTLE, Node.EX_BATTLE, Node.BOSS)) {
                     val boss = n.blockType == Node.BOSS
                     val ex = n.blockType == Node.EX_BATTLE
-                    val final = boss && n.area == 5
+                    val final = boss && n.area == finalArea
                     val kind = if (boss) LabyrinthCombatKind.BOSS else if (ex) LabyrinthCombatKind.EX else LabyrinthCombatKind.NORMAL
                     val p = when {
                         boss -> if (state == null) config.openingBossWinProb else config.midRunBossWinProb
@@ -1333,7 +1334,7 @@ private class OfficialRouteSolver(
         fun battleDist(id: Long, n: LabyrinthMapNode, pos: Position, mode: Int): Map<Long, Double> {
             val boss = n.blockType == Node.BOSS
             val ex = n.blockType == Node.EX_BATTLE
-            val final = boss && n.area == 5
+            val final = boss && n.area == finalArea
             val kind = if (boss) LabyrinthCombatKind.BOSS else if (ex) LabyrinthCombatKind.EX else LabyrinthCombatKind.NORMAL
             val effects = EnhancementEffects(enhancements, pos.assets.relics)
             val exam = battleExam(n)
@@ -1464,7 +1465,7 @@ private class OfficialRouteSolver(
     private fun battle(id: Long, n: LabyrinthMapNode, pos: Position, needTailPmf: Boolean, mode: Int): Eval {
         val boss = n.blockType == Node.BOSS
         val ex = n.blockType == Node.EX_BATTLE
-        val final = boss && n.area == 5
+        val final = boss && n.area == finalArea
         val kind = if (boss) LabyrinthCombatKind.BOSS else if (ex) LabyrinthCombatKind.EX else LabyrinthCombatKind.NORMAL
         val effects = EnhancementEffects(enhancements, pos.assets.relics)
         val exam = battleExam(n)
@@ -1831,10 +1832,15 @@ fun evaluateOfficialScoreRoute(
         val opening = OpeningEconomy.from(state?.guildId ?: guildId, ids)
         val assets = Assets(state?.ownedCharacterIds.orEmpty().mapTo(sortedSetOf(), ::canonicalLabyrinthRoleId),
             state?.relicIds.orEmpty() + opening.relicIds, true, state?.markStacks.orEmpty())
-        val inferredRelics = if (state == null) 0 else (opening.relicIds - state.relicIds).size
+        val openingRandomRelic = if (50005 in opening.relicIds) 1 else 0
+        val pendingOpeningRandomRelic = if (state != null && openingRandomRelic > 0) {
+            val observed = state.openingRandomRelicObserved ?: state.relicIds.any { it in 10_000..19_999 }
+            if (observed) 0 else 1
+        } else 0
+        val inferredRelics = if (state == null) 0 else (opening.relicIds - state.relicIds).size + pendingOpeningRandomRelic
         val startTicks = if (state != null || confirmedPts != 0L || scoreRemainder != 0)
             confirmedPts * 100 + scoreRemainder + inferredRelics.toLong() * settings.relicPts * settings.scoreRates.getValue(difficulty) else
-            (5L * settings.unitPts + (if (31 in ids) 2 else 1) * settings.relicPts) * settings.scoreRates.getValue(difficulty)
+            (5L * settings.unitPts + ((if (31 in ids) 2 else 1) + openingRandomRelic) * settings.relicPts) * settings.scoreRates.getValue(difficulty)
         confirmed = minOf(confirmed, startTicks / 100)
         val evidence = state?.walletEvidence
         val exact = initialGold ?: state?.alphaRupee

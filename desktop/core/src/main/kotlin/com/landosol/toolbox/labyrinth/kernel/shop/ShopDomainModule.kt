@@ -868,6 +868,10 @@ class ShopDomainModule internal constructor(
             "confirmedAt" to pending.confirmedAt.toString(), "expectedFee" to pending.expectedFee.toString(),
             "coinsBefore" to pending.coinsBefore.toString(), "observedCoins" to pending.observedCoins.toString(),
             "visualBefore" to pending.visualBefore.toString(), "observedVisual" to pending.observedVisual.toString(),
+            "positionBefore" to pending.positionBefore.toString(), "observedPosition" to pending.observedPosition.toString(),
+            "slotYsBefore" to pending.slotYsBefore.toString(), "observedSlotYs" to pending.observedSlotYs.toString(),
+            "fresh" to pending.fresh.toString(), "freshGate" to pending.freshGate.toString(),
+            "observedStockAt" to pending.observedStockAt.toString(),
             "lastCapturedAt" to pending.lastCapturedAt.toString(), "stableFrames" to pending.stableFrames.toString(),
             "refreshesUsedInVisit" to refreshesUsedInVisit.toString(),
         )), cause ?: lastReceipt, "refresh_pending_at_stop", pending.reason)

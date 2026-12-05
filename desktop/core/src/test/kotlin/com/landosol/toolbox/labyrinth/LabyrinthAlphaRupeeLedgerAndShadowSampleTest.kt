@@ -286,4 +286,95 @@ class LabyrinthAlphaRupeeLedgerAndShadowSampleTest {
         assertEquals(3, exported.last().plannedTeams)
         assertEquals(true, exported.last().isContinuation)
     }
+
+    @Test fun rollbackUnplayedBlockRemovesGhostBattleWinsAndReplaysWalletBounds() {
+        val ledger = LabyrinthAlphaRupeeLedger()
+        ledger.onShopCoinsObserved(2000, confirmed = true, timestampMillis = 100L, blockId = 30L)
+        ledger.onBattleWon(31L, 3, LabyrinthCombatKind.NORMAL, timestampMillis = 150L, observedGold = 500)
+        ledger.onBlockCleared(31L, 3, com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes.NORMAL_BATTLE, false, 160L)
+        val beforeGhostEvidence = ledger.walletEvidence()
+        assertEquals(2500, ledger.currentBalance)
+        assertEquals(1, ledger.confirmedCounts().normalWins)
+
+        ledger.commit(LedgerEntry("enter:32", LedgerKind.NODE_ENTERED, 200L, 32L, 3,
+            com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes.EX_BATTLE, fromBlockId = 31L))
+        ledger.commit(LedgerEntry("win:32:attempt:s1", LedgerKind.BATTLE_ATTEMPT, 210L, 32L, 3, encounterKey = "win:32", outcome = "0"))
+        ledger.onBattleWon(32L, 3, LabyrinthCombatKind.EX, timestampMillis = 220L, enhanceNodeIds = emptySet(), gameRemainingSec = 50.0, winningTeamIndex = 1)
+        ledger.onBlockCleared(32L, 3, com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes.EX_BATTLE, true, 230L)
+        assertEquals(1, ledger.confirmedCounts().exWins)
+        val settings = com.landosol.toolbox.labyrinth.kernel.planning.ScoreSettings.currentOfficial()
+        assertEquals(setOf(3), ledger.confirmedCounts().areaIds(settings))
+        assertNotEquals(beforeGhostEvidence.maxBalance, ledger.walletEvidence().maxBalance)
+
+        assertTrue(ledger.rollbackUnplayedBlock(32L))
+        assertFalse(ledger.rollbackUnplayedBlock(32L))
+        assertEquals(0, ledger.confirmedCounts().exWins)
+        assertEquals(emptySet<Int>(), ledger.confirmedCounts().areaIds(settings))
+        assertEquals(1, ledger.confirmedCounts().normalWins)
+        assertTrue(ledger.entries.none { it.blockId == 32L })
+        assertEquals(2500, ledger.currentBalance)
+        assertEquals(beforeGhostEvidence.minBalance, ledger.walletEvidence().minBalance)
+        assertEquals(beforeGhostEvidence.maxBalance, ledger.walletEvidence().maxBalance)
+    }
+
+    @Test fun openingRandomRelicUnidentifiedRelicUnknownRarityPurchaseAreaAwareUnrecognizedEventAndFinalBossBounds() {
+        val ledger = LabyrinthAlphaRupeeLedger()
+        ledger.onShopCoinsObserved(5000, confirmed = true, timestampMillis = 100L)
+        assertNull(ledger.openingRandomRelicObserved())
+        ledger.onAssetsConfirmed(listOf("1001", "1002"), listOf("40005", "50005"), timestampMillis = 110L, blockId = null, initial = true)
+        assertEquals(false, ledger.openingRandomRelicObserved())
+        // A later non-initial 1-star shop relic must not mark the opening 50005 grant as observed.
+        ledger.onAssetsConfirmed(emptyList(), listOf("11002"), timestampMillis = 115L, blockId = 21L, initial = false)
+        assertEquals(false, ledger.openingRandomRelicObserved())
+        ledger.onAssetsConfirmed(emptyList(), listOf("11001"), timestampMillis = 118L, blockId = null, initial = true)
+        assertEquals(true, ledger.openingRandomRelicObserved())
+        assertEquals(2, ledger.confirmedCounts().units)
+        assertEquals(4, ledger.confirmedCounts().relics)
+
+        ledger.onUnidentifiedRelicAcquired("relic:unidentified:buy-1", timestampMillis = 120L, blockId = 41L)
+        ledger.onUnidentifiedRelicAcquired("relic:unidentified:buy-1", timestampMillis = 121L, blockId = 41L)
+        assertEquals(5, ledger.confirmedCounts().relics)
+
+        ledger.onEstimatedPurchase(
+            rarity = null,
+            imprint = false,
+            choice = false,
+            nodes = setOf(21),
+            relic40003 = false,
+            now = 130L,
+            txKey = "purchase:unknown-relic",
+            itemId = null,
+            blockId = 41L,
+        )
+        val unknownRelicPurchase = ledger.entries.last()
+        assertEquals(-2850, unknownRelicPurchase.minGoldDelta)
+        assertEquals(-1350, unknownRelicPurchase.maxGoldDelta)
+        assertEquals(2150, ledger.walletEvidence().minBalance)
+        assertEquals(3650, ledger.walletEvidence().maxBalance)
+
+        // Unrecognized event bounds stay capped by the current floor's event pool.
+        ledger.onShopCoinsObserved(3000, confirmed = true, timestampMillis = 200L)
+        ledger.onEventChoiceCommitted(choiceId = null, timestampMillis = 210L, txKey = "event:area1-unknown", blockId = 12L, area = 1)
+        val area1Unknown = ledger.entries.last()
+        assertTrue(area1Unknown.uncertain)
+        assertEquals(0, area1Unknown.minGoldDelta)
+        assertEquals(500, area1Unknown.maxGoldDelta)
+        assertEquals(3000, ledger.walletEvidence().minBalance)
+        assertEquals(3500, ledger.walletEvidence().maxBalance)
+
+        ledger.onShopCoinsObserved(3000, confirmed = true, timestampMillis = 220L)
+        ledger.onEventChoiceCommitted(choiceId = null, timestampMillis = 230L, txKey = "event:area5-unknown", blockId = 52L, area = 5)
+        val area5Unknown = ledger.entries.last()
+        assertEquals(-4000, area5Unknown.minGoldDelta)
+        assertEquals(8000, area5Unknown.maxGoldDelta)
+        assertEquals(0, ledger.walletEvidence().minBalance)
+        assertEquals(11_000, ledger.walletEvidence().maxBalance)
+
+        // Difficulty 1 Area 3 final boss pays 0 coins when flagged as final boss.
+        ledger.onShopCoinsObserved(1500, confirmed = true, timestampMillis = 300L)
+        ledger.onBattleWon(308L, area = 3, kind = LabyrinthCombatKind.BOSS, timestampMillis = 310L,
+            enhanceNodeIds = emptySet(), gameRemainingSec = 60.0, winningTeamIndex = 1, isFinalBoss = true)
+        assertEquals(1500, ledger.currentBalance)
+        assertEquals(0, ledger.entries.last().goldDelta)
+    }
 }

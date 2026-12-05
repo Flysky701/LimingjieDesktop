@@ -21,6 +21,53 @@ class LabyrinthRoleRewardCommitTest {
         exercise(AutomationBackendResult.Completed, failStore = true, expectedWrites = 1, expectedBypass = false,
             rewardFrame = Batch2SessionFixture().roleFrame(listOf("1002", "1003", "1004")))
 
+    @Test fun `role reward commits ledger unit immediately and closing one joined popup clears bypass`() = runBlocking {
+        val manager = AutomationSessionManager()
+        val store = MemoryStore(fail = false)
+        val session = LabyrinthEntryRecognitionSession(
+            sessionManager = manager, captureActive = { true },
+            processorFactory = { { error("no captured frames in this action test") } },
+            actionExecutor = SessionBoundActionExecutor(manager) { AutomationBackendResult.Completed },
+            actionsAvailable = { true }, gameLauncher = { true }, runStateStore = store,
+        )
+        try {
+            assertTrue(session.startAutomation() is LabyrinthEntryRecognitionStartResult.Started)
+            @Suppress("UNCHECKED_CAST")
+            val state = field(session, "_state").get(session) as MutableStateFlow<LabyrinthEntryRecognitionSessionState>
+            val rewardFrame = Batch2SessionFixture().roleFrame(listOf("1002", "1003", "1004"))
+            val rect = EntryPixelRect(100, 100, 80, 40)
+            state.value = state.value.copy(
+                lastResult = rewardFrame,
+                roleRewardChoiceDecision = LabyrinthRoleRewardChoiceDecision.Select("1002", "千歌（礼服）", rect, emptyList()),
+            )
+            val dispatch = session.javaClass.declaredMethods.single {
+                it.name.startsWith("dispatchPostEntryTap-") && it.parameterCount == 12 && !it.name.endsWith("\$default")
+            }.apply { isAccessible = true }
+            val inFlight = field(session, "actionInFlight").get(session) as AtomicBoolean
+
+            dispatch.invoke(session, manager.current()!!.id.value,
+                LabyrinthPostEntryActionKind.SELECT_ROLE_REWARD, "pick-1002", rect,
+                1_000L, labyrinthRoleRewardSelectionSignature(rewardFrame),
+                "1002", null, null, null, false, emptyList<String>())
+            withTimeout(5_000) { while (inFlight.get()) delay(10) }
+
+            val ledger = field(session, "alphaRupeeLedger").get(session) as LabyrinthAlphaRupeeLedger
+            assertEquals(1, ledger.confirmedCounts().units)
+            assertTrue(session.skipRoleRewardJoinedRecognition)
+            assertEquals(1, field(session, "skippedRoleRewardJoinedRemaining").getInt(session))
+
+            dispatch.invoke(session, manager.current()!!.id.value,
+                LabyrinthPostEntryActionKind.CLOSE_CHARACTER_JOINED, "close-joined", rect,
+                1_500L, null, null, null, null, null, false, emptyList<String>())
+            withTimeout(5_000) { while (inFlight.get()) delay(10) }
+
+            assertEquals(0, field(session, "skippedRoleRewardJoinedRemaining").getInt(session))
+            assertFalse(session.skipRoleRewardJoinedRecognition)
+        } finally {
+            session.stop()
+        }
+    }
+
     private fun exercise(backend: AutomationBackendResult, failStore: Boolean, expectedWrites: Int, expectedBypass: Boolean,
         rewardFrame: LabyrinthEntryFrameResult? = null) = runBlocking {
         val manager = AutomationSessionManager()

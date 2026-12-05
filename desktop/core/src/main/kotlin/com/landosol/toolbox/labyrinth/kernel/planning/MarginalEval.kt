@@ -60,6 +60,7 @@ data class PlanningState(
     val confirmedAreaIds: Set<Int> = emptySet(),
     val checkCancelled: (() -> Unit)? = null,
     val remainingPolicy: com.landosol.toolbox.labyrinth.LabyrinthRoutePolicy? = null,
+    val openingRandomRelicObserved: Boolean? = null,
 ) {
     internal val discount: ShopDiscountModel get() = ShopDiscountModel(enhanceNodeIds?.contains(21) ?: enhanceNode21, 40003 in relicIds)
 }
@@ -435,6 +436,25 @@ internal fun officialEventTree(normal: Double, ex: Double, guild9: Boolean): Map
                 if (option.choiceId % 10 == 1) LabyrinthCombatKind.NORMAL else LabyrinthCombatKind.EX) else branch
         })
     }
+    tree[1108] = listOf(
+        EventOptionSpec(11081, listOf(EventBranchSpec(0.5, newRelics = 1), EventBranchSpec(0.5, newUnits = 2))),
+        EventOptionSpec(11082, listOf(EventBranchSpec(goldDelta = 1000))),
+    )
+    tree[1110] = listOf(
+        EventOptionSpec(11101, listOf(EventBranchSpec(1.0 / 3, goldDelta = 3000), EventBranchSpec(2.0 / 3, goldDelta = 1000))),
+    )
+    tree[1111] = listOf(
+        EventOptionSpec(11111, listOf(EventBranchSpec(goldDelta = 2000))),
+        EventOptionSpec(11112, listOf(EventBranchSpec(newRelics = 1))),
+    )
+    tree[1112] = listOf(
+        EventOptionSpec(11121, listOf(EventBranchSpec(goldDelta = 2000))),
+        EventOptionSpec(11122, listOf(
+            EventBranchSpec(1.0 / 3, newUnits = 3),
+            EventBranchSpec(1.0 / 3, newUnits = 4),
+            EventBranchSpec(1.0 / 3, newUnits = 5),
+        )),
+    )
     return if (!guild9) tree else tree.mapValues { (_, options) -> options.map { option ->
         option.copy(branches = option.branches.map { it.copy(goldDelta = it.goldDelta * 7 / 10) })
     } }

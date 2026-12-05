@@ -496,6 +496,91 @@ class LabyrinthEntryRecognitionSessionTest {
         assertTrue(captureStopCalls == 1)
     }
 
+    @Test
+    fun `markRunCleared reconciles terminal scoreTargetStatus to settled score`() = runTest {
+        val manager = AutomationSessionManager()
+        val session = LabyrinthEntryRecognitionSession(
+            sessionManager = manager,
+            actionScope = this,
+            captureActive = { true },
+            captureStop = {},
+            processorFactory = { { error("offline fixture") } },
+            externalRunScoreProvider = { _, _ -> 52_000L },
+        )
+        fun field(name: String) = session.javaClass.getDeclaredField(name).apply { isAccessible = true }
+        try {
+            assertTrue(session.start() is LabyrinthEntryRecognitionStartResult.Started)
+            val sessionId = requireNotNull(manager.current()).id
+            val route = LabyrinthRouteJson(
+                enterId = 7L,
+                guildId = 1,
+                difficulty = 5,
+                attempt = 1,
+                rerollUntilFound = false,
+                perfectStart = false,
+                thirdBlockChoice = LabyrinthThirdBlockChoice.EITHER.name,
+                area3BossIds = emptyList(),
+                area5BossIds = emptyList(),
+                nodes = emptyList(),
+                targetScore = 50_000L,
+            )
+            field("validatedRoute").set(session, route)
+            field("activeRunTargetScore").setLong(session, 50_000L)
+            val ledger = field("alphaRupeeLedger").get(session) as LabyrinthAlphaRupeeLedger
+            ledger.onAssetsConfirmed((1001..1005).map(Int::toString), listOf("40001"), 100L, blockId = null)
+            ledger.onBlockCleared(508L, 5, Node.BOSS, areaEnd = true, timestampMillis = 200L)
+            ledger.onBattleWon(508L, 5, LabyrinthCombatKind.BOSS, timestampMillis = 210L, isFinalBoss = true)
+
+            val markCleared = session.javaClass.declaredMethods.single { it.name.startsWith("markRunCleared") }
+                .apply { isAccessible = true }
+            markCleared.invoke(session, sessionId.value)
+            runCurrent()
+            // Reconciled terminal status must survive the stop() initiated by markRunCleared.
+            assertEquals(LabyrinthEntryRecognitionStatus.STOPPED, session.state.value.status)
+
+            val status = requireNotNull(session.state.value.scoreTargetStatus)
+            val expectedConfirmed = com.landosol.toolbox.labyrinth.kernel.planning.computeFinalScore(
+                com.landosol.toolbox.labyrinth.kernel.planning.ScoreSettings.currentOfficial(),
+                5,
+                ledger.confirmedCounts(),
+            )
+            assertEquals(50_000L, status.targetScore)
+            assertEquals(expectedConfirmed, status.confirmedPts)
+            assertEquals(52_000L, status.hardUpperBound)
+            assertEquals(52_000L, status.expectedScore)
+            assertEquals(1.0, requireNotNull(status.probReachTarget), 0.0)
+            assertFalse(status.willRetire)
+            assertTrue(status.reason, status.reason.contains("实得 52000") && status.reason.contains("账本 $expectedConfirmed"))
+
+            // When settled score OCR is unavailable, ledger-only fallback must not claim definite hit/miss.
+            val estimateSession = LabyrinthEntryRecognitionSession(
+                sessionManager = manager,
+                actionScope = this,
+                captureActive = { true },
+                captureStop = {},
+                processorFactory = { { error("offline fixture") } },
+            )
+            try {
+                assertTrue(estimateSession.start() is LabyrinthEntryRecognitionStartResult.Started)
+                val estId = requireNotNull(manager.current()).id
+                field("validatedRoute").set(estimateSession, route)
+                field("activeRunTargetScore").setLong(estimateSession, 50_000L)
+                val estLedger = field("alphaRupeeLedger").get(estimateSession) as LabyrinthAlphaRupeeLedger
+                estLedger.onAssetsConfirmed((1001..1005).map(Int::toString), listOf("40001"), 100L, blockId = null)
+                markCleared.invoke(estimateSession, estId.value)
+                runCurrent()
+                assertEquals(LabyrinthEntryRecognitionStatus.STOPPED, estimateSession.state.value.status)
+                val estStatus = requireNotNull(estimateSession.state.value.scoreTargetStatus)
+                assertNull(estStatus.probReachTarget)
+                assertEquals(estStatus.confirmedPts, estStatus.hardUpperBound)
+            } finally {
+                estimateSession.stop()
+            }
+        } finally {
+            session.stop()
+        }
+    }
+
     /**
      * Terminal events are delivered from the session's own Dispatchers.Default scope, so runTest's
      * virtual-time delay proves nothing about them; wait on the wall clock instead.

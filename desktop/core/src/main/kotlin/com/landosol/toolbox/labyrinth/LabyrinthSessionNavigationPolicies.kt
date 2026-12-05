@@ -588,8 +588,10 @@ internal fun labyrinthMidRunPlanningReady(
     steadyFrames: Int,
     firstSteadyAt: Long,
     nowMillis: Long,
+    hasFinalBossPlatform: Boolean = false,
 ): Boolean =
-    (steadyFrames >= 2 && nodeSearchMode != NODE_SEARCH_MODE_DEFERRED && visibleNodes.any { it.isClickable }) ||
+    (steadyFrames >= 2 && nodeSearchMode != NODE_SEARCH_MODE_DEFERRED &&
+        (visibleNodes.any { it.isClickable } || hasFinalBossPlatform)) ||
         (steadyFrames >= 3 && firstSteadyAt != Long.MIN_VALUE && nowMillis - firstSteadyAt >= 2_000L)
 
 internal fun labyrinthShouldRollbackCursorOnTypeConflict(

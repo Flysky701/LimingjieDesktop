@@ -138,7 +138,7 @@ internal data class BattleModelInputs(
             reviveAvailable = reviveAvailable,
             strategyStyle = strategyStyle,
             isBossBattle = isBossBattle,
-            isExBattle = isExBattle, isFinalBoss = isBossBattle && ruleContext.currentArea == 5,
+            isExBattle = isExBattle, isFinalBoss = isBossBattle && ruleContext.currentArea == (if (difficulty == 1) 3 else 5),
             origin = origin, enhanceNodeIds = enhanceNodeIds,
         )
     }
