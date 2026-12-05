@@ -1,6 +1,7 @@
 package com.landosol.toolbox.labyrinth.kernel.planning
 
 import com.landosol.toolbox.labyrinth.canonicalLabyrinthRoleId
+import com.landosol.toolbox.labyrinth.LabyrinthCombatKind
 import com.landosol.toolbox.labyrinth.LabyrinthRelicMark
 import com.landosol.toolbox.labyrinth.LabyrinthRouteEvaluationMode
 import com.landosol.toolbox.labyrinth.LabyrinthRouteJson
@@ -8,6 +9,9 @@ import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes as Node
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
 
 data class ReachableShop(val blockId: Long, val area: Int, val maxRefreshes: Int = 2, val refreshesUsed: Int = 0)
+
+internal data class DownstreamShop(val blockId: Long, val area: Int, val incomeBefore: Int)
+internal data class ShopProjection(val shops: List<DownstreamShop>, val fixedTicks: Long, val reachesFinalArea: Boolean = true)
 
 data class LabyrinthRunPlanningContext(
     val enabled: Boolean,
@@ -42,7 +46,62 @@ data class LabyrinthRunPlanningContext(
     internal val regularShopShelfModel: ShopShelfModel? = null,
     val shopPolicy: ShopPlanningPolicy = ShopPlanningPolicy(),
     internal val maxPlanningStates: Int = DEFAULT_MAX_DP_STATES,
+    internal val selectedSuccessors: Map<Long, Long> = emptyMap(),
 ) {
+    /** Follow one connected suffix. A missing cursor/graph supplies no evidence of a terminal shop. */
+    internal fun shopProjection(relics: Set<Int>): ShopProjection? {
+        val graph = remainingGraph ?: return null
+        val block = openShop?.blockId ?: cursorBlockId ?: return null
+        var id = graph.starts.firstOrNull { graph.nodes.getValue(it).blockId == block }
+            ?: graph.order.firstOrNull { graph.nodes.getValue(it).blockId == block } ?: return null
+        val cursorNode = graph.nodes.getValue(id)
+        if (cursorNode.blockType != Node.SHOP) return null
+        val shops = mutableListOf<DownstreamShop>()
+        val clearedAreas = confirmedAreaIds.toMutableSet()
+        val effects = EnhancementEffects(enhanceNodeIds, relics)
+        var income = 0
+        var base = if (block in confirmedBlockIds) 0L else scoreSettings.blockPts.getValue(cursorNode.area).toLong()
+        if (id in graph.areaEnds && clearedAreas.add(cursorNode.area))
+            base += scoreSettings.areaClearPts.getValue(cursorNode.area)
+        while (true) {
+            val node = graph.nodes.getValue(id)
+            if (node.blockId != block && node.blockId !in confirmedBlockIds &&
+                node.blockType != Node.START && node.blockType != Node.CLEAR && node.blockType != Node.UNKNOWN) {
+                if (id in graph.areaEnds && clearedAreas.add(node.area))
+                    base += scoreSettings.areaClearPts.getValue(node.area)
+                base += scoreSettings.blockPts.getValue(node.area)
+                val kind = when (node.blockType) {
+                    Node.NORMAL_BATTLE -> LabyrinthCombatKind.NORMAL
+                    Node.EX_BATTLE -> LabyrinthCombatKind.EX
+                    Node.BOSS -> LabyrinthCombatKind.BOSS
+                    else -> null
+                }
+                if (kind != null) {
+                    income += requireNotNull(BattleIncomeRules.goldOnWin(kind, 3, 0.0,
+                        kind == LabyrinthCombatKind.BOSS && node.area == 5, effects))
+                    base += when (kind) {
+                        LabyrinthCombatKind.NORMAL -> scoreSettings.normalPts
+                        LabyrinthCombatKind.EX -> scoreSettings.exPts
+                        LabyrinthCombatKind.BOSS -> scoreSettings.bossPts
+                    }
+                } else if (node.blockType == Node.EVENT) {
+                    val event = eventExam?.takeIf { it.blockId == node.blockId } ?: selectedExams.firstOrNull {
+                        it.blockId == node.blockId && it.origin == BattleEncounterOrigin.EVENT
+                    }
+                    income += event?.eventAward ?: 0
+                } else if (node.blockType == Node.SHOP) {
+                    shops += DownstreamShop(node.blockId, node.area, income)
+                    income = 0
+                }
+            }
+            val children = graph.children.getValue(id)
+            id = children.firstOrNull { graph.nodes.getValue(it).blockId == selectedSuccessors[node.blockId] }
+                ?: children.firstOrNull() ?: break
+        }
+        return ShopProjection(shops, base * scoreSettings.scoreRates.getValue(difficulty),
+            graph.nodes.getValue(id).area == 5 && id in graph.clearEnds)
+    }
+
     companion object {
         internal fun assetFingerprint(roles: Set<String>, relics: Set<Int>): String =
             roles.map(::canonicalLabyrinthRoleId).distinct().sorted().joinToString(",") +
@@ -138,6 +197,7 @@ data class LabyrinthRunPlanningContext(
                 selectedShops = shops.filter { selected == null || it.blockId in selected }.distinctBy { it.blockId },
                 selectedExams = exams.filter { selected == null || it.blockId in selected }.distinctBy { it.blockId },
                 confirmedBlockIds = visited, confirmedAreaIds = confirmedCounts.areaIds(settings), reviveUsed = reviveUsed, shopPolicy = shopPolicy,
+                selectedSuccessors = if (forShop) route?.blockIds.orEmpty().zipWithNext().toMap() else emptyMap(),
             )
         }
     }

@@ -547,12 +547,13 @@ class GraphControlService(
 
     private suspend fun testTap() {
         requireIdle()
-        val ready = (graph.device.state.value as? DeviceConnectionState.Ready)?.device ?: error("请先连接设备")
+        check(graph.device.state.value is DeviceConnectionState.Ready) { "请先连接设备" }
         val foreground = graph.device.queryForeground() ?: error("无法确定前台应用，未执行点击")
         check(GameServer.entries.none { it.packageName == foreground }) { "测试点击只能在非游戏前台页面进行" }
+        val frame = graph.device.capture()
         currentCoroutineContext().ensureActive()
         check(!revoked.get() && !stopping.get()) { "测试点击已停止" }
-        when (val result = graph.device.tap(ready.width / 2f, ready.height / 2f, foreground)) {
+        when (val result = graph.device.tap(frame.width / 2f, frame.height / 2f, foreground)) {
             TouchResult.Completed -> graph.log.add("已在非游戏前台页面中央执行一次测试点击")
             is TouchResult.Rejected -> error(result.reason)
         }

@@ -1,5 +1,8 @@
 package com.landosol.toolbox.automation.session
 
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
 /**
  * 客户端会话重置机制的契约定义。
  *
@@ -61,15 +64,56 @@ enum class GameClientRelaunchResult {
 interface GameClientPresenceObserver {
     /** 游戏客户端当前是否处于前台 */
     suspend fun isGameForeground(): Boolean
+
+    suspend fun observeForeground(): GameClientForegroundObservation =
+        GameClientForegroundObservation(isGameForeground())
 }
+
+data class GameClientForegroundObservation(
+    val isGameForeground: Boolean,
+    val expectedPackage: String? = null,
+    val observedPackage: String? = null,
+)
 
 /** 由无障碍服务的前台包名观察实现的无 Root 在场检测 */
 class AccessibilityForegroundPresenceObserver(
     private val gamePackageName: () -> String,
     private val foregroundPackage: () -> String?,
+    private val queryLiveForeground: (suspend () -> String?)? = null,
+    private val monotonicMillis: () -> Long = { System.nanoTime() / 1_000_000L },
 ) : GameClientPresenceObserver {
-    override suspend fun isGameForeground(): Boolean =
-        foregroundPackage() == gamePackageName()
+    private val liveQuery = Mutex()
+    private var lastQueryAt: Long? = null
+
+    override suspend fun isGameForeground(): Boolean = observeForeground().isGameForeground
+
+    override suspend fun observeForeground(): GameClientForegroundObservation {
+        val expected = gamePackageName()
+        fun observation(observed: String?) =
+            GameClientForegroundObservation(observed == expected, expected, observed)
+
+        val cached = foregroundPackage()
+        val query = queryLiveForeground
+        if (cached == expected || query == null) return observation(cached)
+
+        return liveQuery.withLock {
+            val latest = foregroundPackage()
+            val now = monotonicMillis()
+            val last = lastQueryAt
+            if (latest == expected || (last != null && now - last < LIVE_QUERY_INTERVAL_MILLIS)) {
+                return@withLock observation(latest)
+            }
+            try {
+                observation(query())
+            } finally {
+                lastQueryAt = monotonicMillis()
+            }
+        }
+    }
+
+    private companion object {
+        const val LIVE_QUERY_INTERVAL_MILLIS = 1_000L
+    }
 }
 
 /** 测试用在场观察者 */

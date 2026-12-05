@@ -136,13 +136,16 @@ class LabyrinthShopScanControllerTest {
             assertSwipe(scan.advance(initial, driver.now), true)
             assertFalse((driver.swipe(true, initial, bottom, 3) as LabyrinthShopScanController.Step.Evaluate).complete)
             scan.advance(bottom, driver.now)
-            assertSwipe(driver.next(bottom, 3), false)
+            assertEquals(LabyrinthShopScanController.Phase.COMPLETE, scan.phase)
+            assertTrue((driver.next(bottom, 3) as LabyrinthShopScanController.Step.Evaluate).complete)
+            assertSwipe(scan.seekTop(), false)
             assertTrue(driver.swipe(false, bottom, reading, 3) is LabyrinthShopScanController.Step.Wait)
+            assertEquals(LabyrinthShopScanController.Phase.RETURN_TOP, scan.phase)
             assertFalse(scan.complete)
             if (first == ready) {
                 val conflicting = top(relicItem("22003", rarity = 2), shift = 1)
                 assertTrue(driver.next(conflicting, 3) is LabyrinthShopScanController.Step.Reposition)
-                assertTrue(scan.wholeShelfItems().isEmpty())
+                assertTrue(scan.wholeShelfItems(conflicting).isEmpty())
             }
             val returned = top(reread, shift = 1)
             assertTrue((driver.next(returned, 3) as LabyrinthShopScanController.Step.Evaluate).complete)
@@ -401,31 +404,41 @@ class LabyrinthShopScanControllerTest {
         assertFalse(stuck.controller.complete)
     }
 
-    @Test fun alignmentBudgetResetsAcrossViewsAndShortSeekUsesProportionalTravel() {
-        fun rowView(
-            items: List<LabyrinthShopItemMatch>,
-            top: Boolean,
-            bottom: Boolean,
-            position: Int,
-            scrollOffset: Double,
-            fingerprint: Long,
-        ) = LabyrinthShopObservation(
-            items = items.mapIndexed { column, item ->
-                val rect = EntryPixelRect(column * 500, 500, 200, 50)
-                item.copy(slotId = "shop_item_" + (column + 1), screenRect = rect, buyButtonRect = rect)
-            },
-            coinBalance = 9_500,
-            coinBalanceConfirmed = true,
-            rowPitchPixels = 381,
-            visualFingerprint = fingerprint,
-            viewport = LabyrinthShopViewport(top, bottom, position, scrollOffset),
+    @Test fun completedAreaFourShelfReturnsThroughClippedMiddleToReadTop() {
+        val (top, middle, bottom) = threeRowShelf()
+        val clipped = middle.copy(
+            layoutReady = false,
+            items = middle.items.map { it.copy(visibility = LabyrinthShopItemVisibility.PARTIAL) },
+            viewport = LabyrinthShopViewport(false, false, 650, 495.0),
+            visualFingerprint = 104,
         )
-        val top = rowView(listOf(relicItem("11001"), relicItem("11002"), relicItem("11003")),
-            top = true, bottom = false, position = 0, scrollOffset = 0.0, fingerprint = 101)
-        val middle = rowView(listOf(relicItem("21001", rarity = 2), relicItem("21002", rarity = 2), relicItem("21003", rarity = 2)),
-            top = false, bottom = false, position = 500, scrollOffset = 381.0, fingerprint = 102)
-        val bottom = rowView(List(3) { item() },
-            top = false, bottom = true, position = 1000, scrollOffset = 762.0, fingerprint = 103)
+        val driver = Driver(aggregate = true)
+        val scan = driver.controller
+        assertEquals(LabyrinthShopScanController.Step.Evaluate(false), driver.stable(top, 4))
+        assertSwipe(scan.advance(top, driver.now), true)
+        assertEquals(LabyrinthShopScanController.Step.Evaluate(false), driver.swipe(true, top, middle, 4))
+        assertSwipe(scan.advance(middle, driver.now), true)
+        assertEquals(LabyrinthShopScanController.Step.Evaluate(false), driver.swipe(true, middle, bottom, 4))
+        assertTrue(scan.advance(bottom, driver.now) is LabyrinthShopScanController.Step.Wait)
+        assertEquals(LabyrinthShopScanController.Phase.COMPLETE, scan.phase)
+        val stock = scan.wholeShelfItems(bottom)
+        assertEquals(9, stock.size)
+        val topKey = requireNotNull(stock.first().offerKey)
+
+        assertSwipe(scan.seekTop(), false)
+        assertSwipe(driver.swipe(false, bottom, clipped, 4), false)
+        assertEquals(LabyrinthShopScanController.Phase.RETURN_TOP, scan.phase)
+        assertTrue(scan.wholeShelfItems().isEmpty())
+        assertNull(scan.currentOffer(topKey))
+
+        assertEquals(LabyrinthShopScanController.Step.Evaluate(true), driver.swipe(false, clipped, top, 4))
+        assertEquals(LabyrinthShopScanController.Phase.COMPLETE, scan.phase)
+        assertEquals(stock, scan.wholeShelfItems(top))
+        assertEquals(stock.first(), scan.currentOffer(topKey))
+    }
+
+    @Test fun alignmentBudgetResetsAcrossViewsAndShortSeekUsesProportionalTravel() {
+        val (top, middle, bottom) = threeRowShelf()
 
         val driver = Driver(aggregate = true)
         assertFalse((driver.stable(top, 4) as LabyrinthShopScanController.Step.Evaluate).complete)
@@ -442,8 +455,9 @@ class LabyrinthShopScanControllerTest {
         assertSwipe(driver.controller.advance(middle, driver.now), true)
         assertFalse((driver.swipe(true, middle, bottom, 4) as LabyrinthShopScanController.Step.Evaluate).complete)
         assertTrue(driver.controller.advance(bottom, driver.now) is LabyrinthShopScanController.Step.Wait)
-        assertEquals(LabyrinthShopScanController.Phase.RETURN_TOP, driver.controller.phase)
-        assertSwipe(driver.next(bottom, 4), false)
+        assertEquals(LabyrinthShopScanController.Phase.COMPLETE, driver.controller.phase)
+        assertTrue((driver.next(bottom, 4) as LabyrinthShopScanController.Step.Evaluate).complete)
+        assertSwipe(driver.controller.seekTop(), false)
         assertTrue((driver.swipe(false, bottom, top, 4) as LabyrinthShopScanController.Step.Evaluate).complete)
 
         val stock = driver.controller.wholeShelfItems(top)
@@ -566,7 +580,8 @@ class LabyrinthShopScanControllerTest {
         assertSwipe(driver.controller.advance(top, driver.now), true)
         assertFalse((driver.swipe(true, top, bottom) as LabyrinthShopScanController.Step.Evaluate).complete)
         assertTrue(driver.controller.advance(bottom, driver.now) is LabyrinthShopScanController.Step.Wait)
-        assertSwipe(driver.next(bottom), false)
+        assertTrue((driver.next(bottom) as LabyrinthShopScanController.Step.Evaluate).complete)
+        assertSwipe(driver.controller.seekTop(), false)
         assertTrue((driver.swipe(false, bottom, top) as LabyrinthShopScanController.Step.Evaluate).complete)
 
         // Raw OCR titleText noise + minor visualFingerprint shimmer + <= 15px jitter must NOT reacquire.
@@ -650,6 +665,24 @@ class LabyrinthShopScanControllerTest {
         assertEquals("0", driver.controller.diagnostics()["escalationTier"])
         assertEquals("700", driver.controller.diagnostics()["effectiveSettleMillis"])
         assertEquals("none", driver.controller.diagnostics()["lastReacquireReason"])
+    }
+
+    private fun threeRowShelf(): List<LabyrinthShopObservation> = listOf(
+        listOf(relicItem("11001"), relicItem("11002"), relicItem("11003")),
+        listOf(relicItem("21001", rarity = 2), relicItem("21002", rarity = 2), relicItem("21003", rarity = 2)),
+        List(3) { item() },
+    ).mapIndexed { row, items ->
+        LabyrinthShopObservation(
+            items = items.mapIndexed { column, item ->
+                val rect = EntryPixelRect(column * 500, 500, 200, 50)
+                item.copy(slotId = "shop_item_" + (column + 1), screenRect = rect, buyButtonRect = rect)
+            },
+            coinBalance = 9_500,
+            coinBalanceConfirmed = true,
+            rowPitchPixels = 381,
+            visualFingerprint = 101L + row,
+            viewport = LabyrinthShopViewport(row == 0, row == 2, row * 500, row * 381.0),
+        )
     }
 
     private class Driver(private val aggregate: Boolean = false) {

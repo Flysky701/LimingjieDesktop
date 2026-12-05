@@ -1430,6 +1430,8 @@ class GradientTemplateMatcher(
 private const val BATTLE_FAILURE_OVERRIDE_MAX_PAGE_CONFIDENCE = 0.75
 private const val BATTLE_RESULT_PROTECT_SCORE = 0.75
 private const val BATTLE_FAILURE_TWO_BUTTON_REJECT_ANCHOR_SCORE = 0.70
+private const val TITLE_LOGO_BATTLE_FAILURE_VETO_SCORE = 0.65
+private const val ENTRY_PAGE_DEFAULT_MIN_SCORE = 0.45 // LabyrinthEntryPageClassifier's default minScore.
 private const val NON_RETREAT_DIALOG_REJECT_SCORE = 0.55
 
 /** Shared by full processor and fast observer so failure/modal redundancy stays bit-identical. */
@@ -1440,6 +1442,21 @@ internal fun resolveLabyrinthBattleFailureAndEndConfirmation(
     battleFailureDetector: LabyrinthBattleFailureDetector,
     battleEndConfirmationDetector: LabyrinthBattleEndConfirmationDetector,
 ): Pair<LabyrinthBattleFailureObservation?, LabyrinthBattleEndConfirmationObservation?> {
+    // An accepted title owns the frame even when its prompt score is below the override limit.
+    if (classified.state == LabyrinthEntryPageState.TITLE_WAITING_TAP) return null to null
+
+    // A fading prompt can leave the title UNKNOWN. The 0.65 logo veto covers observed title
+    // scores near 0.69, below the 0.70 two-button dialog veto.
+    if (
+        classified.state == LabyrinthEntryPageState.UNKNOWN &&
+        anchorScores[EntryAnchorId.TITLE_LOGO] >= TITLE_LOGO_BATTLE_FAILURE_VETO_SCORE &&
+        classified.stateScores.none { (state, score) ->
+            state != LabyrinthEntryPageState.TITLE_WAITING_TAP &&
+                state != LabyrinthEntryPageState.UNKNOWN &&
+                score >= ENTRY_PAGE_DEFAULT_MIN_SCORE
+        }
+    ) return null to null
+
     val detectedFailure = battleFailureDetector.detect(frame)
     val failureCanOwnFrame = detectedFailure != null && (
         classified.state == LabyrinthEntryPageState.UNKNOWN ||

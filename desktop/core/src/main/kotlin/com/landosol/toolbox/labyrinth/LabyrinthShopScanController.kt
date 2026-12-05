@@ -272,7 +272,7 @@ internal class LabyrinthShopScanController {
                         return fail("整店货架存在未覆盖的商品行")
                     }
                     bottomCovered = true
-                    phase = if (atTop(shop) && topCovered) Phase.COMPLETE else Phase.RETURN_TOP
+                    phase = if (topCovered && (wholeShelf || atTop(shop))) Phase.COMPLETE else Phase.RETURN_TOP
                     directionalSteps = 0; alignmentAttempts = 0; seekTargetKey = null; viewStartedAt = now
                     Step.Wait("底部可见商品已读取且无合规购买项，结束本轮搜索并复核")
                 } else swipe(true)
@@ -328,7 +328,15 @@ internal class LabyrinthShopScanController {
 
     @Synchronized fun currentOffer(key: String): LabyrinthShopItemMatch? = currentOffers[key]
 
-    @Synchronized fun seekTop(): Step = swipe(up = false)
+    @Synchronized fun seekTop(): Step {
+        if (complete) {
+            phase = Phase.RETURN_TOP
+            directionalSteps = 0
+            alignmentAttempts = 0
+            seekTargetKey = null
+        }
+        return swipe(up = false)
+    }
 
     @Synchronized fun seek(key: String, shop: LabyrinthShopObservation): Step {
         val targetSlot = shelf.entries.firstOrNull { it.value.item.offerKey == key }

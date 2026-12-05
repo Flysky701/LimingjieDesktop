@@ -143,10 +143,10 @@ class PathBPlannersWiringTest {
         assertEquals(items.first(), legacy.item)
         assertEquals("规则", legacy.planningSource)
         assertEquals(LabyrinthShopWaitKind.COINS, (shop(3, planning) as LabyrinthShopDecision.Wait).kind)
-        val knownWallet = planning.copy(alphaRupee = 1800, passEstimator = null)
+        val knownWallet = planning.copy(alphaRupee = 1800, passEstimator = BattlePassEstimator { _, _ -> error("shop inference") })
         assertTrue(shop(4, knownWallet) is LabyrinthShopDecision.BuyRelic)
         val dp = shop(3, knownWallet, shelf = items.take(1)) as LabyrinthShopDecision.BuyRelic
-        assertEquals("PathB-官方分", dp.planningSource)
+        assertEquals("PathB-本店经济", dp.planningSource)
         val depleted = List(3) { index -> items.first().copy(slotId = "sold$index", status = LabyrinthShopItemStatus.DISABLED) }
         assertTrue(shop(3, knownWallet, refreshes = 10, shelf = depleted) is LabyrinthShopDecision.Close)
     }

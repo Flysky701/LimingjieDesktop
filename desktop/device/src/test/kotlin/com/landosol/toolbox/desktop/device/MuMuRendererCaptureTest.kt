@@ -1,15 +1,20 @@
 package com.landosol.toolbox.desktop.device
 
 import com.landosol.toolbox.desktop.device.MuMuRendererCapture.FrameCompatibility
+import com.landosol.toolbox.desktop.device.MuMuRendererCapture.MismatchReason
 import com.landosol.toolbox.desktop.platform.UserResourceLeases
 import com.sun.jna.Pointer
 import com.sun.jna.WString
 import com.sun.jna.ptr.IntByReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
 import java.net.InetSocketAddress
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
@@ -120,6 +125,7 @@ class MuMuRendererCaptureTest {
             refPixels[(h - 1 - y) * w + x]
         }
         assertEquals(FrameCompatibility.Incompatible, MuMuRendererCapture.frameCompatibility(ref, ref.copy(pixels = upsideDown)))
+        assertEquals(MismatchReason.Flipped, MuMuRendererCapture.compareFrames(ref, ref.copy(pixels = upsideDown)).reason)
         assertEquals(FrameCompatibility.Incompatible, MuMuRendererCapture.frameCompatibility(ref, ref.copy(width = h, height = w)))
         val inverted = IntArray(w * h) { index -> refPixels[index] xor 0x00ffffff }
         assertEquals(FrameCompatibility.Incompatible, MuMuRendererCapture.frameCompatibility(ref, ref.copy(pixels = inverted)))
@@ -131,10 +137,12 @@ class MuMuRendererCaptureTest {
         // Swapping R/B adds only 22.7 mean channel error, below the general mismatch cutoff.
         val swapped = reference.copy(pixels = intArrayOf(0x44332211, 0x7f776655))
         assertEquals(FrameCompatibility.Incompatible, MuMuRendererCapture.frameCompatibility(reference, swapped))
+        assertEquals(MismatchReason.SwappedChannels, MuMuRendererCapture.compareFrames(reference, swapped).reason)
 
         val uniform = reference.copy(pixels = intArrayOf(0xff112233.toInt(), 0xff112233.toInt()))
         val nearlyUniform = uniform.copy(pixels = intArrayOf(0xff112233.toInt(), 0xff132033.toInt()))
         assertEquals(FrameCompatibility.Deferred, MuMuRendererCapture.frameCompatibility(uniform, uniform))
+        assertEquals(MismatchReason.LowVariance, MuMuRendererCapture.compareFrames(uniform, uniform).reason)
         assertEquals(FrameCompatibility.Deferred, MuMuRendererCapture.frameCompatibility(reference, nearlyUniform))
         assertEquals(FrameCompatibility.Deferred, MuMuRendererCapture.frameCompatibility(nearlyUniform, reference))
     }
@@ -232,6 +240,169 @@ class MuMuRendererCaptureTest {
         assertFalse(fallbackTimings.any { it.mode == CaptureMode.MuMu })
         assertTrue(badBackend.closed)
         assertTrue(events.any { "自动回退" in it })
+    }
+
+    private class ValidationBackend(var frame: DeviceFrame, private val onCapture: () -> Unit = {}) : FastCaptureBackend {
+        override val mode = CaptureMode.MuMu
+        var closed = false
+        var captures = 0
+        override fun capture(): DeviceFrame {
+            captures++
+            onCapture()
+            return frame
+        }
+        override fun close() { closed = true }
+    }
+
+    private fun validationFrame(dark: Boolean): DeviceFrame {
+        val colors = if (dark) intArrayOf(0xff101010.toInt(), 0xff505050.toInt())
+        else intArrayOf(0xffb0b0b0.toInt(), 0xfff0f0f0.toInt())
+        return DeviceFrame(2, 1, colors, 1)
+    }
+
+    private fun rawFrame(frame: DeviceFrame): AdbResult.Success =
+        FakeAdb.success(ByteBuffer.allocate(12 + frame.pixels.size * 4).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(frame.width)
+            putInt(frame.height)
+            putInt(5)
+            frame.pixels.forEach { putInt(it) }
+        }.array())
+
+    @Test fun `startup animation defers validation until a matching frame arrives`() = runBlocking {
+        val adb = FakeAdb()
+        val first = validationFrame(dark = true)
+        val second = validationFrame(dark = false)
+        val order = mutableListOf<String>()
+        var rawReads = 0
+        adb.handler = { call ->
+            if (call.arguments == listOf("exec-out", "screencap")) {
+                order += "ADB"
+                rawFrame(if (++rawReads <= 6) first else second)
+            } else adb.default(call)
+        }
+        val backend = ValidationBackend(second) { order += "MuMu" }
+        val events = mutableListOf<String>()
+        ScreenCapturer(adb, "fixture", backend).use { capturer ->
+            val (timings, mode) = capturer.benchmark(events::add)
+            assertEquals(CaptureMode.Raw, mode)
+            assertTrue(timings.none { it.mode == CaptureMode.MuMu })
+            assertFalse(backend.closed)
+            assertEquals(listOf("ADB", "MuMu", "ADB"), order.takeLast(3))
+            assertTrue(events.any { "前后 ADB 帧 MAD 160.0" in it })
+            val result = capturer.retryFastValidation(capturer.capture(mode), mode, events::add)
+            assertEquals(CaptureMode.MuMu, (result as ScreenCapturer.FastValidationResult.Validated).timing.mode)
+            assertFalse(backend.closed)
+        }
+    }
+
+    @Test fun `static mismatch and wrong dimensions close MuMu on the first attempt`() = runBlocking {
+        val reference = validationFrame(dark = true)
+        val different = validationFrame(dark = false)
+        for ((candidate, detail, rawCount) in listOf(
+            Triple(different, "MAD 160.0", 7),
+            Triple(different.copy(width = 1, height = 2), "ADB 2×1 / MuMu 1×2", 6),
+        )) {
+            val adb = FakeAdb()
+            adb.handler = { call ->
+                if (call.arguments == listOf("exec-out", "screencap")) rawFrame(reference) else adb.default(call)
+            }
+            val backend = ValidationBackend(candidate)
+            val events = mutableListOf<String>()
+            ScreenCapturer(adb, "fixture", backend).use { capturer ->
+                assertNotEquals(CaptureMode.MuMu, capturer.benchmark(events::add).second)
+                assertTrue(backend.closed)
+                assertEquals(1, backend.captures)
+                assertEquals(rawCount, adb.calls.count { it.arguments == listOf("exec-out", "screencap") })
+                assertTrue(events.any { detail in it && "自动回退" in it })
+            }
+        }
+    }
+
+    @Test fun `inconclusive MuMu validation has a bounded retry budget`() = runBlocking {
+        val adb = FakeAdb()
+        val flat = validationFrame(dark = true).copy(pixels = IntArray(2) { 0xff101010.toInt() })
+        adb.handler = { call ->
+            if (call.arguments == listOf("exec-out", "screencap")) rawFrame(flat) else adb.default(call)
+        }
+        val backend = ValidationBackend(flat)
+        val events = mutableListOf<String>()
+        ScreenCapturer(adb, "fixture", backend).use { capturer ->
+            val (timings, referenceMode) = capturer.benchmark(events::add)
+            repeat(3) { assertNull(capturer.retryFastValidation(flat, referenceMode, events::add)) }
+            val fallback = ScreenCapturer.FastValidationResult.Fallback(ScreenCapturer.selectCaptureTiming(timings)!!.mode)
+            assertEquals(fallback, capturer.retryFastValidation(flat, referenceMode, events::add))
+            assertEquals(fallback, capturer.retryFastValidation(flat, referenceMode, events::add))
+            capturer.acknowledgeFastValidation()
+            assertNull(capturer.retryFastValidation(flat, referenceMode, events::add))
+            assertTrue(backend.closed)
+            assertEquals(5, backend.captures)
+            assertTrue(events.any { "重试上限" in it && "画面方差低" in it })
+        }
+    }
+
+    @Test fun `deferred MuMu validation restores the benchmark winning PNG mode`() = runTest {
+        val flat = validationFrame(dark = true).copy(pixels = IntArray(2) { 0xff101010.toInt() })
+        for (rejectEarly in listOf(false, true)) {
+            val adb = FakeAdb()
+            val backend = ValidationBackend(flat)
+            var rawReads = 0
+            var nowNanos = 1_000_000_000_000L
+            adb.handler = { call ->
+                when (call.arguments) {
+                    listOf("exec-out", "screencap") -> {
+                        nowNanos += if (++rawReads == 5) 700_000_000L else 1_000_000L
+                        rawFrame(flat)
+                    }
+                    listOf("exec-out", "screencap", "-p") -> {
+                        nowNanos += 10_000_000L
+                        FakeAdb.success(FakeAdb.png())
+                    }
+                    else -> adb.default(call)
+                }
+            }
+            val dir = Files.createTempDirectory("mumu-deferred-fallback")
+            try {
+                AdbDeviceService(
+                    adb = adb,
+                    dataDirectory = dir,
+                    gamePackages = emptySet(),
+                    onEvent = {},
+                    onLost = {},
+                    touchFactory = TouchConnectionFactory { _, _, _ -> error("Compatibility mode uses ADB input") },
+                    leases = UserResourceLeases(dir.resolve("leases")),
+                    expectedBootId = null,
+                    verifiedPackageCache = dir.resolve("verified-packages"),
+                    backgroundDispatcher = StandardTestDispatcher(testScheduler),
+                    clockNanos = { nowNanos },
+                    fastCaptureFactory = { _, _, _, _, _ -> backend },
+                ).useWithVirtualTime { service ->
+                    service.connect("fixture", TouchMode.Compatibility)
+                    val ready = (service.state.value as DeviceConnectionState.Ready).device
+                    assertEquals(CaptureMode.Raw, ready.selectedMode)
+                    assertEquals(CaptureMode.Png, ScreenCapturer.selectCaptureTiming(ready.timing)?.mode)
+                    val retries = if (rejectEarly) {
+                        backend.frame = flat.copy(width = 1, height = 2)
+                        1
+                    } else 4
+                    repeat(retries - 1) {
+                        service.capture()
+                        assertEquals(CaptureMode.Raw, (service.state.value as DeviceConnectionState.Ready).device.selectedMode)
+                    }
+                    service.capture()
+                    assertTrue(backend.closed)
+                    assertEquals(1 + retries, backend.captures)
+                    assertEquals(CaptureMode.Png, (service.state.value as DeviceConnectionState.Ready).device.selectedMode)
+                    adb.calls.clear()
+                    service.capture()
+                    assertEquals(
+                        listOf(listOf("exec-out", "screencap", "-p")),
+                        adb.calls.filter { it.screenshot }.map { it.arguments },
+                    )
+                }
+            } finally {
+                dir.toFile().deleteRecursively()
+            }
+        }
     }
 
     @Test

@@ -1028,6 +1028,7 @@ class DesktopAppGraph(
         val presence = AccessibilityForegroundPresenceObserver(
             gamePackageName = { actionTargetPackageName },
             foregroundPackage = { device.foregroundPackage },
+            queryLiveForeground = { device.queryForeground() },
         )
         // After a server-side reroll the client still holds the previous run's local state.
         // Tapping 进入黎明界 there opens the unrecognised guild-selection page and never

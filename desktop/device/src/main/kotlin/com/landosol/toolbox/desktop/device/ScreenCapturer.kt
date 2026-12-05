@@ -1,6 +1,7 @@
 package com.landosol.toolbox.desktop.device
 
 import com.landosol.toolbox.desktop.device.MuMuRendererCapture.FrameCompatibility
+import com.landosol.toolbox.desktop.device.MuMuRendererCapture.MismatchReason
 import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -63,10 +64,19 @@ class ScreenCapturer internal constructor(
     private val adb: AdbExecutor,
     private val serial: String,
     @Volatile private var fastBackend: FastCaptureBackend?,
+    private val clockNanos: () -> Long = System::nanoTime,
 ) : AutoCloseable {
     constructor(adb: AdbExecutor, serial: String) : this(adb, serial, null)
 
     @Volatile private var fastValidationPending = false
+    private var fastValidationAttempts = 0
+    private var deferredFallbackMode: CaptureMode? = null
+    private var deferredResult: FastValidationResult? = null
+
+    internal sealed interface FastValidationResult {
+        data class Validated(val timing: CaptureTiming) : FastValidationResult
+        data class Fallback(val mode: CaptureMode) : FastValidationResult
+    }
 
     suspend fun capture(mode: CaptureMode): DeviceFrame {
         if (mode == CaptureMode.MuMu) {
@@ -87,9 +97,9 @@ class ScreenCapturer internal constructor(
             val times = mutableListOf<Long>()
             try {
                 repeat(5) {
-                    val start = System.nanoTime()
+                    val start = clockNanos()
                     capture(mode)
-                    times += (System.nanoTime() - start) / 1_000_000
+                    times += (clockNanos() - start) / 1_000_000
                 }
                 val sorted = times.sorted()
                 measurements += CaptureTiming(mode, sorted[2], sorted.last())
@@ -102,45 +112,74 @@ class ScreenCapturer internal constructor(
                 onEvent("无可用 ADB 基准截图，跳过 MuMu 渲染高速截图核验")
                 closeFastBackend()
             } else {
-                validateFastBackend(backend, 2, onEvent) { capture(referenceMode) }?.let(measurements::add)
-                if (fastValidationPending) onEvent("截图画面信息不足，先使用 ADB 截图并等待后续画面核验 MuMu")
+                val mode = referenceMode
+                validateFastBackend(backend, onEvent, captureReference = { capture(mode) })?.let(measurements::add)
             }
         }
         val best = selectCaptureTiming(measurements) ?: throw DeviceOperationException("Raw 和 PNG 截图均失败，请检查模拟器的 ADB 与渲染设置")
-        return measurements to best.mode
+        if (fastValidationPending) deferredFallbackMode = best.mode
+        return measurements to (referenceMode?.takeIf { fastValidationPending } ?: best.mode)
     }
 
-    internal suspend fun retryFastValidation(reference: DeviceFrame, onEvent: (String) -> Unit): CaptureTiming? {
+    internal suspend fun retryFastValidation(
+        reference: DeviceFrame,
+        mode: CaptureMode,
+        onEvent: (String) -> Unit,
+    ): FastValidationResult? {
+        deferredResult?.let { return it }
         if (!fastValidationPending) return null
         val backend = fastBackend ?: return null
-        return validateFastBackend(backend, 1, onEvent) { reference }
+        val timing = validateFastBackend(backend, onEvent, reference) { capture(mode) }
+        val result = when {
+            timing != null -> FastValidationResult.Validated(timing)
+            fastValidationPending -> return null
+            else -> FastValidationResult.Fallback(checkNotNull(deferredFallbackMode))
+        }
+        // The capture coroutine can be cancelled before it publishes the new mode.
+        deferredResult = result
+        return result
+    }
+
+    internal fun acknowledgeFastValidation() {
+        deferredResult = null
+        deferredFallbackMode = null
     }
 
     private suspend fun validateFastBackend(
         backend: FastCaptureBackend,
-        attempts: Int,
         onEvent: (String) -> Unit,
+        reference: DeviceFrame? = null,
         captureReference: suspend () -> DeviceFrame,
     ): CaptureTiming? {
-        var mismatched = false
         return try {
-            // Try a second pair at connection time in case the first straddled a frame transition.
-            repeat(attempts) {
-                when (MuMuRendererCapture.frameCompatibility(captureReference(), backend.capture())) {
-                    FrameCompatibility.Compatible -> {
-                        fastValidationPending = false
-                        return benchmarkFastBackend(backend, onEvent)
+            fastValidationAttempts++
+            val first = reference ?: captureReference()
+            val candidate = backend.capture()
+            var comparison = MuMuRendererCapture.compareFrames(first, candidate)
+            if (comparison.reason == MismatchReason.HighMad) {
+                comparison = MuMuRendererCapture.compareWithBracket(first, candidate, captureReference(), comparison)
+            }
+            when (comparison.compatibility) {
+                FrameCompatibility.Compatible -> {
+                    fastValidationPending = false
+                    benchmarkFastBackend(backend, onEvent)
+                }
+                FrameCompatibility.Incompatible -> {
+                    onEvent("MuMu 渲染画面与 ADB 画面核验不一致（${comparison.diagnostic}），自动回退 ADB 截图")
+                    closeFastBackend()
+                    null
+                }
+                FrameCompatibility.Deferred -> {
+                    if (fastValidationAttempts >= MAX_FAST_VALIDATION_ATTEMPTS) {
+                        onEvent("MuMu 渲染画面核验达到重试上限（${comparison.diagnostic}），继续使用 ADB 截图")
+                        closeFastBackend()
+                    } else {
+                        fastValidationPending = true
+                        if (fastValidationAttempts == 1) onEvent("MuMu 渲染画面暂缓核验（${comparison.diagnostic}），先使用 ADB 截图")
                     }
-                    FrameCompatibility.Incompatible -> mismatched = true
-                    FrameCompatibility.Deferred -> Unit
+                    null
                 }
             }
-            fastValidationPending = !mismatched
-            if (mismatched) {
-                onEvent("MuMu 渲染画面与 ADB 画面核验不一致，自动回退 ADB 截图")
-                closeFastBackend()
-            }
-            null
         } catch (error: IOException) {
             onEvent("MuMu 渲染画面核验异常，自动回退 ADB 截图：${error.message}")
             closeFastBackend()
@@ -151,9 +190,9 @@ class ScreenCapturer internal constructor(
     private fun benchmarkFastBackend(backend: FastCaptureBackend, onEvent: (String) -> Unit): CaptureTiming? =
         try {
             val times = List(5) {
-                val start = System.nanoTime()
+                val start = clockNanos()
                 backend.capture()
-                (System.nanoTime() - start) / 1_000_000
+                (clockNanos() - start) / 1_000_000
             }.sorted()
             CaptureTiming(backend.mode, times[2], times.last())
         } catch (error: IOException) {
@@ -175,6 +214,7 @@ class ScreenCapturer internal constructor(
 
     companion object {
         internal const val SLOW_CAPTURE_MILLIS = 600L
+        private const val MAX_FAST_VALIDATION_ATTEMPTS = 5
 
         internal fun selectCaptureTiming(measurements: List<CaptureTiming>): CaptureTiming? =
             measurements.filter { it.p95Millis <= SLOW_CAPTURE_MILLIS }

@@ -5,6 +5,7 @@ import com.landosol.toolbox.gamedata.EventResource
 import com.landosol.toolbox.labyrinth.kernel.*
 import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthReplayExporter
 import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext
+import com.landosol.toolbox.labyrinth.kernel.planning.baseScore
 import com.landosol.toolbox.labyrinth.kernel.planning.ModelBattlePassEstimator
 import com.landosol.toolbox.labyrinth.kernel.planning.PlanningState
 import com.landosol.toolbox.labyrinth.kernel.planning.BattleEncounterOrigin
@@ -4319,18 +4320,42 @@ class LabyrinthEntryRecognitionSession(
             if (it.area == 4) alphaRupeeLedger.initialShopShelf(it.blockId) else null)
     }
 
+    private data class ShopRouteSnapshot(val route: LabyrinthRouteJson?, val cursor: Long?,
+        val visited: Set<Long>, val topology: LabyrinthRunPlanningContext)
+    private var shopRouteSnapshot: ShopRouteSnapshot? = null
+
     private fun buildRunPlanningContext(forShop: Boolean = false): LabyrinthRunPlanningContext? {
         if (!pathBPlanningEnabled) return null
-        val route = validatedRoute ?: return null
+        val route = validatedRoute
         val current = _state.value
+        val area = activeNodeArea ?: current.routeProgress?.currentArea ?: currentLedgerNode()?.area
+        if (route == null && (!forShop || area !in 3..5)) return null
+        val cursor = currentLedgerNode()?.blockId ?: route?.currentBlockId
+        val visited = alphaRupeeLedger.entries.filter { it.kind == LedgerKind.BLOCK_CLEARED }.mapNotNull { it.blockId }.toSet()
         val relicIds = (current.observedRelics.map { it.relicId } + relicStackLedger.ownedRelicIds())
             .mapNotNull(String::toIntOrNull).toSet()
+        if (forShop && area in 3..5) {
+            val policy = shopPolicy.planningPolicy
+            val cached = shopRouteSnapshot?.takeIf { it.route === route && it.cursor == cursor && it.visited == visited &&
+                it.topology.currentArea == area && it.topology.shopPolicy == policy }
+            val topology = cached?.topology ?: LabyrinthRunPlanningContext.fromRoute(true, route, currentArea = area,
+                cursor = cursor, visited = visited, observedRelicIds = emptySet(), markStacks = emptyMap(),
+                reviveAvailable = false, alphaRupee = null, passEstimator = null, shopPolicy = policy,
+                forShop = true).also { shopRouteSnapshot = ShopRouteSnapshot(route, cursor, visited, it) }
+            val counts = alphaRupeeLedger.confirmedCounts()
+            val settings = topology.scoreSettings
+            val ticks = baseScore(settings, counts) * settings.scoreRates.getValue(topology.difficulty)
+            return topology.copy(observedRelicIds = relicIds, openShop = currentOpenShop(), targetScore = activeRunTargetScore,
+                markStacks = relicChoicePolicy.markStacks(current.observedRelics, relicMarkStackCalibration),
+                confirmedPts = ticks / 100, scoreRemainder = (ticks % 100).toInt(), confirmedAreaIds = counts.areaIds(settings),
+                alphaRupee = alphaRupeeLedger.currentBalance, walletEvidence = alphaRupeeLedger.walletEvidence())
+        }
         return LabyrinthRunPlanningContext.fromRoute(
             enabled = true,
             route = route,
-            cursor = currentLedgerNode()?.blockId ?: route.currentBlockId,
+            cursor = cursor,
             ownedCharacterIds = planningAcquiredIds(),
-            visited = alphaRupeeLedger.entries.filter { it.kind == LedgerKind.BLOCK_CLEARED }.mapNotNull { it.blockId }.toSet(),
+            visited = visited,
             eventExam = current.lastResult?.eventChoiceSelection?.takeIf { it.trusted }?.let { event ->
                 val node = currentLedgerNode()?.takeIf { it.blockType == LabyrinthNodeTypes.EVENT } ?: return@let null
                 val quest = LabyrinthExEncounterCatalog.questIdFor(node.area, exEncounter.strategy) ?: return@let null

@@ -15,6 +15,7 @@ import com.landosol.toolbox.gamedata.CharacterResource
 import com.landosol.toolbox.gamedata.GameIconPackDocument
 import java.io.File
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -32,6 +33,8 @@ class LabyrinthEntryFrameProcessorTest {
     )
     private val cleanupRoot = File(projectRoot, "landosol-workspace-cleanup-20260819")
     private val processor by lazy { createProcessor() }
+    private val battleFailureDetector = LabyrinthBattleFailureDetector()
+    private val battleEndConfirmationDetector = LabyrinthBattleEndConfirmationDetector()
 
     @Test
     fun dateChangePopupWinsGenericSessionErrorOnCurrentClient() {
@@ -875,6 +878,116 @@ class LabyrinthEntryFrameProcessorTest {
                 result.observation.state,
             )
         }
+    }
+
+    @Test
+    fun `accepted title suppresses both battle failure layouts and retreat confirmation`() {
+        val anchors = LabyrinthAnchorScores(
+            mapOf(EntryAnchorId.TITLE_LOGO to 0.6920, EntryAnchorId.TITLE_TAP_PROMPT to 0.5216),
+        )
+        val classified = LabyrinthEntryPageClassifier().classify(anchors)
+        assertEquals(LabyrinthEntryPageState.TITLE_WAITING_TAP, classified.state)
+        assertEquals(0.5216, classified.confidence, 0.0)
+
+        for (layout in LabyrinthBattleFailureLayout.entries) {
+            val frame = battleFailureAndRetreatConfirmationFrame(layout)
+            assertEquals(layout, battleFailureDetector.detect(frame)?.layout)
+            assertEquals(
+                LabyrinthBattleEndConfirmationStage.RETREAT_CONFIRM,
+                battleEndConfirmationDetector.detect(frame)?.stage,
+            )
+
+            val (failure, confirmation) = resolveLabyrinthBattleFailureAndEndConfirmation(
+                frame, classified, anchors, battleFailureDetector, battleEndConfirmationDetector,
+            )
+            assertNull("$layout failure on title", failure)
+            assertNull("$layout retreat confirmation on title", confirmation)
+        }
+    }
+
+    @Test
+    fun `faded title prompt on unknown frame suppresses failure and retreat confirmation`() {
+        val anchors = LabyrinthAnchorScores(
+            mapOf(EntryAnchorId.TITLE_LOGO to 0.6902, EntryAnchorId.TITLE_TAP_PROMPT to 0.364),
+        )
+        val classified = LabyrinthEntryPageClassifier().classify(anchors)
+        assertEquals(LabyrinthEntryPageState.UNKNOWN, classified.state)
+        val frame = battleFailureAndRetreatConfirmationFrame(LabyrinthBattleFailureLayout.TWO_BUTTON)
+        assertEquals(LabyrinthBattleFailureLayout.TWO_BUTTON, battleFailureDetector.detect(frame)?.layout)
+        assertEquals(
+            LabyrinthBattleEndConfirmationStage.RETREAT_CONFIRM,
+            battleEndConfirmationDetector.detect(frame)?.stage,
+        )
+
+        val (failure, confirmation) = resolveLabyrinthBattleFailureAndEndConfirmation(
+            frame, classified, anchors, battleFailureDetector, battleEndConfirmationDetector,
+        )
+        assertNull(failure)
+        assertNull(confirmation)
+    }
+
+    @Test
+    fun `unknown frame with weak title logo still accepts both battle failure layouts`() {
+        val anchors = LabyrinthAnchorScores(mapOf(EntryAnchorId.TITLE_LOGO to 0.045))
+        val classified = LabyrinthEntryPageClassifier().classify(anchors)
+        assertEquals(LabyrinthEntryPageState.UNKNOWN, classified.state)
+
+        for (layout in LabyrinthBattleFailureLayout.entries) {
+            val frame = battleFailureAndRetreatConfirmationFrame(layout)
+            val (failure, confirmation) = resolveLabyrinthBattleFailureAndEndConfirmation(
+                frame, classified, anchors, battleFailureDetector, battleEndConfirmationDetector,
+            )
+            assertEquals(layout, failure?.layout)
+            assertEquals(LabyrinthBattleEndConfirmationStage.RETREAT_CONFIRM, confirmation?.stage)
+        }
+    }
+
+    @Test
+    fun `competing page at classifier score floor prevents the unknown title veto`() {
+        val anchors = LabyrinthAnchorScores(
+            mapOf(
+                EntryAnchorId.TITLE_LOGO to 0.6902,
+                EntryAnchorId.TITLE_TAP_PROMPT to 0.406,
+                EntryAnchorId.HOME_LEVEL to 0.45,
+                EntryAnchorId.HOME_ADVENTURE to 0.45,
+            ),
+        )
+        val classified = LabyrinthEntryPageClassifier().classify(anchors)
+        // HOME reaches the score floor, but its margin over the title keeps the frame UNKNOWN.
+        assertEquals(LabyrinthEntryPageState.UNKNOWN, classified.state)
+        assertEquals(0.45, classified.stateScores.getValue(LabyrinthEntryPageState.HOME), 0.0)
+        val frame = battleFailureAndRetreatConfirmationFrame(LabyrinthBattleFailureLayout.TWO_BUTTON)
+
+        val (failure, confirmation) = resolveLabyrinthBattleFailureAndEndConfirmation(
+            frame, classified, anchors, battleFailureDetector, battleEndConfirmationDetector,
+        )
+        assertEquals(LabyrinthBattleFailureLayout.TWO_BUTTON, failure?.layout)
+        assertEquals(LabyrinthBattleEndConfirmationStage.RETREAT_CONFIRM, confirmation?.stage)
+    }
+
+    private fun battleFailureAndRetreatConfirmationFrame(layout: LabyrinthBattleFailureLayout): PixelImage {
+        val width = 1920
+        val height = 1080
+        val pixels = IntArray(width * height) { 0xff101010.toInt() }
+        val blue = 0xff2878ff.toInt()
+        val pale = 0xfff0f0f0.toInt()
+        fun fill(left: Int, top: Int, w: Int, h: Int, color: Int) {
+            for (y in top until top + h) {
+                val start = y * width + left
+                pixels.fill(color, start, start + w)
+            }
+        }
+
+        fill(740, 40, 450, 130, blue)
+        fill(1600, 55, 220, 45, pale)
+        fill(1480, 965, 260, 55, blue)
+        if (layout == LabyrinthBattleFailureLayout.THREE_BUTTON) fill(1010, 965, 260, 55, pale)
+
+        fill(560, 278, 800, 30, blue)
+        fill(580, 720, 180, 40, pale)
+        fill(850, 720, 75, 40, pale)
+        fill(1150, 720, 200, 40, blue)
+        return PixelImage(width, height, pixels)
     }
 
     @Test

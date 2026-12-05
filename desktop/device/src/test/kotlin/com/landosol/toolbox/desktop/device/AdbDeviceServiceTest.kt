@@ -3,12 +3,14 @@ package com.landosol.toolbox.desktop.device
 import com.landosol.toolbox.desktop.platform.UserResourceLeases
 
 import kotlinx.coroutines.*
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.OutputStream
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
@@ -136,6 +138,123 @@ class AdbDeviceServiceTest {
             assertEquals(TouchResult.Rejected("触控坐标系与截图尺寸不一致"), device.back(FakeAdb.GAME))
         }
     }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun filteredAndCombinedGuardsFallBackToOneFullWindowDump() = runBlocking {
+        val fixture = FakeAdb()
+        val bootCommand = listOf("cat", "/proc/sys/kernel/random/boot_id")
+        val boot = fixture.default(FakeAdb.Call(bootCommand, "fixture", true, 3000, false)).let {
+            (it as AdbResult.Success).text()
+        }
+        val dispatcher = StandardTestDispatcher()
+        val calls = CopyOnWriteArrayList<String>()
+        val events = CopyOnWriteArrayList<String>()
+        var filtered: AdbResult = FakeAdb.success("")
+        var combinedWindow = "Display #0"
+        val adb = ProcessAdbExecutor("fixture", AdbProcessFactory { command ->
+            val args = command.drop(if (command.getOrNull(1) == "-s") 3 else 1)
+            val shell = args.firstOrNull() == "shell"
+            val remote = args.getOrNull(1).orEmpty()
+            val result = when {
+                shell && AdbDeviceService.COMBINED_GUARD_MARKER in remote -> {
+                    calls += "combined"
+                    FakeAdb.success("$boot\n${AdbDeviceService.COMBINED_GUARD_MARKER}\n$combinedWindow")
+                }
+                shell && "grep -E" in remote -> {
+                    calls += "filtered"
+                    filtered
+                }
+                shell && remote == "'dumpsys' 'window'" -> {
+                    calls += "full"
+                    FakeAdb.success(fixture.window)
+                }
+                shell && remote.startsWith("'input'") -> {
+                    calls += "input"
+                    FakeAdb.success("")
+                }
+                else -> {
+                    val original = if (shell) remote.split(" ").map { it.trim('\'') } else args
+                    fixture.default(FakeAdb.Call(original, "fixture", shell, 3000, args.firstOrNull() == "exec-out"))
+                }
+            }
+            object : Process() {
+                override fun getInputStream() = ((result as? AdbResult.Success)?.stdout ?: byteArrayOf()).inputStream()
+                override fun getErrorStream() = ((result as? AdbResult.Failure)?.detail.orEmpty()).byteInputStream()
+                override fun getOutputStream(): OutputStream = OutputStream.nullOutputStream()
+                override fun exitValue() = if (result is AdbResult.Success) 0 else 1
+                override fun waitFor() = exitValue()
+                override fun destroy() = Unit
+            }
+        })
+        val root = directory.root.toPath()
+        AdbDeviceService(
+            adb, root, emptySet(), events::add, {}, TouchConnectionFactory { _, _, _ -> RecordingTouch() },
+            UserResourceLeases(root.resolve("user-runtime")), expectedBootId = null,
+            verifiedPackageCache = root.resolve("verified-packages"), backgroundDispatcher = dispatcher,
+            clockNanos = System::nanoTime,
+        ).use { device ->
+            try {
+                device.connect("fixture", TouchMode.Compatibility)
+                assertTrue(device.state.value is DeviceConnectionState.Ready)
+                assertEquals(FakeAdb.GAME, device.queryForeground())
+                assertEquals(listOf("filtered", "full"), calls.toList())
+                calls.clear()
+                filtered = AdbResult.Failure(AdbFailureKind.NonZeroExit, "private title")
+                assertEquals(FakeAdb.GAME, device.queryForeground())
+                assertEquals(listOf("filtered", "full"), calls.toList())
+                calls.clear()
+
+                assertEquals(TouchResult.Completed, device.tap(1f, 2f, FakeAdb.GAME))
+                assertEquals(listOf("combined", "full", "input"), calls.toList())
+                calls.clear()
+                fixture.window = "mCurrentFocus=null\nmFocusedApp=null"
+                assertEquals(TouchResult.Rejected("游戏不在前台"), device.tap(1f, 2f, FakeAdb.GAME))
+                assertEquals(listOf("combined", "full"), calls.toList())
+                calls.clear()
+                combinedWindow = "mCurrentFocus=Window{abc u0 StatusBar}"
+                fixture.window = "mCurrentFocus=Window{abc u0 ${FakeAdb.GAME}/.Main}"
+                assertEquals(TouchResult.Rejected("游戏不在前台"), device.tap(1f, 2f, FakeAdb.GAME))
+                assertEquals(listOf("combined"), calls.toList())
+                calls.clear()
+                combinedWindow = """
+                    mFocusedDisplayId=1
+                    Display #0
+                      mCurrentFocus=Window{abc u0 ${FakeAdb.GAME}/.Main}
+                    Display #1
+                      mCurrentFocus=Window{def u0 com.android.launcher/.Home}
+                """.trimIndent()
+                assertEquals(TouchResult.Rejected("游戏不在前台"), device.tap(1f, 2f, "com.android.launcher"))
+                assertEquals(listOf("combined"), calls.toList())
+                assertTrue(events.none { "private title" in it || "StatusBar" in it })
+            } finally {
+                // The monitor is kept off this test's dispatcher until its queued start is cancelled.
+                val disconnect = launch(start = CoroutineStart.UNDISPATCHED) { device.disconnect() }
+                dispatcher.scheduler.runCurrent()
+                disconnect.join()
+            }
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun foregroundTransportFailureLeavesRecentCacheWithoutRenewingIt() = runTest {
+        val adb = FakeAdb()
+        val events = CopyOnWriteArrayList<String>()
+        virtualService(adb, events = events).useWithVirtualTime { device ->
+            device.connect("fixture")
+            testScheduler.runCurrent()
+            assertEquals(FakeAdb.GAME, device.foregroundPackage)
+            adb.handler = { call ->
+                if (call.arguments == listOf("dumpsys", "window")) AdbResult.Failure(AdbFailureKind.Timeout, "private title")
+                else adb.default(call)
+            }
+            assertNull(device.queryForeground())
+            assertEquals(FakeAdb.GAME, device.foregroundPackage)
+            testScheduler.advanceTimeBy(2_501)
+            assertNull(device.foregroundPackage)
+            assertEquals(1, events.count { "reason=Timeout" in it })
+            assertTrue(events.none { "private title" in it })
+        }
+    }
     @Test fun staleActionIsSuppressedAfterForegroundQueryForBothInputBackends() = runBlocking {
         for (mode in TouchMode.entries) {
             val adb = FakeAdb(); val touch = RecordingTouch()
@@ -163,6 +282,37 @@ class AdbDeviceServiceTest {
             val result = withContext(DeviceDispatchPermit { permitted }) { device.tap(10f, 20f, FakeAdb.GAME) }
             assertEquals(TouchResult.Rejected(DEVICE_DISPATCH_SUPPRESSED), result)
             assertTrue(touch.gestures.isEmpty())
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun lateForegroundReplyCannotReplaceANewerObservation() = runTest {
+        val adb = FakeAdb()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val gameWindow = adb.window
+        val launcher = "com.android.launcher"
+        virtualService(adb).useWithVirtualTime { device ->
+            device.connect("fixture")
+            testScheduler.runCurrent()
+            adb.handler = { call ->
+                if (call.arguments == listOf("dumpsys", "window") && entered.complete(Unit)) {
+                    release.await()
+                    FakeAdb.success(gameWindow)
+                } else adb.default(call)
+            }
+            val older = async { device.queryForeground() }
+            try {
+                entered.await()
+                adb.window = "mCurrentFocus=Window{abc u0 $launcher/.Home}"
+                assertEquals(launcher, device.queryForeground())
+                release.complete(Unit)
+                assertNull(older.await())
+                assertEquals(launcher, device.foregroundPackage)
+            } finally {
+                release.complete(Unit)
+                older.cancelAndJoin()
+            }
         }
     }
 
@@ -495,17 +645,130 @@ class AdbDeviceServiceTest {
     }
     @Test fun uiAutomatorRetriesThreeTimesThenWarnsAndCanRecover() = runTest {
         val adb = FakeAdb(); val attempts = AtomicInteger(); val events = CopyOnWriteArrayList<String>()
+        val dumpCommand = listOf("uiautomator", "dump")
         adb.handler = { call -> if (call.arguments.firstOrNull() == "uiautomator") {
             attempts.incrementAndGet(); FakeAdb.success("ERROR: could not get idle state")
         } else adb.default(call) }
         virtualService(adb, events = events).useWithVirtualTime { device ->
             device.connect("fixture")
             assertTrue(device.uiTree().isEmpty()); assertEquals(4, attempts.get()); assertTrue("无法读取渠道登录界面" in events)
-            adb.handler = { call -> when (call.arguments) {
-                listOf("cat", "/data/local/tmp/ui.xml") -> FakeAdb.success("<hierarchy><node package='p' text='按钮' bounds='[1,2][3,4]'/></hierarchy>")
-                else -> adb.default(call)
-            } }
+            val failedPath = adb.calls.filter { it.arguments.take(2) == dumpCommand }
+                .map { it.arguments.last() }.distinct().single()
+            assertTrue(adb.calls.any { it.arguments == listOf("rm", "-f", failedPath) })
+            adb.handler = { call ->
+                if (call.arguments.firstOrNull() == "cat" && call.arguments.last().startsWith("/data/local/tmp/limingjie_ui_")) {
+                    FakeAdb.success("<hierarchy><node package='p' text='按钮' bounds='[1,2][3,4]'/></hierarchy>")
+                } else adb.default(call)
+            }
             assertEquals("按钮", device.uiTree().single().text)
+            val path = adb.calls.last { it.arguments.take(2) == dumpCommand }.arguments.last()
+            assertNotEquals(failedPath, path)
+            assertTrue(Regex("""/data/local/tmp/limingjie_ui_[0-9a-f]{12}\.xml""").matches(path))
+            assertTrue(adb.calls.any { it.arguments == listOf("cat", path) })
+            assertTrue(adb.calls.any { it.arguments == listOf("rm", "-f", path) })
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun disconnectCancelsUiDumpAndItsLateCleanupCannotAffectTheNextWorker() = runTest {
+        val adb = FakeAdb()
+        val oldDumpStarted = CompletableDeferred<String>()
+        val oldDumpCancelled = CompletableDeferred<Unit>()
+        val finishOldDump = CompletableDeferred<Unit>()
+        val newCatStarted = CompletableDeferred<String>()
+        val finishNewCat = CompletableDeferred<Unit>()
+        val files = mutableMapOf<String, String>()
+        fun xml(text: String) = "<hierarchy><node package='p' text='$text' bounds='[1,2][3,4]'/></hierarchy>"
+        adb.handler = { call ->
+            val path = call.arguments.last()
+            when {
+                call.arguments.take(2) == listOf("uiautomator", "dump") -> {
+                    if (oldDumpStarted.complete(path)) {
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            withContext(NonCancellable) {
+                                oldDumpCancelled.complete(Unit)
+                                finishOldDump.await()
+                                files[path] = xml("old")
+                            }
+                        }
+                    }
+                    files[path] = xml("new")
+                    FakeAdb.success("")
+                }
+                call.arguments.first() == "cat" && path.startsWith("/data/local/tmp/") -> {
+                    newCatStarted.complete(path)
+                    finishNewCat.await()
+                    files[path]?.let { FakeAdb.success(it) } ?: AdbResult.Failure(AdbFailureKind.NonZeroExit, "missing XML")
+                }
+                call.arguments.take(2) == listOf("rm", "-f") -> {
+                    files.remove(path)
+                    FakeAdb.success("")
+                }
+                else -> adb.default(call)
+            }
+        }
+        virtualService(adb).useWithVirtualTime { oldWorker ->
+            oldWorker.connect("fixture", TouchMode.Compatibility)
+            val oldDump = async { oldWorker.uiTree() }
+            try {
+                val oldPath = oldDumpStarted.await()
+                oldWorker.disconnect()
+                testScheduler.runCurrent()
+                assertTrue(oldDumpCancelled.isCompleted)
+
+                virtualService(adb).useWithVirtualTime { newWorker ->
+                    newWorker.connect("fixture", TouchMode.Compatibility)
+                    val newDump = async { newWorker.uiTree() }
+                    try {
+                        val newPath = newCatStarted.await()
+                        assertNotEquals(oldPath, newPath)
+                        finishOldDump.complete(Unit)
+                        oldDump.join()
+                        assertTrue(oldDump.isCancelled)
+                        assertTrue(adb.calls.any { it.arguments == listOf("rm", "-f", oldPath) })
+                        finishNewCat.complete(Unit)
+                        assertEquals("new", newDump.await().single().text)
+                        assertTrue(files.isEmpty())
+                    } finally {
+                        finishNewCat.complete(Unit)
+                        newDump.cancelAndJoin()
+                    }
+                }
+            } finally {
+                finishOldDump.complete(Unit)
+                oldDump.cancelAndJoin()
+            }
+        }
+    }
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun slowUiDumpDoesNotStarveTheForegroundMonitor() = runTest {
+        val adb = FakeAdb()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        adb.handler = { call ->
+            if (call.arguments.firstOrNull() == "uiautomator") {
+                entered.complete(Unit)
+                release.await()
+                FakeAdb.success("ERROR: could not get idle state")
+            } else adb.default(call)
+        }
+        virtualService(adb).useWithVirtualTime { device ->
+            device.connect("fixture")
+            testScheduler.runCurrent()
+            val dump = async { device.uiTree() }
+            try {
+                entered.await()
+                adb.window = "mCurrentFocus=Window{abc u0 com.android.launcher/.Home}"
+                testScheduler.advanceTimeBy(8_000)
+                assertEquals("com.android.launcher", device.foregroundPackage)
+                assertEquals("com.android.launcher", device.queryForeground())
+                assertFalse(dump.isCompleted)
+            } finally {
+                release.complete(Unit)
+                dump.cancelAndJoin()
+            }
         }
     }
     @Test fun discoveryDeduplicatesStableDeviceAndPrefersTcp() = runBlocking {

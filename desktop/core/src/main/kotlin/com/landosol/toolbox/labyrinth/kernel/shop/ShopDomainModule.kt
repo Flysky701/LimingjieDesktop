@@ -42,6 +42,7 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemVisibility
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopRefreshDialog
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopRefreshDialogKind
+import com.landosol.toolbox.labyrinth.vision.stockIdentity
 
 internal data class ShopActionKey(
     val sessionId: String,
@@ -605,6 +606,8 @@ class ShopDomainModule internal constructor(
         }
         var inputs = policy.planningSnapshot()
         val planning = inputs?.first?.takeIf { it.enabled && area in 3..5 }
+        if (planning != null && policy.purchasesEnabled && planning.difficulty !in planning.scoreSettings.scoreRates)
+            return stop("商店计分配置缺少难度 ${planning.difficulty}", "shop_planning_failed")
         var decision = if (planning != null && policy.purchasesEnabled &&
             shop.coinBalanceConfirmed && shop.coinBalance != null) {
             LabyrinthShopDecision.Wait("等待整店商品稳定", LabyrinthShopWaitKind.SCAN)
@@ -722,7 +725,7 @@ class ShopDomainModule internal constructor(
             val coins = shop.coinBalance?.takeIf { shop.coinBalanceConfirmed }
             val discount = ShopDiscountModel(planning.enhanceNodeIds?.contains(21) ?: planning.enhanceNode21,
                 40003 in planning.observedRelicIds || acquired.any { it.relicId.toIntOrNull() == 40003 })
-            if (coins == null || !fresh.isIdentifiedOffer() ||
+            if (coins == null || fresh.stockIdentity() != plannedItem.stockIdentity() || !fresh.isIdentifiedOffer() ||
                 fresh.shopPrice(discount)?.let { it <= coins } != true) {
                 if (shopScan.readTimedOut(now)) return stop("目标商品价格或可购买状态复核超时", "shop_read_timeout")
                 return wait("等待目标商品价格与可购买状态复核", "shop_offer_unconfirmed")

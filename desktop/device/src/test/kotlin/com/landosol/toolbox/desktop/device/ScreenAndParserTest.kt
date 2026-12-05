@@ -50,6 +50,80 @@ class ScreenAndParserTest {
         }
         assertNull(DeviceParsers.foreground("mCurrentFocus=null\nmFocusedApp=null"))
     }
+    @Test fun foregroundUsesDisplayZeroRegardlessOfSectionOrder() {
+        val primary = """
+            Display: mDisplayId=0
+              mCurrentFocus = Window{abc u0 com.bilibili.priconne}
+              mFocusedApp = ActivityRecord{abc u0 com.bilibili.priconne/.Main t1}
+        """.trimIndent()
+        val secondary = """
+            DisplayContent{def displayId=1}
+              mCurrentFocus = Window{def u0 com.android.launcher/.Home}
+              mFocusedApp = ActivityRecord{def u0 com.android.launcher/.Home t2}
+        """.trimIndent()
+        for (sections in listOf("$primary\n$secondary", "$secondary\n$primary")) {
+            assertEquals("com.bilibili.priconne", DeviceParsers.foreground("$sections\nmTopFocusedDisplayId = 0"))
+            assertEquals("com.bilibili.priconne", DeviceParsers.foreground("mFocusedDisplayId=0\n$sections"))
+            assertEquals("com.bilibili.priconne", DeviceParsers.foreground(sections))
+            assertNull(DeviceParsers.foreground("mFocusedDisplayId=1\n$sections"))
+            assertNull(DeviceParsers.foreground("$sections\nmFocusedDisplayId=2"))
+        }
+        val gameOnSecondary = """
+            mFocusedDisplayId=1
+            Display #0
+              mCurrentFocus=Window{abc u0 com.android.launcher/.Home}
+            Display #1
+              mCurrentFocus=Window{def u0 com.bilibili.priconne/.Main}
+        """.trimIndent()
+        assertEquals(
+            DeviceParsers.ForegroundDetail(displayId = 1, reason = DeviceParsers.FocusReason.WrongDisplay),
+            DeviceParsers.parseForegroundDetail(gameOnSecondary),
+        )
+        assertEquals("com.bilibili.priconne", DeviceParsers.parseForegroundDetail(gameOnSecondary, targetDisplayId = 1).packageName)
+        assertEquals("com.android.launcher", DeviceParsers.foreground(gameOnSecondary.substringAfter('\n')))
+        assertEquals("com.bilibili.priconne", DeviceParsers.foreground(primary))
+        assertNull(DeviceParsers.foreground(secondary))
+        assertNull(DeviceParsers.foreground("$secondary\nDisplay #2:\n mCurrentFocus=null"))
+        assertNull(DeviceParsers.foreground("$secondary\nDisplay #0:\n mCurrentFocus=null"))
+        assertEquals("com.bilibili.priconne", DeviceParsers.foreground("$primary\nDisplay #1:\n mCurrentFocus=null"))
+    }
+
+    @Test fun foregroundIgnoresHistoricalAnrFocusUntilTheNextLiveSection() {
+        for (header in listOf("window manager last anr (dumpsys window lastanr)", "Last ANR:", "mLastAnr=")) {
+            val historical = """
+                $header
+                mFocusedDisplayId=1
+                Display #0
+                  mCurrentFocus=Window{abc u0 com.android.launcher/.Home}
+                  mFocusedApp=ActivityRecord{abc u0 com.android.launcher/.Home t1}
+            """.trimIndent()
+            val live = """
+                WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)
+                mTopFocusedDisplayId=0
+                Display #0
+                  mCurrentFocus=Window{def u0 ${FakeAdb.GAME}/.Main}
+                  mFocusedApp=ActivityRecord{def u0 ${FakeAdb.GAME}/.Main t2}
+            """.trimIndent()
+            assertNull(DeviceParsers.foreground(historical))
+            assertEquals(FakeAdb.GAME, DeviceParsers.foreground("$historical\n$live"))
+        }
+    }
+
+    @Test fun foregroundFallbackStaysOnTheSelectedDisplayAndRejectsUnknownWindows() {
+        val focusedApp = "mFocusedApp = ActivityRecord{abc u0 com.bilibili.priconne/.Main t1}"
+        val other = "Display #1\n$focusedApp"
+        assertNull(DeviceParsers.foreground("mFocusedDisplayId=0\nDisplay #0\nmCurrentFocus=null\n$other"))
+        assertNull(DeviceParsers.foreground("mFocusedDisplayId=0\nDisplay #0\nmCurrentFocus=null\n$other\nWINDOW MANAGER WINDOWS\n$focusedApp"))
+        assertEquals("com.bilibili.priconne", DeviceParsers.foreground("displayId = 0\n mCurrentFocus = null\n$focusedApp"))
+        for (title in listOf("StatusBar", "NotificationShade", "unknown title com.bilibili.priconne/.Main", "com..invalid", "com.bilibili.priconne/.Main#broken")) {
+            assertNull(title, DeviceParsers.foreground("mCurrentFocus = Window{abc u0 $title}\n$focusedApp"))
+        }
+        assertNull(DeviceParsers.foreground("mCurrentFocus=Window{abc u0 com.bilibili.priconne}\nmCurrentFocus=Window{def u0 com.android.launcher}"))
+        assertEquals("com.android.inputmethod.latin", DeviceParsers.foreground("mCurrentFocus=Window{abc u0 com.android.inputmethod.latin}\n$focusedApp"))
+        assertEquals("com.android.permissioncontroller", DeviceParsers.foreground(
+            "mCurrentFocus=Window{abc u0 com.android.permissioncontroller/com.android.packageinstaller.permission.ui.GrantPermissionsActivity}\n$focusedApp"
+        ))
+    }
     @Test fun nodesPreserveTextBoundsAndRejectExternalEntities() {
         val root = DeviceParsers.uiTree(fixture("android12/ui.xml")).single()
         assertEquals("com.bilibili.priconne", root.packageName)

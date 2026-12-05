@@ -87,10 +87,13 @@ class GameSessionResetWorkflowTest {
             .get(session) as MutableStateFlow<GameSessionResetState>
         state.value = state.value.copy(lastBlock = block)
         val handleObservation = GameSessionResetWorkflow::class.java.declaredMethods
-            .single { it.name.startsWith("handleObservation") }
+            .single { it.name.startsWith("handleObservation") && it.parameterCount == 7 }
             .apply { isAccessible = true }
         val idArg: Any = if (handleObservation.parameterTypes[0].name == "long") sessionId.value else sessionId
-        handleObservation.invoke(session, idArg, result, block, 1920, 1080, planner)
+        val epoch = GameSessionResetWorkflow::class.java.getDeclaredField("observationEpoch")
+            .apply { isAccessible = true }
+            .getLong(session)
+        handleObservation.invoke(session, idArg, result, block, 1920, 1080, planner, epoch)
     }
 
     private fun frame(state: LabyrinthEntryPageState) = LabyrinthEntryFrameResult(
@@ -113,6 +116,8 @@ class GameSessionResetWorkflowTest {
         planner: LabyrinthEntryActionPlanner,
         presence: GameClientPresenceObserver = FixedGameClientPresenceObserver(foreground = true),
         onBlocked: suspend (AutomationSessionId, SessionBlockKind) -> Unit = { _, _ -> },
+        debugLog: (String) -> Unit = {},
+        onAction: () -> Unit = {},
     ): GameSessionResetWorkflow {
         val manager = AutomationSessionManager()
         return GameSessionResetWorkflow(
@@ -124,10 +129,13 @@ class GameSessionResetWorkflowTest {
             presence = presence,
             clock = { testScheduler.currentTime },
             actionScope = this,
-            actionExecutor = SessionBoundActionExecutor(manager) { AutomationBackendResult.Completed },
+            actionExecutor = SessionBoundActionExecutor(manager) {
+                onAction()
+                AutomationBackendResult.Completed
+            },
             entryActionPlannerFactory = { planner },
             onBlocked = onBlocked,
-            debugLog = {},
+            debugLog = debugLog,
         )
     }
 
@@ -269,6 +277,150 @@ class GameSessionResetWorkflowTest {
             testScheduler.advanceUntilIdle()
             assertEquals(GameSessionResetStage.READY_FOR_NEXT_ROUND, session.state.value.stage)
             assertEquals(GameSessionResetStatus.STOPPED, session.state.value.status)
+        } finally {
+            session.stop()
+        }
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun `unresolved foreground blocks taps and logs a throttled wait until live recovery`() = runTest {
+        val game = "com.bilibili.priconne"
+        var observed: String? = null
+        val logs = mutableListOf<String>()
+        val planner = LabyrinthEntryActionPlanner(LabyrinthEntryActionPlannerConfig(stableFrames = 1))
+        val session = expiryWorkflow(
+            FakeBackend(kind = ClientTerminationKind.SESSION_EXPIRY),
+            planner,
+            presence = AccessibilityForegroundPresenceObserver(
+                gamePackageName = { game },
+                foregroundPackage = { null },
+                queryLiveForeground = { observed },
+                monotonicMillis = { testScheduler.currentTime },
+            ),
+            debugLog = logs::add,
+        )
+        val title = frame(LabyrinthEntryPageState.TITLE_WAITING_TAP)
+        try {
+            val started = session.start(clientHardClosed = true) as GameSessionResetStartResult.Started
+            testScheduler.runCurrent()
+            assertEquals(GameSessionResetStage.WAITING_LOGIN, session.state.value.stage)
+            repeat(3) {
+                invokeObservation(session, started.sessionId, title, planner)
+                testScheduler.runCurrent()
+                testScheduler.advanceTimeBy(250)
+            }
+            assertEquals(0, session.state.value.actionCount)
+            assertEquals(listOf("foreground wait stage=WAITING_LOGIN expected=$game observed=null"),
+                logs.filter { it.startsWith("foreground wait") })
+
+            testScheduler.advanceTimeBy(5_000)
+            invokeObservation(session, started.sessionId, title, planner)
+            testScheduler.runCurrent()
+            assertEquals(2, logs.count { it.startsWith("foreground wait") })
+            assertEquals(0, session.state.value.actionCount)
+
+            observed = game
+            testScheduler.advanceTimeBy(1_000)
+            invokeObservation(session, started.sessionId, title, planner)
+            testScheduler.runCurrent()
+            assertEquals(1, session.state.value.actionCount)
+            assertTrue(logs.any { it.startsWith("foreground ready") && "observed=$game" in it })
+        } finally {
+            session.stop()
+        }
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun `a foreground query finishing after pause or replacement cannot update the workflow`() = runTest {
+        val game = "com.bilibili.priconne"
+        val planner = LabyrinthEntryActionPlanner(LabyrinthEntryActionPlannerConfig(stableFrames = 1))
+        val title = frame(LabyrinthEntryPageState.TITLE_WAITING_TAP)
+        for (pause in listOf(true, false)) {
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<String?>()
+            val exited = CompletableDeferred<Unit>()
+            val session = expiryWorkflow(
+                FakeBackend(kind = ClientTerminationKind.SESSION_EXPIRY),
+                planner,
+                presence = AccessibilityForegroundPresenceObserver(
+                    gamePackageName = { game },
+                    foregroundPackage = { null },
+                    queryLiveForeground = {
+                        entered.complete(Unit)
+                        try {
+                            release.await()
+                        } finally {
+                            exited.complete(Unit)
+                        }
+                    },
+                ),
+            )
+            try {
+                val started = session.start(clientHardClosed = true) as GameSessionResetStartResult.Started
+                testScheduler.runCurrent()
+                invokeObservation(session, started.sessionId, title, planner)
+                entered.await()
+                if (pause) {
+                    assertTrue(session.setPaused(true))
+                } else {
+                    assertTrue(session.stop())
+                    testScheduler.runCurrent()
+                    assertTrue(exited.isCompleted)
+                    val replacement = session.start(clientHardClosed = true) as GameSessionResetStartResult.Started
+                    assertFalse(started.sessionId == replacement.sessionId)
+                    testScheduler.runCurrent()
+                }
+                val before = session.state.value
+                release.complete(null)
+                testScheduler.runCurrent()
+                assertEquals(before, session.state.value)
+                assertEquals(0, session.state.value.actionCount)
+            } finally {
+                release.complete(null)
+                session.stop()
+            }
+        }
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun `pause and resume discard the frame waiting for a foreground probe`() = runTest {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Boolean>()
+        val planner = LabyrinthEntryActionPlanner(LabyrinthEntryActionPlannerConfig(stableFrames = 1))
+        var actions = 0
+        val session = expiryWorkflow(
+            FakeBackend(kind = ClientTerminationKind.SESSION_EXPIRY),
+            planner,
+            presence = object : GameClientPresenceObserver {
+                override suspend fun isGameForeground(): Boolean {
+                    entered.complete(Unit)
+                    return release.await()
+                }
+            },
+            onAction = { actions++ },
+        )
+        val title = frame(LabyrinthEntryPageState.TITLE_WAITING_TAP)
+        try {
+            val started = session.start(clientHardClosed = true) as GameSessionResetStartResult.Started
+            testScheduler.runCurrent()
+            assertEquals(GameSessionResetStage.WAITING_LOGIN, session.state.value.stage)
+            invokeObservation(session, started.sessionId, title, planner)
+            entered.await()
+
+            assertTrue(session.setPaused(true))
+            assertTrue(session.setPaused(false))
+            release.complete(true)
+            testScheduler.runCurrent()
+            assertEquals(0, actions)
+            assertEquals(0, session.state.value.actionCount)
+
+            invokeObservation(session, started.sessionId, title, planner)
+            testScheduler.runCurrent()
+            assertEquals(1, actions)
+            assertEquals(1, session.state.value.actionCount)
         } finally {
             session.stop()
         }
@@ -500,9 +652,6 @@ class GameSessionResetWorkflowTest {
             onNextRoundReady = { readyCalls.incrementAndGet() },
             debugLog = {},
         )
-        val handleObservation = GameSessionResetWorkflow::class.java.declaredMethods
-            .single { it.name.startsWith("handleObservation") }
-            .apply { isAccessible = true }
         val planner = LabyrinthEntryActionPlanner()
         fun idleFrame() = LabyrinthEntryFrameResult(
             observation = LabyrinthEntryPageObservation(
@@ -538,12 +687,7 @@ class GameSessionResetWorkflowTest {
 
             // Simulate a late frame observation while paused; paused must not be overwritten or reach READY.
             val sessionId = requireNotNull(session.state.value.sessionId)
-            val idArg: Any = if (handleObservation.parameterTypes[0].name == "long") {
-                sessionId.value
-            } else {
-                sessionId
-            }
-            handleObservation.invoke(session, idArg, idleFrame(), SessionBlockKind.NONE, 1920, 1080, planner)
+            invokeObservation(session, sessionId, idleFrame(), planner)
             delay(100L)
             assertTrue(session.state.value.paused)
             assertEquals(0, readyCalls.get())

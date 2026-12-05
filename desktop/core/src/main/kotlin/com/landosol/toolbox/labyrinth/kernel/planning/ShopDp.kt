@@ -81,8 +81,15 @@ data class ShopShelfModel(
 
         /** Area 4 is outside the regular calibration. Repeat only its identified assortment. */
         internal fun forArea4(identified: List<ShopItem>): ShopShelfModel = ShopShelfModel(
-            listOf(1.0 to identified.map { it.copy(relicId = null, characterId = null, markAward = null,
-                choicePool = emptySet(), extraBattlePts = 0.0, observedPrice = null) }),
+            listOf(1.0 to identified.map { item ->
+                val kind = when {
+                    item.bannedEconomicOffer -> ShopItemKind.RELIC_4STAR
+                    item.relicId == 30001 -> ShopItemKind.RELIC_3STAR
+                    else -> item.kind
+                }
+                item.copy(kind = kind, relicId = null, characterId = null, markAward = null,
+                    choicePool = emptySet(), extraBattlePts = 0.0, observedPrice = null)
+            }),
         )
 
         // Three rows of three. Before observation each row's variable slot uses an equal
@@ -465,6 +472,265 @@ sealed interface ShopFirstAction {
     data class Buy(val offerKey: String, val characterId: String? = null) : ShopFirstAction
     data class Refresh(val quote: ShopRefreshQuote) : ShopFirstAction
     data object Exit : ShopFirstAction
+}
+
+// The five special-shop capstones are four-star in the gameplay catalog even in
+// feature packs which group them with the other 3xxxx relics.
+private val fourStarRelics = setOf(31006, 32006, 33006, 34006, 35006)
+internal val ShopItem.bannedEconomicOffer: Boolean
+    get() = kind == ShopItemKind.RELIC_4STAR || basePrice >= 9999 || (observedPrice ?: 0) >= 9999 || relicId in fourStarRelics
+
+private val ShopItem.needsOverflow: Boolean
+    get() = relicId != 40003 && (kind == ShopItemKind.RELIC_3STAR || relicId == 30001 ||
+        kind == ShopItemKind.ROLE_CHOICE_IMPRINT)
+
+internal data class EconomicShopPlan(val action: ShopFirstAction, val tiedRelics: Set<String>,
+    val hitProbability: Double, val expectedPoints: Double)
+
+private data class ShopPayout(val hit: Double, val points: Double, val seconds: Double) {
+    fun compare(other: ShopPayout): Int = when {
+        hit != other.hit && (hit == 0.0 || other.hit == 0.0 ||
+            abs(hit - other.hit) > 8 * maxOf(Math.ulp(hit), Math.ulp(other.hit))) -> hit.compareTo(other.hit)
+        abs(points - other.points) > 1e-9 -> points.compareTo(other.points)
+        abs(seconds - other.seconds) > 1e-9 -> other.seconds.compareTo(seconds)
+        else -> 0
+    }
+    fun add(points: Long, seconds: Double) = ShopPayout(hit, this.points + points, this.seconds + seconds)
+}
+
+private val emptyPayout = ShopPayout(0.0, 0.0, 0.0)
+private val securedPayout = ShopPayout(1.0, 0.0, 0.0)
+private const val EXPECTED_ONLY = -1L
+
+private data class EconomicBasket(val cost: Int, val ticks: Long, val seconds: Double, val gatedCost: Int, val needsOverflow: Boolean,
+    val largestGain: Long, val largestUngatedGain: Long)
+private val emptyBasket = EconomicBasket(0, 0, 0.0, 0, false, 0, 0)
+private data class ShelfMenu(val weight: Double, val baskets: List<EconomicBasket>)
+
+private class EconomicStock(menus: List<ShelfMenu>) {
+    val baskets = menus.flatMap { it.baskets }.distinct().sortedBy { it.cost }
+    private val indices = baskets.withIndex().associate { it.value to it.index }
+    val scenarios = menus.map { m -> m.weight to m.baskets.map { indices.getValue(it) }.toIntArray() }
+    val fullCost = menus.maxOf { menu ->
+        val maxTicks = menu.baskets.maxOf { it.ticks }
+        menu.baskets.filter { it.ticks == maxTicks }.minOf { it.cost }
+    }
+    val maxTicks = baskets.maxOf { it.ticks }
+    val maxTicksPerGold = baskets.maxOf { if (it.ticks == 0L) 0.0 else it.ticks.toDouble() / it.cost }
+}
+
+private val noEconomicStock = EconomicStock(listOf(ShelfMenu(1.0, listOf(emptyBasket))))
+
+// Calibrated draws are anonymous whole shelves. Share their price/score alternatives
+// across wallets; only the observed shelf needs identities and picker assignments.
+private fun ShopShelfModel.menus(discount: ShopDiscountModel, settings: ScoreSettings, rate: Int,
+    policy: ShopPlanningPolicy): List<ShelfMenu> = shelves.filter { it.first > 0 }.map { (weight, shelf) ->
+    var baskets = listOf(emptyBasket)
+    for (item in shelf) {
+        if (item.bannedEconomicOffer || item.collectionCount == 0) continue
+        val price = discount.price(item.basePrice)
+        val gain = item.collectionCount.toLong() * rate * (if (item.isRelic) settings.relicPts else settings.unitPts)
+        baskets = (baskets + baskets.map { EconomicBasket(it.cost + price, it.ticks + gain,
+            it.seconds + policy.purchaseTime(item), it.gatedCost + (if (item.needsOverflow) price else 0),
+            it.needsOverflow || item.needsOverflow, maxOf(it.largestGain, gain),
+            if (item.needsOverflow) it.largestUngatedGain else maxOf(it.largestUngatedGain, gain)) }).distinct()
+    }
+    // Dominance is safe at every wallet and target, including ties by purchase time.
+    val kept = mutableListOf<EconomicBasket>()
+    for (basket in baskets.sortedWith(compareBy<EconomicBasket> { it.cost }.thenByDescending { it.ticks }.thenBy { it.seconds }
+            .thenBy { it.gatedCost })) {
+        if (kept.none { it.ticks == basket.ticks && it.largestGain >= basket.largestGain &&
+                it.largestUngatedGain >= basket.largestUngatedGain && it.seconds <= basket.seconds && it.gatedCost <= basket.gatedCost && (!it.needsOverflow || basket.needsOverflow) })
+            kept += basket
+    }
+    ShelfMenu(weight, kept)
+}
+
+private data class EconomicWallet(val gold: Int, val gap: Long, val remainder: Int)
+
+/** Before a draw, average the optimal action on each shelf. After a draw, compare leaving
+ * for the next shop with paying for the next round. Only reachable wallet/gap pairs are indexed. */
+private class EconomicRound(
+    private val stock: EconomicStock, val nextShop: EconomicRound?, val income: Int,
+    val refill: EconomicRound?, val fee: Int, val allowOverflow: Boolean,
+) {
+    private val memo = HashMap<EconomicWallet, ShopPayout>()
+    val reserve = ((nextShop?.saturation ?: 0) - income).coerceAtLeast(0)
+    val saturation: Int = stock.fullCost + (refill?.let { fee + it.saturation } ?: reserve)
+    val maxTicks: Long = stock.maxTicks + (refill?.maxTicks ?: nextShop?.maxTicks ?: 0L)
+    private val futureIncome: Long = if (refill != null) refill.futureIncome
+        else income.coerceAtLeast(0).toLong() + (nextShop?.futureIncome ?: 0L)
+    private val maxTicksPerGold: Double = maxOf(refill?.maxTicksPerGold ?: nextShop?.maxTicksPerGold ?: 0.0,
+        stock.maxTicksPerGold)
+
+    fun leave(gold: Int, gap: Long, remainder: Int): ShopPayout =
+        nextShop?.let { it.value((gold.toLong() + income).coerceIn(0L, it.saturation.toLong()).toInt(), gap, remainder) } ?: emptyPayout
+
+    fun value(wallet: Int, needed: Long, remainder: Int): ShopPayout {
+        if (needed == 0L) return securedPayout
+        val gold = minOf(wallet, saturation)
+        val gap = if (needed > maxTicks || needed > kotlin.math.ceil((gold + futureIncome) * maxTicksPerGold))
+            EXPECTED_ONLY else needed
+        return memo.getOrPut(EconomicWallet(gold, gap, remainder)) {
+            var hit = 0.0
+            var points = 0.0
+            var seconds = 0.0
+            val payouts = arrayOfNulls<ShopPayout>(stock.baskets.size)
+            for ((index, basket) in stock.baskets.withIndex()) {
+                if (basket.cost > gold) break
+                // Select an order in which the target is first secured by the last purchase.
+                if (gap > 0 && basket.ticks - basket.largestGain >= gap) continue
+                val left = gold - basket.cost
+                if (basket.needsOverflow && (!allowOverflow || gold - basket.gatedCost < reserve)) continue
+                if (gap > 0 && basket.needsOverflow && left < reserve && basket.ticks - basket.largestUngatedGain >= gap) continue
+                val remaining = remainingGap(gap, basket.ticks)
+                val ticks = remainder + basket.ticks
+                val rem = (ticks % 100).toInt()
+                var tail = if (remaining == 0L) securedPayout else leave(left, remaining, rem)
+                if (remaining != 0L && refill != null && left >= fee) {
+                    val draw = refill.value(left - fee, remaining, rem).add(0, 1.0)
+                    if (draw.compare(tail) > 0) tail = draw
+                }
+                payouts[index] = tail.add(ticks / 100, basket.seconds)
+            }
+            for ((weight, indices) in stock.scenarios) {
+                var best = emptyPayout
+                for (index in indices) {
+                    val candidate = payouts[index] ?: continue
+                    if (candidate.compare(best) > 0) best = candidate
+                }
+                hit += weight * best.hit
+                points += weight * best.points
+                seconds += weight * best.seconds
+            }
+            ShopPayout(hit, points, seconds)
+        }
+    }
+}
+
+private fun remainingGap(gap: Long, gain: Long): Long =
+    if (gap == EXPECTED_ONLY) gap else (gap - gain).coerceAtLeast(0L)
+
+internal fun planEconomicShop(
+    offers: List<ShopItem>, gold: Int, area: Int, context: LabyrinthRunPlanningContext,
+    projection: ShopProjection?, ownedRelics: Set<Int>, ownedRoles: Set<String>,
+    policy: ShopPlanningPolicy, currentModel: ShopShelfModel, regular: ShopShelfModel,
+    used: Int, refreshFee: Int?, version: ShopStockVersion,
+): EconomicShopPlan {
+    val settings = context.scoreSettings
+    val rate = settings.scoreRates.getValue(context.difficulty)
+    val fixed = context.confirmedPts * 100 + context.scoreRemainder + (projection?.fixedTicks ?: 0L)
+    if (context.targetScore > 0 && fixed / 100 >= context.targetScore)
+        return EconomicShopPlan(ShopFirstAction.Exit, emptySet(), 1.0, 0.0)
+    val needed = if (context.targetScore <= 0) EXPECTED_ONLY
+        else context.targetScore.coerceAtMost(Long.MAX_VALUE / 100) * 100 - fixed
+    val discount = ShopDiscountModel(context.enhanceNodeIds?.contains(21) ?: context.enhanceNode21, 40003 in ownedRelics)
+    val stock = offers.filter { !it.bannedEconomicOffer && it.relicId !in ownedRelics && it.collectionCount > 0 }
+        .sortedByDescending { it.relicId == 40003 }
+    val overflowProven = projection?.reachesFinalArea == true
+    val routes = mutableMapOf<ShopDiscountModel, EconomicRound>()
+    fun rounds(prices: ShopDiscountModel): EconomicRound = routes.getOrPut(prices) {
+        val menuCache = mutableMapOf<ShopShelfModel, EconomicStock>()
+        fun menus(model: ShopShelfModel) = menuCache.getOrPut(model) { EconomicStock(model.menus(prices, settings, rate, policy)) }
+        var next: EconomicRound? = null
+        var income = 0
+        for (shop in projection?.shops.orEmpty().asReversed()) {
+            val menu = menus(if (shop.area == 4) policy.area4Stock() else regular)
+            var round: EconomicRound? = null
+            for (i in policy.refreshLimit(shop.area, settings) downTo 0) {
+                round = EconomicRound(menu, next, income, round, settings.refreshFeeOrNull(i) ?: 0, overflowProven)
+            }
+            next = round
+            income = shop.incomeBefore
+        }
+        var refill: EconomicRound? = null
+        if (refreshFee != null && projection != null) {
+            val menu = menus(currentModel)
+            for (i in policy.refreshLimit(area, settings) downTo (used + 1)) {
+                refill = EconomicRound(menu, next, income, refill, settings.refreshFeeOrNull(i) ?: 0, overflowProven)
+            }
+        }
+        EconomicRound(noEconomicStock, next, income, refill, refreshFee ?: 0, overflowProven)
+    }
+
+    // Role assignment can be deferred until a winning basket is known. Augmenting
+    // paths handle overlapping picker pools without branching over roster permutations.
+    val pools = stock.map { item ->
+        (item.choicePool.ifEmpty { setOfNotNull(item.characterId) } - ownedRoles).sorted()
+    }
+    val named = stock.indices.filter { stock[it].choicePool.isNotEmpty() || stock[it].characterId != null }.toSet()
+    val assignments = mutableMapOf<Set<Int>, Map<Int, String>?>()
+    fun assignment(basket: Set<Int>): Map<Int, String>? {
+        val cards = basket.intersect(named)
+        if (cards.isEmpty()) return emptyMap()
+        if (cards in assignments) return assignments[cards]
+        val users = mutableMapOf<String, Int>()
+        fun assign(card: Int, seen: MutableSet<String>): Boolean {
+            for (role in pools[card]) {
+                if (!seen.add(role)) continue
+                val previous = users[role]
+                if (previous == null || assign(previous, seen)) {
+                    users[role] = card
+                    return true
+                }
+            }
+            return false
+        }
+        val match = if (cards.all { assign(it, mutableSetOf()) }) users.entries.associate { it.value to it.key } else null
+        assignments[cards] = match
+        return match
+    }
+
+    data class ObservedPlan(val value: ShopPayout, val basket: Set<Int>, val action: ShopFirstAction)
+    val decisions = mutableMapOf<Pair<Set<Int>, Int>, ObservedPlan>()
+    val ties = linkedSetOf<String>()
+    fun solve(bought: Set<Int>, left: Int, ticks: Long, prices: ShopDiscountModel): ObservedPlan =
+        decisions.getOrPut(bought to left) {
+            val gap = remainingGap(needed, ticks)
+            val total = fixed % 100 + ticks
+            val earned = total / 100
+            val rem = (total % 100).toInt()
+            if (gap == 0L) return@getOrPut ObservedPlan(securedPayout.add(earned, 0.0), bought, ShopFirstAction.Exit)
+
+            val root = rounds(prices)
+            var best = ObservedPlan(root.leave(left, gap, rem).add(earned, 0.0), bought, ShopFirstAction.Exit)
+            if (root.refill != null && refreshFee != null && left >= refreshFee) {
+                val draw = root.refill.value(left - refreshFee, gap, rem).add(earned, 1.0)
+                if (draw.compare(best.value) > 0) best = ObservedPlan(draw, bought,
+                    ShopFirstAction.Refresh(ShopRefreshQuote(version, used, refreshFee)))
+            }
+            for ((index, item) in stock.withIndex()) {
+                if (index in bought || item.relicId != null && bought.any { stock[it].relicId == item.relicId }) continue
+                val cost = if (prices == discount) item.observedPrice ?: prices.price(item.basePrice) else prices.price(item.basePrice)
+                val wallet = left - cost
+                if (wallet < 0 || item.needsOverflow && (!root.allowOverflow || wallet < root.reserve)) continue
+                val basket = bought + index
+                if (index in named && assignment(basket) == null) continue
+                val gain = item.collectionCount.toLong() * rate * (if (item.isRelic) settings.relicPts else settings.unitPts)
+                val after = solve(basket, wallet, ticks + gain,
+                    if (item.relicId == 40003) prices.copy(relic40003 = true) else prices)
+                val value = after.value.add(0, policy.purchaseTime(item))
+                val cmp = value.compare(best.value)
+                if (cmp < 0) continue
+                if (cmp > 0 || best.action == ShopFirstAction.Exit) {
+                    best = ObservedPlan(value, after.basket, ShopFirstAction.Buy(item.itemId))
+                    if (bought.isEmpty()) ties.clear()
+                }
+                if (bought.isEmpty() && item.isRelic) ties += item.itemId
+            }
+            best
+        }
+    val best = solve(emptySet(), gold, 0, discount)
+    val first = best.action
+    val action = if (first is ShopFirstAction.Buy) {
+        val index = stock.indexOfFirst { it.itemId == first.offerKey }
+        val item = stock[index]
+        val price = item.observedPrice ?: discount.price(item.basePrice)
+        ties.retainAll(stock.filter { it.kind == item.kind && it.collectionCount == item.collectionCount &&
+            (it.observedPrice ?: discount.price(it.basePrice)) == price }.map { it.itemId }.toSet())
+        first.copy(characterId = assignment(best.basket)?.get(index))
+    } else first
+    return EconomicShopPlan(action, ties, best.value.hit, best.value.points)
 }
 
 internal data class ShopExitState(

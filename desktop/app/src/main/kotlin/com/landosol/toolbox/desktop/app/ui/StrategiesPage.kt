@@ -387,7 +387,7 @@ private fun BattleModelStylePanel(graph: ControlSessionUi) {
             }
             HorizontalDivider(color = Line)
             Text(
-                "分工说明：本页仅在开启 ONNX / Path B 时生效——EX / Boss 战由 ONNX 模型决策，角色 / 遗物 / 商店 / 事件由 Path B 估值；普通战及模型关闭或回退时沿用「普通规则」；开局选人、Boss 编组与重试、商店开关与刷新起始区、事件自定义、特装及响应速度统一由「全局规则」控制。",
+                "启用 ONNX 后由模型决策 EX / Boss 战，启用 Path B 后由规划负责角色、遗物和事件估值。普通战及模型关闭或回退时沿用「普通规则」。开局选人、Boss 编组与重试、商店开关与刷新起始区、事件自定义、特装及响应速度由「全局规则」控制。",
                 style = MaterialTheme.typography.bodySmall,
                 color = Muted,
             )
@@ -484,7 +484,7 @@ private fun BattleValueModelPanel(graph: ControlSessionUi) {
                     HorizontalDivider(color = Line)
                     BattleEngineSwitchRow(
                         label = "启用 Path B 全局收益规划",
-                        detail = "角色 / 遗物 / 商店 / 事件生效；搭配 ONNX 战斗模型按官方分与 Boss 通率估值，模型关闭时使用官方分与「普通规则」兜底",
+                        detail = "开启后商店采用轻量经济规划和固定护栏，无需等待模型推理。关闭 Path B 后，商店沿用原固定规则。",
                         checked = saved.pathBPlanningEnabled,
                         enabled = !modelActions.working,
                     ) { enabled ->

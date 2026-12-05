@@ -159,6 +159,12 @@ class Batch5PlanningAndDiagnosticTest {
                 emptySet(), emptyMap(), 1000, passEstimator = null, cacheFingerprint = "")
             fun poll(generation: Long) = policy.decide(area, emptyList(), emptyList(), refreshAvailable = false,
                 planningContext = ctx, stockVersion = ShopStockVersion(83, generation))
+            if (area == 4) {
+                repeat(4) { assertTrue(poll(it.toLong()) is LabyrinthShopDecision.Close) }
+                assertEquals(0L, slot.submittedCount)
+                assertNull(policy.requestedPlanningKey)
+                continue
+            }
             assertTrue(poll(0) is LabyrinthShopDecision.Wait)
             withTimeout(2000) { while (slot.busy) yield() }
             assertTrue(poll(0) is LabyrinthShopDecision.Close)

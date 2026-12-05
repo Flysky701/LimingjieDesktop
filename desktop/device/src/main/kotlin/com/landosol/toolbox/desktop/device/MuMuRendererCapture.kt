@@ -57,6 +57,7 @@ internal object MuMuRendererCapture {
     private const val CROSS_CHECK_GRID_Y = 18
     private const val CROSS_CHECK_MAX_MAD = 55.0
     private const val CROSS_CHECK_ORIENTATION_MARGIN = 15.0
+    private const val CROSS_CHECK_ANIMATION_MAD = 15.0
     private const val CROSS_CHECK_MIN_COLOR_VARIANCE = 144.0
 
     internal fun isSupportedHost(): Boolean {
@@ -200,12 +201,28 @@ internal object MuMuRendererCapture {
 
     internal enum class FrameCompatibility { Compatible, Incompatible, Deferred }
 
+    internal enum class MismatchReason { Dimensions, LowVariance, Flipped, SwappedChannels, HighMad, Animating }
+
+    internal data class FrameComparison(
+        val compatibility: FrameCompatibility,
+        val reason: MismatchReason? = null,
+        val diagnostic: String = "",
+        val mad: Double? = null,
+    )
+
     /** Compares dimensions, sampled colors, and orientation against an ADB reference. */
-    internal fun frameCompatibility(reference: DeviceFrame, candidate: DeviceFrame): FrameCompatibility {
-        if (reference.width != candidate.width || reference.height != candidate.height) return FrameCompatibility.Incompatible
+    internal fun frameCompatibility(reference: DeviceFrame, candidate: DeviceFrame): FrameCompatibility =
+        compareFrames(reference, candidate).compatibility
+
+    internal fun compareFrames(reference: DeviceFrame, candidate: DeviceFrame): FrameComparison {
         val w = reference.width
         val h = reference.height
-        if (w <= 0 || h <= 0) return FrameCompatibility.Incompatible
+        if (w <= 0 || h <= 0 || w != candidate.width || h != candidate.height) {
+            return FrameComparison(
+                FrameCompatibility.Incompatible, MismatchReason.Dimensions,
+                "尺寸 ADB ${w}×$h / MuMu ${candidate.width}×${candidate.height}",
+            )
+        }
         val stepX = maxOf(1, w / CROSS_CHECK_GRID_X)
         val stepY = maxOf(1, h / CROSS_CHECK_GRID_Y)
         var diffSum = 0L
@@ -234,16 +251,42 @@ internal object MuMuRendererCapture {
             }
             y += stepY
         }
-        // A nearly uniform loading frame cannot establish that the backends see the same screen.
-        if (referenceVariation.isLow(samples) || candidateVariation.isLow(samples)) return FrameCompatibility.Deferred
         val channels = samples * 3.0
         val mad = diffSum / channels
-        if (mad > CROSS_CHECK_MAX_MAD ||
-            flippedDiffSum / channels + CROSS_CHECK_ORIENTATION_MARGIN < mad ||
-            swappedDiffSum / channels + CROSS_CHECK_ORIENTATION_MARGIN < mad
-        ) return FrameCompatibility.Incompatible
-        return FrameCompatibility.Compatible
+        val flippedMad = flippedDiffSum / channels
+        val swappedMad = swappedDiffSum / channels
+        val referenceFlat = referenceVariation.isLow(samples)
+        val candidateFlat = candidateVariation.isLow(samples)
+        // A nearly uniform loading frame cannot establish that the backends see the same screen.
+        if ((referenceFlat || candidateFlat) && mad <= CROSS_CHECK_MAX_MAD) {
+            val flat = if (referenceFlat && candidateFlat) "ADB / MuMu" else if (referenceFlat) "ADB" else "MuMu"
+            return FrameComparison(FrameCompatibility.Deferred, MismatchReason.LowVariance, "$flat 画面方差低", mad)
+        }
+        val checkOrientation = !referenceFlat && !candidateFlat
+        return when {
+            checkOrientation && flippedMad <= swappedMad && flippedMad <= CROSS_CHECK_MAX_MAD &&
+                flippedMad + CROSS_CHECK_ORIENTATION_MARGIN < mad ->
+                FrameComparison(FrameCompatibility.Incompatible, MismatchReason.Flipped, "画面上下翻转", mad)
+            checkOrientation && swappedMad <= CROSS_CHECK_MAX_MAD && swappedMad + CROSS_CHECK_ORIENTATION_MARGIN < mad ->
+                FrameComparison(FrameCompatibility.Incompatible, MismatchReason.SwappedChannels, "红蓝通道互换", mad)
+            mad > CROSS_CHECK_MAX_MAD ->
+                FrameComparison(FrameCompatibility.Incompatible, MismatchReason.HighMad, "MAD ${formatMad(mad)}", mad)
+            else -> FrameComparison(FrameCompatibility.Compatible, mad = mad)
+        }
     }
+
+    internal fun compareWithBracket(reference: DeviceFrame, candidate: DeviceFrame, nextReference: DeviceFrame, comparison: FrameComparison): FrameComparison {
+        val referenceChange = compareFrames(reference, nextReference).mad
+            ?: return compareFrames(nextReference, candidate)
+        if (referenceChange < CROSS_CHECK_ANIMATION_MAD) return comparison
+        return FrameComparison(
+            FrameCompatibility.Deferred, MismatchReason.Animating,
+            "${comparison.diagnostic}，前后 ADB 帧 MAD ${formatMad(referenceChange)}",
+            comparison.mad,
+        )
+    }
+
+    private fun formatMad(value: Double): Double = kotlin.math.round(value * 10) / 10
 
     private class RgbVariation {
         private val sums = LongArray(3)

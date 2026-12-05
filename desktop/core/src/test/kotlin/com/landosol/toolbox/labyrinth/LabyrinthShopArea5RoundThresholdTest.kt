@@ -122,7 +122,8 @@ class LabyrinthShopArea5RoundThresholdTest {
             stockScanComplete = true,
             planningContext = planning,
         )
-        assertEquals("PathB-官方分", decision.planningSource)
+        assertEquals("PathB-本店经济", decision.planningSource)
+        assertEquals("21001", (decision as LabyrinthShopDecision.BuyRelic).item.relicMatch?.relicId)
     }
 
     private fun relic(id: String, rarity: Int): LabyrinthShopItemMatch {

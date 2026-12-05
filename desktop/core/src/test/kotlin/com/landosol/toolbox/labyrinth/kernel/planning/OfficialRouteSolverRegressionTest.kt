@@ -49,6 +49,20 @@ class OfficialRouteSolverRegressionTest {
         assertEquals(listOf(chosen.blockId), eventPlanning.remainingGraph!!.children.getValue(fork.blockId))
         val dynamic = context(LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP)
         assertEquals(setOf(chosen.blockId, offRoute.blockId), dynamic.remainingGraph!!.children.getValue(fork.blockId).toSet())
+        assertTrue(requireNotNull(dynamic.shopProjection(emptySet())).shops.isEmpty())
+    }
+
+    @Test fun executableFourStarBanLeavesTheRetirementCeilingOptimistic() {
+        val graph = route(Node.SHOP).map { it.copy(area = 4) }.toPlanningRouteGraph()
+        for (item in listOf(ShopItem("cheap", ShopItemKind.RELIC_4STAR, 1),
+                ShopItem("capstone", ShopItemKind.RELIC_3STAR, 1, relicId = 35006),
+                ShopItem("price", ShopItemKind.RELIC_2STAR, 9999))) {
+            val stock = ShopShelfModel(listOf(1.0 to listOf(item)))
+            val plan = evaluateOfficialScoreRoute(graph, 1, enhanceNodeIds = emptySet(), initialGold = 10_000,
+                shelfModel = stock, config = ScoreTargetGateConfig(shopPolicy = ShopPlanningPolicy(refreshEnabled = false))).dp
+            assertEquals(1300.0, plan.expectedScore, 0.0)
+            assertEquals(1500L, plan.hardUpperBound)
+        }
     }
 
     @Test fun anonymousContinuationSharesEquivalentBasketsButKeepsDiscountRelics() {

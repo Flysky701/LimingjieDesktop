@@ -12,8 +12,10 @@ import kotlinx.coroutines.sync.withLock
 import org.xml.sax.SAXException
 import java.io.IOException
 import java.nio.file.Path
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 class AdbDeviceService internal constructor(
@@ -52,8 +54,13 @@ class AdbDeviceService internal constructor(
 
     private class Session(val serial: String, val touchMode: TouchMode, val capturer: ScreenCapturer, @Volatile var ready: DeviceReady, val bootId: String, @Volatile var touch: TouchConnection?, val lease: ResourceLease) {
         val captures = Mutex()
+        val foregroundProbes = AtomicLong()
+        var lastForegroundProbe = 0L
+        var lastForegroundDiagnostic: Long? = null
+        @Volatile var foreground: CachedForeground? = null
         @Volatile var capturePaused = false
         @Volatile var checkingTransport = false
+        @Volatile var uiDumpJob: Job? = null
         var failures = 0
         var failureSince = 0L
         @Volatile var lastTransportRecoveredAt = 0L
@@ -62,8 +69,10 @@ class AdbDeviceService internal constructor(
         var touchRestarted = false
         var touchRestartedAt = 0L
     }
+    private data class CachedForeground(val packageName: String, val observedAt: Long)
     private val scope = CoroutineScope(SupervisorJob() + backgroundDispatcher)
     private val lifecycle = Mutex()
+    private val uiDumps = Mutex()
     private val closed = AtomicBoolean()
     private val connectingJobs = ConcurrentHashMap.newKeySet<Job>()
     private class Cleanup(val touch: TouchConnection?, val lease: ResourceLease, val capturer: ScreenCapturer? = null)
@@ -72,11 +81,14 @@ class AdbDeviceService internal constructor(
     override val state: StateFlow<DeviceConnectionState> = mutableState.asStateFlow()
     private val identities = DeviceIdentityReader(adb, dataDirectory, gamePackages, ::emit, verifiedPackageCache)
     @Volatile private var session: Session? = null
-    @Volatile private var cachedForeground: String? = null
-    @Volatile private var foregroundUpdated = 0L
     private var monitor: Job? = null
     private var reconnect: Job? = null
-    override val foregroundPackage: String? get() = cachedForeground.takeIf { session != null && clockNanos() - foregroundUpdated <= FOREGROUND_CACHE_TTL_NANOS }
+    override val foregroundPackage: String?
+        get() {
+            val value = session ?: return null
+            val cached = value.foreground ?: return null
+            return cached.packageName.takeIf { session === value && clockNanos() - cached.observedAt <= FOREGROUND_CACHE_TTL_NANOS }
+        }
 
     private suspend fun <T> connectionOperation(block: suspend () -> T): T = coroutineScope {
         val operation = currentCoroutineContext().job
@@ -216,7 +228,7 @@ class AdbDeviceService internal constructor(
             emit("设备信息与游戏签名检查：${(System.nanoTime() - identityStarted) / 1_000_000} ms")
             val awake = DeviceParsers.awake(adb.shell(serial, listOf("dumpsys", "power")).requireSuccess().text())
             val fastBackend = fastCaptureFactory(serial, adb.executable, size, identity.release, ::emit)
-            capturer = ScreenCapturer(adb, serial, fastBackend)
+            capturer = ScreenCapturer(adb, serial, fastBackend, clockNanos)
             if (initial) mutableState.value = DeviceConnectionState.Verifying(serial, "测试截图速度")
             val (timing, selected) = capturer.benchmark(::emit)
             timing.forEach { emit("截图 ${it.mode}：p50 ${it.p50Millis} ms，p95 ${it.p95Millis} ms") }
@@ -239,7 +251,6 @@ class AdbDeviceService internal constructor(
 
     private fun activate(value: Session) {
         session = value
-        cachedForeground = null; foregroundUpdated = 0
         mutableState.value = DeviceConnectionState.Ready(value.ready)
         monitor = scope.launch {
             var iteration = 0
@@ -320,7 +331,8 @@ class AdbDeviceService internal constructor(
 
     private fun loseLocked(value: Session, reason: String, retry: Boolean = true) {
         if (session !== value || !mutableState.compareAndSet(DeviceConnectionState.Ready(value.ready), DeviceConnectionState.Lost(reason))) return
-        session = null; cachedForeground = null; foregroundUpdated = 0
+        session = null
+        value.uiDumpJob?.cancel()
         // The application owns task cancellation. Notify synchronously before any reconnect work.
         notifyLost(reason)
         monitor?.cancel()
@@ -367,7 +379,8 @@ class AdbDeviceService internal constructor(
 
     private suspend fun stopSession(reason: String) {
         val previous = session
-        session = null; cachedForeground = null; foregroundUpdated = 0
+        session = null
+        previous?.uiDumpJob?.cancel()
         if (previous != null) notifyLost(reason)
         monitor?.cancel(); monitor = null
         if (previous != null) finishCleanup(Cleanup(previous.touch, previous.lease, previous.capturer))
@@ -421,22 +434,37 @@ class AdbDeviceService internal constructor(
                 value.lastCaptureCompleted = clockNanos()
             }
             requireCurrent(value)
-            val fastTiming = if (mode != CaptureMode.MuMu) value.capturer.retryFastValidation(frame, ::emit) else null
+            val validation = if (mode != CaptureMode.MuMu) value.capturer.retryFastValidation(frame, mode, ::emit) else null
             requireCurrent(value)
             if (value.capturePaused) acceptRecoveredFrame(value, mode, frame)
             else {
                 if (value.checkingTransport) lifecycle.withLock { requireCurrent(value) }
                 value.frameSize = frame.width to frame.height
             }
-            if (fastTiming != null) {
+            if (validation != null) {
                 lifecycle.withLock {
                     requireCurrent(value)
                     val ready = value.ready
-                    val currentTiming = ready.timing.first { it.mode == ready.selectedMode }
-                    val selected = ScreenCapturer.selectCaptureTiming(listOf(currentTiming, fastTiming))!!.mode
-                    value.ready = ready.copy(timing = ready.timing + fastTiming, selectedMode = selected)
+                    value.ready = when (validation) {
+                        is ScreenCapturer.FastValidationResult.Validated -> {
+                            val timings = ready.timing + validation.timing
+                            val selected = ScreenCapturer.selectCaptureTiming(timings)!!.mode
+                            ready.copy(timing = timings, selectedMode = selected)
+                        }
+                        is ScreenCapturer.FastValidationResult.Fallback -> ready.copy(selectedMode = validation.mode)
+                    }
                     mutableState.value = DeviceConnectionState.Ready(value.ready)
-                    emit("MuMu 渲染画面核验通过：p50 ${fastTiming.p50Millis} ms，p95 ${fastTiming.p95Millis} ms，当前使用 $selected")
+                    value.capturer.acknowledgeFastValidation()
+                    val message = when (validation) {
+                        is ScreenCapturer.FastValidationResult.Validated -> {
+                            val timing = validation.timing
+                            "MuMu 渲染画面核验通过：p50 ${timing.p50Millis} ms，p95 ${timing.p95Millis} ms，当前使用 ${value.ready.selectedMode}"
+                        }
+                        is ScreenCapturer.FastValidationResult.Fallback -> if (ready.selectedMode != validation.mode) {
+                            "已切回 ADB 截图 ${validation.mode}"
+                        } else null
+                    }
+                    message?.let(::emit)
                 }
             }
             value.failures = 0
@@ -568,25 +596,72 @@ class AdbDeviceService internal constructor(
 
     override suspend fun queryForeground(): String? {
         val value = session ?: return null
-        val result = if (adb is ProcessAdbExecutor) {
-            adb.shell(value.serial, listOf("sh", "-c", FOREGROUND_FILTER_COMMAND))
-        } else {
-            adb.shell(value.serial, listOf("dumpsys", "window"))
-        }
-        val foreground = (result as? AdbResult.Success)?.text()?.let(DeviceParsers::foreground)
-        if (session === value) { cachedForeground = foreground; foregroundUpdated = clockNanos() }
-        return foreground.takeIf { session === value }
+        return queryLiveForeground(value, filtered = adb is ProcessAdbExecutor)
     }
 
-    /** Single-shell live boot_id + foreground check for ProcessAdbExecutor. Null means fall back to standard path. */
+    /** Returns null when boot could not be verified, so the caller runs the normal transport guard. */
     private suspend fun queryCombinedActionGuard(value: Session): Pair<Boolean, String?>? {
         if (adb !is ProcessAdbExecutor || !value.lease.isValid || value.capturePaused) return null
         if (value.touchMode == TouchMode.MaaTouch && value.touch?.alive != true) return null
+        val probe = value.foregroundProbes.incrementAndGet()
+        val started = clockNanos()
         val result = adb.shell(value.serial, listOf("sh", "-c", COMBINED_ACTION_GUARD_COMMAND), 3000)
         val text = (result as? AdbResult.Success)?.text() ?: return null
-        val parsed = parseCombinedActionGuard(text, value.bootId) ?: return null
-        if (session === value) { cachedForeground = parsed.second; foregroundUpdated = clockNanos() }
-        return parsed
+        val window = combinedGuardWindow(text, value.bootId) ?: return null
+        return true to queryLiveForeground(value, filtered = true, combinedWindow = window, probe = probe, started = started)
+    }
+
+    private suspend fun queryLiveForeground(
+        value: Session,
+        filtered: Boolean,
+        combinedWindow: String? = null,
+        probe: Long = value.foregroundProbes.incrementAndGet(),
+        started: Long = clockNanos(),
+    ): String? {
+        if (session !== value) return null
+        var filteredFailure: String? = null
+        var failure: AdbFailureKind? = null
+        var detail: DeviceParsers.ForegroundDetail? = null
+        if (filtered) {
+            val result = if (combinedWindow == null) adb.shell(value.serial, listOf("sh", "-c", FOREGROUND_FILTER_COMMAND), 3000) else null
+            val window = combinedWindow ?: (result as? AdbResult.Success)?.text()
+            detail = window?.let { DeviceParsers.parseForegroundDetail(it, DeviceParsers.DEFAULT_DISPLAY_ID) }
+            if (detail == null || detail.reason == DeviceParsers.FocusReason.MissingFields) {
+                filteredFailure = (result as? AdbResult.Failure)?.kind?.name ?: DeviceParsers.FocusReason.MissingFields.name
+            }
+        }
+        // Retry a missing or failed filter once. An observed overlay or conflicting display is authoritative.
+        if (!filtered || filteredFailure != null) {
+            if (session !== value) return null
+            val result = adb.shell(value.serial, listOf("dumpsys", "window"), 3000)
+            detail = (result as? AdbResult.Success)?.text()?.let {
+                DeviceParsers.parseForegroundDetail(it, DeviceParsers.DEFAULT_DISPLAY_ID)
+            }
+            failure = (result as? AdbResult.Failure)?.kind
+        }
+        val observed = detail?.packageName
+        val diagnostic = synchronized(value) {
+            if (session !== value) return null
+            if (probe <= value.lastForegroundProbe) {
+                return observed?.takeIf { session === value && value.foreground?.packageName == it }
+            }
+            value.lastForegroundProbe = probe
+            // Failed reads do not refresh the TTL. A real unknown window invalidates the previous package.
+            if (detail != null && detail.reason != DeviceParsers.FocusReason.MissingFields) {
+                value.foreground = observed?.let { CachedForeground(it, started) }
+            }
+            val now = clockNanos()
+            val last = value.lastForegroundDiagnostic
+            if ((observed == null || filteredFailure != null) &&
+                (last == null || now - last >= FOREGROUND_DIAGNOSTIC_INTERVAL_NANOS)
+            ) {
+                value.lastForegroundDiagnostic = now
+                "前台核验 package=$observed display=${detail?.displayId} reason=${failure?.name ?: detail?.reason?.name ?: "Resolved"}" +
+                    (filteredFailure?.let { " filtered=$it" } ?: "")
+            } else null
+        }
+        diagnostic?.let(::emit)
+        return observed.takeIf { session === value }
     }
 
     private suspend fun action(expectedPackage: String, commands: String, durationMillis: Long, compatibility: List<String>): TouchResult = lifecycle.withLock {
@@ -596,14 +671,14 @@ class AdbDeviceService internal constructor(
         val combined = current?.let { queryCombinedActionGuard(it) }
         val value: Session
         val foreground: String?
-        if (combined != null && session === current && !current.capturePaused && current.lease.isValid) {
+        if (current != null && combined != null && session === current && !current.capturePaused && current.lease.isValid) {
             value = current
             foreground = combined.second
         } else {
             value = controlSession() ?: return@withLock TouchResult.Rejected("触控服务未连接")
             if (value.touchMode == TouchMode.MaaTouch && value.touch?.alive != true) recoverTouchLocked(value)
             if (session !== value) return@withLock TouchResult.Rejected("触控服务未连接")
-            foreground = queryForeground()
+            foreground = queryLiveForeground(value, filtered = adb is ProcessAdbExecutor)
         }
         if (session !== value) return@withLock TouchResult.Rejected("触控服务未连接")
         if (foreground != expectedPackage) return@withLock TouchResult.Rejected("游戏不在前台")
@@ -692,26 +767,54 @@ class AdbDeviceService internal constructor(
         false
     }
 
-    override suspend fun uiTree(): List<UiNode> = lifecycle.withLock {
-        val serial = controlSession()?.serial ?: return@withLock emptyList()
+    override suspend fun uiTree(): List<UiNode> = coroutineScope {
+        val job = coroutineContext.job
+        uiDumps.withLock {
+            val suffix = UUID.randomUUID().toString().replace("-", "").take(12)
+            val path = "/data/local/tmp/limingjie_ui_$suffix.xml"
+            val value = lifecycle.withLock {
+                controlSession()?.also { it.uiDumpJob = job }
+            } ?: return@withLock emptyList()
+            val nodes = try {
+                readUiTree(value, path)
+            } finally {
+                try {
+                    withContext(NonCancellable) {
+                        runCatching { adb.shell(value.serial, listOf("rm", "-f", path), 3000) }
+                    }
+                } finally {
+                    value.uiDumpJob = null
+                }
+            }
+            ensureActive()
+            nodes.takeIf { session === value && !value.capturePaused && value.lease.isValid }.orEmpty()
+        }
+    }
+
+    private suspend fun readUiTree(value: Session, path: String): List<UiNode> {
+        val serial = value.serial
         repeat(4) { attempt ->
-            val dump = adb.shell(serial, listOf("uiautomator", "dump", "/data/local/tmp/ui.xml"))
+            if (session !== value || value.capturePaused || !value.lease.isValid) return emptyList()
+            val dump = adb.shell(serial, listOf("uiautomator", "dump", path))
+            if (session !== value || value.capturePaused || !value.lease.isValid) return emptyList()
             val text = when (dump) { is AdbResult.Success -> dump.text() + dump.stderr; is AdbResult.Failure -> dump.detail }
             if (text.contains("could not get idle state", ignoreCase = true) && attempt < 3) { delay(500); return@repeat }
             if (dump is AdbResult.Success && !text.contains("ERROR:", ignoreCase = true)) {
-                val xml = shellText(serial, "cat", "/data/local/tmp/ui.xml")
+                val xml = shellText(serial, "cat", path)
                 if (xml != null) {
-                    try { return@withLock DeviceParsers.uiTree(xml) }
+                    try {
+                        return DeviceParsers.uiTree(xml)
+                    }
                     catch (_: IOException) { }
                     catch (_: SAXException) { }
                     catch (_: IllegalArgumentException) { }
                 }
             }
             emit("无法读取渠道登录界面")
-            return@withLock emptyList()
+            return emptyList()
         }
         emit("无法读取渠道登录界面")
-        emptyList()
+        return emptyList()
     }
 
     private suspend fun readBootId(serial: String, allowBlankAsTransient: Boolean = false): String {
@@ -859,17 +962,21 @@ class AdbDeviceService internal constructor(
         const val TCP_FAILED_CONNECT_INTERVAL_ATTEMPTS = 4
         const val TOUCH_STABLE_RESET_NANOS = 15_000_000_000L
         const val FOREGROUND_CACHE_TTL_NANOS = 2_500_000_000L
+        private const val FOREGROUND_DIAGNOSTIC_INTERVAL_NANOS = 5_000_000_000L
         const val INITIAL_BOOT_TRANSIENT_RETRIES = 3
         const val COMBINED_GUARD_MARKER = "__LIMINGJIE_GUARD__"
         const val FOREGROUND_FILTER_COMMAND =
-            "dumpsys window | grep -E 'mCurrentFocus=|mFocusedApp=' || true"
+            "set -o pipefail && dumpsys window | grep -Ei '^[[:space:]]*(WINDOW MANAGER|Last ANR|mLastAnr|DisplayContent|Display:|Display[[:space:]]+#|(m?displayId|m(Top)?FocusedDisplayId|mCurrentFocus|mFocusedApp)[[:space:]]*=)'"
         const val COMBINED_ACTION_GUARD_COMMAND =
-            "cat /proc/sys/kernel/random/boot_id; printf '\\n__LIMINGJIE_GUARD__\\n'; dumpsys window | grep -E 'mCurrentFocus=|mFocusedApp=' || true"
+            "cat /proc/sys/kernel/random/boot_id && printf '\\n__LIMINGJIE_GUARD__\\n' && " + FOREGROUND_FILTER_COMMAND
         val transientTransportFailures = setOf(AdbFailureKind.Timeout, AdbFailureKind.DeviceOffline,
             AdbFailureKind.DeviceNotFound, AdbFailureKind.ConnectionRefused)
 
         /** Parses [COMBINED_ACTION_GUARD_COMMAND] stdout; returns non-null pair when boot_id matches [expectedBootId]. */
-        internal fun parseCombinedActionGuard(output: String, expectedBootId: String): Pair<Boolean, String?>? {
+        internal fun parseCombinedActionGuard(output: String, expectedBootId: String): Pair<Boolean, String?>? =
+            combinedGuardWindow(output, expectedBootId)?.let { true to DeviceParsers.foreground(it) }
+
+        private fun combinedGuardWindow(output: String, expectedBootId: String): String? {
             val markerIndex = output.indexOf(COMBINED_GUARD_MARKER)
             if (markerIndex < 0) return null
             val bootRaw = output.substring(0, markerIndex).trim()
@@ -880,8 +987,7 @@ class AdbDeviceService internal constructor(
                 return null
             }
             if (bootId != expectedBootId) return null
-            val windowText = output.substring(markerIndex + COMBINED_GUARD_MARKER.length)
-            return true to DeviceParsers.foreground(windowText)
+            return output.substring(markerIndex + COMBINED_GUARD_MARKER.length)
         }
     }
     override fun close() {

@@ -236,6 +236,11 @@ private class OfficialRouteSolver(
         return if (node.blockId == state?.openShop?.blockId) observedArea4 ?: area4Shelves else area4Shelves
     }
 
+    // The feasible ceiling keeps the full support. Only executable forecasts apply the shop ban.
+    private fun executableShelf(id: Long, shelf: List<ShopItem>) =
+        if (graph.nodes.getValue(id).area in 3..5 && shelf.any { it.bannedEconomicOffer })
+            shelf.filterNot { it.bannedEconomicOffer } else shelf
+
     private fun canShop(n: LabyrinthMapNode, skip: Boolean) = config.shopPolicy.buyRelics &&
         n.blockType == Node.SHOP && (!skip || state?.openShop?.blockId == n.blockId)
 
@@ -822,7 +827,7 @@ private class OfficialRouteSolver(
             val prices = sortedSetOf(0)
             for ((p, shelf) in shelvesAt(id).shelves) {
                 if (p <= 0.0) continue
-                for (action in menu.on(shelf, emptyAssets)) prices += action.price
+                for (action in menu.on(executableShelf(id, shelf), emptyAssets)) prices += action.price
             }
             val singleVisit = prices.toIntArray()
             val maxUsed = refreshLimit(id)
@@ -975,12 +980,12 @@ private class OfficialRouteSolver(
                 }
             }
         val fullUniformBasketPrice = if (uniformRepeatShelf) {
-            menu.on(stock[0].second, effPos.assets).maxByOrNull { it.base }?.price
+            menu.on(executableShelf(id, stock[0].second), effPos.assets).maxByOrNull { it.base }?.price
         } else null
         val outcomes = stock.filter { it.first > 0 }.map { (p, shelf) ->
             var bestEval: Eval? = null
             var bestDecision: ShopDecision? = null
-            val affordable = menu.on(shelf, effPos.assets).filter { it.price <= effPos.gold }
+            val affordable = menu.on(executableShelf(id, shelf), effPos.assets).filter { it.price <= effPos.gold }
             val bestExit = compareBy<Action> { it.base }.thenByDescending { it.seconds }
             val candidates = if (noFutureCash && effMode in 1..2) {
                 // Hit probability is fixed; finish this shelf in minimum time.

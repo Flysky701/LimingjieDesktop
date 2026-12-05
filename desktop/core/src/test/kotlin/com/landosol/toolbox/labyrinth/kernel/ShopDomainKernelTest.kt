@@ -25,7 +25,6 @@ import com.landosol.toolbox.labyrinth.concurrent.LabyrinthFourThreadRuntime
 import com.landosol.toolbox.labyrinth.kernel.planning.BattlePassEstimator
 import com.landosol.toolbox.labyrinth.kernel.planning.BattleExam
 import com.landosol.toolbox.labyrinth.kernel.planning.PassEstimate
-import com.landosol.toolbox.labyrinth.kernel.planning.OfficialRouteSolverBudgetExceededException
 import com.landosol.toolbox.labyrinth.kernel.planning.toPlanningRouteGraph
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
 import kotlinx.coroutines.runBlocking
@@ -454,7 +453,8 @@ class ShopDomainKernelTest {
 
     @Test fun completedShopClosesWhenTheTopRowCannotProvideRefreshEvidence() {
         val context = LabyrinthRunPlanningContext(true, 5, 3, emptyList(), 1, false, false, emptySet(),
-            emptyMap(), 9050, passEstimator = null, cacheFingerprint = "skipped-top",
+            emptyMap(), 9050, passEstimator = null, cacheFingerprint = "skipped-top", cursorBlockId = 30601,
+            remainingGraph = listOf(LabyrinthMapNode(3, 6, 1, 30601, LabyrinthNodeTypes.SHOP, null, emptyList(), true)).toPlanningRouteGraph(),
             regularShopShelfModel = ShopShelfModel(listOf(1.0 to listOf(ShopItem("new", ShopItemKind.RELIC_1STAR, 1800)))))
         val policy = LabyrinthShopPolicy(finalArea = 3, planningInputs = { context to emptySet() })
         val unknown = relicItem(relic("22002")).copy(kind = LabyrinthShopItemKind.UNKNOWN,
@@ -495,155 +495,29 @@ class ShopDomainKernelTest {
         assertEquals("shop_read_timeout", f.plan(poorer, 22_000L, acquired = acquired).decisionEvent?.reasonCode)
     }
 
-    @Test fun failedModelPublishesOnePurchasableFallbackAcrossEquivalentFrames() = runBlocking(LabyrinthFourThreadRuntime.controlDispatcher) {
-        val route = listOf(
-            LabyrinthMapNode(5, 7, 1, 50701, LabyrinthNodeTypes.SHOP, null, listOf(50801), false),
-            LabyrinthMapNode(5, 8, 1, 50801, LabyrinthNodeTypes.BOSS, 17, emptyList(), true),
-        )
-        var calls = 0
-        val context = LabyrinthRunPlanningContext(true, 5, 5, emptyList(), 1, false, false,
-            emptySet(), emptyMap(), 2500, passEstimator = BattlePassEstimator { _, _ ->
-                calls++
-                throw IllegalStateException("failed estimate")
-            }, cacheFingerprint = "", enhanceNodeIds = emptySet(), cursorBlockId = 50701,
-            remainingGraph = route.toPlanningRouteGraph())
+    @Test fun wholeShelfDecisionUsesFreshWalletWithoutSchedulingModelWork() = runBlocking(LabyrinthFourThreadRuntime.controlDispatcher) {
+        val ctx = LabyrinthRunPlanningContext(true, 5, 5, emptyList(), 1, false, false,
+            emptySet(), emptyMap(), 2500, passEstimator = BattlePassEstimator { _, _ -> error("shop estimate") },
+            cacheFingerprint = "sync")
         val slot = LabyrinthBalancedPlanningSlot<List<Any?>, LabyrinthShopDecision>(this, { 1000L }, {})
-        val policy = LabyrinthShopPolicy(refreshEnabled = false).also { it.planningSlot = slot }
-        val roles = (6001..6006).mapTo(sortedSetOf()) { it.toString() }
-        fun frame(index: Int) = policy.decide(5, listOf(imprintItem().copy(choiceRoleImprint = false,
-            titleEvidenceId = index.toLong(), buyButtonScore = 0.90 + index * 0.001)), emptyList(),
-            refreshAvailable = index % 2 == 0, coinBalance = 2500,
-            planningContext = context.copy(cacheFingerprint = "frame-$index", remainingGraph = route.toPlanningRouteGraph()),
-            acquiredCharacterIds = roles)
-        assertTrue(frame(0) is LabyrinthShopDecision.Wait)
-        repeat(10) { frame(it + 1) }
-        withTimeout(5_000) { while (slot.busy) yield() }
-        repeat(10) {
-            val buy = frame(it + 11) as LabyrinthShopDecision.BuyRoleImprint
-            assertEquals("整店规划异常降级", buy.planningSource)
-        }
-        assertEquals(1, calls)
-        assertEquals(1L, slot.submittedCount)
-        assertEquals(0L, slot.cancelledCount)
-        assertTrue(slot.lastFailureMessage.orEmpty().contains("failed estimate"))
-    }
-
-    @Test fun slowRouteBudgetCloseUsesOneCalculationAndDispatchesOnAFreshFrame() = runBlocking(LabyrinthFourThreadRuntime.controlDispatcher) {
-        val graph = listOf(
-            LabyrinthMapNode(3, 6, 1, 30601, LabyrinthNodeTypes.SHOP, null, listOf(30701), false),
-            LabyrinthMapNode(3, 7, 1, 30701, LabyrinthNodeTypes.BOSS, 17, emptyList(), true),
-        ).toPlanningRouteGraph()
-        var estimatorCalls = 0
-        val context = LabyrinthRunPlanningContext(true, 5, 3, emptyList(), 1, true, false,
-            emptySet(), emptyMap(), 9605, passEstimator = BattlePassEstimator { _, _ ->
-                estimatorCalls++
-                throw OfficialRouteSolverBudgetExceededException(600_001, 600_000)
-            }, cacheFingerprint = "budget", enhanceNodeIds = setOf(21), cursorBlockId = 30601, remainingGraph = graph)
-        val policy = LabyrinthShopPolicy(refreshEnabled = false, planningInputs = {
-            context to setOf("101", "102", "103", "104", "105")
-        })
-        var now = 1_000L
-        val slot = LabyrinthBalancedPlanningSlot<List<Any?>, LabyrinthShopDecision>(this, { now }, {})
+        val policy = LabyrinthShopPolicy(refreshEnabled = false, planningInputs = { ctx to emptySet() })
         policy.planningSlot = slot
-        val f = Fixture(3, policy)
-        val frame = shelf(imprintItem().copy(choiceRoleImprint = false), coins = 9605)
-        repeat(3) { f.plan(frame, ++now) }
-        assertTrue(slot.busy)
-        now += 30_000L
-        assertNull(f.plan(frame, now).tapPlan)
-        assertFalse(f.module.shopScan.readTimedOut(now + LabyrinthShopScanController.ITEM_READ_TIMEOUT - 1))
-        now++
-        withTimeout(5_000L) { while (slot.busy) yield() }
-        assertNull(f.plan(frame, now).tapPlan)
-        val buy = f.plan(frame, ++now).expectAction(SHOP_BUY_IMPRINT)
-        assertTrue(buy.tapPlan!!.label.contains("600001/600000"))
-        assertTrue(buy.tapPlan!!.label.contains("超预算降级"))
-        assertEquals(1L, slot.submittedCount)
-        assertEquals(1, estimatorCalls)
-        f.perform(buy, now)
-        f.perform(f.plan(confirmation(null), now + 100L).expectAction(SHOP_CONFIRM_IMPRINT), now + 100L)
-        f.perform(f.plan(frame(SHOP_PURCHASE_COMPLETE), now + 200L).expectAction(SHOP_CLOSE_PURCHASE_COMPLETE), now + 200L)
-        now += 1_200L
-        val soldOut = shelf(coins = 8405, visual = 88L)
-        repeat(3) { f.plan(soldOut, ++now) }
-        withTimeout(5_000L) { while (slot.busy) yield() }
-        assertNull(f.plan(soldOut, now).tapPlan)
-        val close = f.plan(soldOut, ++now).expectAction(SHOP_CLOSE)
-        assertTrue(close.tapPlan!!.label.contains("600001/600000"))
-        assertEquals(1, estimatorCalls)
-        f.perform(close, now)
-        Unit
-    }
-
-    @Test fun firstFreshFrameAfterChurnUsesItsOwnLocalOfferWithoutAnotherWorker() = runBlocking(LabyrinthFourThreadRuntime.controlDispatcher) {
-        val context = LabyrinthRunPlanningContext(true, 5, 5, emptyList(), 1, false, false, emptySet(),
-            emptyMap(), 1200, passEstimator = null, cacheFingerprint = "oscillation",
-            regularShopShelfModel = ShopShelfModel(listOf(1.0 to emptyList())))
-        var now = 1000L
-        val slot = LabyrinthBalancedPlanningSlot<List<Any?>, LabyrinthShopDecision>(this, { now }, {}, { now * 1_000_000 })
-        val policy = LabyrinthShopPolicy(planningInputs = { context to emptySet() }).also { it.planningSlot = slot }
         val f = Fixture(5, policy)
-        val stock = shelf(imprintItem().copy(choiceRoleImprint = false), coins = 1200)
-        fun frame(at: Long, score: Double): ShopPlanOutcome {
-            now = at
-            return f.plan(stock.copy(shopObservation = stock.shopObservation!!.copy(refreshButtonEnabledEvidence = score)), at)
-        }
-        frame(1000, 0.60)
-        frame(1001, 0.60)
-        assertNull(frame(1002, 0.60).tapPlan)
-        now = 1003
-        withTimeout(2_000) { while (slot.busy) yield() }
-        assertWait(frame(1003, 0.60), "新商店画面")
-        assertNull(frame(3999, 0.40).tapPlan)
-        now = 4000
-        withTimeout(2_000) { while (slot.busy) yield() }
-        assertWait(frame(4000, 0.40), "新商店画面")
-        assertNull(frame(4002, 0.60).tapPlan)
-        assertEquals(4002L, slot.readyAt)
-        frame(4003, 0.40).expectAction(SHOP_BUY_IMPRINT)
-        assertEquals(2L, slot.submittedCount)
-        assertEquals(0L, slot.cancelledCount)
+        val item = imprintItem().copy(choiceRoleImprint = false)
+        val frame = shelf(item, coins = 2500)
+        repeat(2) { assertNull(f.plan(frame, 1000L + it).permitToken) }
+        f.plan(frame, 1002).expectAction(SHOP_BUY_IMPRINT)
+        assertNull(f.plan(frame, 1003, capturedAt = 1002).permitToken)
+        f.plan(shelf(item, coins = 1199), 1004).expectAction(SHOP_CLOSE)
+        assertNull(policy.requestedPlanningKey)
+        assertEquals(0L, slot.submittedCount)
     }
 
-    @Test fun completedPlanCannotAuthorizeBackloggedFrames() = runBlocking(LabyrinthFourThreadRuntime.controlDispatcher) {
-        val context = LabyrinthRunPlanningContext(true, 5, 5, emptyList(), 1, false, false,
-            emptySet(), emptyMap(), 2500, passEstimator = null, cacheFingerprint = "backlog")
-        var now = 1000L
-        val slot = LabyrinthBalancedPlanningSlot<List<Any?>, LabyrinthShopDecision>(this, { now }, {})
-        val policy = LabyrinthShopPolicy(refreshEnabled = false, planningInputs = { context to emptySet() })
-        policy.planningSlot = slot
-        val fixture = Fixture(5, policy)
-        val frame = shelf(imprintItem().copy(choiceRoleImprint = false), coins = 2500)
-        repeat(3) { fixture.plan(frame, ++now) }
-        val nextCapture = now + 1
-        now += 10
-        withTimeout(5_000) { while (slot.busy) yield() }
-        assertTrue(slot.hasReady)
-        assertNull(fixture.plan(frame, now, capturedAt = nextCapture).tapPlan)
-        assertFalse(fixture.module.shopScan.readTimedOut(now + LabyrinthShopScanController.ITEM_READ_TIMEOUT - 1))
-        now += LabyrinthShopScanController.ITEM_READ_TIMEOUT
-        val stopped = fixture.plan(frame, now, capturedAt = nextCapture + 1)
-        assertTrue(stopped.decision is KernelDecision.FinishRun)
-        assertEquals("shop_read_timeout", stopped.decisionEvent?.reasonCode)
-        assertNull(stopped.tapPlan)
-    }
-
-    @Test fun failedShopRecoveryStopsOnTheNextFrameWithItsDiagnostic() = runBlocking(LabyrinthFourThreadRuntime.controlDispatcher) {
-        // An unknown difficulty fails both the forecast and the local fallback's price-to-points ranking.
-        val context = LabyrinthRunPlanningContext(true, 99, 5, emptyList(), 1, false, false,
-            emptySet(), emptyMap(), 2500, passEstimator = null, cacheFingerprint = "invalid-difficulty")
-        var now = 1000L
-        val slot = LabyrinthBalancedPlanningSlot<List<Any?>, LabyrinthShopDecision>(this, { now }, {})
-        val policy = LabyrinthShopPolicy(refreshEnabled = false, planningInputs = { context to emptySet() })
-        policy.planningSlot = slot
-        val fixture = Fixture(5, policy)
-        val frame = shelf(imprintItem().copy(choiceRoleImprint = false), coins = 2500)
-        repeat(3) { assertNull(fixture.plan(frame, ++now).tapPlan) }
-        withTimeout(2_000) { while (slot.busy) yield() }
-        val message = requireNotNull(slot.terminalFailureMessage)
-        assertTrue(message, message.contains("99"))
-        repeat(2) { assertStopped(fixture.plan(frame, ++now), message) }
-        assertEquals(1L, slot.submittedCount)
+    @Test fun invalidShopScoreConfigurationStopsBeforeGrantingAPermit() {
+        val ctx = LabyrinthRunPlanningContext(true, 99, 5, emptyList(), 1, false, false,
+            emptySet(), emptyMap(), 2500, passEstimator = null, cacheFingerprint = "")
+        val f = Fixture(5, LabyrinthShopPolicy(planningInputs = { ctx to emptySet() }))
+        assertStopped(f.plan(shelf(imprintItem()), 1000L), "99")
     }
 
     @Test fun areaTwoMetersModelCallsOnTheWorkerAndFallsBackToTheCurrentRuleOffer() = runBlocking(LabyrinthFourThreadRuntime.controlDispatcher) {
@@ -709,7 +583,7 @@ class ShopDomainKernelTest {
         }
     }
 
-    @Test fun globalShopMergesOverlappingRowsAndReacquiresAnOffScreenOfferBeforePermit() {
+    @Test fun globalShopMergesOverlappingRowsAndBuysTheVisibleBottomOffer() {
         val context = com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext(
             true, 5, 5, emptyList(), 1, false, false, emptySet(), emptyMap(), 1800,
             passEstimator = null, cacheFingerprint = "viewport-test",
@@ -747,26 +621,63 @@ class ShopDomainKernelTest {
         assertFalse(f.module.shopScan.complete)
         assertTrue(f.module.shopScan.wholeShelfItems(requireNotNull(top.shopObservation)).isEmpty())
         assertNull(f.plan(bottom, 2100).permitToken)
-        swipe(bottom, f.plan(bottom, 2200), false, 2200)
-        assertNull(f.plan(top, 3000).permitToken)
-        swipe(top, f.plan(top, 3100), true, 3100)
+        val purchase = f.plan(bottom, 2200).expectAction(SHOP_BUY_RELIC)
         val keys = f.module.shopScan.wholeShelfItems().map { it.offerKey }.toSet()
         assertEquals(9, keys.size)
-        assertEquals(9, f.module.shopScan.wholeShelfItems(requireNotNull(top.shopObservation)).size)
-        assertTrue(f.module.shopScan.wholeShelfItems(requireNotNull(bottom.shopObservation)).isEmpty())
+        assertEquals(9, f.module.shopScan.wholeShelfItems(requireNotNull(bottom.shopObservation)).size)
+        assertTrue(f.module.shopScan.wholeShelfItems(requireNotNull(top.shopObservation)).isEmpty())
         assertEquals(7, f.module.shopScan.wholeShelfItems().count { it.roleImprintLabel == "攻击型职能印记" })
-        val reacquired = stock(row("new-top", 201) + row("new-bottom", 301, target = true), false, 103)
-        assertNull(f.plan(reacquired, 3900).permitToken)
-        val purchase = f.plan(reacquired, 4000).expectAction(SHOP_BUY_RELIC)
-        assertEquals(row("new-bottom", 301, target = true)[1].buyButtonRect, purchase.tapPlan?.rect)
+        assertEquals(row("low", 300, target = true)[1].buyButtonRect, purchase.tapPlan?.rect)
         f.module.shopScan.purchased(4100)
         assertTrue(f.module.shopScan.wholeShelfItems().isEmpty())
-        assertNull(f.plan(reacquired, 4800).permitToken)
+        assertNull(f.plan(bottom, 4800).permitToken)
         // A fresh layout has fresh logical identities even if a prior subset of goods recurs.
         f.module.resetShopScrollState(4900)
         assertNull(f.plan(top, 5000).permitToken)
         assertNull(f.plan(top, 5100).permitToken)
         assertTrue(f.module.shopScan.wholeShelfItems().none { it.offerKey in keys })
+    }
+
+    @Test fun bottomCanCloseImmediatelyButRefreshAndAnOffscreenPurchaseNeedTheVerifiedTop() {
+        val graph = listOf(LabyrinthMapNode(5, 7, 1, 50701, LabyrinthNodeTypes.SHOP, null, emptyList(), true))
+            .toPlanningRouteGraph()
+        val ctx = LabyrinthRunPlanningContext(true, 5, 5, emptyList(), 1, false, false, emptySet(),
+            emptyMap(), 3000, passEstimator = null, cacheFingerprint = "", cursorBlockId = 50701, remainingGraph = graph)
+        fun page(top: Boolean, buy: Boolean): LabyrinthEntryFrameResult {
+            val stock = (0..2).map { col ->
+                val rect = EntryPixelRect(400 + col * 240, 300, 120, 60)
+                imprintItem().copy(slotId = "slot-$col", screenRect = rect, buyButtonRect = rect,
+                    choiceRoleImprint = false, status = if (top && buy && col == 1) LabyrinthShopItemStatus.AVAILABLE
+                        else LabyrinthShopItemStatus.DISABLED)
+            }
+            val frame = shelf(*stock.toTypedArray(), coins = 3000, visual = if (top) 71 else 72)
+            return frame.copy(shopObservation = frame.shopObservation!!.copy(rowPitchPixels = 200,
+                viewport = LabyrinthShopViewport(top, !top, if (top) 0 else 1000, if (top) 0.0 else 200.0)))
+        }
+        for (action in listOf(SHOP_CLOSE, SHOP_REFRESH, SHOP_BUY_IMPRINT)) {
+            val policy = LabyrinthShopPolicy(refreshEnabled = action == SHOP_REFRESH, planningInputs = { ctx to emptySet() })
+            val f = Fixture(5, policy)
+            val top = page(true, action == SHOP_BUY_IMPRINT)
+            val bottom = page(false, false)
+            fun swipe(frame: LabyrinthEntryFrameResult, at: Long, up: Boolean) {
+                val plan = f.plan(frame, at)
+                assertEquals(LabyrinthShopScanController.Step.Swipe(up), plan.scanStep)
+                assertNull(plan.permitToken)
+                val scan = f.module.shopScan
+                assertTrue(scan.swipeExecuted(scan.submitSwipe(up, frame.shopObservation!!, at), at))
+            }
+            assertNull(f.plan(top, 1000).permitToken)
+            swipe(top, 1100, true)
+            assertNull(f.plan(bottom, 2000).permitToken)
+            assertNull(f.plan(bottom, 2100).permitToken)
+            assertTrue(f.module.shopScan.complete)
+            if (action == SHOP_CLOSE) f.plan(bottom, 2200).expectAction(SHOP_CLOSE)
+            else {
+                swipe(bottom, 2200, false)
+                assertNull(f.plan(top, 3100).permitToken)
+                f.plan(top, 3200).expectAction(action)
+            }
+        }
     }
 
     @Test fun twoRowShopMergesDisjointFullRowsAndReacquiresTheBottomImprint() {
@@ -864,25 +775,10 @@ class ShopDomainKernelTest {
         }
         if (noThumb) repeat(2) { move(bottom, stable(bottom), up = true) }
         assertNull(stable(bottom).permitToken)
-        assertEquals(LabyrinthShopScanController.Phase.RETURN_TOP, scan.phase)
-        move(bottom, f.plan(bottom, ++now), up = false)
-        if (noThumb) repeat(2) { move(top, stable(top), up = false) }
-        move(top, stable(top), up = true)
         assertEquals(LabyrinthShopScanController.Phase.COMPLETE, scan.phase)
         assertEquals(rowCount * 3, scan.wholeShelfItems().map { it.offerKey }.distinct().size)
-        val reacquired = stock(bottomOffset, jitter = 3)
-        if (noThumb) {
-            val unlocated = reacquired.copy(shopObservation = requireNotNull(reacquired.shopObservation).let {
-                it.copy(visualFingerprint = 11L, goodsLines = List(it.goodsLines.size) { 0 })
-            })
-            val blocked = stable(unlocated)
-            assertTrue(blocked.scanStep is LabyrinthShopScanController.Step.Reposition)
-            assertNull(blocked.permitToken)
-            assertNull(blocked.tapPlan)
-        }
-        val buy = stable(reacquired).expectAction(SHOP_BUY_IMPRINT)
-        val target = requireNotNull(reacquired.shopObservation).items[4].buyButtonRect
-        assertNotEquals(requireNotNull(bottom.shopObservation).items[4].buyButtonRect, target)
+        val buy = f.plan(bottom, ++now).expectAction(SHOP_BUY_IMPRINT)
+        val target = requireNotNull(bottom.shopObservation).items[4].buyButtonRect
         assertEquals(target, buy.tapPlan?.rect)
     }
 
@@ -1305,9 +1201,13 @@ class ShopDomainKernelTest {
 
     @Test fun areaFourFirstShelfPlansOnceAndPurchasesSpecialRelicThroughSession() =
         runBlocking(LabyrinthFourThreadRuntime.controlDispatcher) {
-            val block = LabyrinthNodeJson(4, 6, 1, 40601, LabyrinthNodeTypes.SHOP, null, emptyList(), false)
+            val block = LabyrinthNodeJson(4, 6, 1, 40601, LabyrinthNodeTypes.SHOP, null, listOf(50701), true)
+            val next = block.copy(area = 5, column = 7, blockId = 50701, nextBlockIds = listOf(50801), isAreaLastPoint = false)
+            val boss = next.copy(column = 8, blockId = 50801, blockType = LabyrinthNodeTypes.BOSS,
+                nextBlockIds = emptyList(), isAreaLastPoint = true)
+            val path = listOf(block, next, boss)
             val route = LabyrinthRouteJson(1, 1, 5, 1, false, false, "fixture", emptyList(), emptyList(),
-                listOf(block), listOf(block), currentBlockId = block.blockId)
+                path, path, currentBlockId = block.blockId)
             val f = Batch2SessionFixture(route = route)
             val policy = LabyrinthShopPolicy(refreshEnabled = false, planningInputs = {
                 (f.invoke("buildRunPlanningContext", true) as LabyrinthRunPlanningContext) to emptySet()
@@ -1320,12 +1220,12 @@ class ShopDomainKernelTest {
                     val row = firstRow + index / 3
                     val col = index % 3
                     val rect = EntryPixelRect(400 + col * 240, 300 + index / 3 * 200, 120, 60)
-                    val match = if (row == 0 && col == 0) special else relic("22001")
+                    val match = if (row == 2 && col == 0) special else relic("22001")
                     relicItem(match.copy(slotId = "slot-$index")).copy(slotId = "slot-$index", screenRect = rect,
                         buyButtonRect = rect, observedPrice = if (match == special) 4000 else 1800)
                 }
                 val top = firstRow == 0
-                val frame = shelf(*cards.toTypedArray(), coins = 4000, visual = 71L + firstRow)
+                val frame = shelf(*cards.toTypedArray(), coins = 35_000, visual = 71L + firstRow)
                 return frame.copy(shopObservation = requireNotNull(frame.shopObservation).copy(rowPitchPixels = 200,
                     viewport = LabyrinthShopViewport(top, !top, firstRow * 1000, firstRow * 200.0)))
             }
@@ -1350,14 +1250,15 @@ class ShopDomainKernelTest {
                 val top = viewport(0)
                 untilInput(top)
                 untilInput(viewport(1))
-                repeat(2) { feed(top) }
                 val ledger = f.get("alphaRupeeLedger") as LabyrinthAlphaRupeeLedger
                 val initialShelf = requireNotNull(ledger.initialShopShelf(block.blockId))
                 assertEquals(9, initialShelf.size)
-                assertEquals(initialShelf, requireNotNull(policy.requestedPlanningKey)[18])
-                withTimeout(5_000L) { while (slot.busy) yield() }
-                untilInput(top)
-                assertEquals(1L, slot.submittedCount)
+                val before = f.invoke("buildRunPlanningContext", true) as LabyrinthRunPlanningContext
+                val current = f.invoke("buildRunPlanningContext", true) as LabyrinthRunPlanningContext
+                assertSame(requireNotNull(before.remainingGraph), current.remainingGraph)
+                assertEquals(initialShelf, current.openShop?.initialShelf)
+                assertNull(policy.requestedPlanningKey)
+                assertEquals(0L, slot.submittedCount)
                 untilInput(confirmation(special))
                 untilInput(frame(SHOP_PURCHASE_COMPLETE))
                 val receipts = f.session.kernelRuntime.log.filter(KernelDomain.SHOP, K.ACTION_RECEIPT_OBSERVED)
