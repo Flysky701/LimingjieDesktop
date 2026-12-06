@@ -4906,9 +4906,6 @@ class LabyrinthEntryRecognitionSession(
         val firstClear = alphaRupeeLedger.onBlockCleared(node.blockId, node.area, node.blockType, areaEnd, now)
         combatContextFor(node.blockType)?.kind?.let { recordLedgerBattle(node, it, now) }
         syncAlphaRupeeState()
-        if (firstClear) {
-            scheduleBackgroundScoreEvaluationIfReady(forMapProjection = lastObservedPageState != LabyrinthEntryPageState.NODE_SELECTION)
-        }
         return firstClear
     }
 
@@ -4963,7 +4960,6 @@ class LabyrinthEntryRecognitionSession(
             } else {
                 recordLedgerBattle(node, battle, now)
                 syncAlphaRupeeState()
-                scheduleBackgroundScoreEvaluationIfReady(forMapProjection = true)
             }
         }
     }
@@ -5019,7 +5015,6 @@ class LabyrinthEntryRecognitionSession(
         }
         forkReviewDirty.set(true)
         syncAlphaRupeeState()
-        scheduleBackgroundScoreEvaluationIfReady(forMapProjection = page != LabyrinthEntryPageState.NODE_SELECTION)
     }
 
     private fun commitLedgerPurchase(now: Long) {
@@ -5046,7 +5041,6 @@ class LabyrinthEntryRecognitionSession(
         plannedShopImprintIsFestival = null
         forkReviewDirty.set(true)
         syncAlphaRupeeState()
-        scheduleBackgroundScoreEvaluationIfReady(forMapProjection = true)
     }
 
     private fun unidentifiedShopRelicKey(receiptKey: String): String =
@@ -5915,8 +5909,8 @@ class LabyrinthEntryRecognitionSession(
     private fun currentScoreTargetGateConfig(targetScore: Long): ScoreTargetGateConfig = ScoreTargetGateConfig(
         shopPolicy = shopPolicy.planningPolicy,
         strictProbabilityScreening = strictProbabilityScreening && targetScore > 0L,
-        ceilingQuantile = PRACTICAL_CEILING_QUANTILE,
-        fallbackCeilingRemainingSec = empiricalBattleRemainingCalibrator.calibratedSeconds(PRACTICAL_CEILING_QUANTILE),
+        ceilingQuantile = STRICT_CEILING_QUANTILE,
+        fallbackCeilingRemainingSec = STRICT_CEILING_REMAINING_SEC,
     )
 
     private fun computeConfirmedScorePoints(difficulty: Int, confirmedCounts: ScoreCounts): Long? {
@@ -5964,7 +5958,6 @@ class LabyrinthEntryRecognitionSession(
             }
         val remainingPolicy = route.remainingPolicy(visitedSet)
         val openingRandomRelicObserved = alphaRupeeLedger.openingRandomRelicObserved()
-        val calibratedRemTenths = (empiricalBattleRemainingCalibrator.calibratedSeconds(PRACTICAL_CEILING_QUANTILE) * 10.0).toInt()
         val cacheKey = buildString {
             append(shopPolicy.planningPolicy).append('|').append(strictProbabilityScreening).append('|')
             append(remainingPolicy).append('|').append(pendingEventId).append('|')
@@ -5975,7 +5968,6 @@ class LabyrinthEntryRecognitionSession(
             append(markStacks.entries.sortedBy { it.key.ordinal }.joinToString(",") { "${it.key.ordinal}:${it.value}" }).append('|')
             append(alphaRupee).append('|').append(reviveAvailable).append('|')
             append(openingRelics?.enhanceNodeIds?.sorted()).append('|').append(openingRandomRelicObserved).append('|')
-            append(calibratedRemTenths).append('|')
             append(estimator != null).append('|').append(planningEstimatorRevision)
         }
         val planningState = PlanningState(
@@ -6376,10 +6368,9 @@ class LabyrinthEntryRecognitionSession(
             )
             if (inferredRemainingSec != null) {
                 empiricalBattleRemainingCalibrator.record(inferredRemainingSec)
-                stateChanged = true
                 nodeLog(
                     "map-hud-battle-rem-calibrated block=#$blockId inferredSec=${"%.1f".format(inferredRemainingSec)} " +
-                        "calibratedP90=${"%.1f".format(empiricalBattleRemainingCalibrator.calibratedSeconds(PRACTICAL_CEILING_QUANTILE))} " +
+                        "calibratedP90=${"%.1f".format(empiricalBattleRemainingCalibrator.calibratedSeconds(0.90))} " +
                         "samples=${empiricalBattleRemainingCalibrator.sampleCount()}",
                 )
             }
@@ -12818,7 +12809,8 @@ class LabyrinthEntryRecognitionSession(
         const val SESSION_RETURN_TITLE_ACTION_INTERVAL_MILLIS = 1_500L
         const val EVENT_FREE_ROLE_INVITE_DISABLED_MIN_SCORE = 0.72
         const val MAX_SESSION_RETURN_TITLE_ATTEMPTS = 6
-        const val PRACTICAL_CEILING_QUANTILE = 0.90
+        const val STRICT_CEILING_QUANTILE = 1.0
+        const val STRICT_CEILING_REMAINING_SEC = 90.0
         const val BACKGROUND_EXPECTED_SCORE_TIMEOUT_MILLIS = 3_000L
     }
 }

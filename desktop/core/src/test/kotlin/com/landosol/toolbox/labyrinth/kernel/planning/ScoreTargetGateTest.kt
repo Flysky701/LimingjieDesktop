@@ -67,7 +67,7 @@ class ScoreTargetGateTest {
         )
         assertFalse(reachable.gate.reason, reachable.shouldRetire)
         assertTrue("expectedScore=${reachable.expectedScore}", reachable.expectedScore > 0 && reachable.expectedScore < reachable.hardUpperBound)
-        assertEquals(49_200L, reachable.hardUpperBound)
+        assertEquals(50_400L, reachable.hardUpperBound)
 
         val started = System.nanoTime()
         val formerTarget = evaluateOpeningScoreTarget(

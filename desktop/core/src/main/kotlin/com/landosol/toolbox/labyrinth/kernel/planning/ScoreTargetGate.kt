@@ -23,10 +23,10 @@ data class ScoreTargetGateConfig(
     val midRunBossWinProb: Double = 0.99,
     val strictProbabilityScreening: Boolean = false,
     val shopPolicy: ShopPlanningPolicy = ShopPlanningPolicy(),
-    /** Practical ceiling quantile (`0.90` = practical P90 ceiling; `1.0` = strict mathematical max). */
-    val ceilingQuantile: Double = 0.90,
+    /** Ceiling quantile (`1.0` = strict monotonic upper bound; `< 1.0` = practical quantile ceiling). */
+    val ceilingQuantile: Double = 1.0,
     /** Fallback battle remaining seconds for ceiling when no NN estimate is available. */
-    val fallbackCeilingRemainingSec: Double = BattleIncomeRules.DEFAULT_PRACTICAL_CEILING_REMAINING_SEC,
+    val fallbackCeilingRemainingSec: Double = 90.0,
 ) {
     init {
         require(lambdaRate.isFinite() && lambdaRate >= 0.0)

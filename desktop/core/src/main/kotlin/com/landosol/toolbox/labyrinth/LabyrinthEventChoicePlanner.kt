@@ -610,18 +610,37 @@ class LabyrinthEventChoicePlanner(
                 option.copy(branches = guildPairBranches(ranked, state.ownedCharacterIds, k, option.branches.single().goldDelta))
             }
         }
-        val budget = PlanningBudget(planning.maxPlanningStates, checkpoint)
+        val distinctOptions = options.distinctBy { it.conditionValue to it.branches }
+        if (distinctOptions.size == 1) {
+            return select(
+                legalByOptionId.getValue(distinctOptions.single().choiceId),
+                0.0,
+                "各选项收益完全相同，直接选择第一项",
+                pathBSource(false),
+                false,
+            )
+        }
+        val stateLimit = minOf(planning.maxPlanningStates, EVENT_CONTINUATION_MAX_STATES)
+        val deadlineNanos = System.nanoTime() + EVENT_CONTINUATION_TIMEOUT_MILLIS * 1_000_000L
+        val timedCheck: () -> Unit = {
+            checkpoint?.invoke()
+            if (System.nanoTime() > deadlineNanos) {
+                throw OfficialRouteSolverBudgetExceededException(stateLimit + 1, stateLimit)
+            }
+        }
+        val boundedState = state.copy(checkCancelled = timedCheck)
+        val budget = PlanningBudget(stateLimit, timedCheck)
         var degraded: String? = null
         val best = try {
-            val continuation = officialEventContinuation(planning, state, budget)
+            val continuation = officialEventContinuation(planning, boundedState, budget)
             val wallet = if (continuation == null) planning.walletCurve(budget) else null
-            evaluateEventOptions(state, options, eventTree = tree, settings = planning.scoreSettings,
+            evaluateEventOptions(boundedState, distinctOptions, eventTree = tree, settings = planning.scoreSettings,
                 shopDistributionFn = wallet?.let { it::payouts }, lambdaRate = 0.0, continuation = continuation,
                 exams = if (continuation == null) planning.selectedExams else emptyList(), estimator = planning.passEstimator).first()
         } catch (limit: OfficialRouteSolverBudgetExceededException) {
             degraded = limit.degradation("事件$id")
             val unitPts = unitDeltaPts(planning.scoreSettings, state.difficulty)
-            evaluateEventOptions(state, options, eventTree = tree, settings = planning.scoreSettings,
+            evaluateEventOptions(state, distinctOptions, eventTree = tree, settings = planning.scoreSettings,
                 targetScore = 0, shopCurve = { s ->
                     if (s.remainingShops == 0) 0.0 else (s.alphaRupee ?: 0) * unitPts.toDouble() / s.discount.price(1200)
                 }).first()
@@ -1058,6 +1077,8 @@ class LabyrinthEventChoicePlanner(
             2316 to listOf(23162, 23161), 3316 to listOf(33162, 33161),
         )
         const val GUILD_KEY_ROLES = 4
+        const val EVENT_CONTINUATION_MAX_STATES = 20_000
+        const val EVENT_CONTINUATION_TIMEOUT_MILLIS = 1_500L
         const val CHAIN_FAILURE_COIN = 500
         const val EVENT_OWNED_ROSTER_LIMIT = 12
         const val MINIMUM_BLUE_BUTTON_CONFIDENCE = 0.18

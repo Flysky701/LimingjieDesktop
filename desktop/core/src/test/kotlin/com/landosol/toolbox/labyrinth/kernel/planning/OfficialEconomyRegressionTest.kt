@@ -335,7 +335,7 @@ class OfficialEconomyRegressionTest {
         val visible = rich.copy(openShop = ShopVisitState(1, 2, items))
         // A synthetic empty distribution isolates the score available at the resolved cursor.
         val syntheticEmpty = ShopShelfModel(listOf(1.0 to emptyList()))
-        fun bound(s: PlanningState, model: ShopShelfModel? = null, quantile: Double = 0.90) =
+        fun bound(s: PlanningState, model: ShopShelfModel? = null, quantile: Double = 1.0) =
             evaluateMidRunScoreTargetOnDag(listOf(shop, boss), 1, ScoreCounts(),
                 5, 1, s, shelfModel = model, config = ScoreTargetGateConfig(ceilingQuantile = quantile))!!.hardUpperBound
         assertEquals(4200L, bound(rich, syntheticEmpty))
@@ -344,10 +344,10 @@ class OfficialEconomyRegressionTest {
         val unseen = rich.copy(openShop = ShopVisitState(1, 2, null))
         val specialStock = ShopShelfModel.unseenArea4.shelves.single().second
         val observed = unseen.copy(openShop = ShopVisitState(1, 2, specialStock))
-        // Practical P90 unseen Area 4 ceiling matches observed special stock (30001 + 3 imprints = 5,200);
-        // strict theoretical quantile=1.0 still covers up to 6 regular 3★ relics + 3 imprints (7,200).
-        assertEquals(5200L, bound(unseen))
-        assertEquals(7200L, bound(unseen, quantile = 1.0))
+        // Default strict ceiling covers up to 6 regular 3★ relics + 3 imprints (7,200);
+        // practical P90 quantile matches observed special stock (30001 + 3 imprints = 5,200).
+        assertEquals(7200L, bound(unseen))
+        assertEquals(5200L, bound(unseen, quantile = 0.90))
         assertEquals(5200L, bound(observed))
         val afterPurchase = observed.copy(alphaRupee = 29_800, relicIds = setOf(30001),
             openShop = ShopVisitState(1, 2, specialStock.filterNot { it.relicId == 30001 }))
