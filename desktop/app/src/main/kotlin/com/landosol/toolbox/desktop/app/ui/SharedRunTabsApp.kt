@@ -310,7 +310,13 @@ fun SharedRunTabsApp(
                                                     runtimes = views.mapValues { it.value.second },
                                                     selectedSessionId = selected?.id,
                                                 )
-                                                Page.Settings -> SettingsPage(global, { wizard = true }, { page = Page.Devices }, shared = true)
+                                                Page.Settings -> SettingsPage(
+                                                    graph = global,
+                                                    openWizard = { wizard = true },
+                                                    openDevices = { page = Page.Devices },
+                                                    shared = true,
+                                                    captureTarget = selected?.id?.let { views[it]?.second },
+                                                )
                                                 Page.Run -> Unit
                                             }
                                         }

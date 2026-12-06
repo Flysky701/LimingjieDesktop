@@ -25,8 +25,8 @@ import java.awt.Toolkit
 import java.awt.datatransfer.DataFlavor
 
 private enum class StrategySection(val label: String, val tooltip: String) {
-    NN("NN 规则", "内置神经网络战斗选队（ONNX）与官方结算分全局规划（Path B），默认均已开启，是提分核心。"),
-    REGULAR("普通规则", "传统评分权重与个人角色评分；用于普通战，或在关闭/回退 NN 与 Path B 时兜底。"),
+    NN("NN 规则", "内置神经网络战斗选队（ONNX，覆盖普通 / EX / Boss 战）与官方结算分全局规划（Path B，局内差值 ≥ 200 分自动重规划），默认均已开启，是提分核心。"),
+    REGULAR("普通规则", "传统评分权重与个人角色评分；在关闭 ONNX / Path B，或关卡不受支持、低置信与模型异常回退时兜底。"),
     GLOBAL("全局规则", "所有方案与 NN 共用的通用偏好：开局角色、Boss 编组、商店刷新、事件自定义、特装与响应速度。"),
 }
 
@@ -133,7 +133,7 @@ internal fun StrategiesPage(graph: ControlSessionUi) {
                                     Text("${library.profiles.size} 套", color = Muted, style = MaterialTheme.typography.bodySmall)
                                 }
                                 Text(
-                                    "未启用 NN / Path B 时生效，或作为普通战与模型回退时的兜底规则；切换方案不影响「全局规则」。",
+                                    "未启用 NN / Path B 时生效，或作为关卡不受支持、低置信与模型异常时的兜底规则；切换方案不影响「全局规则」。",
                                     color = Muted,
                                     style = MaterialTheme.typography.bodySmall,
                                 )
@@ -398,7 +398,7 @@ private fun BattleModelStylePanel(graph: ControlSessionUi) {
             }
             HorizontalDivider(color = Line)
             Text(
-                "启用 ONNX 后由模型决策 EX / Boss 战，启用 Path B 后由规划负责角色、遗物和事件估值。普通战及模型关闭或回退时沿用「普通规则」。开局选人、Boss 编组与重试、商店开关与刷新起始区、事件自定义、特装及响应速度由「全局规则」控制。",
+                "启用 ONNX 后由内置 v3 模型决策普通 / EX / Boss 战（关卡不受支持或低置信时回退「普通规则」）；启用 Path B 后由规划负责角色、遗物、商店和事件估值（局内差值 ≥ 200 分自动重规划）。开局选人、Boss 编组与重试、商店开关与刷新起始区、事件自定义、特装及响应速度由「全局规则」控制。",
                 style = MaterialTheme.typography.bodySmall,
                 color = Muted,
             )
@@ -488,20 +488,20 @@ private fun BattleValueModelPanel(graph: ControlSessionUi) {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)) {
                     BattleEngineSwitchRow(
                         label = "使用本地 ONNX 战斗选队模型",
-                        detail = "EX / Boss 战斗生效；关闭时使用「普通规则」编组",
+                        detail = "内置 v3 模型覆盖普通 / EX / Boss 战；关卡不受支持、低置信或关闭时回退「普通规则」",
                         checked = saved.battleOnnxEnabled,
                         enabled = !modelActions.working,
-                        tooltip = "默认开启（推荐）。使用内置神经网络为 EX / Boss 挑胜率高且剩时多的队伍，既稳过又多拿金币，3 区 Boss 也会优先冲一刀；缺失或异常时自动回退普通规则。",
+                        tooltip = "默认开启（推荐）。内置 v3 神经网络覆盖普通 / EX / Boss 战，挑选胜率高且剩时多的队伍（3 区 Boss 优先冲一刀拿 +2,300 金币）；关卡不受支持、低置信或模型异常时自动回退「普通规则」。",
                     ) { enabled ->
                         modelActions.run { graph.settings.update { it.copy(battleOnnxEnabled = enabled) } }
                     }
                     HorizontalDivider(color = Line)
                     BattleEngineSwitchRow(
                         label = "启用 Path B 全局收益规划",
-                        detail = "开启后商店采用轻量经济规划和固定护栏，无需等待模型推理。关闭 Path B 后，商店沿用原固定规则。",
+                        detail = "统一规划商店买货/刷新、角色、遗物与事件，局内路线收益差 ≥ 200 分自动重规划；关闭后商店沿用原固定规则。",
                         checked = saved.pathBPlanningEnabled,
                         enabled = !modelActions.working,
-                        tooltip = "默认开启（推荐）。按官方结算分精确规划 3–5 区商店买货、刷新与留币，并统一估值角色、遗物与事件，直接抬高最终结算分。",
+                        tooltip = "默认开启（推荐）。按官方结算分精确规划 3–5 区商店买货、刷新与留币，统一估值角色、遗物与事件，并在局内出现 ≥ 200 分更优路径时自动重规划。",
                     ) { enabled ->
                         modelActions.run { graph.settings.update { it.copy(pathBPlanningEnabled = enabled) } }
                     }
@@ -602,7 +602,12 @@ private fun BattleEngineSwitchRow(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(label, style = MaterialTheme.typography.bodyMedium, color = if (enabled) LocalContentColor.current else Muted)
+                DesktopTooltipLabel(
+                    text = label,
+                    tooltip = tooltip,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (enabled) LocalContentColor.current else Muted,
+                )
                 Text(detail, style = MaterialTheme.typography.bodySmall, color = Muted)
             }
             Switch(checked = checked, onCheckedChange = null, enabled = enabled)

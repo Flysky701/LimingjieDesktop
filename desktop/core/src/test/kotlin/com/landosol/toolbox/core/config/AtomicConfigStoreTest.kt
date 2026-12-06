@@ -62,4 +62,41 @@ class AtomicConfigStoreTest {
         assertEquals(42, open(migrate = { 42 }).state.value)
         assertEquals(42, open(migrate = { error("already migrated") }).state.value)
     }
+
+    @Test fun schemaMigrationUpgradesOnceWithBackupBeforeValidationAndRefusesDowngrade() {
+        val v1 = open()
+        v1.update { 7 }
+        val v1Raw = Files.readString(file)
+        var calls = 0
+        val v2 = AtomicConfigStore(
+            file, Int.serializer(), { 5 }, schemaVersion = 2,
+            validate = { require(it >= 10) { "v2 requires >= 10" } },
+            onRecovered = { fail("upgrade must not trigger corrupt recovery: $it") },
+            migrateSchema = { fromVersion, value ->
+                calls++
+                assertEquals(1, fromVersion)
+                value + 10
+            },
+        )
+        assertEquals(17, v2.state.value)
+        assertEquals(1, calls)
+        val backups = Files.list(file.parent).use { paths ->
+            paths.filter { it.fileName.toString().startsWith("config.before-upgrade-") }.toList()
+        }
+        assertEquals(v1Raw, Files.readString(backups.single()))
+
+        // Reopening at v2 does not re-run schema migration, and user saves at v2 persist.
+        v2.update { 12 }
+        val reopened = AtomicConfigStore(
+            file, Int.serializer(), { 5 }, schemaVersion = 2,
+            validate = { require(it >= 10) },
+            migrateSchema = { _, _ -> error("must not re-run at current version") },
+        )
+        assertEquals(12, reopened.state.value)
+
+        // Downgrading to v1 store must refuse without touching the v2 file.
+        val v2Raw = Files.readString(file)
+        assertThrows(IllegalStateException::class.java) { open(onRecovered = { fail("not corrupt") }) }
+        assertEquals(v2Raw, Files.readString(file))
+    }
 }

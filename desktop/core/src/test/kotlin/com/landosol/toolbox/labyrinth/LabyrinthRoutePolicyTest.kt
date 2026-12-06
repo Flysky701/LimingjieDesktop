@@ -23,10 +23,11 @@ class LabyrinthRoutePolicyTest {
         assertEquals(5, LabyrinthRerollOptions.DEFAULT_DIFFICULTY)
         assertTrue(LabyrinthRerollOptions.DEFAULT_PERFECT_START)
         assertEquals(LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP, LabyrinthRerollOptions.DEFAULT_ROUTE_EVALUATION_MODE)
-        assertEquals(1, LabyrinthRerollOptions.DEFAULT_VALUE_ALLOWANCE)
+        assertEquals(0, LabyrinthRerollOptions.DEFAULT_VALUE_ALLOWANCE)
         assertEquals(LabyrinthThirdBlockChoice.EITHER, LabyrinthRerollOptions.defaultThirdBlockChoice)
+        assertEquals(LabyrinthThirdBlockChoice.EITHER, LabyrinthCustomNodePlan().thirdBlockChoice)
         assertEquals(setOf(312505, 319604), LabyrinthRerollOptions.defaultArea3BossIds)
-        assertEquals(setOf(310103), LabyrinthRerollOptions.defaultArea5BossIds)
+        assertEquals(emptySet<Int>(), LabyrinthRerollOptions.defaultArea5BossIds)
         assertEquals(800, LabyrinthRerollOptions.MAX_ATTEMPTS)
 
         val state = LabyrinthUiState()
@@ -34,10 +35,11 @@ class LabyrinthRoutePolicyTest {
         assertEquals(5, state.selectedDifficulty)
         assertTrue(state.perfectStart)
         assertEquals(LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP, state.routeEvaluationMode)
-        assertEquals(1, state.valueAllowance)
+        assertEquals(0, state.valueAllowance)
         assertEquals(LabyrinthThirdBlockChoice.EITHER, state.thirdBlockChoice)
+        assertEquals(LabyrinthThirdBlockChoice.EITHER, state.customNodePlan.thirdBlockChoice)
         assertEquals(setOf(312505, 319604), state.selectedArea3BossIds)
-        assertEquals(setOf(310103), state.selectedArea5BossIds)
+        assertEquals(emptySet<Int>(), state.selectedArea5BossIds)
     }
 
     @Test

@@ -164,7 +164,8 @@ class LabyrinthConfigShareTest {
         reject(pack(text.replace("\"playerWeight\":43", "\"playerWeight\":43,\"playerWeight\":70")))
         reject(pack(text.replace("\"playerWeight\":43", "\"playerWeight\":43,\"pl\\u0061yerWeight\":70")))
         reject(pack(text.replace("\"playerWeight\":43", "\"personalRoleScores\":{},\"playerWeight\":43")))
-        reject(pack(text.replace("\"MULTI_TEAM\"", "\"UNKNOWN\"")))
+        assertTrue(text.contains("\"SINGLE_TEAM\""))
+        reject(pack(text.replace("\"SINGLE_TEAM\"", "\"UNKNOWN\"")))
         reject(pack(text.replace("\"100101\":0", "\"100101\":null")))
         reject(pack(text.replace("\"modules\":{", "\"modules\":{\"credentials\":{},")))
     }
@@ -307,6 +308,36 @@ class LabyrinthConfigShareTest {
         val enabledText = unpack(enabledCode)
         reject(pack(enabledText.replace("\"targetScore\":53000", "\"targetScore\":200001")))
         reject(pack(enabledText.replace("\"targetScore\":53000", "\"targetScore\":\"53000\"")))
+    }
+
+    @Test fun `beta7 share code with legacy defaults remains backward compatible`() {
+        val beta7Values = LabyrinthConfigurationValues(
+            strategy = LabyrinthStrategySettings(
+                bossTeamMode = LabyrinthBossTeamMode.MULTI_TEAM,
+                singleBossRetryCountBeforeMulti = 2,
+                refreshFromArea = 5,
+                specialEquipmentKinds = setOf(LabyrinthCombatKind.NORMAL, LabyrinthCombatKind.EX, LabyrinthCombatKind.BOSS),
+            ),
+            rerolls = mapOf(
+                7L to LabyrinthRerollSettings(
+                    routeEvaluationMode = LabyrinthRouteEvaluationMode.VALUE_ROUTE,
+                    valueAllowance = 1,
+                    thirdBlockChoice = LabyrinthThirdBlockChoice.RELIC,
+                    area5BossIds = setOf(310103),
+                    customNodePlan = LabyrinthCustomNodePlan(thirdBlockChoice = LabyrinthThirdBlockChoice.RELIC),
+                ),
+            ),
+        )
+        val encoded = LabyrinthConfigShareCodec.encode(
+            LabyrinthConfigShareCodec.create(
+                beta7Values,
+                setOf(LabyrinthConfigModule.STRATEGY, LabyrinthConfigModule.REROLL),
+                7L, "2.1.1-beta.7", 1000L,
+            ),
+        )
+        val decoded = LabyrinthConfigShareCodec.decode(encoded)
+        assertEquals(beta7Values.strategy, decoded.strategy)
+        assertEquals(beta7Values.rerolls.getValue(7L), decoded.reroll)
     }
 
     private fun reject(input: String) {

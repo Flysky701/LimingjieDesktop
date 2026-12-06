@@ -21,6 +21,7 @@ class AppConfigStore(dataDirectory: Path, onRecovered: (Path) -> Unit = {}) {
     private val directory = dataDirectory.resolve("settings")
     private val store = AtomicConfigStore(
         directory.resolve("app.json"), AppConfig.serializer(), ::AppConfig,
+        schemaVersion = 2,
         onRecovered = onRecovered,
         migrateLegacy = {
             val environment = AtomicConfigStore.readLegacy(directory.resolve("desktop.json"), onRecovered) {
@@ -32,6 +33,19 @@ class AppConfigStore(dataDirectory: Path, onRecovered: (Path) -> Unit = {}) {
             if (environment == null && ui == null) null else AppConfig(
                 environment ?: DesktopSettings(), ui ?: DesktopPreferences(), uiPreferencesSaved = ui != null,
             )
+        },
+        migrateSchema = { fromVersion, config ->
+            if (fromVersion < 2) {
+                val env = config.environment
+                config.copy(
+                    environment = env.copy(
+                        battleOnnxEnabled = if (!env.battleOnnxEnabled) true else env.battleOnnxEnabled,
+                        pathBPlanningEnabled = if (!env.pathBPlanningEnabled) true else env.pathBPlanningEnabled,
+                    ),
+                )
+            } else {
+                config
+            }
         },
     )
     val state = store.state

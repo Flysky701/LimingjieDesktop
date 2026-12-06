@@ -4,12 +4,17 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -33,9 +38,13 @@ import kotlinx.serialization.json.*
 internal const val EMULATOR_ADB_ADDRESS_HINT = "手动地址示例为 MuMu 的 127.0.0.1:16384 和雷电首个实例的 127.0.0.1:5555。蓝叠在「设置 → 高级」开启 Android 调试桥 (ADB) 后，可从 bluestacks.conf 查看当前实例的动态端口。"
 
 @Composable
-internal fun DevicesPage(graph: ControlSessionUi, managed: Boolean = false) {
+internal fun DevicesPage(
+    graph: ControlSessionUi,
+    managed: Boolean = false,
+    settingsOwner: ControlSessionUi = graph,
+) {
     val busy = LocalTaskBusy.current
-    val settings by graph.settings.state.collectAsState()
+    val settings by settingsOwner.settings.state.collectAsState()
     val state by graph.device.state.collectAsState()
     val connectionActivity by graph.deviceConnection.activity.collectAsState()
     val connectionBusy = connectionActivity != null || state.inProgress
@@ -76,16 +85,37 @@ internal fun DevicesPage(graph: ControlSessionUi, managed: Boolean = false) {
                 Detail("屏幕状态", if (device.awake) "已唤醒" else "未唤醒")
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                DesktopTooltip("默认推荐。支持迷宫地图拖拽与快速点击；仅在模拟器不兼容时再换兼容模式。", modifier = Modifier.weight(1f)) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(settings.touchMode == PreferredTouchMode.MAATOUCH, { actions.run { withContext(Dispatchers.IO) { graph.settings.update { it.copy(touchMode = PreferredTouchMode.MAATOUCH) } } } }, enabled = !actions.working && !busy && !connectionBusy)
-                        Text("MaaTouch", Modifier.weight(1f))
+                val touchEnabled = !actions.working && !busy && !connectionBusy
+                val maaTouchTip = "默认推荐。支持迷宫地图按住拖拽与快速点击；仅在模拟器不兼容时再换兼容模式。"
+                DesktopTooltip(maaTouchTip, modifier = Modifier.weight(1f)) {
+                    Row(
+                        Modifier.fillMaxWidth().selectable(
+                            selected = settings.touchMode == PreferredTouchMode.MAATOUCH,
+                            enabled = touchEnabled,
+                            role = Role.RadioButton,
+                            onClick = { actions.run { settingsOwner.settings.update { it.copy(touchMode = PreferredTouchMode.MAATOUCH) } } },
+                        ),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(settings.touchMode == PreferredTouchMode.MAATOUCH, onClick = null, enabled = touchEnabled)
+                        Spacer(Modifier.width(6.dp))
+                        DesktopTooltipLabel("MaaTouch", maaTouchTip, modifier = Modifier.weight(1f))
                     }
                 }
-                DesktopTooltip("使用 ADB 常规点击输入，兼容旧模拟器但速度更慢，且不支持地图拖拽。", modifier = Modifier.weight(1f)) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(settings.touchMode == PreferredTouchMode.COMPATIBILITY, { actions.run { withContext(Dispatchers.IO) { graph.settings.update { it.copy(touchMode = PreferredTouchMode.COMPATIBILITY) } } } }, enabled = !actions.working && !busy && !connectionBusy)
-                        Text("兼容模式", Modifier.weight(1f))
+                val compatTip = "使用 ADB 常规点击输入，兼容旧模拟器但速度更慢，且不支持地图拖拽。"
+                DesktopTooltip(compatTip, modifier = Modifier.weight(1f)) {
+                    Row(
+                        Modifier.fillMaxWidth().selectable(
+                            selected = settings.touchMode == PreferredTouchMode.COMPATIBILITY,
+                            enabled = touchEnabled,
+                            role = Role.RadioButton,
+                            onClick = { actions.run { settingsOwner.settings.update { it.copy(touchMode = PreferredTouchMode.COMPATIBILITY) } } },
+                        ),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(settings.touchMode == PreferredTouchMode.COMPATIBILITY, onClick = null, enabled = touchEnabled)
+                        Spacer(Modifier.width(6.dp))
+                        DesktopTooltipLabel("兼容模式", compatTip, modifier = Modifier.weight(1f))
                     }
                 }
             }
@@ -188,16 +218,24 @@ private enum class SettingsGroup(val label: String, val icon: String) {
 }
 
 @Composable
-internal fun SettingsPage(graph: ControlSessionUi, openWizard: () -> Unit, openDevices: () -> Unit, shared: Boolean = false) {
+internal fun SettingsPage(
+    graph: ControlSessionUi,
+    openWizard: () -> Unit,
+    openDevices: () -> Unit,
+    shared: Boolean = false,
+    captureTarget: ControlSessionUi? = if (shared) null else graph,
+) {
     val resolution by graph.resolutionGuard.status.collectAsState()
     val busy = LocalTaskBusy.current
     val saved by graph.settings.state.collectAsState()
+    val preferences by graph.ux.preferences.state.collectAsState()
     val device by graph.device.state.collectAsState()
     val ocr by graph.ocr.status.collectAsState()
     val database by graph.ux.database.collectAsState()
     val ready = (device as? DeviceConnectionState.Ready)?.device
     val actions = rememberActions(graph)
     val hostWindow = LocalDesktopWindow.current
+    val animationConfirmed = saved.gameSettingsConfirmed && preferences.animationConfirmedVersion == AppVersion.name
     var encryption by remember { mutableStateOf("尚未检查") }
     var networkResult by remember { mutableStateOf<String?>(null) }
     var updateResult by remember { mutableStateOf<String?>(null) }
@@ -250,12 +288,16 @@ internal fun SettingsPage(graph: ControlSessionUi, openWizard: () -> Unit, openD
                             OutlinedButton(onClick = openDevices) { Text("打开设备管理") }
                             Detail("凭据加密", encryption)
                             OutlinedButton(onClick = { actions.run { encryption = graph.messageRequest(ControlOps.ENCRYPTION_TEST) } }, enabled = !actions.working) { Text("检查加密") }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Checkbox(saved.gameSettingsConfirmed, { checked ->
-                                    actions.run { graph.settings.update { it.copy(gameSettingsConfirmed = checked) } }
-                                })
-                                Text("我已在游戏黎明界设置中关闭“播放角色加入动画”", fontSize = 12.5.sp)
-                            }
+                            AnimationConfirmationRow(
+                                checked = animationConfirmed,
+                                enabled = !actions.working && !busy,
+                                onCheckedChange = { checked ->
+                                    actions.run {
+                                        graph.settings.update { it.copy(gameSettingsConfirmed = checked) }
+                                        graph.ux.preferences.update { it.copy(animationConfirmedVersion = if (checked) AppVersion.name else "") }
+                                    }
+                                },
+                            )
                         } else Panel("运行环境") {
                             Detail("模拟器连接", deviceLabel(device, resolution.dimensionsLabel))
                             Detail("截图", ready?.timing?.firstOrNull { it.mode == ready.selectedMode }?.let { "p95 ${it.p95Millis} ms${if (it.p95Millis > 600) "，偏慢" else ""}" } ?: "未完成测速")
@@ -281,29 +323,39 @@ internal fun SettingsPage(graph: ControlSessionUi, openWizard: () -> Unit, openD
                                 OutlinedButton(shape = MaterialTheme.shapes.small, onClick = { actions.run { encryption = graph.messageRequest(ControlOps.ENCRYPTION_TEST) } }, enabled = !actions.working) { Text("检查加密") }
                                 OutlinedButton(shape = MaterialTheme.shapes.small, onClick = { actions.run { graph.device.queryForeground() ?: error("前台应用暂时无法读取") } }, enabled = ready != null && !actions.working) { Text("刷新前台状态") }
                             }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Checkbox(saved.gameSettingsConfirmed, { checked -> actions.run { withContext(Dispatchers.IO) { graph.settings.update { it.copy(gameSettingsConfirmed = checked) } } } })
-                                Text("我已在游戏黎明界设置中关闭“播放角色加入动画”", fontSize = 12.5.sp)
-                            }
+                            AnimationConfirmationRow(
+                                checked = animationConfirmed,
+                                enabled = !actions.working && !busy,
+                                onCheckedChange = { checked ->
+                                    actions.run {
+                                        graph.settings.update { it.copy(gameSettingsConfirmed = checked) }
+                                        graph.ux.preferences.update { it.copy(animationConfirmedVersion = if (checked) AppVersion.name else "") }
+                                    }
+                                },
+                            )
                         }
                     }
                     SettingsGroup.NETWORK -> Panel("网络与窗口") {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            DesktopTooltip("默认。跟随 Windows 系统静态代理发起协议请求；遇代理异常时可切「直连」。", modifier = Modifier.weight(1f)) {
+                            val systemProxyTip = "默认。跟随 Windows 系统静态代理发起协议请求；遇代理异常时可切「直连」。"
+                            DesktopTooltip(systemProxyTip, modifier = Modifier.weight(1f)) {
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                    RadioButton(saved.networkMode == NetworkMode.SYSTEM, { actions.run { withContext(Dispatchers.IO) { graph.settings.update { it.copy(networkMode = NetworkMode.SYSTEM) } } } }); Text("跟随系统代理", Modifier.weight(1f))
+                                    RadioButton(saved.networkMode == NetworkMode.SYSTEM, { actions.run { graph.settings.update { it.copy(networkMode = NetworkMode.SYSTEM) } } })
+                                    DesktopTooltipLabel("跟随系统代理", systemProxyTip, modifier = Modifier.weight(1f))
                                 }
                             }
-                            DesktopTooltip("忽略系统代理直接连接服务器，适合开了系统代理却想让助手直连国服时使用。", modifier = Modifier.weight(1f)) {
+                            val directTip = "忽略系统代理直接连接服务器，适合开了系统代理却想让助手直连国服时使用。"
+                            DesktopTooltip(directTip, modifier = Modifier.weight(1f)) {
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                    RadioButton(saved.networkMode == NetworkMode.DIRECT, { actions.run { withContext(Dispatchers.IO) { graph.settings.update { it.copy(networkMode = NetworkMode.DIRECT) } } } }); Text("直连", Modifier.weight(1f))
+                                    RadioButton(saved.networkMode == NetworkMode.DIRECT, { actions.run { graph.settings.update { it.copy(networkMode = NetworkMode.DIRECT) } } })
+                                    DesktopTooltipLabel("直连", directTip, modifier = Modifier.weight(1f))
                                 }
                             }
                         }
                         Text("支持静态系统代理；Java 不支持 PAC 自动配置脚本。模式切换后对新请求生效。", color = Muted, fontSize = 12.5.sp)
                         OutlinedButton(shape = MaterialTheme.shapes.small, onClick = { actions.run { networkResult = graph.messageRequest(ControlOps.NETWORK_TEST) } }, enabled = !actions.working) { Text("测试 SDK 连通性") }
                         Message(networkResult)
-                        Text("关闭总控窗口时统一确认：停止全部并退出，或最小化到托盘继续。关闭单个标签只影响该标签。", fontSize = 12.5.sp, color = Muted)
+                        Text("有运行中任务或未保存改动时弹窗确认：停止全部并退出，或最小化到托盘继续；均为空闲且已保存时直接退出。关闭单个标签只影响该标签。", fontSize = 12.5.sp, color = Muted)
                     }
                     SettingsGroup.STORAGE -> {
                         Panel("数据库与本地数据") {
@@ -321,17 +373,31 @@ internal fun SettingsPage(graph: ControlSessionUi, openWizard: () -> Unit, openD
                             Detail("数据目录", graph.dataDirectory.toString())
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(shape = MaterialTheme.shapes.small, onClick = { actions.run { graph.request(ControlOps.OPEN_DATA) } }) { Text("打开数据目录") }
-                                OutlinedButton(shape = MaterialTheme.shapes.small, onClick = { actions.run { graph.stopCapture() } }, enabled = !actions.working) { Text("停止截图") }
+                                val stopCaptureTip = if (captureTarget != null) {
+                                    "停止当前选中设备运行页的截图采集流，排查卡顿或释放采集资源时使用。"
+                                } else {
+                                    "当前未打开任何设备运行页；连接设备并打开运行页后，可在此停止其截图流。"
+                                }
+                                DesktopTooltip(stopCaptureTip) {
+                                    OutlinedButton(
+                                        shape = MaterialTheme.shapes.small,
+                                        onClick = { actions.run { checkNotNull(captureTarget).stopCapture() } },
+                                        enabled = !actions.working && captureTarget != null,
+                                    ) { Text("停止截图") }
+                                }
                                 OutlinedButton(shape = MaterialTheme.shapes.small, onClick = { actions.run { updateResult = graph.messageRequest(ControlOps.DATABASE_UPDATE) } }, enabled = !actions.working) { Text("检查国服数据库") }
                             }
                             Message(updateResult)
                             LaunchedEffect(updateResult) { if (updateResult != null) graph.ux.refreshDatabase() }
                         }
                         Panel("Path B 匿名回放数据导出") {
-                            Text(
-                                "导出当前节点下保存的匿名路线与实机影子战斗样本（replays.jsonl），供离线评测使用，不含账号信息。",
+                            val replayTip = "仅包含脱敏后的路线决策与实机影子战斗样本（JSONL 格式），绝不包含账号、凭据、UID 或验证码，供离线评测模型与规划器使用。"
+                            DesktopTooltipLabel(
+                                text = "导出当前节点下保存的匿名路线与实机影子战斗样本（replays.jsonl），供离线评测使用，不含账号信息。",
+                                tooltip = replayTip,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Muted,
+                                wrapWithTooltip = true,
                             )
                             replayStats?.let { (episodes, samples) ->
                                 Detail("当前节点样本", "路线 $episodes 局 · 影子战斗样本 $samples 条")
@@ -452,13 +518,16 @@ internal fun DiagnosticsPage(graph: ControlSessionUi, targetLabel: String? = nul
             if (actions.working) LinearProgressIndicator(Modifier.fillMaxWidth())
         }
 
-        Panel("M3 匿名回放导出（replays.jsonl）") {
+        Panel("匿名回放导出（replays.jsonl）") {
             val stats = replayStats
-            Text(
-                if (stats != null) "当前数据源可导出 ${stats.first} 局路线（含 ${stats.second} 条影子战斗样本）"
+            val replayTip = "导出脱敏后的路线决策与实机影子战斗样本（JSONL 格式），不含账号、凭据、UID 或验证码，可用于离线评测战斗模型与规划策略。"
+            DesktopTooltipLabel(
+                text = if (stats != null) "当前数据源可导出 ${stats.first} 局路线（含 ${stats.second} 条影子战斗样本）"
                 else "正在统计可导出的路线与影子战斗样本…",
+                tooltip = replayTip,
                 style = MaterialTheme.typography.bodySmall,
                 color = Muted,
+                wrapWithTooltip = true,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
@@ -526,6 +595,38 @@ internal fun DiagnosticsPage(graph: ControlSessionUi, targetLabel: String? = nul
             crashes.take(10).forEach { name ->
                 TextButton(onClick = { actions.run { graph.request(ControlOps.OPEN_CRASH, buildJsonObject { put("name", name) }) } }) { Text(name) }
             }
+        }
+    }
+}
+
+@Composable
+private fun AnimationConfirmationRow(
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val tip = "请在游戏内「黎明界 → 设置」关闭「播放角色加入动画」，以缩短进图与选人等待并避免识别卡在动画画面；勾选后会自动同步本机当前版本的确认状态。"
+    DesktopTooltip(tip, modifier = Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth()
+                .semantics { contentDescription = "设置页确认已关闭角色加入动画" }
+                .toggleable(
+                    value = checked,
+                    enabled = enabled,
+                    role = Role.Checkbox,
+                    onValueChange = onCheckedChange,
+                )
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Checkbox(checked, onCheckedChange = null, enabled = enabled)
+            DesktopTooltipLabel(
+                text = "我已在游戏黎明界设置中关闭“播放角色加入动画”",
+                tooltip = tip,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (enabled) LocalContentColor.current else Muted,
+            )
         }
     }
 }

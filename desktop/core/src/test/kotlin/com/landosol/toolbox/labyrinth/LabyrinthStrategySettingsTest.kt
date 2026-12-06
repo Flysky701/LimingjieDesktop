@@ -8,19 +8,20 @@ class LabyrinthStrategySettingsTest {
     @Test fun `defaults preserve current production scoring and choice rules`() {
         val original = productionDocument()
         assertEquals(original, LabyrinthStrategySettings().applyTo(original))
-        assertEquals(LabyrinthBossTeamMode.MULTI_TEAM, LabyrinthStrategySettings().bossTeamMode)
+        assertEquals(LabyrinthBossTeamMode.SINGLE_TEAM, LabyrinthStrategySettings().bossTeamMode)
         assertTrue(LabyrinthStrategySettings().preferPureBossDamageSystem)
         assertTrue(LabyrinthStrategySettings().attributePairingBonusEnabled)
         assertTrue(LabyrinthStrategySettings().singleBossFallbackToMultiAfterThreeFailures)
-        assertEquals(2, LabyrinthStrategySettings().singleBossRetryCountBeforeMulti)
+        assertEquals(0, LabyrinthStrategySettings().singleBossRetryCountBeforeMulti)
         assertTrue(LabyrinthStrategySettings().rerollAfterThreeBattleFailures)
         assertEquals(15, LabyrinthStrategySettings().mixedDamagePenalty)
         assertEquals(8, LabyrinthStrategySettings().effectiveCharacterSystemBonus)
+        assertEquals(setOf(LabyrinthCombatKind.EX, LabyrinthCombatKind.BOSS), LabyrinthStrategySettings().specialEquipmentKinds)
     }
 
     @Test fun `settings survive persistence round trip`() {
         val settings = LabyrinthStrategySettings(playerWeight = 45, secondTeamWeight = 80,
-            bossTeamMode = LabyrinthBossTeamMode.SINGLE_TEAM,
+            bossTeamMode = LabyrinthBossTeamMode.MULTI_TEAM,
             preferPureBossDamageSystem = false,
             singleBossFallbackToMultiAfterThreeFailures = false,
             singleBossRetryCountBeforeMulti = 5,
@@ -31,13 +32,13 @@ class LabyrinthStrategySettingsTest {
         assertEquals(settings, LabyrinthStrategySettingsCodec.decode(LabyrinthStrategySettingsCodec.encode(settings)))
     }
 
-    @Test fun `legacy saved settings without boss mode default to multi team`() {
+    @Test fun `legacy saved settings without boss mode default to single team with zero retries`() {
         val decoded = LabyrinthStrategySettingsCodec.decode("{\"playerWeight\":50}")
-        assertEquals(LabyrinthBossTeamMode.MULTI_TEAM, decoded.bossTeamMode)
+        assertEquals(LabyrinthBossTeamMode.SINGLE_TEAM, decoded.bossTeamMode)
         assertTrue(decoded.preferPureBossDamageSystem)
         assertTrue(decoded.attributePairingBonusEnabled)
         assertTrue(decoded.singleBossFallbackToMultiAfterThreeFailures)
-        assertEquals(2, decoded.singleBossRetryCountBeforeMulti)
+        assertEquals(0, decoded.singleBossRetryCountBeforeMulti)
         assertTrue(decoded.rerollAfterThreeBattleFailures)
     }
 

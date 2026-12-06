@@ -14,6 +14,7 @@ import java.nio.file.Files
 
 class DesktopConfigurationMigrationTest {
     @get:Rule val directory = TemporaryFolder()
+    private val jsonWithDefaults = Json { encodeDefaults = true }
 
     @Test fun desktopAndUiMigrateLosslesslyAndAreNeverReimported() {
         val root = directory.root.toPath()
@@ -222,7 +223,7 @@ class DesktopConfigurationMigrationTest {
             revision = 9,
             globalRules = null,
         )
-        val rawData = JsonObject(Json { encodeDefaults = true }.encodeToJsonElement(
+        val rawData = JsonObject(jsonWithDefaults.encodeToJsonElement(
             com.landosol.toolbox.labyrinth.config.StrategyLibrary.serializer(), legacyV3,
         ).jsonObject - "globalRules")
         val envelope = buildJsonObject {
@@ -250,5 +251,191 @@ class DesktopConfigurationMigrationTest {
         assertEquals(updatedGlobal, reloaded.globalRules.value)
         assertEquals("other-p", reloaded.library.value.activeId)
         assertEquals(inactiveSettings.withGlobalRules(updatedGlobal), reloaded.state.value)
+    }
+
+    @Test fun appConfigV1UpgradesBeta7DisabledSwitchesOnceAndPersistsV2OptOuts() {
+        val root = directory.root.toPath()
+        val settingsDir = Files.createDirectories(root.resolve("settings"))
+        val file = settingsDir.resolve("app.json")
+        val v1Config = AppConfig(
+            environment = DesktopSettings(
+                adbPath = "D:/tools/adb.exe",
+                battleOnnxEnabled = false,
+                pathBPlanningEnabled = false,
+                battleModelStyle = "CONSERVATIVE",
+            ),
+            ui = DesktopPreferences(theme = DesktopThemeMode.DARK),
+            uiPreferencesSaved = true,
+        )
+        val v1Envelope = buildJsonObject {
+            put("schemaVersion", 1)
+            put("data", jsonWithDefaults.encodeToJsonElement(AppConfig.serializer(), v1Config))
+        }.toString()
+        Files.writeString(file, v1Envelope)
+
+        val store = AppConfigStore(root) { fail("unexpected recovery of $it") }
+        assertTrue(store.state.value.environment.battleOnnxEnabled)
+        assertTrue(store.state.value.environment.pathBPlanningEnabled)
+        assertEquals("D:/tools/adb.exe", store.state.value.environment.adbPath)
+        assertEquals("CONSERVATIVE", store.state.value.environment.battleModelStyle)
+        assertEquals(DesktopThemeMode.DARK, store.state.value.ui.theme)
+        val backup = Files.list(settingsDir).use { paths ->
+            paths.filter { it.fileName.toString().startsWith("app.before-upgrade-") }.toList().single()
+        }
+        assertEquals(v1Envelope, Files.readString(backup))
+        assertEquals(2, Json.parseToJsonElement(Files.readString(file)).jsonObject["schemaVersion"]?.jsonPrimitive?.int)
+
+        // User opt-outs saved at v2 MUST persist across restarts.
+        DesktopSettingsStore(store).update { it.copy(battleOnnxEnabled = false, pathBPlanningEnabled = false) }
+        val reopened = AppConfigStore(root) { fail("unexpected recovery of $it") }
+        assertFalse(reopened.state.value.environment.battleOnnxEnabled)
+        assertFalse(reopened.state.value.environment.pathBPlanningEnabled)
+
+        // Higher future schema version refuses to load without overwriting.
+        val future = """{"schemaVersion":3,"data":{}}"""
+        Files.writeString(file, future)
+        assertThrows(IllegalStateException::class.java) { AppConfigStore(root) { fail("not corrupt") } }
+        assertEquals(future, Files.readString(file))
+    }
+
+    @Test fun strategiesV3ConservativeUpgradeMovesUntouchedBeta7DefaultsAndPreservesCustomizations() = runBlocking {
+        val root = directory.root.toPath()
+        val settingsDir = Files.createDirectories(root.resolve("settings"))
+        val file = settingsDir.resolve("strategies.json")
+
+        val beta7DefaultGlobal = LabyrinthGlobalRules(
+            bossTeamMode = LabyrinthBossTeamMode.MULTI_TEAM,
+            singleBossRetryCountBeforeMulti = 2,
+            refreshFromArea = 5,
+            specialEquipmentMode = LabyrinthSpecialEquipmentMode.OFF,
+            specialEquipmentKinds = setOf(LabyrinthCombatKind.NORMAL, LabyrinthCombatKind.EX, LabyrinthCombatKind.BOSS),
+        )
+        val beta7DefaultReroll = LabyrinthRerollSettings(
+            guildId = 3,
+            routeEvaluationMode = LabyrinthRouteEvaluationMode.VALUE_ROUTE,
+            valueAllowance = 1,
+            thirdBlockChoice = LabyrinthThirdBlockChoice.RELIC,
+            area3BossIds = setOf(312505, 319604),
+            area5BossIds = setOf(310103),
+            customNodePlan = LabyrinthCustomNodePlan(thirdBlockChoice = LabyrinthThirdBlockChoice.RELIC),
+        )
+        val customizedReroll = LabyrinthRerollSettings(
+            guildId = 5,
+            routeEvaluationMode = LabyrinthRouteEvaluationMode.LEGACY_TEMPLATE,
+            valueAllowance = 2,
+            thirdBlockChoice = LabyrinthThirdBlockChoice.EVENT,
+            area3BossIds = setOf(303306),
+            area5BossIds = setOf(301701),
+            customNodePlan = LabyrinthCustomNodePlan(
+                area1Column3 = com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes.EVENT,
+                thirdBlockChoice = LabyrinthThirdBlockChoice.RELIC,
+            ),
+        )
+        val customNodesReroll = LabyrinthRerollSettings(
+            guildId = 6,
+            routeEvaluationMode = LabyrinthRouteEvaluationMode.CUSTOM_NODES,
+            valueAllowance = 3,
+            thirdBlockChoice = LabyrinthThirdBlockChoice.EVENT,
+            area3BossIds = emptySet(),
+            area5BossIds = setOf(310103, 301701),
+            customNodePlan = LabyrinthCustomNodePlan(thirdBlockChoice = LabyrinthThirdBlockChoice.RELIC),
+        )
+        val profile = StrategyProfile(
+            "p1", "我的策略", revision = 4,
+            settings = LabyrinthStrategySettings(
+                playerWeight = 55,
+                bossTeamMode = LabyrinthBossTeamMode.MULTI_TEAM,
+                singleBossRetryCountBeforeMulti = 2,
+                refreshFromArea = 5,
+                specialEquipmentKinds = setOf(LabyrinthCombatKind.NORMAL, LabyrinthCombatKind.EX, LabyrinthCombatKind.BOSS),
+            ),
+        )
+        val undo = StrategyImportUndo(profile.id, listOf(profile), mapOf(1L to beta7DefaultReroll))
+        val v3Library = StrategyLibrary(
+            activeId = profile.id,
+            profiles = listOf(profile),
+            rerolls = mapOf(1L to beta7DefaultReroll, 2L to customizedReroll, 3L to customNodesReroll),
+            revision = 11,
+            undoImport = undo,
+            globalRules = beta7DefaultGlobal,
+        )
+        val v3Envelope = buildJsonObject {
+            put("schemaVersion", 3)
+            put("version", 3)
+            put("data", jsonWithDefaults.encodeToJsonElement(
+                com.landosol.toolbox.labyrinth.config.StrategyLibrary.serializer(), v3Library,
+            ))
+        }.toString()
+        Files.writeString(file, v3Envelope)
+
+        val store = DesktopStrategyStore(root, { error("must load v3") }, { fail(it) })
+        val upgraded = store.library.value
+        val backup = Files.list(settingsDir).use { paths ->
+            paths.filter { it.fileName.toString().startsWith("strategies.before-upgrade-") }.toList().single()
+        }
+        assertEquals(v3Envelope, Files.readString(backup))
+        assertEquals(4, Json.parseToJsonElement(Files.readString(file)).jsonObject["schemaVersion"]?.jsonPrimitive?.int)
+
+        // Untouched beta7 global defaults upgrade cleanly.
+        assertEquals(LabyrinthBossTeamMode.SINGLE_TEAM, upgraded.globalRules!!.bossTeamMode)
+        assertEquals(0, upgraded.globalRules!!.singleBossRetryCountBeforeMulti)
+        assertEquals(3, upgraded.globalRules!!.refreshFromArea)
+        assertEquals(LabyrinthSpecialEquipmentMode.OFF, upgraded.globalRules!!.specialEquipmentMode)
+        assertEquals(setOf(LabyrinthCombatKind.EX, LabyrinthCombatKind.BOSS), upgraded.globalRules!!.specialEquipmentKinds)
+
+        // Untouched beta7 per-account reroll defaults upgrade cleanly while keeping guildId & area3BossIds.
+        val upgradedDefaultReroll = upgraded.rerolls.getValue(1L)
+        assertEquals(3, upgradedDefaultReroll.guildId)
+        assertEquals(LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP, upgradedDefaultReroll.routeEvaluationMode)
+        assertEquals(0, upgradedDefaultReroll.valueAllowance)
+        assertEquals(LabyrinthThirdBlockChoice.EITHER, upgradedDefaultReroll.thirdBlockChoice)
+        assertEquals(setOf(312505, 319604), upgradedDefaultReroll.area3BossIds)
+        assertTrue(upgradedDefaultReroll.area5BossIds.isEmpty())
+        assertEquals(LabyrinthThirdBlockChoice.EITHER, upgradedDefaultReroll.customNodePlan.thirdBlockChoice)
+
+        // Customized reroll accounts, customNodePlan, normal profiles, and undoImport remain 100% intact.
+        assertEquals(customizedReroll, upgraded.rerolls.getValue(2L))
+        assertEquals(customNodesReroll, upgraded.rerolls.getValue(3L))
+        assertEquals(listOf(profile), upgraded.profiles)
+        assertEquals(undo, upgraded.undoImport)
+
+        // Explicit opt-backs saved at v4 MUST persist on reopen!
+        store.saveGlobalRules(beta7DefaultGlobal)
+        store.save(1L, beta7DefaultReroll)
+        val reopened = DesktopStrategyStore(root, { error("must not re-migrate") }, { fail(it) })
+        assertEquals(beta7DefaultGlobal, reopened.globalRules.value)
+        assertEquals(beta7DefaultReroll, reopened.load(1L))
+    }
+
+    @Test fun strategiesV3PreservesCustomizedGlobalRulesWithoutOverwriting() {
+        val root = directory.root.toPath()
+        val settingsDir = Files.createDirectories(root.resolve("settings"))
+        val file = settingsDir.resolve("strategies.json")
+        val customGlobal = LabyrinthGlobalRules(
+            bossTeamMode = LabyrinthBossTeamMode.SINGLE_TEAM,
+            singleBossRetryCountBeforeMulti = 4,
+            refreshFromArea = 4,
+            specialEquipmentMode = LabyrinthSpecialEquipmentMode.AUTO_EQUIP,
+            specialEquipmentKinds = setOf(LabyrinthCombatKind.NORMAL, LabyrinthCombatKind.BOSS),
+        )
+        val profile = StrategyProfile("p1", "我的策略", revision = 2)
+        val v3Library = StrategyLibrary(activeId = profile.id, profiles = listOf(profile), globalRules = customGlobal)
+        val envelope = buildJsonObject {
+            put("schemaVersion", 3)
+            put("version", 3)
+            put("data", jsonWithDefaults.encodeToJsonElement(
+                com.landosol.toolbox.labyrinth.config.StrategyLibrary.serializer(), v3Library,
+            ))
+        }.toString()
+        Files.writeString(file, envelope)
+
+        val store = DesktopStrategyStore(root, { error("must load v3") }, { fail(it) })
+        assertEquals(customGlobal, store.globalRules.value)
+
+        // Future v5 refuses downgrade without touching file.
+        val future = """{"schemaVersion":5,"version":5,"data":{}}"""
+        Files.writeString(file, future)
+        assertThrows(IllegalStateException::class.java) { DesktopStrategyStore(root, { error("future") }, { fail(it) }) }
+        assertEquals(future, Files.readString(file))
     }
 }

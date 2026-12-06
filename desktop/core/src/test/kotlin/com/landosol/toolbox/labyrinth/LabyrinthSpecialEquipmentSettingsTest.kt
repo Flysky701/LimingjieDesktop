@@ -10,11 +10,12 @@ import org.junit.Test
  */
 class LabyrinthSpecialEquipmentSettingsTest {
     private val allKinds = setOf(LabyrinthCombatKind.NORMAL, LabyrinthCombatKind.EX, LabyrinthCombatKind.BOSS)
+    private val defaultKinds = setOf(LabyrinthCombatKind.EX, LabyrinthCombatKind.BOSS)
 
-    @Test fun `special equipment defaults to off and lists every stage kind`() {
+    @Test fun `special equipment defaults to off with EX and BOSS selected`() {
         val defaults = LabyrinthStrategySettings()
         assertEquals(LabyrinthSpecialEquipmentMode.OFF, defaults.specialEquipmentMode)
-        assertEquals(allKinds, defaults.specialEquipmentKinds)
+        assertEquals(defaultKinds, defaults.specialEquipmentKinds)
         assertNull(defaults.validationError())
         // 默认配置没有任何改动，保存按钮仍然不可用。
         assertFalse(defaults.canSaveDraft(defaults, saving = false))
@@ -23,7 +24,7 @@ class LabyrinthSpecialEquipmentSettingsTest {
     @Test fun `legacy payloads without the new fields decode and stay off`() {
         val legacy = LabyrinthStrategySettingsCodec.decode("{\"playerWeight\":50}")
         assertEquals(LabyrinthSpecialEquipmentMode.OFF, legacy.specialEquipmentMode)
-        assertEquals(allKinds, legacy.specialEquipmentKinds)
+        assertEquals(defaultKinds, legacy.specialEquipmentKinds)
         assertEquals(50, legacy.playerWeight)
         assertEquals(LabyrinthStrategySettings(), LabyrinthStrategySettingsCodec.decode("{}"))
         // 只有勾选集合、没有模式的旧数据同样不得变成「自动穿戴」。

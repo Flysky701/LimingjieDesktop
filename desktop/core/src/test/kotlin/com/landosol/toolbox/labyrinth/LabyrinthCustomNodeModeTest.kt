@@ -166,7 +166,14 @@ class LabyrinthCustomNodeModeTest {
         }
         val nodes = linearArea(1, legacyTypes(1)) + linearArea(2, legacyTypes(2)) + eventRoute
 
-        val rejected = matcher().search(7, nodes, difficulty = 1, policy = customPolicy())
+        assertEquals(LabyrinthThirdBlockChoice.EITHER, defaultPlan.thirdBlockChoice)
+        val defaultAccepted = matcher().search(7, nodes, difficulty = 1, policy = customPolicy())
+        val rejected = matcher().search(
+            7,
+            nodes,
+            difficulty = 1,
+            policy = customPolicy(defaultPlan.copy(thirdBlockChoice = LabyrinthThirdBlockChoice.RELIC)),
+        )
         val accepted = matcher().search(
             7,
             nodes,
@@ -174,6 +181,7 @@ class LabyrinthCustomNodeModeTest {
             policy = customPolicy(defaultPlan.copy(thirdBlockChoice = LabyrinthThirdBlockChoice.EVENT)),
         )
 
+        assertTrue(defaultAccepted is RouteSearchResult.Found)
         assertTrue((rejected as RouteSearchResult.Rejected).message.contains("区域3 第3列"))
         assertTrue(accepted is RouteSearchResult.Found)
     }

@@ -15,7 +15,11 @@ import java.nio.file.Files
 import java.nio.file.Path
 
 /** The version key is retained on writes so earlier readers can also refuse a downgrade. */
-class LegacyConfigFormat<T>(val versionKey: String, val decode: (Int, JsonObject) -> T)
+class LegacyConfigFormat<T>(
+    val versionKey: String,
+    val maxVersion: Int? = null,
+    val decode: (Int, JsonObject) -> T,
+)
 
 /** A null path is an isolated, memory-only store for a worker process. */
 class AtomicConfigStore<T : Any>(
@@ -27,6 +31,7 @@ class AtomicConfigStore<T : Any>(
     private val onRecovered: (Path) -> Unit = {},
     private val migrateLegacy: (() -> T?)? = null,
     private val legacyFormat: LegacyConfigFormat<T>? = null,
+    private val migrateSchema: ((Int, T) -> T)? = null,
 ) {
     init { require(schemaVersion > 0) }
 
@@ -51,13 +56,16 @@ class AtomicConfigStore<T : Any>(
                 val version = version(doc, "schemaVersion")
                 check(version <= schemaVersion) { "${path.fileName} 需要更新的应用版本（配置版本 $version）" }
                 upgrade = version < schemaVersion
-                json.decodeFromJsonElement(serializer, requireNotNull(doc["data"]))
+                val decoded = json.decodeFromJsonElement(serializer, requireNotNull(doc["data"]))
+                if (upgrade && migrateSchema != null) migrateSchema.invoke(version, decoded) else decoded
             } else {
                 val legacy = requireNotNull(legacyFormat) { "缺少配置版本" }
                 val version = version(doc, legacy.versionKey)
-                check(version < schemaVersion) { "${path.fileName} 需要更新的应用版本（配置版本 $version）" }
+                val maxAllowedLegacy = legacy.maxVersion ?: (schemaVersion - 1)
+                check(version <= maxAllowedLegacy && version < schemaVersion) { "${path.fileName} 需要更新的应用版本（配置版本 $version）" }
                 upgrade = true
-                legacy.decode(version, doc)
+                val decoded = legacy.decode(version, doc)
+                if (migrateSchema != null) migrateSchema.invoke(version, decoded) else decoded
             }.also(validate)
         } catch (_: IllegalArgumentException) {
             val backup = backup(path, "corrupt")

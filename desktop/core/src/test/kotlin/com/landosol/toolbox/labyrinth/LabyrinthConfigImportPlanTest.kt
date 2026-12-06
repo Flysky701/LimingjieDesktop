@@ -22,13 +22,13 @@ class LabyrinthConfigImportPlanTest {
 
     @Test fun `equipment and boss modes use readable labels in both directions`() {
         val defaults = LabyrinthStrategySettings()
-        val custom = defaults.copy(specialEquipmentMode = LabyrinthSpecialEquipmentMode.AUTO_EQUIP, bossTeamMode = LabyrinthBossTeamMode.SINGLE_TEAM)
+        val custom = defaults.copy(specialEquipmentMode = LabyrinthSpecialEquipmentMode.AUTO_EQUIP, bossTeamMode = LabyrinthBossTeamMode.MULTI_TEAM)
         val forward = strategySummary(defaults, custom)
         assertTrue(forward.contains("特别装备模式：关闭 → 自动穿戴"))
-        assertTrue(forward.contains("Boss 编组模式：多队编组 → 单队编组"))
+        assertTrue(forward.contains("Boss 编组模式：单队编组 → 多队编组"))
         val backward = strategySummary(custom, defaults)
         assertTrue(backward.contains("特别装备模式：自动穿戴 → 关闭"))
-        assertTrue(backward.contains("Boss 编组模式：单队编组 → 多队编组"))
+        assertTrue(backward.contains("Boss 编组模式：多队编组 → 单队编组"))
         listOf("OFF", "AUTO_EQUIP", "MULTI_TEAM", "SINGLE_TEAM").forEach { token ->
             assertFalse(token, (forward + backward).any { token in it })
         }
@@ -47,7 +47,7 @@ class LabyrinthConfigImportPlanTest {
 
     @Test fun `empty combat kinds remain visibly unselected`() {
         val changes = strategySummary(after = LabyrinthStrategySettings(specialEquipmentKinds = emptySet()))
-        assertTrue(changes.contains("特别装备关卡类型：普通、EX、BOSS → 未选择关卡类型"))
+        assertTrue(changes.contains("特别装备关卡类型：EX、BOSS → 未选择关卡类型"))
     }
 
     @Test fun `new battle switches can be previewed in imported configurations`() {
@@ -73,9 +73,9 @@ class LabyrinthConfigImportPlanTest {
         assertTrue(changes.contains("难度：难度 5 → 难度 2"))
         assertTrue(changes.contains("路线评价模式：官方高分路线 → 经典模板路线"))
         assertTrue(changes.contains("第三格偏好：两者都行 → 必须遗物"))
-        assertTrue(changes.contains("每区允许少拿格数：1 格 → 2 格"))
+        assertTrue(changes.contains("每区允许少拿格数：0 格 → 2 格"))
         assertTrue(changes.contains("区域 3 Boss：厄勒克特拉夫人（简单）、冰霜魔狼（简单） → 不限制"))
-        assertTrue(changes.contains("区域 5 Boss：愤怒巨龙（简单） → 炸脖龙（普通）"))
+        assertTrue(changes.contains("区域 5 Boss：不限制 → 炸脖龙（普通）"))
         assertTrue(changes.contains("最大尝试次数：100 次 → 25 次"))
         assertTrue(changes.contains("允许彻底撤退当前开局：开启 → 关闭"))
         LabyrinthThirdBlockChoice.entries.forEach { choice ->
@@ -103,7 +103,7 @@ class LabyrinthConfigImportPlanTest {
         assertTrue(changes.contains("基础加分截止区域：区域 3 → 不使用前期加分"))
         assertTrue(changes.contains("允许刷新起始区域：区域 3 → 区域 4"))
         assertTrue(changes.contains("普通战估计胜率：95% → 80%"))
-        assertTrue(changes.contains("单队重新挑战次数：2 次 → 3 次"))
+        assertTrue(changes.contains("单队重新挑战次数：0 次 → 3 次"))
         assertTrue(changes.contains("响应速度：300 毫秒（最快） → 500 毫秒（最慢）"))
         assertFalse(changes.any { "true" in it || "false" in it || "属性配对增伤" in it })
     }

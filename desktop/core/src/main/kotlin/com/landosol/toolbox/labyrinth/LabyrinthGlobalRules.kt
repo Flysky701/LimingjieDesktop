@@ -14,12 +14,12 @@ import kotlinx.serialization.Serializable
 data class LabyrinthGlobalRules(
     /** Per-guild opening picks replacing the shipped plan: guild id -> 3 slots of ordered candidate IDs. */
     val openingRosters: Map<Int, List<List<String>>> = emptyMap(),
-    /** Boss battle composition mode. Multi-team is the product default. */
-    val bossTeamMode: LabyrinthBossTeamMode = LabyrinthBossTeamMode.MULTI_TEAM,
+    /** Boss battle composition mode. Single-team with immediate multi-team fallback is the product default. */
+    val bossTeamMode: LabyrinthBossTeamMode = LabyrinthBossTeamMode.SINGLE_TEAM,
     /** Single-team Boss fallback: after configured retries are exhausted, retry in multi-team mode. */
     val singleBossFallbackToMultiAfterThreeFailures: Boolean = true,
     /** Number of "重新挑战" taps allowed in single-team Boss mode before switching to multi-team. */
-    val singleBossRetryCountBeforeMulti: Int = 2,
+    val singleBossRetryCountBeforeMulti: Int = 0,
     /** Opt-in reuse of a confirmed full team on the first attempt of a normal battle. */
     val normalBattleSkipTeamSelectionEnabled: Boolean = false,
     /** After the third failed combat attempt, abandon the run and start rerolling via the API. */
@@ -35,7 +35,7 @@ data class LabyrinthGlobalRules(
     val specialEquipmentMode: LabyrinthSpecialEquipmentMode = LabyrinthSpecialEquipmentMode.OFF,
     /** 需要自动穿戴特别装备的关卡类型；空集合在执行侧一律解释为「不执行」。 */
     val specialEquipmentKinds: Set<LabyrinthCombatKind> =
-        setOf(LabyrinthCombatKind.NORMAL, LabyrinthCombatKind.EX, LabyrinthCombatKind.BOSS),
+        setOf(LabyrinthCombatKind.EX, LabyrinthCombatKind.BOSS),
     /** 识别节拍：300 ms（每帧处理）或 500 ms（每 2 帧处理 1 帧）。 */
     val responseIntervalMillis: Int = DEFAULT_RESPONSE_INTERVAL_MILLIS,
 ) {

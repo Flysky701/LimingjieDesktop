@@ -11,6 +11,13 @@ class LabyrinthRerollSettingsTest {
         val defaults = LabyrinthRerollSettings()
         assertTrue(defaults.rerollUntilFound)
         assertTrue(defaults.retireExisting)
+        assertEquals(LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP, defaults.routeEvaluationMode)
+        assertEquals(0, defaults.valueAllowance)
+        assertEquals(LabyrinthThirdBlockChoice.EITHER, defaults.thirdBlockChoice)
+        assertEquals(LabyrinthThirdBlockChoice.EITHER, defaults.customNodePlan.thirdBlockChoice)
+        assertEquals(setOf(312505, 319604), defaults.area3BossIds)
+        assertTrue(defaults.area5BossIds.isEmpty())
+        assertEquals(0L, defaults.targetScore)
         assertNull(defaults.validationError())
         assertEquals(10, LabyrinthRerollOptions.guilds.size)
     }

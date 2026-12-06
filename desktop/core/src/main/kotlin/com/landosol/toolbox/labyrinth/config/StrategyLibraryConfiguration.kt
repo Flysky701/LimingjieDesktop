@@ -1,9 +1,14 @@
 package com.landosol.toolbox.labyrinth.config
 
+import com.landosol.toolbox.labyrinth.LabyrinthBossTeamMode
+import com.landosol.toolbox.labyrinth.LabyrinthCombatKind
 import com.landosol.toolbox.labyrinth.LabyrinthConfigurationValues
+import com.landosol.toolbox.labyrinth.LabyrinthCustomNodePlan
 import com.landosol.toolbox.labyrinth.LabyrinthGlobalRules
 import com.landosol.toolbox.labyrinth.LabyrinthRerollSettings
+import com.landosol.toolbox.labyrinth.LabyrinthRouteEvaluationMode
 import com.landosol.toolbox.labyrinth.LabyrinthStrategySettings
+import com.landosol.toolbox.labyrinth.LabyrinthThirdBlockChoice
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -45,6 +50,65 @@ data class StrategyLibrary(val activeId: String = "", val profiles: List<Strateg
         if (globalRules != null || profiles.isEmpty()) this
         else copy(globalRules = active.settings.extractGlobalRules())
 
+    /**
+     * Conservative one-time schema upgrade (v3 -> v4) for existing beta7 users:
+     * only fields that still match the exact beta7 old defaults are upgraded;
+     * all user customizations, area 3 bosses, normal-rule profiles, and undoImport remain untouched.
+     */
+    fun migrateFromSchemaVersion(fromVersion: Int): StrategyLibrary {
+        if (fromVersion >= CURRENT_SCHEMA_VERSION) return this
+        val base = migrateGlobalRulesIfNeeded()
+        val migratedGlobal = base.globalRules?.let { rules ->
+            rules.copy(
+                bossTeamMode = if (rules.bossTeamMode == LabyrinthBossTeamMode.MULTI_TEAM) {
+                    LabyrinthBossTeamMode.SINGLE_TEAM
+                } else {
+                    rules.bossTeamMode
+                },
+                singleBossRetryCountBeforeMulti = if (rules.singleBossRetryCountBeforeMulti == 2) {
+                    0
+                } else {
+                    rules.singleBossRetryCountBeforeMulti
+                },
+                refreshFromArea = if (rules.refreshFromArea == 5) 3 else rules.refreshFromArea,
+                specialEquipmentKinds = if (rules.specialEquipmentKinds == BETA7_DEFAULT_SPECIAL_EQUIPMENT_KINDS) {
+                    setOf(LabyrinthCombatKind.EX, LabyrinthCombatKind.BOSS)
+                } else {
+                    rules.specialEquipmentKinds
+                },
+            )
+        }
+        val migratedRerolls = base.rerolls.mapValues { (_, reroll) ->
+            reroll.copy(
+                routeEvaluationMode = if (reroll.routeEvaluationMode == LabyrinthRouteEvaluationMode.VALUE_ROUTE) {
+                    LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP
+                } else {
+                    reroll.routeEvaluationMode
+                },
+                valueAllowance = if (reroll.valueAllowance == 1) 0 else reroll.valueAllowance,
+                thirdBlockChoice = if (reroll.thirdBlockChoice == LabyrinthThirdBlockChoice.RELIC) {
+                    LabyrinthThirdBlockChoice.EITHER
+                } else {
+                    reroll.thirdBlockChoice
+                },
+                area5BossIds = if (reroll.area5BossIds == BETA7_DEFAULT_AREA5_BOSS_IDS) {
+                    emptySet()
+                } else {
+                    reroll.area5BossIds
+                },
+                customNodePlan = if (
+                    reroll.routeEvaluationMode != LabyrinthRouteEvaluationMode.CUSTOM_NODES &&
+                    reroll.customNodePlan == BETA7_DEFAULT_CUSTOM_NODE_PLAN
+                ) {
+                    reroll.customNodePlan.copy(thirdBlockChoice = LabyrinthThirdBlockChoice.EITHER)
+                } else {
+                    reroll.customNodePlan
+                },
+            )
+        }
+        return base.copy(globalRules = migratedGlobal, rerolls = migratedRerolls)
+    }
+
     /** Export and import preview/commit target: merges profile normal rules with current global rules. */
     fun configurationFor(profileId: String): LabyrinthConfigurationValues {
         val profile = profiles.firstOrNull { it.id == profileId } ?: error("目标策略不存在")
@@ -68,6 +132,13 @@ data class StrategyLibrary(val activeId: String = "", val profiles: List<Strateg
     }
 
     companion object {
+        const val CURRENT_SCHEMA_VERSION = 4
+        private val BETA7_DEFAULT_SPECIAL_EQUIPMENT_KINDS =
+            setOf(LabyrinthCombatKind.NORMAL, LabyrinthCombatKind.EX, LabyrinthCombatKind.BOSS)
+        private val BETA7_DEFAULT_AREA5_BOSS_IDS = setOf(310103)
+        private val BETA7_DEFAULT_CUSTOM_NODE_PLAN =
+            LabyrinthCustomNodePlan(thirdBlockChoice = LabyrinthThirdBlockChoice.RELIC)
+
         fun validateProfile(name: String, note: String, settings: LabyrinthStrategySettings) {
             require(name.isNotBlank() && name.length <= 60 && name.none { it.isISOControl() }) { "策略名称须为 1–60 个字符，不能含换行" }
             require(note.length <= 300) { "备注最多 300 个字符" }

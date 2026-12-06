@@ -133,21 +133,21 @@ internal fun DesktopGlobalRulesEditor(
                         GlobalRuleGroup.COMBAT -> {
                             Panel("Boss 编组与失败重试") {
                                 StrategyRadioCard(
-                                    label = "Boss 多队编组（默认）",
-                                    summary = "最多自动配置三支互不重复队伍",
-                                    detail = "按当前角色池自动组成 3/2/1 队并优化总评分。",
-                                    selected = draft.bossTeamMode == LabyrinthBossTeamMode.MULTI_TEAM,
-                                    enabled = !saving,
-                                    tooltip = "默认推荐。最多编 3 队兜底；开启 NN 时 3 区 Boss 仍会优先冲一刀拿 2300 币奖励，同时避免一刀翻车卡关。",
-                                ) { draft = draft.copy(bossTeamMode = LabyrinthBossTeamMode.MULTI_TEAM) }
-                                StrategyRadioCard(
-                                    label = "Boss 单队编组",
-                                    summary = "只配置第一队",
-                                    detail = "确认第二、三队为空后开战。",
+                                    label = "Boss 单队编组（默认）",
+                                    summary = "只配置第一队 · 3 区一刀 +2,300 金币",
+                                    detail = "确认第二、三队为空后开战，配合下方失败切多队兜底（默认 0 次重试，首败即切多队）。",
                                     selected = draft.bossTeamMode == LabyrinthBossTeamMode.SINGLE_TEAM,
                                     enabled = !saving,
-                                    tooltip = "仅上第一队强冲一刀，配合下方失败重试与切多队兜底；追求极限一刀时选用，新手保持多队即可。",
+                                    tooltip = "默认推荐。只上第一队冲一刀，3 区 Boss 一刀通关可多拿 +2,300 金币；配合下方默认 0 次重试，首次单队失败即立即切多队兜底，兼顾高分与通关率。",
                                 ) { draft = draft.copy(bossTeamMode = LabyrinthBossTeamMode.SINGLE_TEAM) }
+                                StrategyRadioCard(
+                                    label = "Boss 多队编组",
+                                    summary = "最多自动配置三支互不重复队伍",
+                                    detail = "按当前角色池自动组成 3/2/1 队并优化总评分，跳过单队尝试。",
+                                    selected = draft.bossTeamMode == LabyrinthBossTeamMode.MULTI_TEAM,
+                                    enabled = !saving,
+                                    tooltip = "直接最多编 3 队稳推，不尝试单队一刀；最省心但 3 区 Boss 无法触发一刀 +2,300 金币奖励。",
+                                ) { draft = draft.copy(bossTeamMode = LabyrinthBossTeamMode.MULTI_TEAM) }
                                 HorizontalDivider(color = Line)
                                 StrategySwitchRow(
                                     label = "单队 Boss 失败后切换多队",
@@ -162,7 +162,7 @@ internal fun DesktopGlobalRulesEditor(
                                     range = 0..10,
                                     suffix = "次",
                                     enabled = !saving && draft.singleBossFallbackToMultiAfterThreeFailures,
-                                    tooltip = "仅单队 Boss 模式生效。切换多队兜底前允许重打的次数（默认 2 次）。",
+                                    tooltip = "仅单队 Boss 模式生效。默认 0 次：首次单队失败后不重复重试，立即切换多队兜底（既保留 3 区 Boss 一刀 +2,300 金币机会又不卡关）；调大后会在切多队前允许单队重打对应次数。",
                                 ) { draft = draft.copy(singleBossRetryCountBeforeMulti = it) }
                             }
                             Panel("普通战与战败处理") {
@@ -188,7 +188,7 @@ internal fun DesktopGlobalRulesEditor(
                             Message("此处的商店开关与刷新起始区域同时作用于「普通规则」与 Path B 全局规划，两套引擎均严格遵守。", tone = StatusTone.INFO)
                             Panel("商店购买与刷新") {
                                 StrategySwitchRow(
-                                    label = "购买遗物",
+                                    label = "商店购买与刷新（总开关）",
                                     detail = "关闭后进入商店直接退出，不购买也不刷新。",
                                     checked = draft.buyRelics,
                                     enabled = !saving,
@@ -282,11 +282,11 @@ internal fun DesktopGlobalRulesEditor(
                                 ) { draft = draft.copy(specialEquipmentMode = LabyrinthSpecialEquipmentMode.OFF) }
                                 StrategyRadioCard(
                                     label = "自动穿戴",
-                                    summary = "按关卡类型触发",
-                                    detail = "进入所选关卡类型的编组页时自动穿戴。",
+                                    summary = "按关卡类型触发（默认 EX / BOSS）",
+                                    detail = "进入所选关卡类型的编组页时自动穿戴，默认跳过普通战以减少多余点击。",
                                     selected = draft.specialEquipmentMode == LabyrinthSpecialEquipmentMode.AUTO_EQUIP,
                                     enabled = !saving,
-                                    tooltip = "进所选关卡编组页时自动点击穿戴特别装备，可略增战力与胜率，但会增加每场战斗的界面操作耗时。",
+                                    tooltip = "进入所选关卡编组页时自动点击穿戴特别装备（默认仅勾选 EX / BOSS 战），可略增战力与胜率，但会增加对应战斗的界面操作耗时。",
                                 ) { draft = draft.copy(specialEquipmentMode = LabyrinthSpecialEquipmentMode.AUTO_EQUIP) }
                                 if (draft.specialEquipmentMode == LabyrinthSpecialEquipmentMode.AUTO_EQUIP) {
                                     FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -319,9 +319,15 @@ internal fun DesktopGlobalRulesEditor(
 
                         GlobalRuleGroup.PERFORMANCE -> {
                             Panel("识别响应速度") {
-                                Text("采集每 300 ms 产出一帧；300 ms 为每帧处理，500 ms 为每两帧处理一帧（更省 CPU）。", style = MaterialTheme.typography.bodySmall, color = Muted)
+                                DesktopTooltipLabel(
+                                    text = "快速档按截图通道自适应 100 / 250 / 350 ms 采集，高速截图时以 100 ms 节拍识别；标准省电档限频至 500 ms 识别以降低 CPU 占用。",
+                                    tooltip = "快速档（300 ms 档位）在高速截图通道下自动启用 100 ms 细节识别节拍；标准省电档将细节识别限频到 500 ms，更省 CPU。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Muted,
+                                    wrapWithTooltip = true,
+                                )
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    DesktopTooltip("每帧都做画面识别，点击更跟手、整局耗时更短（默认推荐）。") {
+                                    DesktopTooltip("默认推荐。按截图通道自适应 100 / 250 / 350 ms 采集，高速截图时以 100 ms 节拍快速识别，点击更跟手、整局耗时更短。") {
                                         FilterChip(
                                             selected = draft.responseIntervalMillis == RESPONSE_INTERVAL_FAST,
                                             onClick = { draft = draft.copy(responseIntervalMillis = RESPONSE_INTERVAL_FAST) },
@@ -329,7 +335,7 @@ internal fun DesktopGlobalRulesEditor(
                                             enabled = !saving,
                                         )
                                     }
-                                    DesktopTooltip("每两帧处理一帧，更省 CPU 占用，适合多开模拟器或低配电脑。") {
+                                    DesktopTooltip("将识别节拍限频至 500 ms 的低 CPU 模式，适合多开模拟器或低配电脑以减轻系统负载。") {
                                         FilterChip(
                                             selected = draft.responseIntervalMillis == RESPONSE_INTERVAL_STANDARD,
                                             onClick = { draft = draft.copy(responseIntervalMillis = RESPONSE_INTERVAL_STANDARD) },
@@ -377,7 +383,9 @@ internal fun DesktopGlobalRulesEditor(
         AlertDialog(
             onDismissRequest = { confirmReset = false },
             title = { Text("恢复全部默认全局规则？") },
-            text = { Text("将全局规则字段恢复为默认值；需点击「保存全局规则」才会生效。") },
+            text = {
+                Text("将所有全局规则字段恢复为默认值，包括已自定义的开局角色优先级（${draft.openingRosters.size} 个公会）与事件自定义分支覆盖；需点击「保存全局规则」才会生效。")
+            },
             confirmButton = { TextButton(onClick = { draft = LabyrinthGlobalRules(); confirmReset = false }) { Text("恢复默认") } },
             dismissButton = { TextButton(onClick = { confirmReset = false }) { Text("取消") } },
         )

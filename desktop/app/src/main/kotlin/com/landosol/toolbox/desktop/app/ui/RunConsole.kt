@@ -218,20 +218,10 @@ internal fun RunConsole(
                                 }
                             }
                             s.entry.scoreTargetStatus?.let { score ->
-                                val pct = formatReachProbability(score.probReachTarget)
                                 val badgeTone = if (score.willRetire) StatusTone.WARN else StatusTone.OK
-                                val suffix = if (score.willRetire) " · 准备撤退" else ""
-                                val upperText = if (score.hardUpperBound == Long.MAX_VALUE) "未确认（超预算）" else score.hardUpperBound.toString()
-                                val parts = buildList {
-                                    add("目标 ${score.targetScore}")
-                                    add("已确认 ${score.confirmedPts}")
-                                    add("上界 $upperText")
-                                    score.expectedScore?.let { add("期望 $it") }
-                                    if (score.probReachTarget != null) add("达标率 $pct")
-                                }
                                 DesktopTooltip(score.reason) {
                                     StatusBadge(
-                                        parts.joinToString(" · ") + suffix,
+                                        formatScoreTargetBadge(score),
                                         tone = badgeTone,
                                     )
                                 }
@@ -469,6 +459,7 @@ internal fun RunReadiness(
     val ocrTelemetry by graph.ocr.telemetry.collectAsState()
     val incidentCount by graph.incidentCount.collectAsState()
     val preferences by graph.ux.preferences.state.collectAsState()
+    val sharedPreferences by settingsOwner.ux.preferences.state.collectAsState()
     val settings by settingsOwner.settings.state.collectAsState()
     val globalBattleModel by settingsOwner.battleModel.collectAsState()
     val workerBattleModel by graph.battleModel.collectAsState()
@@ -478,7 +469,9 @@ internal fun RunReadiness(
     var expanded by remember { mutableStateOf(false) }
     val missing = startMissing(selected, s.copy(busy = false, stopping = false), ocr is OcrEngineStatus.Ready, hasGoals, credentials[s.task.selectedAccount?.id], resolution)
     val needsConfirmation = selected in listOf(DesktopTask.BATCH, DesktopTask.ENTRY)
-    val confirmed = settings.gameSettingsConfirmed && preferences.animationConfirmedVersion == AppVersion.name
+    val confirmed = settings.gameSettingsConfirmed &&
+        (preferences.animationConfirmedVersion == AppVersion.name ||
+            sharedPreferences.animationConfirmedVersion == AppVersion.name)
     val pendingConfirmation = needsConfirmation && !confirmed
     // Keep confirmation row visible after checking when it started unconfirmed in this session;
     // fold into expanded list when already confirmed beforehand.
@@ -603,25 +596,32 @@ internal fun RunReadiness(
         }
         if (showConfirmationRow) {
             if (expanded) HorizontalDivider(color = Line, modifier = Modifier.padding(vertical = 2.dp))
-            Row(
-                Modifier.fillMaxWidth().heightIn(min = 44.dp).semantics { contentDescription = "确认已关闭角色加入动画" }.toggleable(
-                    value = confirmed,
-                    enabled = !s.busy && !actions.working && !LocalTaskBusy.current,
-                    role = Role.Checkbox,
-                    onValueChange = { checked ->
-                        actions.run {
-                            settingsOwner.settings.update { it.copy(gameSettingsConfirmed = checked) }
-                            graph.ux.preferences.update { it.copy(animationConfirmedVersion = if (checked) AppVersion.name else "") }
-                        }
-                    },
-                ),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
-            ) {
-                Checkbox(confirmed, null, enabled = !s.busy && !actions.working, modifier = Modifier.size(28.dp))
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("已关闭角色加入动画", style = MaterialTheme.typography.bodySmall)
-                    Text("游戏内「黎明界设置」", style = MaterialTheme.typography.labelSmall, color = Muted)
+            val animationTip = "请在游戏内「黎明界 → 设置」关闭「播放角色加入动画」，以缩短进图与选人等待并防止识别卡在动画画面；勾选后会同步记录当前版本的确认状态。"
+            DesktopTooltip(animationTip, modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 44.dp).semantics { contentDescription = "确认已关闭角色加入动画" }.toggleable(
+                        value = confirmed,
+                        enabled = !s.busy && !actions.working && !LocalTaskBusy.current,
+                        role = Role.Checkbox,
+                        onValueChange = { checked ->
+                            actions.run {
+                                settingsOwner.settings.update { it.copy(gameSettingsConfirmed = checked) }
+                                graph.ux.preferences.update { it.copy(animationConfirmedVersion = if (checked) AppVersion.name else "") }
+                            }
+                        },
+                    ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    Checkbox(confirmed, null, enabled = !s.busy && !actions.working, modifier = Modifier.size(28.dp))
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        DesktopTooltipLabel(
+                            text = "已关闭角色加入动画",
+                            tooltip = animationTip,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Text("游戏内「黎明界设置」", style = MaterialTheme.typography.labelSmall, color = Muted)
+                    }
                 }
             }
         }
@@ -632,6 +632,21 @@ internal fun RunReadiness(
             }
         }
     }
+}
+
+internal fun formatScoreTargetBadge(score: LabyrinthScoreTargetStatus): String {
+    val upperText = if (score.hardUpperBound == Long.MAX_VALUE) "未确认（超预算）" else score.hardUpperBound.toString()
+    val suffix = if (score.willRetire) " · 准备撤退" else ""
+    val parts = buildList {
+        if (score.targetScore > 0L) add("目标 ${score.targetScore}")
+        add("已确认 ${score.confirmedPts}")
+        score.expectedScore?.let { add("期望 $it") }
+        add("上界 $upperText")
+        if (score.targetScore > 0L && score.probReachTarget != null) {
+            add("达标率 ${formatReachProbability(score.probReachTarget)}")
+        }
+    }
+    return parts.joinToString(" · ") + suffix
 }
 
 private fun battleModelReadiness(

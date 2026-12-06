@@ -24,7 +24,7 @@ enum class LabyrinthRouteEvaluationMode(val label: String, val summary: String) 
     ),
     OFFICIAL_SCORE_DP(
         label = "官方高分路线",
-        summary = "按官方结算分规则规划总分最高的连通路线，难度 5 至少经过 6 个地图 EX，并卡 Boss 名单与 3/5 区第 3 格偏好（默认推荐）",
+        summary = "按官方结算分规则规划总分最高的连通路线，难度 5 至少经过 6 个地图 EX，卡 Boss 名单与 3/5 区第 3 格偏好；开启 Path B 且局内更优路径差 ≥ 200 分时自动重规划（默认推荐）",
     ),
     LEGACY_TEMPLATE(
         label = "经典模板路线",
@@ -84,9 +84,7 @@ object LabyrinthRerollOptions {
         .filter { it.difficulty == LabyrinthBossDifficulty.EASY }
         .mapTo(linkedSetOf(), LabyrinthBossOption::unitId)
 
-    val defaultArea5BossIds: Set<Int> = area5Bosses
-        .filter { it.difficulty == LabyrinthBossDifficulty.EASY }
-        .mapTo(linkedSetOf(), LabyrinthBossOption::unitId)
+    val defaultArea5BossIds: Set<Int> = emptySet()
 
     fun maxUnlockedDifficulty(cleared: List<ClearedDifficulty>): Int =
         (cleared.maxOfOrNull(ClearedDifficulty::difficulty)?.plus(1) ?: 1).coerceAtMost(MAX_DIFFICULTY)
@@ -95,7 +93,7 @@ object LabyrinthRerollOptions {
     const val DEFAULT_DIFFICULTY = 5
     const val DEFAULT_PERFECT_START = true
     val DEFAULT_ROUTE_EVALUATION_MODE = LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP
-    const val DEFAULT_VALUE_ALLOWANCE = 1
+    const val DEFAULT_VALUE_ALLOWANCE = 0
     const val MAX_VALUE_ALLOWANCE = 3
     val defaultThirdBlockChoice = LabyrinthThirdBlockChoice.EITHER
     const val MAX_DIFFICULTY = 5

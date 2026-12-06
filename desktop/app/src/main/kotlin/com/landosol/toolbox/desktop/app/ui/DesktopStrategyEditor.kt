@@ -121,7 +121,7 @@ internal fun DesktopStrategyEditor(
                 when (group) {
                     StrategyGroup.SCORING -> {
                         if (desktopSettings.battleOnnxEnabled) {
-                            Message("当前已开启 ONNX 选队模型：EX / Boss 优先由「NN 规则」决策，本页评分权重仅用于普通战与模型回退兜底。", tone = StatusTone.INFO)
+                            Message("当前已开启 ONNX 选队模型：普通 / EX / Boss 战优先由内置 v3 模型决策，本页评分权重仅在关卡不受支持、低置信或模型回退时兜底。", tone = StatusTone.INFO)
                         }
                         Panel("个人评分与权重融合") {
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -140,7 +140,7 @@ internal fun DesktopStrategyEditor(
                                 range = 0..100,
                                 suffix = "%",
                                 enabled = !saving,
-                                tooltip = "规则编组时个人评分所占权重，剩余比例由下方系统五项权重决定（默认 70%）。开启 NN 时仅影响普通战与回退兜底。",
+                                tooltip = "规则编组时个人评分所占权重，按实际已评分角色的覆盖率加权折算（有效玩家权重 = 占比 × 覆盖率），剩余比例由下方系统五项权重决定（默认 70%）。开启 ONNX 后仅作不支持或回退兜底。",
                             ) { draft = draft.copy(playerWeight = it) }
                         }
                         Panel("系统评分相对权重（自动归一化）") {
@@ -202,7 +202,7 @@ internal fun DesktopStrategyEditor(
 
                     StrategyGroup.FORMATION -> {
                         if (desktopSettings.battleOnnxEnabled) {
-                            Message("当前已开启 ONNX 选队模型：EX / Boss 优先由「NN 规则」选队，下方偏好仅用于普通战与模型回退兜底；Boss 编组模式、重试与普战跳编队已归入「全局规则」。", tone = StatusTone.INFO)
+                            Message("当前已开启 ONNX 选队模型：普通 / EX / Boss 战优先由内置 v3 模型选队，下方偏好仅在关卡不受支持、低置信或模型回退时兜底；Boss 编组模式、重试与普战跳编队已归入「全局规则」。", tone = StatusTone.INFO)
                         }
                         Panel("前排生存门槛（三档）") {
                             val currentMode = draft.effectiveFrontlineSurvivalMode
@@ -247,7 +247,13 @@ internal fun DesktopStrategyEditor(
                             StrategySliderRow("削弱落后容忍量", draft.debuffPivotTolerance, 0..5, "层", !saving, tooltip = "弱体印记比当前最高未满印记落后不超过该层数时允许转追（默认 2 层）。") { draft = draft.copy(debuffPivotTolerance = it) }
                         }
                         Panel("遗物印记优先级") {
-                            Text("留空使用内置顺序；能一次跨到 15 层的选项始终优先。", style = MaterialTheme.typography.bodySmall, color = Muted)
+                            DesktopTooltipLabel(
+                                text = "留空使用内置顺序；能一次跨到 15 层的选项始终优先。",
+                                tooltip = "仅在多个遗物选择收益相近时按此处顺序决出先后；能一次跨过 15 层质变档位的选项始终拥有最高优先级。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Muted,
+                                wrapWithTooltip = true,
+                            )
                             DesktopRelicPriorityEditor(draft.relicMarkPriority, !saving) { draft = draft.copy(relicMarkPriority = it) }
                         }
                         Panel("事件战斗胜率估值") {
@@ -288,7 +294,9 @@ internal fun DesktopStrategyEditor(
         AlertDialog(
             onDismissRequest = { confirmReset = false },
             title = { Text("恢复默认普通规则？") },
-            text = { Text("将当前方案的普通规则字段恢复为默认值（不影响「全局规则」）；需点击「保存配置」才会覆盖当前方案。") },
+            text = {
+                Text("将当前方案的所有普通规则字段与个人角色评分（当前已自定义 ${draft.personalRoleScores.size} 项）恢复为默认值（不影响「全局规则」）；需点击「保存配置」才会覆盖当前方案。")
+            },
             confirmButton = {
                 TextButton(onClick = {
                     draft = LabyrinthStrategySettings().withGlobalRules(saved.extractGlobalRules())
@@ -324,7 +332,13 @@ internal fun StrategySliderRow(
     DesktopTooltip(tooltip, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = if (enabled) LocalContentColor.current else Muted)
+                DesktopTooltipLabel(
+                    text = label,
+                    tooltip = tooltip,
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (enabled) LocalContentColor.current else Muted,
+                )
                 TextButton(
                     onClick = { onChange((value - 1).coerceAtLeast(range.first)) },
                     enabled = enabled && value > range.first,
@@ -384,7 +398,12 @@ internal fun StrategySwitchRow(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(label, style = MaterialTheme.typography.bodyMedium, color = if (enabled) LocalContentColor.current else Muted)
+                DesktopTooltipLabel(
+                    text = label,
+                    tooltip = tooltip,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (enabled) LocalContentColor.current else Muted,
+                )
                 Text(detail, style = MaterialTheme.typography.bodySmall, color = Muted)
             }
             Switch(checked = checked, onCheckedChange = null, enabled = enabled)
@@ -417,7 +436,12 @@ internal fun StrategyRadioCard(
                 RadioButton(selected = selected, onClick = null, enabled = enabled, modifier = Modifier.size(22.dp))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                        DesktopTooltipLabel(
+                            text = label,
+                            tooltip = tooltip,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
                         Text(summary, style = MaterialTheme.typography.labelSmall, color = if (selected) Accent else Muted)
                     }
                     Text(detail, style = MaterialTheme.typography.bodySmall, color = Muted)

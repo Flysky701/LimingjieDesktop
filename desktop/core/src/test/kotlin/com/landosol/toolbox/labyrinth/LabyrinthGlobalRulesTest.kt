@@ -7,7 +7,11 @@ class LabyrinthGlobalRulesTest {
     @Test fun `defaults match strategy settings defaults and helpers agree`() {
         val defaults = LabyrinthGlobalRules()
         val strategyDefaults = LabyrinthStrategySettings()
+        assertEquals(LabyrinthBossTeamMode.SINGLE_TEAM, defaults.bossTeamMode)
+        assertEquals(0, defaults.singleBossRetryCountBeforeMulti)
         assertEquals(3, defaults.refreshFromArea)
+        assertEquals(LabyrinthSpecialEquipmentMode.OFF, defaults.specialEquipmentMode)
+        assertEquals(setOf(LabyrinthCombatKind.EX, LabyrinthCombatKind.BOSS), defaults.specialEquipmentKinds)
         assertEquals(strategyDefaults.extractGlobalRules(), defaults)
         assertEquals(strategyDefaults.shopPlanningPolicy(), defaults.shopPlanningPolicy())
         assertEquals(strategyDefaults.configuredEventChoiceOverrides(), defaults.configuredEventChoiceOverrides())

@@ -49,7 +49,7 @@ internal fun SharedDeviceManager(
         Column(Modifier.fillMaxSize()) {
             TextButton(onClick = { details = null }) { Text("← 返回设备管理") }
             CompositionLocalProvider(LocalTaskBusy provides (state.busy || detailView.busy)) {
-                Box(Modifier.weight(1f)) { DevicesPage(detailView, managed = true) }
+                Box(Modifier.weight(1f)) { DevicesPage(detailView, managed = true, settingsOwner = global) }
             }
         }
         return

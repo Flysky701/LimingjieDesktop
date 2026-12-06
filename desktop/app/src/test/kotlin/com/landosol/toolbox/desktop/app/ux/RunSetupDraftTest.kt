@@ -18,10 +18,11 @@ class RunSetupDraftTest {
         val draft=RunSetupDraft(source,listOf(DesktopGoal(1,3,false)))
         assertEquals("账号凭据缺失",startMissing(DesktopTask.REROLL,RunConsoleState(task=source),true,true,false))
         assertEquals("正在检查账号凭据",startMissing(DesktopTask.READ,RunConsoleState(task=source),true,true,null))
-        draft.settings=draft.settings.copy(difficulty=2,routeEvaluationMode=LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP,valueAllowance=0,rerollUntilFound=false,maxAttempts="800")
+        draft.settings=draft.settings.copy(difficulty=2,routeEvaluationMode=LabyrinthRouteEvaluationMode.VALUE_ROUTE,valueAllowance=2,rerollUntilFound=false,maxAttempts="800")
         assertNull(draft.validationError(source))
         val merged = draft.settingsToSave(source)
-        assertEquals(LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP, merged.routeEvaluationMode)
+        assertEquals(LabyrinthRouteEvaluationMode.VALUE_ROUTE, merged.routeEvaluationMode)
+        assertEquals(2, merged.valueAllowance)
         assertEquals(setOf(319604),merged.area3BossIds)
         assertTrue(merged.area5BossIds.isEmpty())
         assertFalse(merged.retireExisting)
@@ -108,5 +109,72 @@ class RunSetupDraftTest {
         assertFalse(draft.dirty)
         assertEquals(50_000L, draft.settings.targetScore)
         assertEquals(listOf(DesktopGoal(3, 5, true)), draft.savedGoals())
+    }
+
+    @Test fun routeModeSwitchesUnifyThirdBlockChoiceAndPersistCustomNodePlan() {
+        val source = ready.copy(
+            routeEvaluationMode = LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP,
+            thirdBlockChoice = LabyrinthThirdBlockChoice.EVENT,
+            customNodePlan = LabyrinthCustomNodePlan(
+                area1Column3 = com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes.EVENT,
+                thirdBlockChoice = LabyrinthThirdBlockChoice.RELIC,
+            ),
+        )
+        val draft = RunSetupDraft(source, emptyList())
+        draft.settings = draft.settings.selectDesktopRouteMode(DesktopRouteMode.TEMPLATE)
+        assertEquals(LabyrinthRouteEvaluationMode.CUSTOM_NODES, draft.settings.routeEvaluationMode)
+        assertEquals(LabyrinthThirdBlockChoice.EVENT, draft.settings.customNodePlan.thirdBlockChoice)
+        assertEquals(com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes.EVENT, draft.settings.customNodePlan.area1Column3)
+
+        val saved = draft.settingsToSave(source)
+        assertEquals(LabyrinthRouteEvaluationMode.CUSTOM_NODES, saved.routeEvaluationMode)
+        assertEquals(LabyrinthThirdBlockChoice.EVENT, saved.customNodePlan.thirdBlockChoice)
+        assertEquals(com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes.EVENT, saved.customNodePlan.area1Column3)
+
+        // Switching strict off then back on preserves thirdBlockChoice cleanly.
+        val relaxed = saved.withTemplateStrict(false)
+        assertEquals(LabyrinthRouteEvaluationMode.LEGACY_TEMPLATE, relaxed.routeEvaluationMode)
+        assertFalse(relaxed.perfectStart)
+        assertEquals(LabyrinthThirdBlockChoice.EVENT, relaxed.thirdBlockChoice)
+        val restored = relaxed.withTemplateStrict(true)
+        assertEquals(LabyrinthRouteEvaluationMode.CUSTOM_NODES, restored.routeEvaluationMode)
+        assertTrue(restored.perfectStart)
+        assertEquals(LabyrinthThirdBlockChoice.EVENT, restored.customNodePlan.thirdBlockChoice)
+
+        // Switching from CUSTOM_NODES back to OFFICIAL_SCORE carries customNodePlan.thirdBlockChoice.
+        val backToOfficial = restored.copy(
+            customNodePlan = restored.customNodePlan.copy(thirdBlockChoice = LabyrinthThirdBlockChoice.RELIC),
+        ).selectDesktopRouteMode(DesktopRouteMode.OFFICIAL_SCORE)
+        assertEquals(LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP, backToOfficial.routeEvaluationMode)
+        assertEquals(LabyrinthThirdBlockChoice.RELIC, backToOfficial.thirdBlockChoice)
+    }
+
+    @Test fun scoreTargetBadgeOmitsZeroTargetAndProbabilityWhenUnset() {
+        val noTarget = LabyrinthScoreTargetStatus(
+            targetScore = 0L,
+            confirmedPts = 31_200L,
+            expectedScore = 51_800L,
+            hardUpperBound = 57_400L,
+            probReachTarget = 1.0,
+            willRetire = false,
+            usedModel = true,
+            reason = "未设置刷分目标",
+        )
+        assertEquals("已确认 31200 · 期望 51800 · 上界 57400", formatScoreTargetBadge(noTarget))
+
+        val withTarget = LabyrinthScoreTargetStatus(
+            targetScore = 50_000L,
+            confirmedPts = 31_200L,
+            expectedScore = 51_800L,
+            hardUpperBound = 57_400L,
+            probReachTarget = 0.654,
+            willRetire = false,
+            usedModel = true,
+            reason = "预计可达标",
+        )
+        assertEquals("目标 50000 · 已确认 31200 · 期望 51800 · 上界 57400 · 达标率 65.4%", formatScoreTargetBadge(withTarget))
+
+        val retiring = withTarget.copy(hardUpperBound = 49_000L, probReachTarget = 0.0, willRetire = true)
+        assertEquals("目标 50000 · 已确认 31200 · 期望 51800 · 上界 49000 · 达标率 0% · 准备撤退", formatScoreTargetBadge(retiring))
     }
 }

@@ -537,7 +537,7 @@ internal fun EngineStatusPills(
     var pathBMenu by remember { mutableStateOf(false) }
 
     Box {
-        DesktopTooltip("本地 ONNX 神经网络战斗选队开关（EX / Boss 生效，默认开启）。点击可快速开关或进入策略页调整风格。") {
+        DesktopTooltip("本地 ONNX 神经网络战斗选队开关（内置 v3 模型覆盖普通 / EX / Boss 战，默认开启；关卡不受支持或低置信时回退「普通规则」）。点击可快速开关或进入策略页调整风格。") {
             ContextPill(nnLabel, nnTone, onClick = { nnMenu = true })
         }
         DropdownMenu(nnMenu && LocalControlVisible.current, { nnMenu = false }) {
@@ -547,7 +547,7 @@ internal fun EngineStatusPills(
                         Text(if (settings.battleOnnxEnabled) "已启用 ONNX 战斗选队" else "已关闭 ONNX 战斗选队（使用规则）")
                         Text(
                             applied.bundleId?.let { "模型包：$it · $styleLabel · 下局生效" }
-                                ?: (applied.detail ?: "EX / Boss 生效 · $styleLabel · 下局生效"),
+                                ?: (applied.detail ?: "普通 / EX / Boss 生效 · $styleLabel · 下局生效"),
                             style = MaterialTheme.typography.labelSmall,
                             color = Muted,
                         )
@@ -566,7 +566,7 @@ internal fun EngineStatusPills(
     }
 
     Box {
-        DesktopTooltip("Path B 官方结算分全局规划开关（商店 / 角色 / 遗物 / 事件生效，默认开启）。点击可快速开关或前往策略页。") {
+        DesktopTooltip("Path B 官方结算分全局规划开关（商店 / 角色 / 遗物 / 事件生效，默认开启；局内更优路线预期收益差 ≥ 200 分时自动重规划）。点击可快速开关或前往策略页。") {
             ContextPill(
                 text = if (settings.pathBPlanningEnabled) "Path B 开" else "Path B 关",
                 tone = if (settings.pathBPlanningEnabled) StatusTone.OK else StatusTone.NEUTRAL,
@@ -578,7 +578,7 @@ internal fun EngineStatusPills(
                 text = {
                     Column {
                         Text(if (settings.pathBPlanningEnabled) "已启用 Path B 全局规划" else "已关闭 Path B 全局规划")
-                        Text("角色 / 遗物 / 商店 / 事件 · 下局生效", style = MaterialTheme.typography.labelSmall, color = Muted)
+                        Text("角色 / 遗物 / 商店 / 事件 · ≥ 200 分重规划 · 下局生效", style = MaterialTheme.typography.labelSmall, color = Muted)
                     }
                 },
                 onClick = {

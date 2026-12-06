@@ -51,12 +51,15 @@ class DesktopLabyrinthConfigurationStore(private val decodeLegacyLibrary: (JsonE
 
         return AtomicConfigStore(
             directory.resolve("settings/strategies.json").takeUnless { transient }, StrategyLibrary.serializer(), ::initialLibrary,
-            schemaVersion = 3, validate = StrategyLibrary::validate, onRecovered = onRecovered,
-            legacyFormat = LegacyConfigFormat("version") { version, document ->
+            schemaVersion = StrategyLibrary.CURRENT_SCHEMA_VERSION,
+            validate = StrategyLibrary::validate,
+            onRecovered = onRecovered,
+            legacyFormat = LegacyConfigFormat("version", maxVersion = 2) { version, document ->
                 val library = decodeLegacyLibrary(requireNotNull(document["library"]))
                 val upgraded = if (version == 1) library.copy(rerolls = legacySnapshot()?.rerolls ?: legacyRerolls()) else library
                 upgraded.migrateGlobalRulesIfNeeded()
             },
+            migrateSchema = { fromVersion, library -> library.migrateFromSchemaVersion(fromVersion) },
         )
     }
 }

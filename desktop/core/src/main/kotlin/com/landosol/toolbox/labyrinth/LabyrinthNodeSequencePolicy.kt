@@ -14,7 +14,7 @@ data class LabyrinthCustomNodePlan(
     val area3Column4: Int = LabyrinthNodeTypes.LINK,
     val area4Column2: Int = LabyrinthNodeTypes.LINK,
     val area4Column7: Int = LabyrinthNodeTypes.LINK,
-    val thirdBlockChoice: LabyrinthThirdBlockChoice = LabyrinthThirdBlockChoice.RELIC,
+    val thirdBlockChoice: LabyrinthThirdBlockChoice = LabyrinthRerollOptions.defaultThirdBlockChoice,
 ) {
     fun validationError(): String? {
         val characterOrEvent = setOf(LabyrinthNodeTypes.LINK, LabyrinthNodeTypes.EVENT)

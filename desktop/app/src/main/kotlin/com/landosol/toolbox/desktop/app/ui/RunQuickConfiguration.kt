@@ -23,7 +23,7 @@ import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes
 internal enum class DesktopRouteMode(val label: String, val summary: String) {
     OFFICIAL_SCORE(
         label = "官方高分路线",
-        summary = "按官方结算分规则规划总分最高的连通路线，难度 5 至少经过 6 个地图 EX，并卡 Boss 名单与 3/5 区第 3 格偏好（默认推荐）",
+        summary = "按官方结算分规则规划总分最高的连通路线，难度 5 至少经过 6 个地图 EX，卡 Boss 名单与 3/5 区第 3 格偏好；开启 Path B 且局内更优路径差 ≥ 200 分时自动重规划（默认推荐）",
     ),
     VALUE(
         label = "高价值路线",
@@ -59,38 +59,58 @@ internal fun LabyrinthRerollSettings.isTemplateStrict(): Boolean = when (routeEv
     else -> true
 }
 
-internal fun LabyrinthRerollSettings.selectDesktopRouteMode(mode: DesktopRouteMode): LabyrinthRerollSettings = when (mode) {
-    DesktopRouteMode.VALUE -> copy(routeEvaluationMode = LabyrinthRouteEvaluationMode.VALUE_ROUTE)
-    DesktopRouteMode.OFFICIAL_SCORE -> copy(routeEvaluationMode = LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP)
-    DesktopRouteMode.TEMPLATE -> {
-        if (routeEvaluationMode == LabyrinthRouteEvaluationMode.LEGACY_TEMPLATE ||
-            routeEvaluationMode == LabyrinthRouteEvaluationMode.CUSTOM_NODES
-        ) {
-            this
-        } else {
-            copy(routeEvaluationMode = LabyrinthRouteEvaluationMode.CUSTOM_NODES, perfectStart = true)
+internal fun LabyrinthRerollSettings.effectiveThirdBlockChoice(): LabyrinthThirdBlockChoice =
+    if (routeEvaluationMode == LabyrinthRouteEvaluationMode.CUSTOM_NODES) customNodePlan.thirdBlockChoice
+    else thirdBlockChoice
+
+internal fun LabyrinthRerollSettings.selectDesktopRouteMode(mode: DesktopRouteMode): LabyrinthRerollSettings {
+    val activeThird = effectiveThirdBlockChoice()
+    return when (mode) {
+        DesktopRouteMode.VALUE -> copy(
+            routeEvaluationMode = LabyrinthRouteEvaluationMode.VALUE_ROUTE,
+            thirdBlockChoice = activeThird,
+        )
+        DesktopRouteMode.OFFICIAL_SCORE -> copy(
+            routeEvaluationMode = LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP,
+            thirdBlockChoice = activeThird,
+        )
+        DesktopRouteMode.TEMPLATE -> {
+            if (routeEvaluationMode == LabyrinthRouteEvaluationMode.LEGACY_TEMPLATE ||
+                routeEvaluationMode == LabyrinthRouteEvaluationMode.CUSTOM_NODES
+            ) {
+                this
+            } else {
+                copy(
+                    routeEvaluationMode = LabyrinthRouteEvaluationMode.CUSTOM_NODES,
+                    perfectStart = true,
+                    customNodePlan = customNodePlan.copy(thirdBlockChoice = activeThird),
+                )
+            }
         }
     }
 }
 
 internal fun LabyrinthRerollSettings.withTemplateStrict(
     strict: Boolean,
-    preserveLegacyThirdBlock: Boolean = false,
+    preserveLegacyThirdBlock: Boolean = true,
 ): LabyrinthRerollSettings {
+    val activeThird = effectiveThirdBlockChoice()
     if (!strict) {
-        return copy(routeEvaluationMode = LabyrinthRouteEvaluationMode.LEGACY_TEMPLATE, perfectStart = false)
+        return copy(
+            routeEvaluationMode = LabyrinthRouteEvaluationMode.LEGACY_TEMPLATE,
+            perfectStart = false,
+            thirdBlockChoice = activeThird,
+        )
     }
-    val nextPlan = if (preserveLegacyThirdBlock &&
-        routeEvaluationMode == LabyrinthRouteEvaluationMode.LEGACY_TEMPLATE &&
-        !customNodePlan.hasCustomSlots()
-    ) {
-        customNodePlan.copy(thirdBlockChoice = thirdBlockChoice)
+    val nextPlan = if (preserveLegacyThirdBlock) {
+        customNodePlan.copy(thirdBlockChoice = activeThird)
     } else {
         customNodePlan
     }
     return copy(
         routeEvaluationMode = LabyrinthRouteEvaluationMode.CUSTOM_NODES,
         perfectStart = true,
+        thirdBlockChoice = activeThird,
         customNodePlan = nextPlan,
     )
 }
@@ -134,6 +154,15 @@ internal class RunSetupDraft(state: LabyrinthUiState, goals: List<DesktopGoal>) 
     // In particular, a late account load or advanced form save must keep its Boss/custom-node rules.
     fun settingsToSave(state: LabyrinthUiState): LabyrinthRerollSettings {
         val current = state.rerollSettings()
+        val nextCustomNodePlan = if (settings.customNodePlan != savedSettings.customNodePlan) {
+            if (settings.customNodePlan.copy(thirdBlockChoice = savedSettings.customNodePlan.thirdBlockChoice) == savedSettings.customNodePlan) {
+                current.customNodePlan.copy(thirdBlockChoice = settings.customNodePlan.thirdBlockChoice)
+            } else {
+                settings.customNodePlan
+            }
+        } else {
+            current.customNodePlan
+        }
         return current.copy(
             difficulty = if (settings.difficulty != savedSettings.difficulty) settings.difficulty else current.difficulty,
             routeEvaluationMode = if (settings.routeEvaluationMode != savedSettings.routeEvaluationMode) {
@@ -143,6 +172,8 @@ internal class RunSetupDraft(state: LabyrinthUiState, goals: List<DesktopGoal>) 
             },
             valueAllowance = if (settings.valueAllowance != savedSettings.valueAllowance) settings.valueAllowance else current.valueAllowance,
             perfectStart = if (settings.perfectStart != savedSettings.perfectStart) settings.perfectStart else current.perfectStart,
+            thirdBlockChoice = if (settings.thirdBlockChoice != savedSettings.thirdBlockChoice) settings.thirdBlockChoice else current.thirdBlockChoice,
+            customNodePlan = nextCustomNodePlan,
             rerollUntilFound = if (settings.rerollUntilFound != savedSettings.rerollUntilFound) settings.rerollUntilFound else current.rerollUntilFound,
             maxAttempts = if (settings.maxAttempts != savedSettings.maxAttempts) settings.maxAttempts else current.maxAttempts,
             strictProbabilityScreening = if (settings.strictProbabilityScreening != savedSettings.strictProbabilityScreening)
@@ -273,12 +304,18 @@ internal fun RunTaskSetup(
                             ) { draft.settings = draft.settings.copy(valueAllowance = it) }
                         }
                         DesktopRouteMode.OFFICIAL_SCORE -> {
+                            val officialTip = "按官方结算分自动选最高分连通路径；难度 5 默认至少经过 6 个地图 EX；开启 Path B 且局内更优路径预期差 ≥ 200 分时会自动重规划。调整 Boss 名单或 3/5 区第 3 格请点「开局与路线」。"
                             DesktopTooltip(
-                                text = "按官方结算分自动选最高分连通路径；难度 5 默认筛选至少 6 个地图 EX。调整 Boss 名单或 3/5 区第 3 格请点「开局与路线」。",
+                                text = officialTip,
                                 modifier = Modifier.weight(1f),
                             ) {
                                 Column(Modifier.fillMaxWidth()) {
-                                    Text("模式说明", style = MaterialTheme.typography.bodySmall, color = Muted)
+                                    DesktopTooltipLabel(
+                                        text = "模式说明",
+                                        tooltip = officialTip,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Muted,
+                                    )
                                     Text(
                                         "按官方结算分自动选最高分路径",
                                         style = MaterialTheme.typography.bodySmall,
@@ -289,9 +326,15 @@ internal fun RunTaskSetup(
                             }
                         }
                         DesktopRouteMode.TEMPLATE -> {
-                            Column(Modifier.weight(1f)) {
-                                Text("模板规则", style = MaterialTheme.typography.bodySmall, color = Muted)
-                                DesktopTooltip("勾选：逐列匹配标准或自定义节点模板（点「开局与路线」调整列位）；取消：不限格子，仅筛选 Boss 名单") {
+                            val templateTip = "勾选：逐列匹配标准或自定义节点模板（点「开局与路线」调整列位）；取消：不限格子，仅筛选 Boss 名单。"
+                            DesktopTooltip(templateTip, modifier = Modifier.weight(1f)) {
+                                Column(Modifier.fillMaxWidth()) {
+                                    DesktopTooltipLabel(
+                                        text = "模板规则",
+                                        tooltip = templateTip,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Muted,
+                                    )
                                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 34.dp)) {
                                         Checkbox(
                                             checked = draft.settings.isTemplateStrict(),
@@ -322,9 +365,14 @@ internal fun RunTaskSetup(
                 }
 
                 if (!draft.settings.rerollUntilFound) {
-                    DesktopTooltip("关闭「刷到目标为止」后的单轮筛图上限（1–${LabyrinthRerollOptions.MAX_ATTEMPTS} 次），达到上限仍未命中则停止。") {
+                    val attemptsTip = "关闭「刷到目标为止」后的单轮筛图上限（1–${LabyrinthRerollOptions.MAX_ATTEMPTS} 次），达到上限仍未命中则停止。"
+                    DesktopTooltip(attemptsTip) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text("最大尝试次数", style = MaterialTheme.typography.bodySmall)
+                            DesktopTooltipLabel(
+                                text = "最大尝试次数",
+                                tooltip = attemptsTip,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
                             RunNumberInput(
                                 value = draft.settings.maxAttempts,
                                 change = { value ->
@@ -352,9 +400,14 @@ internal fun RunTaskSetup(
                 }
                 val targetScoreError = draft.settings.targetScore.takeIf { it > LabyrinthRerollOptions.MAX_TARGET_SCORE }
                     ?.let { "刷分目标不能超过 ${LabyrinthRerollOptions.MAX_TARGET_SCORE}" }
-                DesktopTooltip("输入最终结算总分目标（如 50000），开局与局内 DP 判为无法达标时自动撤退重刷；留空或 0 表示关闭（新手默认关闭，避免低练度号反复重刷）。") {
+                val targetScoreTip = "最终结算总分的下界目标（如 50000；留空或 0 表示关闭）。开局与局内若确认分数上界或达标概率无法达到该下界，会自动撤退重刷；即使已经达到下界，仍会继续买空商店、正常追求更高分（不会提前收手）。"
+                DesktopTooltip(targetScoreTip) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("刷分目标", style = MaterialTheme.typography.bodySmall)
+                        DesktopTooltipLabel(
+                            text = "刷分目标",
+                            tooltip = targetScoreTip,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
                         RunNumberInput(
                             value = targetScoreInput,
                             change = { value ->
@@ -368,21 +421,32 @@ internal fun RunTaskSetup(
                             placeholder = "0（关闭）",
                         )
                         Text(
-                            targetScoreError ?: "最终结算总分 · 0 关闭",
+                            targetScoreError ?: "最终结算总分下界 · 0 关闭",
                             style = MaterialTheme.typography.bodySmall,
                             color = if (targetScoreError != null) MaterialTheme.colorScheme.error else Muted,
                         )
                     }
                 }
 
-                DesktopTooltip("仅填写「刷分目标」后生效。关闭时只要该图理论上能达标就放行；勾选后会额外卡开局 ≥ 1%、局内 ≥ 2% 达标率，刷图次数会明显变多，新手保持关闭即可。") {
+                val strictScreeningEnabled = canEditSettings && draft.settings.targetScore > 0L
+                val strictScreeningTip = if (draft.settings.targetScore > 0L) {
+                    "关闭时只要该图理论上界能达到下界目标就放行；开启后会额外要求开局 ≥ 1%、局内 ≥ 2% 达标率，刷图次数会明显变多，新手保持关闭即可。"
+                } else {
+                    "需先填写大于 0 的「刷分目标」才可开启。开启后会额外要求开局 ≥ 1%、局内 ≥ 2% 达标率。"
+                }
+                DesktopTooltip(strictScreeningTip) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(
                             checked = draft.settings.strictProbabilityScreening,
                             onCheckedChange = { draft.settings = draft.settings.copy(strictProbabilityScreening = it) },
-                            enabled = canEditSettings,
+                            enabled = strictScreeningEnabled,
                         )
-                        Text("严格概率筛图（开局至少 1%，局内至少 2%）", style = MaterialTheme.typography.bodySmall)
+                        DesktopTooltipLabel(
+                            text = "严格概率筛图（开局至少 1%，局内至少 2%）",
+                            tooltip = strictScreeningTip,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (strictScreeningEnabled) LocalContentColor.current else Muted,
+                        )
                     }
                 }
                 highScoreTargetHint(draft.settings.targetScore)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
@@ -568,7 +632,7 @@ private fun GoalCell(
                 placeholder = "跳过",
             )
             Box {
-                DesktopTooltip("按通关计：完整通关 1 次才扣减剩余次数（推荐）；按开局计：筛到目标开局即计 1 次。") {
+                DesktopTooltip("按通关计：仅完整通关才计 1 次（推荐）；按开局计：正常通关或连败达上限结束时计 1 次，刷分未达标撤退、异常中止与手动停止不计入次数。") {
                     TextButton(
                         onClick = { modes = true },
                         enabled = enabled,
@@ -605,10 +669,23 @@ private fun <T> RunChoice(
     change: (T) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(3.dp)) {
-        Text(label, style = MaterialTheme.typography.bodySmall, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Box {
-            DesktopTooltip(tooltip, modifier = Modifier.fillMaxWidth()) {
+    DesktopTooltip(tooltip, modifier = modifier) {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    label,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (!tooltip.isNullOrBlank()) HelpHintBadge()
+            }
+            Box {
                 OutlinedButton(
                     onClick = { expanded = true },
                     enabled = enabled,
@@ -619,15 +696,15 @@ private fun <T> RunChoice(
                     Text(value, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
                     Symbol("expand_more", modifier = Modifier.size(16.dp))
                 }
-            }
-            DropdownMenu(expanded && LocalControlVisible.current, { expanded = false }) {
-                options.forEach { option ->
-                    DesktopTooltip(
-                        text = optionTooltip?.invoke(option),
-                        delayMillis = 150,
-                        placement = DesktopTooltipPlacement.END,
-                    ) {
-                        DropdownMenuItem(text = { Text(optionLabel(option)) }, onClick = { expanded = false; change(option) })
+                DropdownMenu(expanded && LocalControlVisible.current, { expanded = false }) {
+                    options.forEach { option ->
+                        DesktopTooltip(
+                            text = optionTooltip?.invoke(option),
+                            delayMillis = 150,
+                            placement = DesktopTooltipPlacement.END,
+                        ) {
+                            DropdownMenuItem(text = { Text(optionLabel(option)) }, onClick = { expanded = false; change(option) })
+                        }
                     }
                 }
             }

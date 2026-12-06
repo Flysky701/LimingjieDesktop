@@ -158,13 +158,14 @@ internal fun DesktopRerollSettingsDialog(
                         }
                         DesktopRouteMode.OFFICIAL_SCORE -> {
                             Text(
-                                "按官方结算分规则规划最高分路线（难度 5 至少经过 6 个地图 EX）；下方 Boss 名单与 3/5 区第 3 格偏好仍作为硬筛选条件。",
+                                "按官方结算分规则规划最高分路线（难度 5 至少经过 6 个地图 EX；开启 Path B 且局内更优路径预期差 ≥ 200 分时自动重规划）；下方 Boss 名单与 3/5 区第 3 格偏好仍作为硬筛选条件。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Muted,
                             )
                         }
                         DesktopRouteMode.TEMPLATE -> {
-                            DesktopTooltip("勾选后逐列严格匹配模板格子；取消后仅按下方 Boss 名单筛图，不限制具体格子。", modifier = Modifier.fillMaxWidth()) {
+                            val strictTip = "勾选后逐列严格匹配模板格子；取消后仅按下方 Boss 名单筛图，不限制具体格子。"
+                            DesktopTooltip(strictTip, modifier = Modifier.fillMaxWidth()) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Checkbox(
                                         checked = draft.isTemplateStrict(),
@@ -172,7 +173,11 @@ internal fun DesktopRerollSettingsDialog(
                                         enabled = editable,
                                     )
                                     Column(Modifier.weight(1f)) {
-                                        Text("严格匹配列位模板", style = MaterialTheme.typography.bodyMedium)
+                                        DesktopTooltipLabel(
+                                            text = "严格匹配列位模板",
+                                            tooltip = strictTip,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                        )
                                         Text(
                                             "勾选后按下方各列节点逐列严格匹配连通路线；取消勾选则不限制格子与第 3 格，仅筛选下方 Boss 名单。",
                                             style = MaterialTheme.typography.bodySmall,
@@ -205,9 +210,13 @@ internal fun DesktopRerollSettingsDialog(
 
                     HorizontalDivider(color = Line)
                     val thirdBlockActive = !(activeMode == DesktopRouteMode.TEMPLATE && !draft.isTemplateStrict())
-                    val useCustomThird = draft.routeEvaluationMode == LabyrinthRouteEvaluationMode.CUSTOM_NODES
-                    val currentThird = if (useCustomThird) draft.customNodePlan.thirdBlockChoice else draft.thirdBlockChoice
-                    Text("区域 3 / 5 第三格偏好（遗物 vs 事件）", style = MaterialTheme.typography.labelLarge)
+                    val currentThird = draft.effectiveThirdBlockChoice()
+                    DesktopTooltipLabel(
+                        text = "区域 3 / 5 第三格偏好（遗物 vs 事件）",
+                        tooltip = "控制区域 3 和区域 5 第 3 格在遗物格与事件格之间的筛选偏好，切换路线模式时会同步保留。",
+                        style = MaterialTheme.typography.labelLarge,
+                        wrapWithTooltip = true,
+                    )
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         LabyrinthThirdBlockChoice.entries.forEach { choice ->
                             val choiceTooltip = when (choice) {
@@ -222,11 +231,10 @@ internal fun DesktopRerollSettingsDialog(
                                 FilterChip(
                                     selected = currentThird == choice,
                                     onClick = {
-                                        draft = if (useCustomThird) {
-                                            draft.copy(customNodePlan = draft.customNodePlan.copy(thirdBlockChoice = choice))
-                                        } else {
-                                            draft.copy(thirdBlockChoice = choice)
-                                        }
+                                        draft = draft.copy(
+                                            thirdBlockChoice = choice,
+                                            customNodePlan = draft.customNodePlan.copy(thirdBlockChoice = choice),
+                                        )
                                     },
                                     label = { Text(choice.label) },
                                     enabled = editable && thirdBlockActive,
@@ -257,8 +265,14 @@ internal fun DesktopRerollSettingsDialog(
                             targetScoreInput = if (draft.targetScore > 0L) draft.targetScore.toString() else ""
                         }
                     }
-                    Text("刷分目标（DP 自动撤退门禁）", style = MaterialTheme.typography.labelLarge)
-                    DesktopTooltip("留空或 0 表示关闭（新手默认关闭，避免低练度号反复重刷进不去图）；冲高分时可填 50000 等目标总分。", modifier = Modifier.fillMaxWidth()) {
+                    val targetScoreTip = "设置最终结算总分的下界目标（0–${LabyrinthRerollOptions.MAX_TARGET_SCORE}；留空或 0 表示关闭）。开局与局内若确认分数上界或达标概率无法达到该下界，会自动撤退重刷；即使已经达到下界，仍会继续买空商店、正常追求更高分（不会提前收手）。"
+                    DesktopTooltipLabel(
+                        text = "刷分目标（DP 自动撤退下界）",
+                        tooltip = targetScoreTip,
+                        style = MaterialTheme.typography.labelLarge,
+                        wrapWithTooltip = true,
+                    )
+                    DesktopTooltip(targetScoreTip, modifier = Modifier.fillMaxWidth()) {
                         Row(
                             Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -278,50 +292,90 @@ internal fun DesktopRerollSettingsDialog(
                                 modifier = Modifier.width(180.dp),
                             )
                             Text(
-                                "按游戏最终结算总分设置目标（0–${LabyrinthRerollOptions.MAX_TARGET_SCORE}，0 为关闭）。开局筛选与局内实时 DP 判定无法达标时自动撤退并重刷下一局。",
+                                "按最终结算总分设置下界目标（0 为关闭）。若上界或概率无法达标则自动撤退重刷；已满足下界后仍会买空商店并继续冲击更高分。",
                                 Modifier.weight(1f),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Muted,
                             )
                         }
                     }
+                    val strictScreeningEnabled = editable && draft.targetScore > 0L
+                    val strictScreeningTip = if (draft.targetScore > 0L) {
+                        "关闭时只要该图理论上界能达到下界目标就放行；开启后会额外要求开局 ≥ 1%、局内 ≥ 2% 达标率，刷图次数会明显变多，新手保持关闭即可。"
+                    } else {
+                        "需先填写大于 0 的「刷分目标」才可开启。开启后会额外要求开局 ≥ 1%、局内 ≥ 2% 达标率。"
+                    }
+                    DesktopTooltip(strictScreeningTip, modifier = Modifier.fillMaxWidth()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = draft.strictProbabilityScreening,
+                                onCheckedChange = { draft = draft.copy(strictProbabilityScreening = it) },
+                                enabled = strictScreeningEnabled,
+                            )
+                            Column(Modifier.weight(1f)) {
+                                DesktopTooltipLabel(
+                                    text = "严格概率筛图（开局至少 1%，局内至少 2%）",
+                                    tooltip = strictScreeningTip,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (strictScreeningEnabled) LocalContentColor.current else Muted,
+                                )
+                                Text(
+                                    if (draft.targetScore > 0L) "要求开局与局内达标概率满足门槛，否则提前撤退重刷。"
+                                    else "填写大于 0 的刷分目标后可启用。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Muted,
+                                )
+                            }
+                        }
+                    }
+                    highScoreTargetHint(draft.targetScore)?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = Muted) }
                 }
 
                 Panel("Boss 名单过滤（不勾选即全部接受）") {
-                    DesktopTooltip("默认只选【简单】Boss，通关率最高且 3 区更容易一刀拿满金币；勾选越多越容易出图，但高难 Boss 翻车风险更高。", modifier = Modifier.fillMaxWidth()) {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                            BossChecklistColumn(
-                                title = "区域 3 Boss",
-                                options = state.area3BossOptions,
-                                selectedIds = draft.area3BossIds,
-                                enabled = editable,
-                                modifier = Modifier.weight(1f),
-                                onToggle = { id ->
-                                    draft = draft.copy(
-                                        area3BossIds = if (id in draft.area3BossIds) draft.area3BossIds - id else draft.area3BossIds + id,
-                                    )
-                                },
-                                onClear = { draft = draft.copy(area3BossIds = emptySet()) },
+                    val bossTip = "默认区域 3 仅选【简单】Boss 以提高 3 区单队一刀 +2,300 金币的概率，区域 5 默认不限；不勾选即全部接受，勾选范围越宽越容易出图，但高难 Boss 翻车风险更高。"
+                    DesktopTooltip(bossTip, modifier = Modifier.fillMaxWidth()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            DesktopTooltipLabel(
+                                text = "默认 3 区限【简单】Boss，5 区不限",
+                                tooltip = bossTip,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Muted,
                             )
-                            BossChecklistColumn(
-                                title = "区域 5 Boss",
-                                options = state.area5BossOptions,
-                                selectedIds = draft.area5BossIds,
-                                enabled = editable,
-                                modifier = Modifier.weight(1f),
-                                onToggle = { id ->
-                                    draft = draft.copy(
-                                        area5BossIds = if (id in draft.area5BossIds) draft.area5BossIds - id else draft.area5BossIds + id,
-                                    )
-                                },
-                                onClear = { draft = draft.copy(area5BossIds = emptySet()) },
-                            )
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                                BossChecklistColumn(
+                                    title = "区域 3 Boss",
+                                    options = state.area3BossOptions,
+                                    selectedIds = draft.area3BossIds,
+                                    enabled = editable,
+                                    modifier = Modifier.weight(1f),
+                                    onToggle = { id ->
+                                        draft = draft.copy(
+                                            area3BossIds = if (id in draft.area3BossIds) draft.area3BossIds - id else draft.area3BossIds + id,
+                                        )
+                                    },
+                                    onClear = { draft = draft.copy(area3BossIds = emptySet()) },
+                                )
+                                BossChecklistColumn(
+                                    title = "区域 5 Boss",
+                                    options = state.area5BossOptions,
+                                    selectedIds = draft.area5BossIds,
+                                    enabled = editable,
+                                    modifier = Modifier.weight(1f),
+                                    onToggle = { id ->
+                                        draft = draft.copy(
+                                            area5BossIds = if (id in draft.area5BossIds) draft.area5BossIds - id else draft.area5BossIds + id,
+                                        )
+                                    },
+                                    onClear = { draft = draft.copy(area5BossIds = emptySet()) },
+                                )
+                            }
                         }
                     }
                 }
 
                 Panel("刷取上限与撤退规则") {
-                    DesktopTooltip("持续协议筛图直到命中满足路线与 Boss 条件的开局；遇异常会安全停机（默认推荐）。", modifier = Modifier.fillMaxWidth()) {
+                    val untilFoundTip = "持续协议筛图直到命中满足路线与 Boss 条件的开局；遇异常会安全停机（默认推荐）。"
+                    DesktopTooltip(untilFoundTip, modifier = Modifier.fillMaxWidth()) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(
                                 checked = draft.rerollUntilFound,
@@ -329,18 +383,27 @@ internal fun DesktopRerollSettingsDialog(
                                 enabled = editable,
                             )
                             Column(Modifier.weight(1f)) {
-                                Text("刷到目标为止", style = MaterialTheme.typography.bodyMedium)
+                                DesktopTooltipLabel(
+                                    text = "刷到目标为止",
+                                    tooltip = untilFoundTip,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
                                 Text("持续刷新直到满足路线与 Boss 条件；遇到状态异常或连续撤退失败会安全停止。", style = MaterialTheme.typography.bodySmall, color = Muted)
                             }
                         }
                     }
-                    DesktopTooltip("仅关闭「刷到目标为止」时生效，达到次数仍未命中则停止本次刷图。", modifier = Modifier.fillMaxWidth()) {
+                    val maxAttemptsTip = "仅关闭「刷到目标为止」时生效，达到次数仍未命中则停止本次刷图。"
+                    DesktopTooltip(maxAttemptsTip, modifier = Modifier.fillMaxWidth()) {
                         Row(
                             Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            Text("最大尝试次数", style = MaterialTheme.typography.bodyMedium)
+                            DesktopTooltipLabel(
+                                text = "最大尝试次数",
+                                tooltip = maxAttemptsTip,
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
                             OutlinedTextField(
                                 value = draft.maxAttempts,
                                 onValueChange = { value ->
@@ -357,7 +420,8 @@ internal fun DesktopRerollSettingsDialog(
                         }
                     }
                     HorizontalDivider(color = Line)
-                    DesktopTooltip("若账号已有不符合目标的旧开局，允许自动撤退并重开；若当前有想手动打完的局，请先取消勾选。", modifier = Modifier.fillMaxWidth()) {
+                    val retireTip = "若账号已有不符合目标的旧开局，允许自动撤退并重开；若当前有想手动打完的局，请先取消勾选。"
+                    DesktopTooltip(retireTip, modifier = Modifier.fillMaxWidth()) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(
                                 checked = draft.retireExisting,
@@ -365,7 +429,11 @@ internal fun DesktopRerollSettingsDialog(
                                 enabled = editable,
                             )
                             Column(Modifier.weight(1f)) {
-                                Text("允许彻底撤退当前开局", style = MaterialTheme.typography.bodyMedium)
+                                DesktopTooltipLabel(
+                                    text = "允许彻底撤退当前开局",
+                                    tooltip = retireTip,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
                                 Text("只撤退已确认不符合目标的开局；请求发出后若断线会保留检查点并在重连后核对。", style = MaterialTheme.typography.bodySmall, color = Muted)
                             }
                         }

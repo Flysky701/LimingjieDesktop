@@ -120,14 +120,14 @@ data class LabyrinthStrategySettings(
     val frontlineSurvivalGateEnabled: Boolean = false,
     /** Opt-in reuse of a confirmed full team on the first attempt of a normal battle. */
     val normalBattleSkipTeamSelectionEnabled: Boolean = false,
-    /** Boss battle composition mode. Multi-team is the product default. */
-    val bossTeamMode: LabyrinthBossTeamMode = LabyrinthBossTeamMode.MULTI_TEAM,
+    /** Boss battle composition mode. Single-team with immediate multi-team fallback is the product default. */
+    val bossTeamMode: LabyrinthBossTeamMode = LabyrinthBossTeamMode.SINGLE_TEAM,
     /** Boss-only soft preference: favor a coherent physical or magic damage system. */
     val preferPureBossDamageSystem: Boolean = true,
     /** Single-team Boss fallback: after the configured retries are exhausted, retry in multi-team mode. */
     val singleBossFallbackToMultiAfterThreeFailures: Boolean = true,
     /** Number of "重新挑战" taps allowed in single-team Boss mode before switching to multi-team. */
-    val singleBossRetryCountBeforeMulti: Int = 2,
+    val singleBossRetryCountBeforeMulti: Int = 0,
     /** After the third failed combat attempt, abandon the run and start rerolling via the API. */
     val rerollAfterThreeBattleFailures: Boolean = true,
     val baselineLastArea: Int = 3,
@@ -167,11 +167,11 @@ data class LabyrinthStrategySettings(
      * 需要自动穿戴特别装备的关卡类型，取值就是既有的 [LabyrinthCombatKind]：普通 = NORMAL、
      * EX = EX、BOSS = BOSS），不另造第二套枚举或字符串。
      *
-     * 默认三类全选：一旦选中「自动穿戴」就必须有可执行的关卡类型，空集合是校验错误。
+     * 默认仅勾选 EX / BOSS：一旦选中「自动穿戴」就必须有可执行的关卡类型，空集合是校验错误。
      * 这个集合是**显式**的——空集合在执行侧一律解释为「不执行」，绝不等价于「全部关卡」。
      */
     val specialEquipmentKinds: Set<LabyrinthCombatKind> =
-        setOf(LabyrinthCombatKind.NORMAL, LabyrinthCombatKind.EX, LabyrinthCombatKind.BOSS),
+        setOf(LabyrinthCombatKind.EX, LabyrinthCombatKind.BOSS),
     /**
      * 识别节拍：多久从采集流里取一帧做识别。
      *

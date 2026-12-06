@@ -13,6 +13,7 @@ import com.landosol.toolbox.desktop.app.ui.theme.DesktopTheme
 import com.landosol.toolbox.desktop.device.*
 import com.landosol.toolbox.desktop.ocr.OcrEngineStatus
 import com.landosol.toolbox.desktop.platform.DesktopSettings
+import com.landosol.toolbox.desktop.platform.PreferredTouchMode
 import com.landosol.toolbox.labyrinth.LabyrinthUiState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.json.*
@@ -60,6 +61,101 @@ class RunReadinessUiTest {
         } finally { compose.runOnIdle { runtime.close(); global.close() } }
     }
 
+    @Test fun settingsAnimationConfirmationSyncsVersionAndUnblocksRunReadiness() {
+        val worker = ReadinessPort(runtime = true)
+        val host = ReadinessPort(runtime = false)
+        val runtime = ControlSessionUi(worker)
+        val global = ControlSessionUi(host)
+        var showSettings by mutableStateOf(true)
+        try {
+            compose.setContent {
+                DesktopTheme(DesktopPreferences()) {
+                    if (showSettings) {
+                        SettingsPage(global, {}, {}, shared = true)
+                    } else {
+                        RunReadiness(runtime, worker.console, DesktopTask.BATCH, true, {}, global)
+                    }
+                }
+            }
+            compose.onNodeWithText("运行环境").performClick()
+            compose.onNodeWithContentDescription("设置页确认已关闭角色加入动画").assertIsOff()
+            compose.onNodeWithContentDescription("设置页确认已关闭角色加入动画").performClick()
+            compose.waitUntil(5_000) {
+                global.settings.state.value.gameSettingsConfirmed &&
+                    global.ux.preferences.state.value.animationConfirmedVersion == AppVersion.name
+            }
+            compose.onNodeWithContentDescription("设置页确认已关闭角色加入动画").assertIsOn()
+            assertEquals(listOf(ControlOps.SETTINGS_PATCH, ControlOps.PREFS_PATCH), host.requests.toList())
+
+            compose.runOnIdle { showSettings = false }
+            compose.onNodeWithText("准备完成").assertIsDisplayed()
+            compose.onNodeWithText("待确认游戏设置").assertDoesNotExist()
+        } finally { compose.runOnIdle { runtime.close(); global.close() } }
+    }
+
+    @Test fun managedDevicesPageRoutesTouchModePatchToGlobalHost() {
+        val worker = ReadinessPort(runtime = true)
+        val host = ReadinessPort(runtime = false)
+        val runtime = ControlSessionUi(worker)
+        val global = ControlSessionUi(host)
+        try {
+            compose.setContent {
+                DesktopTheme(DesktopPreferences()) {
+                    DevicesPage(runtime, managed = true, settingsOwner = global)
+                }
+            }
+            compose.onNodeWithText("兼容模式").performClick()
+            compose.waitUntil(5_000) {
+                global.settings.state.value.touchMode == PreferredTouchMode.COMPATIBILITY
+            }
+            assertEquals(listOf(ControlOps.SETTINGS_PATCH), host.requests.toList())
+            assertTrue("worker must never receive SETTINGS_PATCH", worker.requests.isEmpty())
+            compose.onNodeWithText("请在全局", substring = true).assertDoesNotExist()
+        } finally { compose.runOnIdle { runtime.close(); global.close() } }
+    }
+
+    @Test fun sharedSettingsStopCaptureDisablesWithoutWorkerAndRoutesToActiveWorker() {
+        val worker = ReadinessPort(runtime = true)
+        val host = ReadinessPort(runtime = false)
+        val runtime = ControlSessionUi(worker)
+        val global = ControlSessionUi(host)
+        var captureTarget by mutableStateOf<ControlSessionUi?>(null)
+        try {
+            compose.setContent {
+                DesktopTheme(DesktopPreferences()) {
+                    SettingsPage(global, {}, {}, shared = true, captureTarget = captureTarget)
+                }
+            }
+            compose.onNodeWithText("数据库与本地数据").performClick()
+            compose.onNodeWithText("停止截图").assertIsNotEnabled()
+            assertFalse(ControlOps.CAPTURE_STOP in host.requests)
+
+            compose.runOnIdle { captureTarget = runtime }
+            compose.onNodeWithText("停止截图").assertIsEnabled()
+            compose.onNodeWithText("停止截图").performClick()
+            compose.waitUntil(5_000) { ControlOps.CAPTURE_STOP in worker.requests }
+            assertFalse(ControlOps.CAPTURE_STOP in host.requests)
+        } finally { compose.runOnIdle { runtime.close(); global.close() } }
+    }
+
+    @Test fun rerollDialogShowsStrictProbabilityScreeningDisabledUntilTargetScorePositive() {
+        val host = ReadinessPort(runtime = false)
+        val global = ControlSessionUi(host)
+        try {
+            compose.setContent {
+                DesktopTheme(DesktopPreferences()) {
+                    DesktopRerollSettingsDialog(global, host.console.task, busy = false, onClose = {})
+                }
+            }
+            val strictCheckbox = hasClickAction() and isToggleable() and hasAnySibling(hasText("严格概率筛图", substring = true))
+            compose.onNodeWithText("严格概率筛图", substring = true).performScrollTo().assertIsDisplayed()
+            compose.onNode(strictCheckbox).assertIsNotEnabled()
+
+            compose.onNodeWithText("0（关闭），如 50000").performScrollTo().performTextInput("50000")
+            compose.onNode(strictCheckbox).assertIsEnabled()
+        } finally { compose.runOnIdle { global.close() } }
+    }
+
     /** Synthetic snapshots only; a runtime rejects shared settings exactly as the real service does. */
     private class ReadinessPort(private val runtime: Boolean) : ControlSessionPort {
         override val instanceId = if (runtime) "runtime" else "global"
@@ -88,11 +184,18 @@ class RunReadinessUiTest {
                 ControlOps.SETTINGS_PATCH -> {
                     check(!runtime) { "请在全局账号、策略或设置页修改共享数据" }
                     val previous = ControlModelCodec.decode<DesktopSettings>(snapshots.value.getValue("settings"))
-                    snapshots.value = JsonObject(snapshots.value + ("settings" to ControlModelCodec.encode(previous.copy(gameSettingsConfirmed = args.getValue("gameSettingsConfirmed").jsonPrimitive.boolean))))
+                    val updated = previous.copy(
+                        gameSettingsConfirmed = args["gameSettingsConfirmed"]?.jsonPrimitive?.booleanOrNull ?: previous.gameSettingsConfirmed,
+                        touchMode = args["touchMode"]?.jsonPrimitive?.contentOrNull?.let(PreferredTouchMode::valueOf) ?: previous.touchMode,
+                    )
+                    snapshots.value = JsonObject(snapshots.value + ("settings" to ControlModelCodec.encode(updated)))
                 }
                 ControlOps.PREFS_PATCH -> {
                     val previous = ControlModelCodec.decode<DesktopPreferences>(snapshots.value.getValue("preferences"))
                     snapshots.value = JsonObject(snapshots.value + ("preferences" to ControlModelCodec.encode(previous.copy(animationConfirmedVersion = args.getValue("animationConfirmedVersion").jsonPrimitive.content))))
+                }
+                ControlOps.CAPTURE_STOP -> {
+                    check(runtime) { "全局数据服务不执行设备任务，请使用对应设备的运行页" }
                 }
             }
             return JsonObject(emptyMap())

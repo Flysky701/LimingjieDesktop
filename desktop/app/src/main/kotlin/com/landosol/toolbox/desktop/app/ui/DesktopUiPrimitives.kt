@@ -19,9 +19,12 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
@@ -56,7 +59,7 @@ internal fun DesktopTooltip(
     content: @Composable () -> Unit,
 ) {
     if (text.isNullOrBlank()) {
-        content()
+        if (modifier === Modifier) content() else Box(modifier) { content() }
         return
     }
     val tooltipPlacement = when (placement) {
@@ -83,7 +86,7 @@ internal fun DesktopTooltip(
             ) {
                 Text(
                     text,
-                    Modifier.widthIn(max = 280.dp).padding(horizontal = 10.dp, vertical = 7.dp),
+                    Modifier.widthIn(max = 320.dp).padding(horizontal = 10.dp, vertical = 7.dp),
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
@@ -93,6 +96,66 @@ internal fun DesktopTooltip(
         tooltipPlacement = tooltipPlacement,
         content = content,
     )
+}
+
+@Composable
+internal fun HelpHintBadge(
+    modifier: Modifier = Modifier,
+    tint: Color = Muted.copy(alpha = 0.72f),
+) {
+    Canvas(modifier.size(14.dp)) {
+        val stroke = 1.15.dp.toPx()
+        val radius = (size.minDimension - stroke) / 2f
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        drawCircle(color = tint, radius = radius, center = Offset(cx, cy), style = Stroke(width = stroke))
+        drawCircle(color = tint, radius = radius * 0.15f, center = Offset(cx, cy - radius * 0.36f))
+        drawLine(
+            color = tint,
+            start = Offset(cx, cy - radius * 0.06f),
+            end = Offset(cx, cy + radius * 0.44f),
+            strokeWidth = 1.25.dp.toPx(),
+            cap = StrokeCap.Round,
+        )
+    }
+}
+
+@Composable
+internal fun DesktopTooltipLabel(
+    text: String,
+    tooltip: String?,
+    modifier: Modifier = Modifier,
+    style: TextStyle = MaterialTheme.typography.bodyMedium,
+    color: Color = LocalContentColor.current,
+    fontWeight: FontWeight? = null,
+    maxLines: Int = Int.MAX_VALUE,
+    overflow: TextOverflow = TextOverflow.Clip,
+    wrapWithTooltip: Boolean = false,
+) {
+    val labelRow: @Composable () -> Unit = {
+        Row(
+            modifier = if (wrapWithTooltip) Modifier else modifier,
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = text,
+                style = style,
+                color = color,
+                fontWeight = fontWeight,
+                maxLines = maxLines,
+                overflow = overflow,
+            )
+            if (!tooltip.isNullOrBlank()) {
+                HelpHintBadge()
+            }
+        }
+    }
+    if (wrapWithTooltip) {
+        DesktopTooltip(tooltip, modifier = modifier) { labelRow() }
+    } else {
+        labelRow()
+    }
 }
 
 internal fun inferStatusTone(text: String): StatusTone = when {
