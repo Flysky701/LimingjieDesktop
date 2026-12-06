@@ -84,6 +84,7 @@ tasks.matching { it.name == "kspKotlin" }.configureEach {
     }
 }
 tasks.test {
+    systemProperty("limingjie.test.versionName", project.version.toString())
     if (!providers.gradleProperty("full").isPresent) {
         exclude(
             "**/*Replay*Test*", "**/*FixtureTest*", "**/*EvidenceTest*",

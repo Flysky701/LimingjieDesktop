@@ -4,9 +4,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class AppVersionTest {
-    @Test fun `the shipped version is the one this branch declares`() {
-        assertEquals("2.1.1", AppVersion.name)
-        assertEquals(20101, AppVersion.code)
+    @Test fun `the shipped version is the one the build declares`() {
+        assertEquals(System.getProperty("limingjie.test.versionName"), AppVersion.name)
+        assertEquals(BuildConfig.VERSION_CODE, AppVersion.code)
     }
 
     @Test fun `every surface prints one label`() {
