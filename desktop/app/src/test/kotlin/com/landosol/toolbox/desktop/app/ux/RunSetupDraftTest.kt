@@ -176,5 +176,11 @@ class RunSetupDraftTest {
 
         val retiring = withTarget.copy(hardUpperBound = 49_000L, probReachTarget = 0.0, willRetire = true)
         assertEquals("目标 50000 · 已确认 31200 · 期望 51800 · 上界 49000 · 达标率 0% · 准备撤退", formatScoreTargetBadge(retiring))
+
+        val settledNoTarget = noTarget.copy(confirmedPts = 54_000L, settledScore = 54_820L)
+        assertEquals("实得 54820 · 账本 54000", formatScoreTargetBadge(settledNoTarget))
+
+        val settledWithTarget = withTarget.copy(confirmedPts = 54_000L, settledScore = 54_820L)
+        assertEquals("目标 50000 · 实得 54820 · 账本 54000", formatScoreTargetBadge(settledWithTarget))
     }
 }

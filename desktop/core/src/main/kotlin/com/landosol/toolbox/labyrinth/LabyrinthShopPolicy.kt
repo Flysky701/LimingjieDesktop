@@ -36,7 +36,7 @@ internal fun LabyrinthShopItemMatch.shopBasePrice(): Int? = when (kind) {
     LabyrinthShopItemKind.ROLE_IMPRINT, LabyrinthShopItemKind.RELIC ->
         LabyrinthAlphaRupeeLedger.estimatedShopItemPrice(relicMatch?.rarity,
             kind == LabyrinthShopItemKind.ROLE_IMPRINT, choiceRoleImprint, false, false,
-            isPrincessFestivalImprint())
+            isPrincessFestivalImprint(), relicMatch?.relicId?.toIntOrNull())
     LabyrinthShopItemKind.UNKNOWN -> null
 }
 

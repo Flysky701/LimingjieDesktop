@@ -635,6 +635,14 @@ internal fun RunReadiness(
 }
 
 internal fun formatScoreTargetBadge(score: LabyrinthScoreTargetStatus): String {
+    score.settledScore?.let { settled ->
+        val parts = buildList {
+            if (score.targetScore > 0L) add("目标 ${score.targetScore}")
+            add("实得 $settled")
+            add("账本 ${score.confirmedPts}")
+        }
+        return parts.joinToString(" · ")
+    }
     val upperText = if (score.hardUpperBound == Long.MAX_VALUE) "未确认（超预算）" else score.hardUpperBound.toString()
     val suffix = if (score.willRetire) " · 准备撤退" else ""
     val parts = buildList {
