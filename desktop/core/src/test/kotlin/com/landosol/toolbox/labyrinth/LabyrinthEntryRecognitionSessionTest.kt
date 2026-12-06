@@ -88,7 +88,7 @@ class LabyrinthEntryRecognitionSessionTest {
             assertSame(reviewedGate, cache.get(host))
 
             val purchase = host.javaClass.declaredClasses.single { it.simpleName == "LedgerPurchase" }
-                .declaredConstructors.single().apply { isAccessible = true }.newInstance("offline-purchase", "40001", false)
+                .declaredConstructors.single().apply { isAccessible = true }.newInstance("offline-purchase", "40001", false, false)
             field("ledgerPurchase").set(host, purchase)
             call("commitLedgerPurchase", 5000L)
             assertTrue(dirty.get())

@@ -22,6 +22,7 @@ data class BattleExam(
     val blockId: Long? = null,
     val eventInstance: String? = null,
     val immediateAssets: Boolean = true,
+    val sequential: Boolean = false,
 ) {
     companion object {
         const val UNRECOGNIZED_QUEST = 0
@@ -61,6 +62,7 @@ data class PlanningState(
     val checkCancelled: (() -> Unit)? = null,
     val remainingPolicy: com.landosol.toolbox.labyrinth.LabyrinthRoutePolicy? = null,
     val openingRandomRelicObserved: Boolean? = null,
+    val concreteAssets: Boolean = true,
 ) {
     internal val discount: ShopDiscountModel get() = ShopDiscountModel(enhanceNodeIds?.contains(21) ?: enhanceNode21, 40003 in relicIds)
 }
@@ -185,14 +187,19 @@ private fun battlePoints(
     profile: BattlePassProfile,
     settings: ScoreSettings,
     difficulty: Int,
-): Double = exams.indices.sumOf { index ->
-    val exam = exams[index]
-    val pts = when {
-        exam.isBoss -> bossWinDeltaPts(settings, difficulty)
-        exam.isEx -> exWinDeltaPts(settings, difficulty)
-        else -> normalWinDeltaPts(settings, difficulty)
+): Double {
+    var survival = 1.0
+    return exams.indices.sumOf { index ->
+        val exam = exams[index]
+        val pts = when {
+            exam.isBoss -> bossWinDeltaPts(settings, difficulty)
+            exam.isEx -> exWinDeltaPts(settings, difficulty)
+            else -> normalWinDeltaPts(settings, difficulty)
+        }
+        val pass = profile.conditionalPassProbs[index]
+        if (exam.sequential) survival *= pass
+        exam.weight * pts * if (exam.sequential) survival else pass
     }
-    exam.weight * pts * profile.conditionalPassProbs[index]
 }
 
 @kotlinx.serialization.Serializable
@@ -276,7 +283,7 @@ fun evaluateRoleChoices(
         val collection = (after.confirmedPts - state.confirmedPts).toDouble()
         val shop = walletValue(after) - beforeShop
         RoleChoiceEval(id, collection + shop + battle, battle, collection, before?.pPass ?: 0.0,
-            profile?.pPass ?: 0.0, exams.isNotEmpty() && before != null && profile != null)
+            profile?.pPass ?: 0.0, exams.isNotEmpty() && before?.usedModel == true && profile?.usedModel == true)
     }.sortedWith(compareByDescending<RoleChoiceEval> { it.totalScore }.thenBy { it.characterId })
 }
 
@@ -317,7 +324,7 @@ fun evaluateRelicChoices(
         } else 0.0
         RelicChoiceEval(id, collection + (afterShop - beforeShop) + battle + markSynergy, battle, collection,
             discountDelta, markSynergy, before?.pPass ?: 0.0, profile?.pPass ?: 0.0,
-            exams.isNotEmpty() && before != null && profile != null)
+            exams.isNotEmpty() && before?.usedModel == true && profile?.usedModel == true)
     }.sortedWith(compareByDescending<RelicChoiceEval> { it.totalScore }.thenBy { it.relicId })
 }
 
@@ -331,13 +338,16 @@ data class EventBranchSpec(
     val newRelics: Int = 0,
     val elapsedSec: Double = 0.0,
     val battleKindWon: LabyrinthCombatKind? = null,
+    val terminalWipe: Boolean = false,
+    val usedRevive: Boolean = false,
+    val preserveConcreteAssets: Boolean = false,
 )
 
 /** Two draws without replacement. Keep named combat candidates, then group the other
  * draws by whether they add a collection award. Multiplicity preserves the original odds. */
 internal fun guildPairBranches(rankedPool: List<String>, owned: Set<String>, k: Int, gold: Int): List<EventBranchSpec> {
     if (rankedPool.size < 2) return listOf(EventBranchSpec(goldDelta = gold, characterIds = rankedPool,
-        newUnits = if (rankedPool.isEmpty()) 2 else 0))
+        newUnits = if (rankedPool.isEmpty()) 2 else 0, preserveConcreteAssets = true))
     data class Group(val id: String?, val anonymousUnits: Int, val size: Int)
     val unowned = rankedPool.filterNot(owned::contains)
     val groups = unowned.take(k).map { Group(it, 0, 1) } +
@@ -348,7 +358,8 @@ internal fun guildPairBranches(rankedPool: List<String>, owned: Set<String>, k: 
             val second = groups[j]
             val weight = if (i == j) first.size.toLong() * (first.size - 1) / 2 else first.size.toLong() * second.size
             if (weight > 0) add(EventBranchSpec(weight.toDouble() / pairs, gold,
-                characterIds = listOfNotNull(first.id, second.id), newUnits = first.anonymousUnits + second.anonymousUnits))
+                characterIds = listOfNotNull(first.id, second.id), newUnits = first.anonymousUnits + second.anonymousUnits,
+                preserveConcreteAssets = true))
         }
     }
 }
@@ -366,12 +377,24 @@ data class EventOptionSpec(
     }
 }
 
+/** An arena defeat consumes the available charge and retries the same fight once. */
+internal fun EventOptionSpec.attempts(revive: Boolean): List<EventBranchSpec> {
+    if (!revive || branches.none { it.terminalWipe }) return branches
+    return branches.flatMap { first ->
+        if (!first.terminalWipe) listOf(first) else branches.map { retry ->
+            retry.copy(probability = first.probability * retry.probability, usedRevive = true,
+                elapsedSec = first.elapsedSec + BattleTimingModel().retrySec + timeSec + retry.elapsedSec)
+        }
+    }
+}
+
 data class EventChoiceOutcome(
     val probability: Double,
     val state: PlanningState,
     val elapsedSec: Double,
     val choices: List<Int>,
     val branchIndices: List<Int>,
+    val terminalWipe: Boolean = false,
 )
 
 data class EventChoiceEval(
@@ -393,6 +416,7 @@ private fun checkProbabilityMass(probabilities: Iterable<Double>) {
 }
 
 private val eventRanking = compareByDescending<EventChoiceEval> { it.totalScore }
+    .thenByDescending { it.collectionDeltaPts + it.shopDeltaPts + it.battleDeltaPts }
     .thenBy { it.expectedTimeSec }.thenBy { it.choiceId }
 
 internal fun applyEventBranch(state: PlanningState, principal: Int, branch: EventBranchSpec,
@@ -420,43 +444,54 @@ internal fun applyEventBranch(state: PlanningState, principal: Int, branch: Even
     }
     val ticks = state.scoreRemainder + battleBase.toLong() * settings.scoreRates.getValue(state.difficulty)
     return awardCollections(state.copy(alphaRupee = gold, walletEvidence = shiftedWallet,
+        concreteAssets = state.concreteAssets && (branch.preserveConcreteAssets || (branch.newUnits == 0 && branch.newRelics == 0)),
+        reviveAvailable = state.reviveAvailable && !branch.usedRevive, reviveUsed = state.reviveUsed + if (branch.usedRevive) 1 else 0,
         confirmedPts = state.confirmedPts + ticks / 100, scoreRemainder = (ticks % 100).toInt()), settings, branch.characterIds,
         branch.relicIds, branch.newUnits, branch.newRelics, relicMarks)
 }
 
+private val arenaEventIds = setOf(1105, 1109, 1113, 1117)
+
 /** Production event variants extend the unchanged cross-language reference tree. */
-internal fun officialEventTree(normal: Double, ex: Double, guild9: Boolean): Map<Int, List<EventOptionSpec>> {
+internal fun officialEventTree(
+    normal: Double,
+    ex: Double,
+    guild9: Boolean,
+    hasBattleGoldBonus: Boolean = false,
+    battleRemainingSec: Double = 54.0,
+): Map<Int, List<EventOptionSpec>> {
     val tree = defaultEventTree(normal, ex).toMutableMap()
     for (event in 1101..1104) tree[event] = (1..2).map { slot ->
         EventOptionSpec(event * 10 + slot, listOf(EventBranchSpec(goldDelta = 200, newUnits = 2)))
-    }
-    for (event in listOf(1105, 1109, 1113, 1117)) tree[event] = tree.getValue(event).map { option ->
-        option.copy(branches = option.branches.mapIndexed { index, branch ->
-            if (index == 0) branch.copy(battleKindWon =
-                if (option.choiceId % 10 == 1) LabyrinthCombatKind.NORMAL else LabyrinthCombatKind.EX) else branch
-        })
     }
     tree[1108] = listOf(
         EventOptionSpec(11081, listOf(EventBranchSpec(0.5, newRelics = 1), EventBranchSpec(0.5, newUnits = 2))),
         EventOptionSpec(11082, listOf(EventBranchSpec(goldDelta = 1000))),
     )
-    tree[1110] = listOf(
-        EventOptionSpec(11101, listOf(EventBranchSpec(1.0 / 3, goldDelta = 3000), EventBranchSpec(2.0 / 3, goldDelta = 1000))),
-    )
+    tree[1110] = (11101..11103).map { choice ->
+        EventOptionSpec(choice, listOf(EventBranchSpec(1.0 / 3, goldDelta = 3000), EventBranchSpec(2.0 / 3, goldDelta = 1000)))
+    }
     tree[1111] = listOf(
         EventOptionSpec(11111, listOf(EventBranchSpec(goldDelta = 2000))),
         EventOptionSpec(11112, listOf(EventBranchSpec(newRelics = 1))),
     )
     tree[1112] = listOf(
         EventOptionSpec(11121, listOf(EventBranchSpec(goldDelta = 2000))),
-        EventOptionSpec(11122, listOf(
-            EventBranchSpec(1.0 / 3, newUnits = 3),
-            EventBranchSpec(1.0 / 3, newUnits = 4),
-            EventBranchSpec(1.0 / 3, newUnits = 5),
-        )),
+        EventOptionSpec(11122, (2..4).map { EventBranchSpec(1.0 / 3, characterIds = listOf("1047"), newUnits = it) }),
     )
-    return if (!guild9) tree else tree.mapValues { (_, options) -> options.map { option ->
-        option.copy(branches = option.branches.map { it.copy(goldDelta = it.goldDelta * 7 / 10) })
+    val effects = EnhancementEffects(if (hasBattleGoldBonus) setOf(41) else emptySet(), if (guild9) setOf(40009) else emptySet())
+    return tree.mapValues { (id, options) -> options.map { option ->
+        option.copy(branches = option.branches.mapIndexed { index, branch ->
+            val prize = if (guild9) branch.goldDelta * 7 / 10 else branch.goldDelta
+            if (id !in arenaEventIds) branch.copy(goldDelta = prize)
+            else if (index == 1) branch.copy(goldDelta = 0, terminalWipe = true)
+            else {
+                val kind = if (option.choiceId % 10 == 1) LabyrinthCombatKind.NORMAL else LabyrinthCombatKind.EX
+                branch.copy(newUnits = 1, newRelics = if (kind == LabyrinthCombatKind.EX) 1 else 0,
+                    goldDelta = requireNotNull(BattleIncomeRules.goldOnWin(kind, 1, battleRemainingSec, false, effects,
+                        BattleEncounterOrigin.EVENT, prize)))
+            }
+        })
     } }
 }
 
@@ -504,6 +539,13 @@ fun evaluateEventOptions(
         for (outcome in outcomes) {
             checkPlanningCancellation(state.checkCancelled)
             val (prob, after, elapsed) = outcome
+            if (outcome.terminalWipe) {
+                direct -= prob * state.confirmedPts
+                shop -= prob * initialShop
+                battle -= prob * initialBattle
+                time += prob * elapsed
+                continue
+            }
             if (continuation != null) {
                 val suffix = suffixes.getOrPut(after) { continuation(after) }
                 usedModel = usedModel || suffix.usedModel
@@ -523,7 +565,9 @@ fun evaluateEventOptions(
             time += prob * (elapsed + (profile?.expectedTimeSec ?: 0.0))
             if (initialProfile != null && profile != null) battle += prob * (points(profile) - initialBattle)
             usedModel = usedModel || profile?.usedModel == true
-            if (targetScore > 0 && profile != null) {
+            if (targetScore > 0) {
+                val pass = if (exams.isEmpty()) 1.0 else profile?.pPass
+                    ?: requireNotNull(passProfile(after, exams.map { it.copy(immediateAssets = false) }, null)).pPass
                 val shopHit = { pts: Double ->
                     futureScoreDistribution.entries.sumOf { (extra, p) ->
                         if (after.confirmedPts + pts + extra >= targetScore) p else 0.0
@@ -531,7 +575,7 @@ fun evaluateEventOptions(
                 }
                 val hitGivenPass = distribution?.entries?.sumOf { (pts, p) -> p * shopHit(pts.toDouble()) }
                     ?: shopHit(balance)
-                hit += prob * profile.pPass * hitGivenPass
+                hit += prob * pass * hitGivenPass
             }
         }
         val total = if (targetScore > 0) hit - lambdaRate * time else direct + shop + battle
@@ -546,12 +590,12 @@ fun evaluateEventOptions(
         val wallet = start.state.alphaRupee
         if ((wallet ?: 0) < option.conditionValue) return@mapNotNull null
         val principal = if (deductConditionPrincipal) option.conditionValue else 0
-        val outcomes = option.branches.flatMapIndexed { index, branch ->
+        val outcomes = option.attempts(start.state.reviveAvailable).flatMapIndexed { index, branch ->
             checkPlanningCancellation(state.checkCancelled)
             if (branch.probability == 0.0) return@flatMapIndexed emptyList()
             val after = applyEventBranch(start.state, principal, branch, settings, relicMarks)
             val leaf = EventChoiceOutcome(branch.probability, after, start.elapsedSec + option.timeSec + branch.elapsedSec,
-                start.choices + option.choiceId, start.branchIndices + index)
+                start.choices + option.choiceId, start.branchIndices + index, branch.terminalWipe)
             val next = branch.nextEventId ?: return@flatMapIndexed listOf(leaf)
             require(next !in visiting) { "Cycle in event chain at $next" }
             val nextOptions = requireNotNull(eventTree[next]) { "Missing event options for $next" }

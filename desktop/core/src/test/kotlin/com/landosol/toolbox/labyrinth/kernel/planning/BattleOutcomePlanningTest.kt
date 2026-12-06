@@ -58,7 +58,7 @@ class BattleOutcomePlanningTest {
         assertEquals(0, BattleIncomeRules.goldOnWin(LabyrinthCombatKind.BOSS, null, null, true, all))
         assertNull(BattleIncomeRules.goldOnWin(LabyrinthCombatKind.BOSS, null, 40.0, false, none))
         assertNull(BattleIncomeRules.goldOnWin(LabyrinthCombatKind.NORMAL, 1, null, false, none))
-        assertEquals(1000, BattleIncomeRules.goldOnWin(LabyrinthCombatKind.EX, 1, 40.0, false, all,
+        assertEquals(1735, BattleIncomeRules.goldOnWin(LabyrinthCombatKind.EX, 1, 40.0, false, all,
             BattleEncounterOrigin.EVENT, eventAward = 1000))
     }
 

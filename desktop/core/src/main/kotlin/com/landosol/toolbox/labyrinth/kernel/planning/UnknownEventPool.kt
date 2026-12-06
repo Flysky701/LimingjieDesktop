@@ -1,7 +1,5 @@
 package com.landosol.toolbox.labyrinth.kernel.planning
 
-import com.landosol.toolbox.labyrinth.LabyrinthCombatKind
-
 /** Root cards seen on each floor. The 2xxx/3xxx cards are continuations of a single draw.
  * The catalogue supplies outcomes but no server draw weights, so each eligible root has one vote. */
 private val eventRoots = mapOf(
@@ -12,17 +10,28 @@ private val eventRoots = mapOf(
     5 to listOf(1314, 1315, 1316, 1117),
 )
 
-internal data class UnknownEventReward(val base: Long, val coins: Int, val collection: Boolean)
+internal data class UnknownEventReward(val base: Long, val coins: Int, val collection: Boolean,
+    val wipe: Boolean = false, val usedRevive: Boolean = false, val extraSeconds: Double = 0.0, val addsJun: Boolean = false)
 
-internal class UnknownEventPool(private val settings: ScoreSettings, exWinProb: Double) {
-    // Apply 40009 to receipts after selecting the branch. Stakes are always paid in full.
-    private val tree = officialEventTree(1.0, exWinProb, false)
-    private val cache = mutableMapOf<Triple<Int, Boolean, Int>, Map<UnknownEventReward, Double>>()
-    private val ceilingCache = mutableMapOf<Triple<Int, Boolean, Int>, List<UnknownEventReward>>()
+internal class UnknownEventPool(private val settings: ScoreSettings, exWinProb: Double, hasBattleGoldBonus: Boolean = false) {
+    private val trees = listOf(false, true).associateWith { officialEventTree(1.0, exWinProb, it, hasBattleGoldBonus) }
+    private val ceilingTrees = listOf(false, true).associateWith {
+        officialEventTree(1.0, 1.0, it, hasBattleGoldBonus, battleRemainingSec = 90.0)
+    }
+    private data class Draw(val area: Int, val reduced: Boolean, val funds: Int, val hasFutureShop: Boolean,
+        val ownsJun: Boolean, val revive: Boolean)
+    private val cache = mutableMapOf<Draw, Map<UnknownEventReward, Double>>()
+    private val ceilingCache = mutableMapOf<Draw, List<UnknownEventReward>>()
+
+    private fun collection(branch: EventBranchSpec, ownsJun: Boolean): Long {
+        val named = branch.characterIds.count { it != "1047" || !ownsJun }
+        return (branch.newUnits + named).toLong() * settings.unitPts + branch.newRelics.toLong() * settings.relicPts
+    }
 
     fun walletDependent(area: Int, reduced: Boolean) = reduced && 1316 in eventRoots.getValue(area)
 
-    fun outcomes(area: Int, reduced: Boolean, wallet: Int): Map<UnknownEventReward, Double> {
+    fun outcomes(area: Int, reduced: Boolean, wallet: Int, hasFutureShop: Boolean = true,
+        ownedRoles: Set<String> = emptySet(), revive: Boolean = false): Map<UnknownEventReward, Double> {
         // A reduced 2000 prize leaves a 600 shortfall for round two. Winning that
         // round leaves a total net 2200, requiring 1800 starting coins for round three.
         val funds = when {
@@ -30,11 +39,12 @@ internal class UnknownEventPool(private val settings: ScoreSettings, exWinProb: 
             wallet < 1800 -> 600
             else -> 1800
         }
-        return cache.getOrPut(Triple(area, reduced, funds)) { aggregate(area, reduced, funds) }
+        val draw = Draw(area, reduced, funds, hasFutureShop, "1047" in ownedRoles, revive)
+        return cache.getOrPut(draw) { aggregate(draw) }
     }
 
     /** Feasible Pareto hull across all legal player choices and branches (independent of pass probabilities). */
-    fun ceilingOutcomes(area: Int, reduced: Boolean, wallet: Int): List<UnknownEventReward> {
+    fun ceilingOutcomes(area: Int, reduced: Boolean, wallet: Int, ownedRoles: Set<String> = emptySet()): List<UnknownEventReward> {
         val roots = eventRoots.getValue(area)
         val funds = when {
             1107 in roots -> if (wallet >= 2000) 2000 else 0
@@ -45,34 +55,30 @@ internal class UnknownEventPool(private val settings: ScoreSettings, exWinProb: 
             }
             else -> 0
         }
-        return ceilingCache.getOrPut(Triple(area, reduced, funds)) { aggregateCeiling(roots, reduced, funds) }
+        val draw = Draw(area, reduced, funds, true, "1047" in ownedRoles, false)
+        return ceilingCache.getOrPut(draw) { aggregateCeiling(roots, draw) }
     }
 
-    private fun aggregateCeiling(roots: List<Int>, reduced: Boolean, funds: Int): List<UnknownEventReward> {
+    private fun aggregateCeiling(roots: List<Int>, draw: Draw): List<UnknownEventReward> {
         val raw = mutableSetOf<UnknownEventReward>()
-        fun coins(receipt: Int) = if (reduced) receipt * 7 / 10 else receipt
+        val tree = ceilingTrees.getValue(draw.reduced)
         fun walk(id: Int, base: Long, gold: Int, collection: Boolean) {
             for (option in tree.getValue(id)) {
-                if (option.conditionValue > funds + gold) continue
+                if (option.conditionValue > draw.funds + gold) continue
                 for (branch in option.branches) {
-                    val collect = branch.newUnits.toLong() * settings.unitPts + branch.newRelics.toLong() * settings.relicPts
-                    val battlePts = when (branch.battleKindWon) {
-                        LabyrinthCombatKind.NORMAL -> settings.normalPts
-                        LabyrinthCombatKind.EX -> settings.exPts
-                        LabyrinthCombatKind.BOSS -> settings.bossPts
-                        null -> 0
-                    }
-                    val points = base + collect + battlePts
-                    val net = gold - option.conditionValue + coins(branch.goldDelta)
+                    if (branch.terminalWipe) continue
+                    val collect = collection(branch, draw.ownsJun)
+                    val points = base + collect
+                    val net = gold - option.conditionValue + branch.goldDelta
                     val acquired = collection || collect > 0
                     val next = branch.nextEventId
-                    if (next == null) raw += UnknownEventReward(points, net, acquired)
+                    if (next == null) raw += UnknownEventReward(points, net, acquired, addsJun = !draw.ownsJun && "1047" in branch.characterIds)
                     else walk(next, points, net, acquired)
                 }
             }
         }
         for (id in roots) walk(id, 0L, 0, false)
-        return raw.groupBy { it.collection }.values.flatMap { group ->
+        return raw.groupBy { it.collection to it.addsJun }.values.flatMap { group ->
             var bestBase = Long.MIN_VALUE
             group.sortedWith(compareByDescending<UnknownEventReward> { it.coins }.thenByDescending { it.base }).filter {
                 if (it.base <= bestBase) false else { bestBase = it.base; true }
@@ -80,46 +86,37 @@ internal class UnknownEventPool(private val settings: ScoreSettings, exWinProb: 
         }
     }
 
-    private fun aggregate(area: Int, reduced: Boolean, funds: Int): Map<UnknownEventReward, Double> {
-        val roots = eventRoots.getValue(area)
+    private fun aggregate(draw: Draw): Map<UnknownEventReward, Double> {
+        val roots = eventRoots.getValue(draw.area)
         val result = mutableMapOf<UnknownEventReward, Double>()
-        fun coins(receipt: Int) = if (reduced) receipt * 7 / 10 else receipt
-        fun emit(p: Double, base: Long = 0, gold: Int = 0, collection: Boolean = false) {
-            val reward = UnknownEventReward(base, gold, collection)
-            result[reward] = result.getOrDefault(reward, 0.0) + p / roots.size
+        val tree = trees.getValue(draw.reduced)
+        fun emit(p: Double, reward: UnknownEventReward) {
+            if (p > 0) result[reward] = result.getOrDefault(reward, 0.0) + p / roots.size
         }
-        fun draw(id: Int, p: Double, base: Long, gold: Int, collection: Boolean) {
+        fun walk(id: Int, p: Double, base: Long, gold: Int, collection: Boolean) {
             val options = tree.getValue(id)
             val option = when (id) {
                 1105, 1109, 1113, 1117 -> options.last() // Arena EX
                 1107 -> options.last() // Free slate
+                1111 -> if (draw.hasFutureShop) options.first() else options.last()
+                1112 -> options.last()
                 2315 -> options.last() // Take the two imprints
-                2316, 3316 -> options.first { it.conditionValue <= funds + gold }
+                2316, 3316 -> options.first { it.conditionValue <= draw.funds + gold }
                 else -> options.first()
             }
-            for (branch in option.branches) {
-                val collect = branch.newUnits.toLong() * settings.unitPts + branch.newRelics.toLong() * settings.relicPts
-                val points = base + collect + if (branch.battleKindWon == LabyrinthCombatKind.EX) settings.exPts else 0
-                val net = gold - option.conditionValue + coins(branch.goldDelta)
+            for (branch in option.attempts(draw.revive)) {
+                val collect = collection(branch, draw.ownsJun)
+                val points = base + collect
+                val net = gold - option.conditionValue + branch.goldDelta
                 val mass = p * branch.probability
                 val acquired = collection || collect > 0
                 val next = branch.nextEventId
-                if (next == null) emit(mass, points, net, acquired) else draw(next, mass, points, net, acquired)
+                if (next == null) emit(mass, UnknownEventReward(points, net, acquired,
+                    branch.terminalWipe, branch.usedRevive, branch.elapsedSec, !draw.ownsJun && "1047" in branch.characterIds))
+                else walk(next, mass, points, net, acquired)
             }
         }
-        for (id in roots) when (id) {
-            1108 -> {
-                emit(.5, settings.relicPts.toLong(), collection = true)
-                emit(.5, 2L * settings.unitPts, collection = true)
-            }
-            1110 -> {
-                emit(1.0 / 3, gold = coins(3000))
-                emit(2.0 / 3, gold = coins(1000))
-            }
-            1111 -> emit(1.0, gold = coins(2000))
-            1112 -> for (count in 3..5) emit(1.0 / 3, count.toLong() * settings.unitPts, collection = true)
-            else -> draw(id, 1.0, 0, 0, false)
-        }
+        for (id in roots) walk(id, 1.0, 0, 0, false)
         return result
     }
 }

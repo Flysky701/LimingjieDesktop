@@ -5,8 +5,41 @@ import com.landosol.toolbox.labyrinth.LabyrinthCharacterAttribute
 import kotlinx.serialization.Serializable
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.math.min
 import kotlin.math.sin
+
+internal fun joinedOccupiedSlotCount(width: Int, height: Int, pixel: (Int, Int) -> Int): Int {
+    val column = ReferenceFitMapper.map(width, height, EntryReferenceSize(1920, 1080),
+        EntryReferenceRect(530, 260, 90, 600)) ?: return 0
+    return fullJoinedIcons(joinedIconBands(column, pixel), column.height / 600.0).size
+}
+
+private fun fullJoinedIcons(bands: List<IntRange>, scale: Double) =
+    bands.filter { (it.last - it.first + 1) / scale in 70.0..115.0 }
+
+private fun joinedIconBands(column: EntryPixelRect, pixel: (Int, Int) -> Int) =
+    verticalBands(column, column.height / 600.0) { x, y ->
+        val p = pixel(x, y)
+        minOf(p ushr 16 and 255, p ushr 8 and 255, p and 255) < 190
+    }
+
+private fun verticalBands(rect: EntryPixelRect, scale: Double, occupied: (Int, Int) -> Boolean): List<IntRange> {
+    val bands = mutableListOf<IntRange>()
+    val minimum = maxOf(1, rect.width / 6)
+    var start = -1
+    var last = -1
+    for (y in rect.top until rect.top + rect.height) {
+        if ((rect.left until rect.left + rect.width).count { x -> occupied(x, y) } < minimum) continue
+        if (start < 0 || y - last > maxOf(2, (4 * scale).roundToInt())) {
+            if (start >= 0) bands += start..last
+            start = y
+        }
+        last = y
+    }
+    if (start >= 0) bands += start..last
+    return bands
+}
 
 /** Legacy name-row fixture retained only for historical screenshot tests. */
 data class LabyrinthCharacterTemplate(
@@ -38,6 +71,8 @@ data class LabyrinthCharacterMatch(
     val nameEvidenceScore: Double = 0.0,
     val nameEvidenceMargin: Double = 0.0,
     val nameAssisted: Boolean = false,
+    val occupied: Boolean = characterId != null || confidence > 0.0,
+    val moreJoinedRows: Boolean = false,
 )
 
 /**
@@ -67,8 +102,47 @@ class LabyrinthCharacterRecognizer(
     fun recognizeRoleRewardSlot(frame: PixelImage, slotId: String): LabyrinthCharacterMatch =
         recognizeIconSlot(frame, ROLE_REWARD_ICON_SLOTS.single { it.id == slotId })
 
-    fun recognizeJoinedCharacters(frame: PixelImage): List<LabyrinthCharacterMatch> =
-        recognizeSlots(frame, JOINED_ICON_SLOTS, JOINED_LEGACY_NAME_SLOTS)
+    fun recognizeJoinedCharacters(frame: PixelImage): List<LabyrinthCharacterMatch> {
+        if (iconMatcher == null) return recognizeLegacySlots(frame, JOINED_LEGACY_NAME_SLOTS)
+        val column = ReferenceFitMapper.map(frame.width, frame.height, STANDARD_REFERENCE,
+            EntryReferenceRect(530, 260, 90, 600)) ?: return emptyList()
+        val scale = column.height / 600.0
+        val bands = joinedIconBands(column, frame::get)
+        val bottom = column.top + column.height - 1
+        val clipped = bands.any { it.last >= bottom - 1 && (it.last - it.first + 1) / scale in 8.0..115.0 }
+        val full = fullJoinedIcons(bands, scale).filter {
+            (it.first > column.top || (it.last - it.first + 1) / scale >= 85) && it.last < bottom - 1
+        }
+        if (full.isEmpty()) return JOINED_ICON_SLOTS.map { slot ->
+            val match = recognizeIconSlot(frame, slot)
+            match.copy(occupied = match.trusted && match.characterId != null, moreJoinedRows = clipped)
+        }
+        val more = clipped || hasJoinedScrollbar(frame, scale)
+        return full.mapIndexed { index, band ->
+            val size = ((band.last - band.first + 1) / scale).roundToInt()
+            val top = 260 + ((band.first - column.top) / scale).roundToInt()
+            val id = JOINED_ICON_SLOTS.getOrNull(index)?.id ?: "joined_${index + 1}"
+            val slot = IconSlot(id, EntryReferenceRect(530, top + (size - 90) / 2, 90, 90), refineAmbiguousGeometry = true)
+            recognizeIconSlot(frame, slot).copy(occupied = true, moreJoinedRows = more)
+        }
+    }
+
+    private fun hasJoinedScrollbar(frame: PixelImage, scale: Double): Boolean {
+        for (x in 1370..1420 step 4) {
+            val rect = ReferenceFitMapper.map(frame.width, frame.height, STANDARD_REFERENCE,
+                EntryReferenceRect(x, 260, 3, 600)) ?: continue
+            val bands = verticalBands(rect, scale) { px, y ->
+                val p = frame[px, y]
+                val r = p ushr 16 and 255
+                val g = p ushr 8 and 255
+                val b = p and 255
+                r in 80..190 && g in r - 12..r + 45 && b in g - 12..g + 55
+            }
+            if (bands.any { (it.last - it.first + 1) / scale in 45.0..480.0 &&
+                    it.last < rect.top + rect.height - (8 * scale).roundToInt() }) return true
+        }
+        return false
+    }
 
     private fun recognizeSlots(
         frame: PixelImage,

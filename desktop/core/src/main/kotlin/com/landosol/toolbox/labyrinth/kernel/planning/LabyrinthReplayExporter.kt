@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth.kernel.planning
 
+import com.landosol.toolbox.labyrinth.LabyrinthAlphaRupeeLedger
 import com.landosol.toolbox.labyrinth.LedgerEntry
 import com.landosol.toolbox.labyrinth.LedgerKind
 import com.landosol.toolbox.labyrinth.kernel.RunLedgerPayload
@@ -109,7 +110,7 @@ object LabyrinthReplayExporter {
                 isAreaLastPoint = node.isAreaLastPoint,
             )
         }
-        val entries = ledgerEntries.distinctBy { it.txKey }
+        val entries = ledgerEntries.associateBy { it.txKey }.values.toList()
         val end = entries.lastOrNull { it.kind == LedgerKind.END }
         val enhanceNode21 = 21 in route.openingRelics?.enhanceNodeIds.orEmpty()
         return LabyrinthReplayEpisodeJson(
@@ -148,12 +149,31 @@ object LabyrinthReplayExporter {
     fun toReplayEpisode(route: LabyrinthRouteJson, journal: LoadedKernelJournal): LabyrinthReplayEpisodeJson =
         fromJournalEvents(route, journal.events)
 
+    internal fun reconstructLedgerEntries(raw: List<LedgerEntry>): List<LedgerEntry> {
+        val active = linkedMapOf<String, LedgerEntry>()
+        for (entry in raw) {
+            when (entry.kind) {
+                LedgerKind.RESET -> active.clear()
+                LedgerKind.RETRACT -> entry.retractedTxKeys.forEach(active::remove)
+                LedgerKind.OPENING -> {
+                    if (active.values.any { it.kind != LedgerKind.OPENING }) active.clear()
+                    active[entry.txKey] = entry
+                }
+                else -> active[entry.txKey] = entry
+            }
+        }
+        // Revisions can change every later projection, including a balance anchor's reconciliation.
+        val ledger = LabyrinthAlphaRupeeLedger()
+        active.values.forEach(ledger::commit)
+        return ledger.entries
+    }
+
     fun fromJournalEvents(route: LabyrinthRouteJson, events: List<KernelEvent>): LabyrinthReplayEpisodeJson {
         val key = runKey(route.enterId)
         val entries = events.mapNotNull { (it.payload as? RunLedgerPayload)?.takeIf { it.replayRunKey == key }?.entry }
         val samples = events.mapNotNull { (it.payload as? BattleSamplePayload)
             ?.takeIf { it.replayRunKey == null || it.replayRunKey == key }?.exportSample() }
-        return toReplayEpisode(route, samples, entries)
+        return toReplayEpisode(route, samples, reconstructLedgerEntries(entries))
     }
 
     fun encodeJsonl(episodes: Iterable<LabyrinthReplayEpisodeJson>): String {

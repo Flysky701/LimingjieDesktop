@@ -7,11 +7,14 @@ import com.landosol.toolbox.labyrinth.LabyrinthRouteEvaluationMode
 import com.landosol.toolbox.labyrinth.LabyrinthRouteJson
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes as Node
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
+import kotlin.math.roundToInt
 
 data class ReachableShop(val blockId: Long, val area: Int, val maxRefreshes: Int = 2, val refreshesUsed: Int = 0)
 
-internal data class DownstreamShop(val blockId: Long, val area: Int, val incomeBefore: Int)
-internal data class ShopProjection(val shops: List<DownstreamShop>, val fixedTicks: Long, val reachesFinalArea: Boolean = true)
+internal data class DownstreamShop(val blockId: Long, val area: Int, val incomeBefore: Int,
+    val conservativeIncomeBefore: Int = incomeBefore)
+internal data class ShopProjection(val shops: List<DownstreamShop>, val fixedTicks: Long, val reachesFinalArea: Boolean = true,
+    val nonShopPmf: Map<Long, Double> = mapOf(0L to 1.0))
 
 data class LabyrinthRunPlanningContext(
     val enabled: Boolean,
@@ -50,58 +53,83 @@ data class LabyrinthRunPlanningContext(
     val openingRandomRelicObserved: Boolean? = null,
 ) {
     /** Follow one connected suffix. A missing cursor/graph supplies no evidence of a terminal shop. */
-    internal fun shopProjection(relics: Set<Int>): ShopProjection? {
+    internal fun shopProjection(relics: Set<Int>, ownedRoles: Set<String> = emptySet()): ShopProjection? {
         val graph = remainingGraph ?: return null
         val block = openShop?.blockId ?: cursorBlockId ?: return null
-        var id = graph.starts.firstOrNull { graph.nodes.getValue(it).blockId == block }
+        val start = graph.starts.firstOrNull { graph.nodes.getValue(it).blockId == block }
             ?: graph.order.firstOrNull { graph.nodes.getValue(it).blockId == block } ?: return null
-        val cursorNode = graph.nodes.getValue(id)
-        if (cursorNode.blockType != Node.SHOP) return null
+        if (graph.nodes.getValue(start).blockType != Node.SHOP) return null
+        val path = generateSequence(start) { id ->
+            val children = graph.children.getValue(id)
+            val selected = selectedSuccessors[graph.nodes.getValue(id).blockId]
+            children.firstOrNull { graph.nodes.getValue(it).blockId == selected } ?: children.firstOrNull()
+        }.toList()
+        val lastShop = path.indexOfLast { graph.nodes.getValue(it).blockType == Node.SHOP }
         val shops = mutableListOf<DownstreamShop>()
         val clearedAreas = confirmedAreaIds.toMutableSet()
         val finalArea = if (difficulty == 1) 3 else 5
         val effects = EnhancementEffects(enhanceNodeIds, relics)
-        var income = 0
-        var base = if (block in confirmedBlockIds) 0L else scoreSettings.blockPts.getValue(cursorNode.area).toLong()
-        if (id in graph.areaEnds && clearedAreas.add(cursorNode.area))
-            base += scoreSettings.areaClearPts.getValue(cursorNode.area)
-        while (true) {
+        val pool by lazy { UnknownEventPool(scoreSettings, 0.98, effects.hasBattleGoldBonus == true) }
+        val rate = scoreSettings.scoreRates.getValue(difficulty)
+        data class EventScore(val ticks: Long, val ownsJun: Boolean)
+        var eventScores = mapOf(EventScore(0, "1047" in ownedRoles) to 1.0)
+        var income = 0.0
+        var conservative = 0
+        var base = 0L
+        for ((index, id) in path.withIndex()) {
             val node = graph.nodes.getValue(id)
-            if (node.blockId != block && node.blockId !in confirmedBlockIds &&
-                node.blockType != Node.START && node.blockType != Node.CLEAR && node.blockType != Node.UNKNOWN) {
-                if (id in graph.areaEnds && clearedAreas.add(node.area))
-                    base += scoreSettings.areaClearPts.getValue(node.area)
-                base += scoreSettings.blockPts.getValue(node.area)
-                val kind = when (node.blockType) {
-                    Node.NORMAL_BATTLE -> LabyrinthCombatKind.NORMAL
-                    Node.EX_BATTLE -> LabyrinthCombatKind.EX
-                    Node.BOSS -> LabyrinthCombatKind.BOSS
-                    else -> null
-                }
-                if (kind != null) {
-                    income += requireNotNull(BattleIncomeRules.goldOnWin(kind, 3, 0.0,
-                        kind == LabyrinthCombatKind.BOSS && node.area == finalArea, effects))
-                    base += when (kind) {
-                        LabyrinthCombatKind.NORMAL -> scoreSettings.normalPts
-                        LabyrinthCombatKind.EX -> scoreSettings.exPts
-                        LabyrinthCombatKind.BOSS -> scoreSettings.bossPts
-                    }
-                } else if (node.blockType == Node.EVENT) {
-                    val event = eventExam?.takeIf { it.blockId == node.blockId } ?: selectedExams.firstOrNull {
-                        it.blockId == node.blockId && it.origin == BattleEncounterOrigin.EVENT
-                    }
-                    income += event?.eventAward ?: 0
-                } else if (node.blockType == Node.SHOP) {
-                    shops += DownstreamShop(node.blockId, node.area, income)
-                    income = 0
-                }
+            if (id in graph.areaEnds && clearedAreas.add(node.area)) base += scoreSettings.areaClearPts.getValue(node.area)
+            if (node.blockId in confirmedBlockIds || node.blockType in listOf(Node.START, Node.CLEAR, Node.UNKNOWN)) continue
+            base += scoreSettings.blockPts.getValue(node.area)
+            val final = node.blockType == Node.BOSS && node.area == finalArea
+            base += scoreSettings.nodeDropBase(node.blockType, final)
+            val kind = when (node.blockType) {
+                Node.NORMAL_BATTLE -> LabyrinthCombatKind.NORMAL
+                Node.EX_BATTLE -> LabyrinthCombatKind.EX
+                Node.BOSS -> LabyrinthCombatKind.BOSS
+                else -> null
             }
-            val children = graph.children.getValue(id)
-            id = children.firstOrNull { graph.nodes.getValue(it).blockId == selectedSuccessors[node.blockId] }
-                ?: children.firstOrNull() ?: break
+            if (kind != null) {
+                income += requireNotNull(BattleIncomeRules.goldOnWin(kind, 1, 54.0, final, effects))
+                conservative += requireNotNull(BattleIncomeRules.goldOnWin(kind, 1, 30.0, final, effects))
+                base += when (kind) {
+                    LabyrinthCombatKind.NORMAL -> scoreSettings.normalPts
+                    LabyrinthCombatKind.EX -> scoreSettings.exPts
+                    LabyrinthCombatKind.BOSS -> scoreSettings.bossPts
+                }
+            } else if (node.blockType == Node.EVENT) {
+                val award = eventExam?.takeIf { it.blockId == node.blockId }?.eventAward ?: selectedExams.firstOrNull {
+                    it.blockId == node.blockId && it.origin == BattleEncounterOrigin.EVENT
+                }?.eventAward
+                if (award != null) {
+                    income += award
+                    conservative += award
+                } else {
+                    val wallet = (alphaRupee ?: 0) + income.roundToInt()
+                    val next = mutableMapOf<EventScore, Double>()
+                    for ((ownsJun, scores) in eventScores.entries.groupBy { it.key.ownsJun }) {
+                        val outcomes = pool.outcomes(node.area, effects.hasRelic40009, wallet,
+                            hasFutureShop = index < lastShop, ownedRoles = if (ownsJun) setOf("1047") else emptySet())
+                            .filterKeys { !it.wipe }
+                        val mass = outcomes.values.sum()
+                        income += scores.sumOf { it.value } * outcomes.entries.sumOf { (o, p) -> o.coins * p } / mass
+                        for ((prior, weight) in scores) for ((o, p) in outcomes) {
+                            val score = EventScore(prior.ticks + o.base * rate, ownsJun || o.addsJun)
+                            next[score] = next.getOrDefault(score, 0.0) + weight * p / mass
+                        }
+                    }
+                    eventScores = next
+                }
+            } else if (index > 0 && node.blockType == Node.SHOP) {
+                shops += DownstreamShop(node.blockId, node.area, income.roundToInt(), conservative)
+                income = 0.0
+                conservative = 0
+            }
         }
-        return ShopProjection(shops, base * scoreSettings.scoreRates.getValue(difficulty),
-            graph.nodes.getValue(id).area == finalArea && id in graph.clearEnds)
+        val end = path.last()
+        val minimum = eventScores.keys.minOf { it.ticks }
+        val pmf = eventScores.entries.groupBy { it.key.ticks - minimum }.mapValues { (_, scores) -> scores.sumOf { it.value } }
+        return ShopProjection(shops, base * rate + minimum, graph.nodes.getValue(end).area == finalArea && end in graph.clearEnds, pmf)
     }
 
     companion object {
@@ -199,7 +227,7 @@ data class LabyrinthRunPlanningContext(
                 confirmedPts = ticks / 100, scoreRemainder = (ticks % 100).toInt(), eventExam = eventExam,
                 guildId = route?.guildId ?: 0, remainingGraph = graph,
                 selectedShops = shops.filter { selected == null || it.blockId in selected }.distinctBy { it.blockId },
-                selectedExams = exams.filter { selected == null || it.blockId in selected }.distinctBy { it.blockId },
+                selectedExams = exams.filter { selected == null || it.blockId in selected }.distinctBy { it.blockId }.map { it.copy(sequential = true) },
                 confirmedBlockIds = visited, confirmedAreaIds = confirmedCounts.areaIds(settings), reviveUsed = reviveUsed, shopPolicy = shopPolicy,
                 selectedSuccessors = if (forShop) route?.blockIds.orEmpty().zipWithNext().toMap() else emptyMap(),
                 openingRandomRelicObserved = openingRandomRelicObserved,

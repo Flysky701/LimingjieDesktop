@@ -26,6 +26,7 @@ class OfficialEconomyRegressionTest {
     }
 
     @Test fun knownEnhancementsAndGuildOpeningNeverModifyAnInclusiveTotal() {
+        assertEquals(1000, OpeningEconomy.from(1, emptySet()).gold)
         assertEquals(16, OpeningEconomy.alternatives(null).distinct().size)
         for (nodes in OpeningEconomy.alternatives(null) + listOf(setOf(1, 2))) {
             assertEquals(listOf(nodes), OpeningEconomy.alternatives(nodes))
@@ -48,6 +49,38 @@ class OfficialEconomyRegressionTest {
         }
     }
 
+    @Test fun sequentialMapExamsWeightTheSecondWinBySurvivalAtArrival() {
+        val exams = listOf(BattleExam(1, 1, false, sequential = true), BattleExam(2, 1, true, sequential = true))
+        val estimator = BattlePassEstimator { _, _ -> PassEstimate(.5, 1.0) }
+        val state = state(1, 0)
+        val expected = .5 * normalWinDeltaPts(settings, 5) + .25 * bossWinDeltaPts(settings, 5)
+        assertEquals(expected, battleValue(state, exams, estimator), 1e-9)
+    }
+
+    @Test fun arenaPaysTimerAndAdjustedPrizeAndAwardsOnlyCollections() {
+        val tree = officialEventTree(.8, .5, guild9 = true, hasBattleGoldBonus = true)
+        val event = tree.getValue(1105)
+        val initial = state(1, 0).copy(reviveAvailable = false)
+        for ((option, gold, points) in listOf(Triple(event.first(), 707, 200L), Triple(event.last(), 1092, 600L))) {
+            val win = option.branches.first()
+            assertNull(win.battleKindWon)
+            val after = applyEventBranch(initial, 0, win, settings)
+            assertEquals(gold, after.alphaRupee)
+            assertEquals(points, after.confirmedPts - initial.confirmedPts)
+            assertFalse(after.concreteAssets)
+            assertTrue(option.branches.last().terminalWipe)
+            assertEquals(0, option.branches.last().goldDelta)
+        }
+        val effects = EnhancementEffects(setOf(41), setOf(40009))
+        assertNull(BattleIncomeRules.goldOnWin(LabyrinthCombatKind.EX, 1, null, false, effects,
+            BattleEncounterOrigin.EVENT, 210))
+        val revive = evaluateEventOptions(initial.copy(reviveAvailable = true), listOf(event.last()),
+            targetScore = initial.confirmedPts + 600, shopCurve = { 0.0 }).single()
+        assertEquals(.75, revive.probReachTarget, 1e-12)
+        assertEquals(.25, revive.outcomes.single { it.terminalWipe }.probability, 1e-12)
+        assertTrue(revive.outcomes.filter { it.state.reviveUsed > 0 }.all { !it.state.reviveAvailable })
+    }
+
     @Test fun eventReceiptsRetainSupportAndRefineOneEncounterOnce() {
         val ledger = LabyrinthAlphaRupeeLedger()
         ledger.onShopCoinsObserved(9000, true, 1)
@@ -62,20 +95,20 @@ class OfficialEconomyRegressionTest {
         ledger.onEventChoiceCommitted("11021", 6, "guild")
         ledger.onAssetsConfirmed(listOf("1184", "1807"), listOf("20001", "20001"), 6, 33)
         ledger.onEventChoiceCommitted("11051", 7, "event-1", 33)
-        ledger.onBattleWon(33, 3, LabyrinthCombatKind.NORMAL, 8, eventInstance = "event-1")
+        ledger.onBattleWon(33, 3, LabyrinthCombatKind.NORMAL, 8, eventInstance = "event-1", gameRemainingSec = 54.0, enhanceNodeIds = emptySet())
         ledger.onEventChoiceCommitted("11052", 9, "event-2", 33)
-        repeat(3) { ledger.onBattleWon(33, 3, LabyrinthCombatKind.EX, 10, eventInstance = "event-2") }
+        repeat(3) { ledger.onBattleWon(33, 3, LabyrinthCombatKind.EX, 10, eventInstance = "event-2", gameRemainingSec = 54.0, enhanceNodeIds = emptySet()) }
         ledger.onBlockCleared(33, 3, Node.EVENT, false, 11)
-        assertEquals(1, ledger.confirmedCounts().normalWins)
-        assertEquals(1, ledger.confirmedCounts().exWins)
+        assertEquals(0, ledger.confirmedCounts().normalWins)
+        assertEquals(0, ledger.confirmedCounts().exWins)
         assertEquals(1, ledger.confirmedCounts().units)
         assertEquals(1, ledger.confirmedCounts().relics)
-        assertEquals(7880, ledger.currentBalance)
+        assertEquals(9260, ledger.currentBalance)
         ledger.onBattleWon(34, 3, LabyrinthCombatKind.EX, 12, enhanceNodeIds = setOf(41))
         assertNull(ledger.currentBalance)
         repeat(2) { ledger.onBattleWon(34, 3, LabyrinthCombatKind.EX, 13, observedGold = 1050) }
-        assertEquals(8930, ledger.currentBalance)
-        assertEquals(2, ledger.confirmedCounts().exWins)
+        assertEquals(10310, ledger.currentBalance)
+        assertEquals(1, ledger.confirmedCounts().exWins)
         val resumed = LabyrinthAlphaRupeeLedger()
         ledger.entries.forEach(resumed::commit)
         resumed.onBattleWon(34, 3, LabyrinthCombatKind.EX, 14, observedGold = 1050)
@@ -88,12 +121,12 @@ class OfficialEconomyRegressionTest {
         ledger.onShopCoinsObserved(1000, true, 1)
         ledger.onEventChoiceCommitted("arena.extreme", 2, "arena", 3)
         repeat(2) { ledger.onBattleWon(3, 1, LabyrinthCombatKind.EX, 3) }
-        assertEquals(1, ledger.confirmedCounts().exWins)
+        assertEquals(0, ledger.confirmedCounts().exWins)
         assertNull(ledger.currentBalance)
-        assertEquals(1300, ledger.walletEvidence().minBalance)
-        assertEquals(1750, ledger.walletEvidence().maxBalance)
-        ledger.onBattleWon(3, 1, LabyrinthCombatKind.EX, 4, observedGold = 450)
-        assertEquals(1450, ledger.currentBalance)
+        assertEquals(1600, ledger.walletEvidence().minBalance)
+        assertEquals(3100, ledger.walletEvidence().maxBalance)
+        ledger.onBattleWon(3, 1, LabyrinthCombatKind.EX, 4, observedGold = 1050)
+        assertEquals(2050, ledger.currentBalance)
     }
 
     @Test fun laterTimerRefinesBothEnhancementHypothesesAndAnActualPrizeReplacesTheEstimate() {
@@ -200,7 +233,7 @@ class OfficialEconomyRegressionTest {
         val context = LabyrinthRunPlanningContext(true, 5, 3, emptyList(), 0, false, false, emptySet(),
             emptyMap(), 5000, passEstimator = null, cacheFingerprint = "rich", enhanceNodeIds = emptySet())
         val events = com.landosol.toolbox.labyrinth.kernel.realEvents()
-        val families = setOf(1101,1102,1103,1104,1105,1109,1113,1117,1107,1315,2315,3315,1316,2316,3316)
+        val families = setOf(1101,1102,1103,1104,1105,1107,1108,1109,1110,1111,1112,1113,1117,1315,2315,3315,1316,2316,3316)
         for (event in events.filter { it.id.toIntOrNull() in families }) {
             val frame = com.landosol.toolbox.labyrinth.kernel.observed(event)
             val choice = planner.decide(frame, emptySet(), LabyrinthRoleDecisionContext(0), emptyMap(),
@@ -225,7 +258,7 @@ class OfficialEconomyRegressionTest {
         ledger.onOpening(1, null, 1)
         assertEquals(16, ledger.walletEvidence().enhancementBalances.size)
         ledger.onShopCoinsObserved(1000, true, 2)
-        assertTrue(ledger.walletEvidence().enhancementBalances.keys.all { it and 1 == 1 })
+        assertTrue(ledger.walletEvidence().enhancementBalances.keys.all { it and 1 == 0 })
         ledger.onEventChoiceCommitted("13151", 3, "cook", outcome = "event:2315")
         ledger.onEventChoiceCommitted("23152", 4, "take")
         assertEquals(1000, ledger.currentBalance)
@@ -283,11 +316,9 @@ class OfficialEconomyRegressionTest {
         }
         val regular = solve(0, 10.0)
         val target = solve(1, 10.0)
-        // One imprint adds 200 points on a clear. With the target already secured, skip its purchase time.
-        assertEquals(regular.scoreDistribution.mapKeys { (points, _) -> if (points == 0L) 0L else points - 200 },
-            target.scoreDistribution)
+        assertEquals(regular.scoreDistribution, target.scoreDistribution)
         assertEquals(regular.clearProb, target.probReachTarget, 1e-12)
-        assertTrue(target.expectedTimeSec < regular.expectedTimeSec)
+        assertEquals(regular.expectedTimeSec, target.expectedTimeSec, 1e-9)
         assertEquals(regular.hardUpperBound, target.hardUpperBound)
         assertEquals(20.0, solve(1, 30.0).expectedTimeSec - target.expectedTimeSec, 1e-9)
         val after = evaluateOfficialScoreRoute(listOf(shop, boss).toPlanningRouteGraph(), 5,
@@ -311,12 +342,12 @@ class OfficialEconomyRegressionTest {
         assertEquals(4200L + 12 * 200, bound(visible, syntheticEmpty))
 
         val unseen = rich.copy(openShop = ShopVisitState(1, 2, null))
-        val threeRows = items.take(9)
-        val observed = unseen.copy(openShop = ShopVisitState(1, 2, threeRows))
-        assertEquals(4200L + 9 * 200, bound(observed))
-        assertTrue(bound(unseen) >= bound(observed))
-        val mixed = threeRows.take(8) + ShopItem("relic", ShopItemKind.RELIC_1STAR, 1800, relicId = 10001)
-        assertTrue(bound(unseen) >= bound(unseen.copy(openShop = ShopVisitState(1, 2, mixed))))
+        val specialStock = ShopShelfModel.unseenArea4.shelves.single().second
+        val observed = unseen.copy(openShop = ShopVisitState(1, 2, specialStock))
+        assertEquals(bound(unseen), bound(observed))
+        val afterPurchase = observed.copy(alphaRupee = 29_800, relicIds = setOf(30001),
+            openShop = ShopVisitState(1, 2, specialStock.filterNot { it.relicId == 30001 }))
+        assertEquals(bound(observed), 400 + bound(afterPurchase))
     }
 
     @Test fun shopContinuationProjectsAllSupportedEnhancementsWhenTheListIsUnknown() {

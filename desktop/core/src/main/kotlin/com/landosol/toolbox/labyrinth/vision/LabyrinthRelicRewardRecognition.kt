@@ -5,7 +5,7 @@ import kotlinx.serialization.Serializable
 import kotlin.math.roundToInt
 
 @Serializable
-enum class LabyrinthRelicRewardKind { RELIC_EFFECT }
+enum class LabyrinthRelicRewardKind { RELIC_EFFECT, ITEM_REWARD }
 
 /** Relic-effect rewards already granted by the panel. */
 @Serializable
@@ -16,6 +16,8 @@ data class LabyrinthRelicRewardObservation(
     val capturedAtMillis: Long = Long.MIN_VALUE,
     val layoutComplete: Boolean = false,
     val rowSlots: Set<String> = emptySet(),
+    val unrecognizedCandidateSlots: Set<String> = emptySet(),
+    val pendingNameSlots: Set<String> = emptySet(),
 )
 
 internal object LabyrinthRelicRewardText {
@@ -27,6 +29,10 @@ internal object LabyrinthRelicRewardText {
     }
     fun ordinaryTitle(text: String?): Boolean = normalized(text) == "获得道具"
     fun seriesTitle(text: String?): Boolean = normalized(text) == "系列效果一览"
+    private val ordinaryConsumable = Regex("(?:玛那|宝石|扫荡券|.*记忆碎片|.*经验药水|装备(?:碎片|设计图)?)(?:[×xX]?[0-9,]+)?")
+    fun nonRelicItemReward(text: String?): Boolean = nonRelic(text) ||
+        normalized(text)?.matches(ordinaryConsumable) == true
+
     fun nonRelic(text: String?): Boolean = normalized(text)?.let {
         "选择印记" in it || "随机印记" in it || coinReward.matches(it)
     } == true
@@ -52,7 +58,20 @@ class LabyrinthRelicRewardRecognizer(private val templates: List<LabyrinthRelicT
                 LabyrinthEntryPageState.ITEM_REWARD, LabyrinthEntryPageState.NODE_SELECTION,
                 LabyrinthEntryPageState.NODE_MAP_VIEW)) return false
         if (result.observation.anchorScores[EntryAnchorId.ITEM_REWARD_CLOSE] < 0.55) return false
-        // Structural cues supplement the title/instruction/close template proof above.
+        return hasPanel(frame)
+    }
+
+    fun ordinaryCandidate(frame: PixelImage, result: LabyrinthEntryFrameResult): Boolean {
+        val scores = result.observation.anchorScores
+        if (labyrinthSpecialEquipmentOwnsFrame(result) || result.relicDetailObservation != null ||
+            scores[EntryAnchorId.RELIC_EFFECT_TITLE] >= 0.80 || scores[EntryAnchorId.RELIC_EFFECT_RESULT_TITLE] >= 0.80 ||
+            scores[EntryAnchorId.ITEM_REWARD_TITLE] < 0.80 || scores[EntryAnchorId.ITEM_REWARD_CLOSE] < 0.80) return false
+        return result.observation.state == LabyrinthEntryPageState.ITEM_REWARD ||
+            (result.observation.state in setOf(LabyrinthEntryPageState.UNKNOWN, LabyrinthEntryPageState.NODE_SELECTION,
+                LabyrinthEntryPageState.NODE_MAP_VIEW) && hasPanel(frame))
+    }
+
+    private fun hasPanel(frame: PixelImage): Boolean {
         if (!listOf(600, 1320).all { x ->
                 val rect = map(frame, EntryReferenceRect(x, 75, 8, 8)) ?: return@all false
                 blue(frame[rect.left, rect.top])

@@ -252,7 +252,6 @@ fun solveRouteDp(
             val candidateValue = candidate.hit - lambdaRate * candidate.time
             val incumbentValue = incumbent.hit - lambdaRate * incumbent.time
             if (candidateValue != incumbentValue) return candidateValue > incumbentValue
-            if (lambdaRate == 0.0 && candidate.time != incumbent.time) return candidate.time < incumbent.time
         }
         if (candidate.score != incumbent.score) return candidate.score > incumbent.score
         if (candidate.clear != incumbent.clear) return candidate.clear > incumbent.clear

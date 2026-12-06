@@ -385,8 +385,8 @@ class LabyrinthOpeningRouteMatcher(
         val result = try {
             scoreWithRequiredBlockTypes(
                 graph, settings, difficulty, policy.requiredBlockTypes,
-                if (enforceTarget) policy.targetScore else 0L, guildId, enhanceNodeIds,
-                if (screenSix) 6 else 0, policy, checkCancelled, maxOfficialStates,
+                policy.targetScore, guildId, enhanceNodeIds,
+                if (screenSix) 6 else 0, policy, checkCancelled, maxOfficialStates, enforceTarget,
             ) ?: return RouteSearchResult.NoRoute
         } catch (_: OfficialRouteSolverBudgetExceededException) {
             return RouteSearchResult.Rejected(
@@ -489,6 +489,7 @@ class LabyrinthOpeningRouteMatcher(
         policy: LabyrinthRoutePolicy,
         checkCancelled: (() -> Unit)? = null,
         maxOfficialStates: Int = DEFAULT_MAX_DP_STATES,
+        enforceTarget: Boolean = targetScore > 0L,
     ): RequiredBlockScoreResult? {
         val eligible = graph.withOpeningRequirements(requiredTypes, requiredEx)
         val expanded = eligible.graph ?: return when {
@@ -497,7 +498,7 @@ class LabyrinthOpeningRouteMatcher(
             requiredEx > 0 -> RequiredBlockScoreResult(emptyList(), "没有满足约束的通关路线，可随通关达成的地图 EX 为 0 个")
             else -> null
         }
-        if (targetScore > 0L) {
+        if (enforceTarget) {
             val evaluation = evaluateOpeningScoreTarget(
                 graph = expanded,
                 difficulty = difficulty,
@@ -525,7 +526,7 @@ class LabyrinthOpeningRouteMatcher(
                 config = ScoreTargetGateConfig(shopPolicy = policy.shopPolicy, strictProbabilityScreening = policy.strictProbabilityScreening),
                 maxStates = maxOfficialStates,
                 checkCancelled = checkCancelled,
-                includeDistribution = false,
+                includeDistribution = false, targetScore = targetScore,
             ).dp.bestRoute,
         )
     }

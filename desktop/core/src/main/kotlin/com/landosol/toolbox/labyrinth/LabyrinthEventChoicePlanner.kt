@@ -505,12 +505,12 @@ class LabyrinthEventChoicePlanner(
         )
     }
 
-    private val plannedEventIds = setOf(1101, 1102, 1103, 1104, 1105, 1107, 1109, 1113, 1117,
+    private val plannedEventIds = setOf(1101, 1102, 1103, 1104, 1105, 1107, 1108, 1109, 1110, 1111, 1112, 1113, 1117,
         1315, 2315, 3315, 1316, 2316, 3316)
 
     private fun screenSlot(event: Int, choice: Int): Int = when (event) {
         1107 -> 4 - choice % 10
-        2315, 3315, 2316, 3316 -> 3 - choice % 10
+        1108, 2315, 3315, 2316, 3316 -> 3 - choice % 10
         else -> choice % 10
     }
 
@@ -546,7 +546,7 @@ class LabyrinthEventChoicePlanner(
                 exam.isEx == ex && !exam.isBoss && exam.area == planning.currentArea
         }?.let { planning.passEstimator?.estimate(state, it)?.pPass }?.also { eventModel = true }
             ?: (if (ex) strategy.extremeWinRate else strategy.normalWinRate) / 100.0
-        val tree = officialEventTree(winRate(false), winRate(true), 40009 in state.relicIds)
+        val tree = officialEventTree(winRate(false), winRate(true), 40009 in state.relicIds, 41 in state.enhanceNodeIds.orEmpty())
         val teamContext = LabyrinthRoleDecisionContext(state.markStacks.getOrDefault(LabyrinthRelicMark.DEFENSE, 0),
             currentArea = state.currentArea)
         val lead = if (id in 1101..1104 && planning.passEstimator != null)
@@ -577,7 +577,7 @@ class LabyrinthEventChoicePlanner(
             val continuation = officialEventContinuation(planning, state, budget)
             val wallet = if (continuation == null) planning.walletCurve(budget) else null
             evaluateEventOptions(state, options, eventTree = tree, settings = planning.scoreSettings,
-                shopDistributionFn = wallet?.let { it::payouts }, lambdaRate = 1e-4, continuation = continuation,
+                shopDistributionFn = wallet?.let { it::payouts }, lambdaRate = 0.0, continuation = continuation,
                 exams = if (continuation == null) planning.selectedExams else emptyList(), estimator = planning.passEstimator).first()
         } catch (limit: OfficialRouteSolverBudgetExceededException) {
             degraded = limit.degradation("事件$id")

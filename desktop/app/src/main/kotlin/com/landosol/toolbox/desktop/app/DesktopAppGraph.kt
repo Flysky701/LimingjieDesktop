@@ -189,7 +189,12 @@ class DesktopAppGraph(
         .let { if (dataOnly) DiscoveryOnlyDevice(it) else it }
     val ocr: OcrEngine = if (dataOnly) DataOnlyOcr() else OnnxOcrEngine(warn = { text, error -> AppLogger.w("OcrEngine", text, error) })
     private val scoreSidecar = if (dataOnly) null else RunScoreSidecar(
-        save = { id, score -> if (runHistory.supplementScore(id, score)) log.add("本局分数已补记：$score", kind = UserLogKind.KEY) },
+        save = { id, score ->
+            if (runHistory.supplementScore(id, score)) {
+                labyrinthEntryRecognitionSession.supplementSettledScoreForRecord(id, score)
+                log.add("本局分数已补记：$score", kind = UserLogKind.KEY)
+            }
+        },
         notice = { log.add(it) },
         minFrameSpanMillis = 250L,
     )

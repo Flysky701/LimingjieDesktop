@@ -28,12 +28,12 @@ fun Iterable<LabyrinthMapNode>.toPlanningRouteGraph(): RouteGraph {
     val floors = areas.keys.toList()
     val starts = mutableMapOf<Int, List<Long>>()
     val areaEnds = mutableSetOf<Long>()
+    val lastColumns = mutableMapOf<Int, Int>()
     for ((area, group) in areas) {
         val first = group.minOf(LabyrinthMapNode::column)
         val scored = group.filter { it.blockType != Node.CLEAR && it.blockType != Node.UNKNOWN }
-        val last = scored.maxOfOrNull(LabyrinthMapNode::column) ?: first
+        lastColumns[area] = scored.maxOfOrNull(LabyrinthMapNode::column) ?: first
         starts[area] = group.filter { it.column == first }.map(LabyrinthMapNode::blockId)
-        scored.filter { it.isAreaLastPoint || it.column == last }.mapTo(areaEnds, LabyrinthMapNode::blockId)
     }
 
     val children = mutableMapOf<Long, List<Long>>()
@@ -48,7 +48,11 @@ fun Iterable<LabyrinthMapNode>.toPlanningRouteGraph(): RouteGraph {
                 require(child in byId) { "Missing block $child referenced by $id" }
             }
             val crossesArea = edges.any { byId.getValue(it).area != area }
-            if (crossesArea) areaEnds.add(id)
+            if (node.blockType != Node.CLEAR && node.blockType != Node.UNKNOWN &&
+                (node.isAreaLastPoint || node.column == lastColumns.getValue(area) || crossesArea) &&
+                edges.none { child -> byId.getValue(child).let { it.area == area && it.blockType !in listOf(Node.CLEAR, Node.UNKNOWN) } }) {
+                areaEnds.add(id)
+            }
             val stitched = if (nextArea != null && id in areaEnds && !crossesArea) {
                 edges + starts.getValue(nextArea)
             } else {

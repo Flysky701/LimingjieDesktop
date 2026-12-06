@@ -18,6 +18,84 @@ import com.landosol.toolbox.labyrinth.vision.labyrinthRoleRewardOwnsInitialSelec
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes
 import com.landosol.toolbox.labyrinth.node.NodeSessionState
 
+internal const val JOINED_POPUP_HOLD_TIMEOUT_MILLIS = 2_500L
+internal const val ITEM_REWARD_HOLD_TIMEOUT_MILLIS = 2_500L
+
+internal fun labyrinthOpeningUnitsConfirmed(guildId: Int?, owned: Int, recorded: Int): Boolean {
+    val required = 3 + LabyrinthOpeningRosterCatalog.grantedCharactersFor(guildId).size
+    return owned >= required && recorded >= required
+}
+
+internal fun labyrinthCanTriggerRevive(kind: LabyrinthCombatKind?, consumed: Boolean, hasRelic: Boolean) =
+    kind != null && kind != LabyrinthCombatKind.BOSS && !consumed && hasRelic
+
+/** Votes belong to a single viewport. A repeated capture cannot confirm itself. */
+internal class LabyrinthJoinedPopup {
+    var startedAt = Long.MIN_VALUE
+        private set
+    private var frameAt = Long.MIN_VALUE
+    private var previous = emptyMap<String, String?>()
+    private var preScrollVotes: Map<String, String?>? = null
+    private var closedView: Pair<Long, Map<String, String?>>? = null
+    var batchId = Long.MIN_VALUE
+        private set
+    var stable = emptyList<LabyrinthCharacterMatch>()
+        private set
+    var unresolved = emptySet<String>()
+        private set
+    var complete = false
+        private set
+    var scrolled = false
+        private set
+
+    fun reset() {
+        startedAt = Long.MIN_VALUE
+        scrolled = false
+        closedView = null
+        batchId = Long.MIN_VALUE
+        preScrollVotes = null
+        clearView(Long.MIN_VALUE)
+    }
+
+    fun afterClose() {
+        val closed = batchId to previous
+        reset()
+        closedView = closed
+    }
+
+    fun afterScroll(at: Long) {
+        preScrollVotes = previous
+        scrolled = true
+        startedAt = at
+        clearView(at)
+    }
+
+    private fun clearView(at: Long) {
+        previous = emptyMap()
+        stable = emptyList()
+        unresolved = emptySet()
+        complete = false
+        frameAt = at
+    }
+
+    fun observe(matches: List<LabyrinthCharacterMatch>, now: Long) {
+        if (now <= frameAt) return
+        if (startedAt == Long.MIN_VALUE) startedAt = now
+        val occupied = matches.filter { it.occupied }
+        val votes = occupied.associate { match ->
+            val id = match.characterId?.takeIf { match.trusted && !match.displayName.isNullOrBlank() }
+            match.slotId to id?.let(::canonicalLabyrinthRoleId)
+        }
+        if (batchId == Long.MIN_VALUE) batchId = closedView?.takeIf { it.second == votes }?.first ?: startedAt
+        if (votes != preScrollVotes || matches.none { it.moreJoinedRows }) preScrollVotes = null
+        stable = occupied.filter { votes[it.slotId] != null && previous[it.slotId] == votes[it.slotId] }
+        unresolved = votes.keys - stable.map { it.slotId }.toSet()
+        complete = votes.isNotEmpty() && votes == previous && unresolved.isEmpty() && preScrollVotes == null
+        previous = votes
+        frameAt = now
+    }
+}
+
 /** Exactly one page owns page-local actions, plans and overlay boxes for each recognized frame. */
 internal enum class LabyrinthPageUiOwner {
     NONE,

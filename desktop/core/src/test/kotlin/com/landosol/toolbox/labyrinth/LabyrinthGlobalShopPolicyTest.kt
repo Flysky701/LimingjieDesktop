@@ -28,20 +28,20 @@ class LabyrinthGlobalShopPolicyTest {
             emptyList(), refreshOnly, 0, enabled = true) is LabyrinthShopDecision.Close)
         assertTrue(decide(LabyrinthShopPolicy(finalArea = 4),
             emptyList(), refreshOnly, 0, enabled = true) is LabyrinthShopDecision.Close)
-        assertTrue(decide(policy, stock, context.copy(targetScore = fixed), 0, enabled = true) is LabyrinthShopDecision.Close)
+        assertTrue(decide(policy, stock, context.copy(targetScore = fixed), 0, enabled = true) is LabyrinthShopDecision.Refresh)
         assertTrue(decide(policy, stock, context, 0, complete = false) is LabyrinthShopDecision.Wait)
     }
 
-    @Test fun closingShopMeetsTargetWithItsBlockCreditedExactlyOnce() {
+    @Test fun reachingTheTargetWithFixedPointsStillBuysTheVisibleRelic() {
         val shop = node(301, 3, Node.SHOP, 302)
         val route = listOf(shop, node(302, 3, Node.EVENT, 501), node(501, 5, Node.BOSS))
         val context = context(3, 3_000, route).copy(openShop = ShopVisitState(shop.blockId), targetScore = 5_600)
         val stock = listOf(relic())
         val policy = LabyrinthShopPolicy()
 
-        assertTrue(decide(policy, stock, context, 0) is LabyrinthShopDecision.Close)
+        assertTrue(decide(policy, stock, context, 0) is LabyrinthShopDecision.BuyRelic)
         val confirmed = context.copy(confirmedPts = 200, confirmedBlockIds = setOf(shop.blockId))
-        assertTrue(decide(policy, stock, confirmed, 0) is LabyrinthShopDecision.Close)
+        assertTrue(decide(policy, stock, confirmed, 0) is LabyrinthShopDecision.BuyRelic)
         assertTrue(decide(policy, stock, confirmed.copy(targetScore = 5_601), 0) is LabyrinthShopDecision.BuyRelic)
     }
 
@@ -50,7 +50,8 @@ class LabyrinthGlobalShopPolicyTest {
         val event = node(302, 3, Node.EVENT, 501)
         val context = context(3, 0, listOf(shop, event, node(501, 5, Node.BOSS)))
         val graph = requireNotNull(context.remainingGraph)
-        val onlyShopEndsArea = context.copy(remainingGraph = graph.copy(areaEnds = graph.areaEnds - event.blockId))
+        assertEquals(setOf(event.blockId), graph.areaEnds.filter { graph.nodes.getValue(it).area == 3 }.toSet())
+        val onlyShopEndsArea = context.copy(remainingGraph = graph.copy(areaEnds = graph.areaEnds - event.blockId + shop.blockId))
 
         // Three blocks, two area clears and the final boss at the difficulty 5 rate.
         assertEquals(560_000L, requireNotNull(onlyShopEndsArea.shopProjection(emptySet())).fixedTicks)
@@ -128,15 +129,30 @@ class LabyrinthGlobalShopPolicyTest {
         val ctx = context(4, 0, nodes).copy(enhanceNodeIds = setOf(41), observedRelicIds = setOf(40009),
             confirmedBlockIds = setOf(401, 404), confirmedAreaIds = setOf(4))
         val projection = requireNotNull(ctx.shopProjection(ctx.observedRelicIds))
-        assertEquals(listOf(DownstreamShop(501, 5, 315)), projection.shops)
-        // Three unsettled blocks, one EX, one final boss and the outstanding Area 5 clear.
-        assertEquals((300L + 1000 + 1500 + 500) * 200, projection.fixedTicks)
+        assertEquals(listOf(DownstreamShop(501, 5, 882, 630)), projection.shops)
+        // Three unsettled blocks, one EX with a unit and relic, one final boss and the outstanding Area 5 clear.
+        assertEquals((300L + 1000 + 300 + 1500 + 500) * 200, projection.fixedTicks)
         val eventNodes = nodes.map { if (it.blockId == 404L) it.copy(blockType = Node.EVENT) else it }
         val event = BattleExam(0, 4, false, origin = BattleEncounterOrigin.EVENT, blockId = 404, eventAward = -200)
         val eventContext = ctx.copy(remainingGraph = eventNodes.toPlanningRouteGraph(),
             confirmedBlockIds = setOf(401), eventExam = event)
-        assertEquals(115, requireNotNull(eventContext.shopProjection(ctx.observedRelicIds)).shops.single().incomeBefore)
-        assertEquals(315, requireNotNull(eventContext.copy(eventExam = null).shopProjection(ctx.observedRelicIds)).shops.single().incomeBefore)
+        assertEquals(DownstreamShop(501, 5, 682, 430), requireNotNull(eventContext.shopProjection(ctx.observedRelicIds)).shops.single())
+        val unknown = requireNotNull(eventContext.copy(eventExam = null).shopProjection(ctx.observedRelicIds))
+        assertTrue(unknown.shops.single().incomeBefore > 882)
+        assertEquals(630, unknown.shops.single().conservativeIncomeBefore)
+        assertTrue(unknown.nonShopPmf.size > 1)
+        assertEquals(1.0, unknown.nonShopPmf.values.sum(), 1e-12)
+        val outstanding = requireNotNull(ctx.copy(confirmedAreaIds = emptySet()).shopProjection(ctx.observedRelicIds))
+        assertEquals(projection.fixedTicks + 100_000, outstanding.fixedTicks)
+    }
+
+    @Test fun nonShopTailCanReachTheFloorWithNoSpendingGold() {
+        val ctx = context(5, 0, listOf(node(501, 5, Node.SHOP))).copy(targetScore = 200)
+        val projection = ShopProjection(listOf(DownstreamShop(502, 5, 0)), 0, nonShopPmf = mapOf(0L to .6, 20_000L to .4))
+        val empty = ShopShelfModel(listOf(1.0 to emptyList()))
+        val forecast = planEconomicShop(emptyList(), 0, 5, ctx, projection, emptySet(), emptySet(),
+            ShopPlanningPolicy(), empty, empty, 0, null, ShopStockVersion(1, 0))
+        assertEquals(.4, forecast.hitProbability, 1e-12)
     }
 
     @Test fun areaFive1820ComparesTheWholeRowAndHandsTheChoicePoolToThePicker() {
@@ -381,6 +397,7 @@ class LabyrinthGlobalShopPolicyTest {
         val route = listOf(node(40801, 4, Node.SHOP, 50101), node(50101, 5, Node.EX_BATTLE, 50201),
             node(50201, 5, Node.EX_BATTLE, 50701), node(50701, 5, Node.SHOP))
         val ctx = context(4, 15_640, route).copy(observedRelicIds = setOf(40003), enhanceNodeIds = setOf(21, 41))
+        assertEquals(DownstreamShop(50701, 5, 2520, 1800), requireNotNull(ctx.shopProjection(ctx.observedRelicIds)).shops.single())
         val special = star("30001", 3, "特殊", "+0")
         val four = star("35006", 3) // A conflicting pack cannot downgrade this catalog capstone.
         val policy = LabyrinthShopPolicy()
@@ -455,8 +472,19 @@ class LabyrinthGlobalShopPolicyTest {
         val result = decide(LabyrinthShopPolicy(), stock, ctx, used = 1, enabled = true) as LabyrinthShopDecision.Refresh
         assertEquals(600, result.quote?.expectedFee)
         assertTrue(result.reason, result.reason.replace(',', '.').contains("20.26%"))
-        val closed = decide(LabyrinthShopPolicy(), stock, ctx.copy(confirmedPts = 1200), 1, enabled = true)
-        assertTrue(closed is LabyrinthShopDecision.Close)
+        val secured = ctx.copy(confirmedPts = 1200)
+        val policy = LabyrinthShopPolicy()
+        val first = decide(policy, stock, secured, 1, enabled = true) as LabyrinthShopDecision.BuyRoleImprint
+        val remaining = stock - first.item
+        val second = decide(policy, remaining, secured.copy(alphaRupee = 3330), 1, enabled = true) as LabyrinthShopDecision.BuyRoleImprint
+        val refresh = decide(policy, remaining - second.item, secured.copy(alphaRupee = 2550), 1, enabled = true) as LabyrinthShopDecision.Refresh
+        assertEquals(600, refresh.quote?.expectedFee)
+        val regular = ShopShelfModel.forOwnedRelics(ctx.observedRelicIds)
+        val imprints = listOf("a", "b").map { ShopItem(it, ShopItemKind.ROLE_IMPRINT, 1200) }
+        val forecast = planEconomicShop(imprints, 4110, 5, secured, secured.shopProjection(ctx.observedRelicIds),
+            ctx.observedRelicIds, emptySet(), ShopPlanningPolicy(), regular, regular, 1, 600, ShopStockVersion(1, 1))
+        assertEquals(1.0, forecast.hitProbability, 1e-12)
+        assertEquals(988.13, forecast.expectedPoints, .005)
     }
 
     @Test fun everyShopSearchPublishesOnlyCompletedRootPlansBeforeAndAfterRefresh() {
@@ -541,6 +569,28 @@ class LabyrinthGlobalShopPolicyTest {
                 maxStates = 4,
             )
         }
+    }
+
+    @Test fun princessFestivalImprintsUseFestivalBasePricesAndExposeFlag() {
+        val festivalRandom = imprint("fest-r", choice = false).copy(
+            titleText = "公主庆典的随机印记",
+            roleImprintLabel = "公主庆典职能印记",
+        )
+        val festivalChoice = imprint("fest-c", choice = true).copy(
+            titleText = "公主庆典的选择印记",
+            roleImprintLabel = "公主庆典职能印记",
+        )
+        assertTrue(festivalRandom.isPrincessFestivalImprint())
+        assertTrue(festivalChoice.isPrincessFestivalImprint())
+        assertEquals(1800, festivalRandom.shopBasePrice())
+        assertEquals(3600, festivalChoice.shopBasePrice())
+
+        val route = listOf(node(50701, 5, Node.SHOP))
+        val policy = LabyrinthShopPolicy()
+        val unaffordable = decide(policy, listOf(festivalRandom), context(5, 1300, route), used = 0)
+        assertTrue(unaffordable is LabyrinthShopDecision.Close)
+        val affordable = decide(policy, listOf(festivalRandom), context(5, 1800, route), used = 0) as LabyrinthShopDecision.BuyRoleImprint
+        assertTrue(affordable.princessFestival)
     }
 
     private fun decide(

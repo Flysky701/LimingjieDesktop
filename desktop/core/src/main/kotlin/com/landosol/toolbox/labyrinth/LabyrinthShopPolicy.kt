@@ -27,10 +27,15 @@ import java.util.concurrent.CancellationException
 
 enum class LabyrinthShopWaitKind { COINS, ITEMS, SCAN, PLANNING, OTHER }
 
+internal fun LabyrinthShopItemMatch.isPrincessFestivalImprint(): Boolean =
+    kind == LabyrinthShopItemKind.ROLE_IMPRINT &&
+        (roleImprintLabel?.contains("公主庆典") == true || titleText?.contains("公主庆典") == true)
+
 internal fun LabyrinthShopItemMatch.shopBasePrice(): Int? = when (kind) {
     LabyrinthShopItemKind.ROLE_IMPRINT, LabyrinthShopItemKind.RELIC ->
         LabyrinthAlphaRupeeLedger.estimatedShopItemPrice(relicMatch?.rarity,
-            kind == LabyrinthShopItemKind.ROLE_IMPRINT, choiceRoleImprint, false, false)
+            kind == LabyrinthShopItemKind.ROLE_IMPRINT, choiceRoleImprint, false, false,
+            isPrincessFestivalImprint())
     LabyrinthShopItemKind.UNKNOWN -> null
 }
 
@@ -77,6 +82,7 @@ sealed interface LabyrinthShopDecision {
         override val planningSource: String? = null,
         val choicePool: Set<String> = emptySet(),
         val preferredCharacterId: String? = null,
+        val princessFestival: Boolean = item.isPrincessFestivalImprint(),
     ) : LabyrinthShopDecision {
         /** 选择印记 opens a full-roster picker after purchase; 随机印记 grants a role outright. */
         val opensRolePicker: Boolean get() = item.choiceRoleImprint
@@ -342,8 +348,9 @@ class LabyrinthShopPolicy(
                 }
             } + listOfNotNull(imprint?.let {
                 if (it.roleImprintLabel == "全体选择印记") return null
-                if (it.choiceRoleImprint) ShopItem(it.slotId, ShopItemKind.ROLE_CHOICE_IMPRINT, 2800)
-                else ShopItem(it.slotId, ShopItemKind.ROLE_IMPRINT, 1200)
+                val basePrice = it.shopBasePrice() ?: if (it.choiceRoleImprint) 2800 else 1200
+                if (it.choiceRoleImprint) ShopItem(it.slotId, ShopItemKind.ROLE_CHOICE_IMPRINT, basePrice)
+                else ShopItem(it.slotId, ShopItemKind.ROLE_IMPRINT, basePrice)
             })
             if (offers.size != relics.size + (if (imprint == null) 0 else 1) ||
                 offers.map { it.itemId }.distinct().size != offers.size || items.any { it.imprintLabelPending }) return null
@@ -640,11 +647,9 @@ class LabyrinthShopPolicy(
         val settings = planning.scoreSettings
         val roles = acquiredRoles.mapTo(sortedSetOf(), ::canonicalLabyrinthRoleId)
         val relicIds = planning.observedRelicIds + acquired.mapNotNull { it.relicId.toIntOrNull() }
-        val projection = planning.shopProjection(relicIds)
+        val projection = planning.shopProjection(relicIds, roles)
         val fixed = planning.confirmedPts * 100 + planning.scoreRemainder + (projection?.fixedTicks ?: 0L)
         val source = if (projection == null) "PathB-本店经济" else pathBSource(false)
-        if (planning.targetScore > 0 && fixed / 100 >= planning.targetScore)
-            return LabyrinthShopDecision.Close("通关固定分已达到目标", planningSource = source)
         val refreshFee = settings.refreshFeeOrNull(used)?.takeIf {
             projection != null && used < planningPolicy.refreshLimit(area, settings) && gold >= it
         }
@@ -683,9 +688,9 @@ class LabyrinthShopPolicy(
         val regular = planning.regularShopShelfModel ?: ShopShelfModel.forOwnedRelics(relicIds)
         val offers = identifiedOffers.filterNot { it.bannedEconomicOffer }
         val model = if (area != 4) regular else {
-            planning.openShop?.initialShelf?.let(planningPolicy::area4Stock)
+            planning.openShop?.initialShelf?.let { planningPolicy.area4Stock(it, relicIds) }
                 ?: area4Assortment?.takeIf { it.first == visit }?.second
-                ?: planningPolicy.area4Stock(identifiedOffers).also { if (identifiedOffers.isNotEmpty()) area4Assortment = visit to it }
+                ?: planningPolicy.area4Stock(identifiedOffers, relicIds).also { if (identifiedOffers.isNotEmpty()) area4Assortment = visit to it }
         }
         val fee = refreshFee?.takeIf { buttonEnabled }
         val cacheKey = listOf(area, block, version, offers, current.values.map { it.stockIdentity() }, roles,

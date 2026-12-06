@@ -66,7 +66,7 @@ class ScoreTargetGateTest {
         )
         assertFalse(reachable.gate.reason, reachable.shouldRetire)
         assertTrue("expectedScore=${reachable.expectedScore}", reachable.expectedScore > 0 && reachable.expectedScore < reachable.hardUpperBound)
-        assertTrue("hardUpperBound=${reachable.hardUpperBound}", reachable.hardUpperBound >= 55_000L)
+        assertEquals(50_400L, reachable.hardUpperBound)
 
         val started = System.nanoTime()
         val formerTarget = evaluateOpeningScoreTarget(graph, 5, 50_000L, official, guildId = 1, enhanceNodeIds = setOf(21, 31))
@@ -115,7 +115,7 @@ class ScoreTargetGateTest {
         val config = ScoreTargetGateConfig(strictProbabilityScreening = true)
         val pessimisticEstimator = BattlePassEstimator { _, _ -> PassEstimate(pPass = 0.05, expectedTeams = 3.0) }
         for (observedUnits in 4..5) {
-            for (target in listOf(50_000L, 52_000L)) {
+            for (target in listOf(44_000L, 46_000L)) {
                 val evaluation = evaluateMidRunScoreTarget(
                     remainingRouteNodes = remaining,
                     confirmedCounts = areaOneNodeThreeCounts,
@@ -169,7 +169,7 @@ class ScoreTargetGateTest {
 
     @Test
     fun `Area 3 anonymous acquisitions prevent current roster inference even on the same floor`() {
-        val target = 50_000L
+        val target = 44_000L
         val remaining = fullStandardFiveAreaMap().filter { it.area >= 3 }
         val config = ScoreTargetGateConfig()
         val estimatedExams = mutableListOf<BattleExam>()
@@ -423,6 +423,7 @@ class ScoreTargetGateTest {
         fun evaluate(fastHit: Double, config: ScoreTargetGateConfig) = requireNotNull(
             evaluateMidRunScoreTargetOnDag(nodes, 1, ScoreCounts(), 5, 1000, state, model(fastHit), config = config))
         val strict = ScoreTargetGateConfig(strictProbabilityScreening = true)
+        assertEquals(0.0, strict.lambdaRate, 0.0)
         val best = evaluate(.019, strict)
         assertEquals(listOf(1L, 3L), best.bestRoute.map { it.blockId })
         assertEquals(.021, requireNotNull(best.probReachTarget), 1e-12)
@@ -436,6 +437,20 @@ class ScoreTargetGateTest {
         val weighted = evaluate(.019, strict.copy(lambdaRate = .0001))
         assertEquals(2L, weighted.bestRoute.last().blockId)
         assertEquals(PlanningDecision.RETIRE, weighted.gate.decision)
+    }
+
+    @Test fun `equal hit probability switches to the slower higher scoring fork`() {
+        val start = LabyrinthMapNode(5, 1, 1, 1, Node.START, null, listOf(2, 3), false)
+        val fast = LabyrinthMapNode(5, 3, 1, 2, Node.RELIC, null, emptyList(), true)
+        val link = LabyrinthMapNode(5, 2, 2, 3, Node.LINK, null, listOf(4), false)
+        val end = fast.copy(blockId = 4, row = 2)
+        val state = PlanningState(5, 5, emptySet(), emptySet(), emptyMap(), 0, false, false, enhanceNodeIds = emptySet())
+        val result = requireNotNull(replanMidRunRouteFromCurrentNode(listOf(start, fast, link, end), listOf(fast), 1,
+            ScoreCounts(), 5, 100, state, config = ScoreTargetGateConfig(strictProbabilityScreening = true)))
+        assertEquals(1.0, requireNotNull(result.probReachTarget), 0.0)
+        assertEquals(result.probReachTarget, result.incumbentProbReachTarget)
+        assertTrue(result.shouldSwitch)
+        assertEquals(listOf(1L, 3L, 4L), result.bestRemainingRoute.map { it.blockId })
     }
 
     @Test
@@ -745,6 +760,7 @@ class ScoreTargetGateTest {
         )
         assertTrue(eval.shouldRetire)
         assertTrue(eval.hardUpperBound < 90_000L)
+        assertTrue(eval.expectedScore.isNaN())
         assertTrue(eval.gate.reason.contains("低于目标"))
         assertTrue(checks > 0)
     }

@@ -4,6 +4,7 @@ import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes as Node
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
 import java.math.BigDecimal
 import java.math.RoundingMode
+import kotlin.math.abs
 
 enum class ScoreTargetStage {
     OPENING,
@@ -198,7 +199,7 @@ fun evaluateMidRunScoreTargetOnDag(
 private fun OfficialRouteSolverBudgetExceededException.keepCurrentRun(target: Long, confirmed: Long, scope: String) =
     ScoreTargetEvaluation(
         stage = ScoreTargetStage.MID_RUN, targetScore = target, confirmedPts = confirmed,
-        expectedScore = confirmed.toDouble(), hardUpperBound = hardUpperBound ?: Long.MAX_VALUE,
+        expectedScore = Double.NaN, hardUpperBound = hardUpperBound ?: Long.MAX_VALUE,
         probReachTarget = null, expectedTimeSec = 0.0,
         gate = EarlyStopDecision(PlanningDecision.ACCEPT, "${scope}刷分评估超出状态预算，保留当前局"),
         bestRoute = emptyList(), usedModel = false,
@@ -431,11 +432,11 @@ fun replanMidRunRouteFromCurrentNode(
         val hit = candidateDp.probReachTarget
         val previousHit = incumbentDp.probReachTarget
         when {
-            hit == previousHit && candidateDp.expectedTimeSec != incumbentDp.expectedTimeSec ->
-                candidateDp.expectedTimeSec < incumbentDp.expectedTimeSec
-            hit == previousHit -> candidateDp.expectedScore > incumbentDp.expectedScore + REPLAN_SCORE_HYSTERESIS
             previousHit < config.minMidRunReachProb && hit >= config.minMidRunReachProb -> true
-            else -> hit > previousHit + REPLAN_PROB_HYSTERESIS
+            abs(hit - previousHit) > 1e-9 -> hit > previousHit + REPLAN_PROB_HYSTERESIS
+            abs(candidateDp.expectedScore - incumbentDp.expectedScore) > 1e-9 ->
+                candidateDp.expectedScore > incumbentDp.expectedScore + REPLAN_SCORE_HYSTERESIS
+            else -> candidateDp.expectedTimeSec + 1e-9 < incumbentDp.expectedTimeSec
         }
     } else if (targetScore > 0L && config.strictProbabilityScreening) {
         candidateDp.probReachTarget - config.lambdaRate * candidateDp.expectedTimeSec >
@@ -443,7 +444,8 @@ fun replanMidRunRouteFromCurrentNode(
     } else if (targetScore > 0L && incumbentDp.hardUpperBound < targetScore) {
         candidateDp.hardUpperBound >= targetScore
     } else {
-        candidateDp.expectedScore > incumbentDp.expectedScore + REPLAN_SCORE_HYSTERESIS
+        (targetScore <= 0L || candidateDp.hardUpperBound >= targetScore) &&
+            candidateDp.expectedScore > incumbentDp.expectedScore + REPLAN_SCORE_HYSTERESIS
     }
     val shouldSwitch = branchChanged && switchByTarget
     val reason = when {

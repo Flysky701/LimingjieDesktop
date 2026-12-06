@@ -18,7 +18,7 @@ class EnhancementEffects(enhanceNodeIds: Set<Int>?, relicIds: Collection<Int> = 
 /** An observed or legacy estimated total is already inclusive of all opening grants. */
 data class OpeningEconomy(val relicIds: Set<Int>, val effects: EnhancementEffects, val gold: Int) {
     companion object {
-        fun from(guildId: Int, enhanceNodeIds: Set<Int>?, preEnhancementBase: Int = 0,
+        fun from(guildId: Int, enhanceNodeIds: Set<Int>?, preEnhancementBase: Int = 1000,
                  openingTotal: Int? = null): OpeningEconomy {
             val relics = LabyrinthOpeningRelicCatalog.relicIds(guildId, enhanceNodeIds)
             val effects = EnhancementEffects(enhanceNodeIds, relics)
@@ -38,7 +38,7 @@ data class OpeningEconomy(val relicIds: Set<Int>, val effects: EnhancementEffect
 enum class BattleEncounterOrigin { MAP, EVENT }
 
 object BattleIncomeRules {
-    /** An identified event prize replaces the map receipt, as in the live ledger. */
+    /** Event prizes are additional receipts already adjusted for relic 40009 by the caller. */
     fun goldOnWin(
         kind: LabyrinthCombatKind,
         winningTeamIndex: Int?,
@@ -49,7 +49,6 @@ object BattleIncomeRules {
         eventAward: Int? = null,
     ): Int? {
         if (kind == LabyrinthCombatKind.BOSS && isFinalBoss) return 0
-        if (origin == BattleEncounterOrigin.EVENT) return eventAward
         val seconds = gameRemainingSec ?: return null
         require(seconds.isFinite() && seconds >= 0.0)
         val fixed = when (kind) {
@@ -65,6 +64,7 @@ object BattleIncomeRules {
         // Whole coins, then the battle bonus, then the acquisition reduction.
         val base = fixed + (10 * seconds).toLong()
         val battleGold = if (effects.hasBattleGoldBonus == true) base * 3 / 2 else base
-        return Math.toIntExact(if (effects.hasRelic40009) battleGold * 7 / 10 else battleGold)
+        val timedGold = if (effects.hasRelic40009) battleGold * 7 / 10 else battleGold
+        return Math.toIntExact(timedGold + if (origin == BattleEncounterOrigin.EVENT) eventAward ?: 0 else 0)
     }
 }

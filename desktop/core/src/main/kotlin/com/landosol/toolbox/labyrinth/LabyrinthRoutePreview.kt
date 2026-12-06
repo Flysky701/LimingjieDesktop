@@ -73,7 +73,8 @@ object LabyrinthRoutePreviewBuilder {
             }
         }
         nodes.zipWithNext().forEach { (current, next) ->
-            if (current.area == next.area && next.blockId !in current.nextBlockIds) {
+            if (current.area == next.area && (next.blockId !in current.nextBlockIds ||
+                    byId[current.blockId]?.let { next.blockId !in it.nextBlockIds } == true)) {
                 issues += "路线边未验证：#${current.blockId} → #${next.blockId}"
             }
             if (next.area < current.area || (next.area == current.area && next.column <= current.column)) {
@@ -131,7 +132,9 @@ object LabyrinthRoutePreviewBuilder {
             issues = issues,
             floors = floors,
             note = when {
-                score != null -> "官方预计分 ${score.expectedScore.toLong()} · 路线上限 ${score.hardUpperBound}（假设战斗全胜）"
+                score != null && score.expectedScore.isFinite() -> "官方预计分 ${score.expectedScore.toLong()} · 路线上限 ${score.hardUpperBound}" +
+                    if (score.clearProb > 0) " · 通关时预计 ${(score.expectedScore / score.clearProb).toLong()} 分" else ""
+                score != null -> "路线上限 ${score.hardUpperBound}"
                 mode == LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP -> "官方分数暂不可用"
                 else -> "仅路线结构，不含收益估算"
             } + if (route.targetScore > 0L) " · 刷分目标 ${route.targetScore}" else "",
@@ -193,5 +196,6 @@ object LabyrinthRoutePreviewCache {
     fun payload(): ByteArray = entry.get()?.payload ?: emptyPayload
 
     internal fun keyOf(route: LabyrinthRouteJson): String =
-        "${route.enterId}:${route.currentBlockId ?: -1L}:${route.shopPolicy}"
+        "${route.enterId}:${route.currentBlockId ?: -1L}:${route.shopPolicy}:" +
+            "${route.targetScore}:${route.difficulty}:${route.openingRelics?.enhanceNodeIds?.sorted()}:${route.blockIds.hashCode()}"
 }

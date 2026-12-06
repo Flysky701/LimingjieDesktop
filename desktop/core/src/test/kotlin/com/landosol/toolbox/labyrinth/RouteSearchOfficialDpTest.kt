@@ -9,6 +9,7 @@ import com.landosol.toolbox.labyrinth.kernel.planning.evaluateOpeningScoreTarget
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes as Node
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
 import kotlinx.serialization.json.Json
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -42,7 +43,7 @@ class RouteSearchOfficialDpTest {
         val expected = mapOf(
             LabyrinthThirdBlockChoice.RELIC to Node.RELIC,
             LabyrinthThirdBlockChoice.EVENT to Node.EVENT,
-            LabyrinthThirdBlockChoice.EITHER to Node.EVENT,
+            LabyrinthThirdBlockChoice.EITHER to Node.RELIC,
         )
         for ((choice, type) in expected) {
             val route = found(search(map, policy.copy(thirdBlockChoice = choice)))
@@ -74,6 +75,8 @@ class RouteSearchOfficialDpTest {
         val resumed = found(matcher.search(7, map, difficulty = 1, policy = policy, currentBlockId = 313))
         assertEquals(setOf(3), resumed.nodes.map { it.area }.toSet())
         assertTrue(313L in resumed.blockIds)
+        val aboveCeiling = policy.copy(targetScore = 100_000, strictProbabilityScreening = true)
+        assertTrue(313L in found(matcher.search(7, map, difficulty = 1, policy = aboveCeiling, currentBlockId = 313)).blockIds)
     }
 
     @Test
@@ -118,7 +121,10 @@ class RouteSearchOfficialDpTest {
         val share = LabyrinthSharedConfiguration(appVersion = "test", exportedAtMillis = 0, reroll = settings)
         val imported = LabyrinthConfigShareCodec.decode(LabyrinthConfigShareCodec.encode(share))
         assertEquals(settings, imported.reroll)
-        val summary = LabyrinthConfigImportPlan(imported, imported.modules, 7, LabyrinthConfigurationValues()).changeSummary()
+        val baseline = LabyrinthConfigurationValues(
+            rerolls = mapOf(7L to LabyrinthRerollSettings(routeEvaluationMode = LabyrinthRouteEvaluationMode.VALUE_ROUTE)),
+        )
+        val summary = LabyrinthConfigImportPlan(imported, imported.modules, 7, baseline).changeSummary()
         assertTrue(summary.any { it.contains("官方高分路线") })
         assertTrue(summary.any { it.contains("区域 3 / 5 第三格（硬条件）") && it.contains("必须事件") })
     }
@@ -155,6 +161,15 @@ class RouteSearchOfficialDpTest {
         assertEquals(expected.expectedScore, requireNotNull(preview.expectedScore), 1e-9)
         assertEquals(expected.hardUpperBound, preview.hardUpperBound)
         assertTrue(preview.note.contains(expected.expectedScore.toLong().toString()))
+        assertTrue(preview.note.contains((expected.expectedScore / expected.clearProb).toLong().toString()))
+        val forged = decoded.copy(allNodes = decoded.allNodes.map {
+            if (it.blockId == decoded.blockIds.first()) it.copy(nextBlockIds = emptyList()) else it
+        })
+        assertFalse(LabyrinthRoutePreviewBuilder.build(forged).topologyVerified)
+        val key = LabyrinthRoutePreviewCache.keyOf(decoded)
+        assertNotEquals(key, LabyrinthRoutePreviewCache.keyOf(decoded.copy(targetScore = 100)))
+        assertNotEquals(key, LabyrinthRoutePreviewCache.keyOf(decoded.copy(difficulty = 5)))
+        assertNotEquals(key, LabyrinthRoutePreviewCache.keyOf(decoded.copy(nodes = decoded.nodes.dropLast(1))))
     }
 
     @Test
@@ -217,19 +232,20 @@ class RouteSearchOfficialDpTest {
     }
 
     @Test
-    fun `six EX opening with a rare 50000 point finish uses the selected gate`() {
+    fun `six EX opening with three rare arena wins uses the selected gate`() {
         val map = (1..5).flatMap { area ->
             val types = listOf(Node.START) + List(if (area == 4) 2 else 1) { Node.EX_BATTLE } +
-                List(4) { Node.LINK } + listOfNotNull(Node.BOSS.takeIf { area == 3 || area == 5 })
+                List(4) { if (area == 1 && it < 3) Node.EVENT else Node.LINK } + listOfNotNull(Node.BOSS.takeIf { area == 3 || area == 5 })
             types.mapIndexed { i, type ->
                 val next = if (i < types.lastIndex) intArrayOf(i + 2) else intArrayOf()
                 node(area, i + 1, type, *next, questId = if (type != Node.BOSS) null else if (area == 3) 770330401 else 770530301)
             }
         }
         val settings = LabyrinthRerollSettings(routeEvaluationMode = LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP,
-            thirdBlockChoice = LabyrinthThirdBlockChoice.EITHER, perfectStart = false, difficulty = 5, targetScore = 50_000)
+            thirdBlockChoice = LabyrinthThirdBlockChoice.EITHER, perfectStart = false, difficulty = 5, targetScore = 46_000)
         fun match(strict: Boolean) = LabyrinthOpeningRouteMatcher().search(7, map, 5,
             settings.copy(strictProbabilityScreening = strict).toConfig(1).routePolicy, guildId = 1, enhanceNodeIds = emptySet())
+        // Each event must draw the arena and win EX to equal the three replaced LINK rewards.
         val accepted = match(false)
         assertTrue(accepted.toString(), accepted is RouteSearchResult.Found)
         assertEquals(6, found(accepted).nodes.count { it.blockType == Node.EX_BATTLE })
@@ -254,7 +270,7 @@ class RouteSearchOfficialDpTest {
         val enhancements = setOf(11, 21, 31, 41)
         val bound = evaluateOpeningScoreTarget(map.toPlanningRouteGraph(), 5, 52_000, guildId = 3,
             enhanceNodeIds = enhancements, maxStates = 0)
-        assertEquals(69_800L, bound.hardUpperBound)
+        assertEquals(56_000L, bound.hardUpperBound)
         assertEquals(map.map { it.blockId }, bound.bestRoute.map { it.blockId })
         for (mode in listOf(LabyrinthRouteEvaluationMode.VALUE_ROUTE, LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP)) {
             val result = LabyrinthOpeningRouteMatcher().search(7, map, 5,
