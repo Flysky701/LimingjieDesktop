@@ -53,6 +53,33 @@ class LabyrinthRouteProgressTest {
         assertEquals(30701L, resolved.blockId)
         assertEquals(319604, LabyrinthBossCatalog.unitIdForQuest(resolved.area, resolved.questId))
         assertEquals("boss_frost_wolf", labyrinthBossEncounterStrategy(persisted)?.id)
+        assertNull(labyrinthPersistedShopNode(persisted))
+    }
+
+    @Test
+    fun `next area start cursor still resolves the just entered area shop`() {
+        val area4Shop = node(
+            40801L,
+            area = 4,
+            column = 8,
+            blockType = LabyrinthNodeTypes.SHOP,
+        ).copy(isAreaLastPoint = true)
+        val area5Start = node(
+            50101L,
+            area = 5,
+            column = 1,
+            blockType = LabyrinthNodeTypes.START,
+        )
+        val base = route(currentBlockId = 30401L)
+        val persisted = base.copy(
+            nodes = base.nodes + area4Shop + area5Start,
+            currentBlockId = 50101L,
+        )
+
+        val resolved = requireNotNull(labyrinthPersistedShopNode(persisted))
+        assertEquals(40801L, resolved.blockId)
+        assertEquals(4, resolved.area)
+        assertNull(labyrinthPersistedBossNode(persisted))
     }
 
     @Test

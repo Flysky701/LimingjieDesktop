@@ -757,9 +757,15 @@ class ShopDomainKernelTest {
             now += 100
             return f.plan(frame, now)
         }
-        fun move(from: LabyrinthEntryFrameResult, plan: ShopPlanOutcome, up: Boolean, align: Boolean = false) {
+        fun move(
+            from: LabyrinthEntryFrameResult,
+            plan: ShopPlanOutcome,
+            up: Boolean,
+            align: Boolean = false,
+            ratio: Float = LabyrinthShopScanController.DEFAULT_REPOSITION_RATIO,
+        ) {
             assertNull(plan.permitToken)
-            val expected = if (align) LabyrinthShopScanController.Step.Reposition(up) else LabyrinthShopScanController.Step.Swipe(up)
+            val expected = if (align) LabyrinthShopScanController.Step.Reposition(up, ratio) else LabyrinthShopScanController.Step.Swipe(up)
             assertEquals(plan.waitReason, expected, plan.scanStep)
             val id = scan.submitSwipe(up, requireNotNull(from.shopObservation), now, alignment = align)
             assertTrue(scan.swipeExecuted(id, now))
@@ -769,7 +775,8 @@ class ShopDomainKernelTest {
         if (noThumb) repeat(2) { move(top, stable(top), up = false) }
         move(top, stable(top), up = true)
         if (rowCount == 3) {
-            if (jumpToBottom) move(bottom, stable(bottom), up = false, align = true)
+            if (jumpToBottom) move(bottom, stable(bottom), up = false, align = true,
+                ratio = LabyrinthShopScanController.SKIPPED_ROW_REPOSITION_RATIO)
             val middle = stock(381)
             move(middle, stable(middle), up = true)
         }
@@ -955,6 +962,80 @@ class ShopDomainKernelTest {
         assertEquals(20_000, f.module.shopRefreshTransaction.pending?.coinsBefore)
         assertEquals(0, f.module.refreshesUsedInVisit)
         assertFalse(requireNotNull(confirm.permitToken).isCurrent(3_100L))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun resumedAreaFourShopRestoresAreaFourAndLedgerFromAreaFiveStartCursor() = runTest {
+        val area4Shop = LabyrinthNodeJson(4, 8, 1, 40801L, LabyrinthNodeTypes.SHOP, null, listOf(50101L), true)
+        val area5Start = LabyrinthNodeJson(5, 1, 1, 50101L, LabyrinthNodeTypes.START, null, listOf(50201L), false)
+        val route = LabyrinthRouteJson(1, 1, 2, 1, false, false, "fixture", emptyList(), emptyList(),
+            listOf(area4Shop, area5Start), allNodes = listOf(area4Shop, area5Start), currentBlockId = area5Start.blockId)
+
+        fun buildSession(): Pair<LabyrinthEntryRecognitionSession, suspend (LabyrinthEntryFrameResult) -> Unit> {
+            val manager = AutomationSessionManager()
+            var now = 1_000L
+            val session = LabyrinthEntryRecognitionSession(manager, captureActive = { true },
+                processorFactory = { { error("replay supplies observations") } }, actionScope = this, clock = { now },
+                routeLoader = { route }, routeExecutionGate = { LabyrinthExecutionGateResult.Allowed(route, "offline") },
+                nodeTemplateLoader = { NodeTemplateSet(emptyMap()) },
+                actionExecutor = SessionBoundActionExecutor(manager) { AutomationBackendResult.Completed })
+            val process = session.javaClass.declaredMethods.single {
+                it.name.startsWith("processFrameResult-") && it.parameterCount == 6
+            }.apply { isAccessible = true }
+            return session to { result ->
+                now += 2_000L
+                suspendCoroutineUninterceptedOrReturn<Unit> { continuation ->
+                    try {
+                        process.invoke(session, requireNotNull(session.state.value.sessionId).value, result,
+                            WIDTH, HEIGHT, now, continuation)
+                    } catch (failure: InvocationTargetException) { throw failure.targetException }
+                }
+                runCurrent()
+            }
+        }
+
+        val (shopSession, feedShop) = buildSession()
+        try {
+            assertTrue(shopSession.startAutomation(1L) is LabyrinthEntryRecognitionStartResult.Started)
+            shopSession.javaClass.getDeclaredField("entryPhaseComplete").apply { isAccessible = true }.setBoolean(shopSession, true)
+            runCurrent()
+            val frame = shelf(coins = 13_330).let {
+                it.copy(shopObservation = requireNotNull(it.shopObservation).copy(viewport = LabyrinthShopViewport(true, false, 0)))
+            }
+            feedShop(frame)
+            val areaField = shopSession.javaClass.getDeclaredField("activeNodeArea").apply { isAccessible = true }
+            val typeField = shopSession.javaClass.getDeclaredField("activeNodeType").apply { isAccessible = true }
+            val shopBlockField = shopSession.javaClass.getDeclaredField("activeShopBlockId").apply { isAccessible = true }
+            val ledgerField = shopSession.javaClass.getDeclaredField("alphaRupeeLedger").apply { isAccessible = true }
+            assertEquals(4, areaField.get(shopSession))
+            assertEquals(LabyrinthNodeTypes.SHOP, typeField.get(shopSession))
+            assertEquals(40801L, shopBlockField.get(shopSession))
+            val ledger = ledgerField.get(shopSession) as LabyrinthAlphaRupeeLedger
+            assertTrue(ledger.entries.any { it.blockId == 40801L && it.balanceAfter == 13_330 })
+            assertTrue(ledger.entries.any { it.blockId == 40801L && it.shelf.isNotEmpty() })
+            assertTrue(ledger.entries.none { it.blockId == 50101L })
+            // Exiting the resumed Area 4 shop back to Area 5 map clears 40801 rather than 50101.
+            feedShop(frame(NODE_SELECTION))
+            assertTrue(ledger.entries.any { it.blockId == 40801L && it.kind.name == "BLOCK_CLEARED" })
+            assertTrue(ledger.entries.none { it.blockId == 50101L && it.kind.name == "BLOCK_CLEARED" })
+        } finally {
+            shopSession.stop()
+        }
+
+        // Reopening on Area 5 NODE_SELECTION after already leaving Area 4 Shop must NOT falsely restore Area 4 Shop.
+        val (mapSession, feedMap) = buildSession()
+        try {
+            assertTrue(mapSession.startAutomation(1L) is LabyrinthEntryRecognitionStartResult.Started)
+            mapSession.javaClass.getDeclaredField("entryPhaseComplete").apply { isAccessible = true }.setBoolean(mapSession, true)
+            runCurrent()
+            feedMap(frame(NODE_SELECTION))
+            val areaField = mapSession.javaClass.getDeclaredField("activeNodeArea").apply { isAccessible = true }
+            val typeField = mapSession.javaClass.getDeclaredField("activeNodeType").apply { isAccessible = true }
+            assertNull(areaField.get(mapSession))
+            assertNull(typeField.get(mapSession))
+        } finally {
+            mapSession.stop()
+        }
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)

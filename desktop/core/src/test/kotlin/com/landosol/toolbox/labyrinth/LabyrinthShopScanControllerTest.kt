@@ -492,6 +492,79 @@ class LabyrinthShopScanControllerTest {
         assertEquals("未能对齐目标商品", stopped.reason)
     }
 
+    @Test fun areaFourSkippedRowBacktrackContinuesDownThroughPartialDeadZoneAndClearsUnread() {
+        val (top, middle, bottom) = threeRowShelf()
+        val deadZone = middle.copy(
+            layoutReady = true,
+            items = middle.items.map {
+                it.copy(
+                    visibility = LabyrinthShopItemVisibility.PARTIAL,
+                    status = LabyrinthShopItemStatus.UNKNOWN,
+                    kind = LabyrinthShopItemKind.UNKNOWN,
+                )
+            },
+            viewport = LabyrinthShopViewport(atTop = false, atBottom = false, position = 900, scrollOffsetPixels = 423.0),
+            visualFingerprint = 150L,
+        )
+        val readingBottom = bottom.copy(
+            items = bottom.items.mapIndexed { idx, entry ->
+                if (idx == 2) entry.copy(slotId = "shop_item_6", categoryState = LabyrinthShopCategoryState.READING)
+                else entry
+            },
+        )
+        val driver = Driver(aggregate = true)
+        assertFalse((driver.stable(top, 4) as LabyrinthShopScanController.Step.Evaluate).complete)
+        assertSwipe(driver.controller.advance(top, driver.now), true)
+        // Forward swipe overshoots into the partial-only dead zone and advances to bottom.
+        assertSwipe(driver.swipe(true, top, deadZone, 4), true)
+        assertTrue(driver.swipe(true, deadZone, readingBottom, 4) is LabyrinthShopScanController.Step.Wait)
+        assertEquals("shop_item_6", driver.controller.diagnostics()["unread"])
+
+        // Once the bottom row finishes reading, skipped row 1 triggers a larger downward backtrack and clears unread.
+        val firstBacktrack = driver.stable(bottom, 4) as LabyrinthShopScanController.Step.Reposition
+        assertFalse(firstBacktrack.up)
+        assertEquals(LabyrinthShopScanController.SKIPPED_ROW_REPOSITION_RATIO, firstBacktrack.ratio, 0.001f)
+        assertEquals("", driver.controller.diagnostics()["unread"])
+
+        // Landing in the partial-only dead zone while backtracking must keep moving down instead of bouncing back up.
+        val secondBacktrack = driver.reposition(false, bottom, deadZone.copy(visualFingerprint = 151L), 4)
+            as LabyrinthShopScanController.Step.Reposition
+        assertFalse(secondBacktrack.up)
+        assertEquals(LabyrinthShopScanController.SKIPPED_ROW_REPOSITION_RATIO, secondBacktrack.ratio, 0.001f)
+
+        // Reaching row 1 resolves it, resets alignmentAttempts, and allows forward search to finish on row 2.
+        val resolvedMiddle = driver.reposition(false, deadZone.copy(visualFingerprint = 151L), middle, 4)
+            as LabyrinthShopScanController.Step.Evaluate
+        assertFalse(resolvedMiddle.complete)
+        assertEquals("0", driver.controller.diagnostics()["alignmentAttempts"])
+        assertSwipe(driver.controller.advance(middle, driver.now), true)
+        assertSwipe(driver.swipe(true, middle, deadZone.copy(visualFingerprint = 152L), 4), true)
+        assertFalse((driver.swipe(true, deadZone.copy(visualFingerprint = 152L), bottom, 4)
+            as LabyrinthShopScanController.Step.Evaluate).complete)
+        assertTrue(driver.controller.advance(bottom, driver.now) is LabyrinthShopScanController.Step.Wait)
+        assertEquals(LabyrinthShopScanController.Phase.COMPLETE, driver.controller.phase)
+        assertEquals(9, driver.controller.wholeShelfItems(bottom).size)
+
+        // Even without a scrollbar thumb (merge returns FAILED rather than SKIPPED_ROW), a downward alignment
+        // nudge that lands in a partial-only gap must not reverse upward on timed alignment.
+        val noThumbDriver = Driver(aggregate = true)
+        val noThumbTop = top.copy(viewport = null)
+        repeat(2) {
+            assertSwipe(noThumbDriver.stable(noThumbTop, 4), false)
+            noThumbDriver.swipe(false, noThumbTop, noThumbTop, 4)
+        }
+        assertFalse((noThumbDriver.next(noThumbTop, 4) as LabyrinthShopScanController.Step.Evaluate).complete)
+        assertSwipe(noThumbDriver.controller.advance(noThumbTop, noThumbDriver.now), true)
+        val noThumbBottom = bottom.copy(viewport = null)
+        val failAlign = noThumbDriver.swipe(true, noThumbTop, noThumbBottom, 4) as LabyrinthShopScanController.Step.Reposition
+        assertFalse(failAlign.up)
+        val noThumbDeadZone = deadZone.copy(viewport = null, visualFingerprint = 155L)
+        assertTrue(noThumbDriver.reposition(false, noThumbBottom, noThumbDeadZone, 4) is LabyrinthShopScanController.Step.Wait)
+        noThumbDriver.now += 1_600L
+        val continueDown = noThumbDriver.next(noThumbDeadZone, 4) as LabyrinthShopScanController.Step.Reposition
+        assertFalse("downward alignment landing in partial gap must stay downward", continueDown.up)
+    }
+
     @Test fun partialEdgesAlignTowardTheirBoundaryAndStopAfterTwoFailedBottomNudges() {
         fun card(column: Int, y: Int, partial: Boolean = false): LabyrinthShopItemMatch {
             val rect = EntryPixelRect(column * 100, y, 80, 40)

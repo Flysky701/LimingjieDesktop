@@ -2892,6 +2892,22 @@ class LabyrinthEntryRecognitionSession(
         if (!observeRoleRewardRound(sessionId, result, timestampMillis)) return
         if (!refreshRoleRewardChoiceDecision(sessionId, result, frameWidth, frameHeight)) return
         if (activeSessionId != sessionId || _state.value.paused || stopRequested.get()) return
+        val persistedCurrentNode = labyrinthPersistedCurrentNode(validatedRoute)
+        val resumedShopNode = when {
+            persistedCurrentNode?.blockType == LabyrinthNodeTypes.SHOP -> persistedCurrentNode
+            labyrinthPageUiOwner(pageState) == LabyrinthPageUiOwner.SHOP -> labyrinthPersistedShopNode(validatedRoute)
+            else -> null
+        }
+        // A resumed run can reopen straight on a shop page, where no node tap ever wrote the area.
+        // Area 4's shop is the area-last point so its persisted cursor already flipped to Area 5
+        // START; restore that preceding SHOP node while a shop page is visible so Area 4 is never
+        // misjudged as Area 5 and coin/shelf ledger writes stay bound to the real shop blockId.
+        if (activeNodeType == null && activeNodeArea == null && resumedShopNode != null) {
+            activeNodeType = LabyrinthNodeTypes.SHOP
+            activeNodeArea = resumedShopNode.area ?: labyrinthNodeAreaOf(resumedShopNode.blockId)
+            if (ledgerNode == null) ledgerNode = resumedShopNode.toLabyrinthMapNode()
+            enterShop(resumedShopNode.blockId)
+        }
         if (pageState == LabyrinthEntryPageState.SHOP && !shopDomain.refreshOwnsWallet()) {
             result.shopObservation?.let { shop ->
                 val block = currentLedgerNode()?.blockId
@@ -3019,17 +3035,6 @@ class LabyrinthEntryRecognitionSession(
             if (moveConfirmation.handleFrame(sessionId, result, pendingNodeTransition, timestampMillis)) {
                 return
             }
-        }
-        val persistedCurrentNode = labyrinthPersistedCurrentNode(validatedRoute)
-        // A resumed run can reopen straight on a shop page, where no node tap ever wrote the area.
-        // Fall back to the persisted node, and to the block-id prefix when the node carries no
-        // area, so an area-4 shop is never judged by a route progress that already flipped to the
-        // next area. Area 4 is the hard saving stop, and that decision must not depend on which
-        // path got here first.
-        if (activeNodeType == null && activeNodeArea == null && persistedCurrentNode?.blockType == LabyrinthNodeTypes.SHOP) {
-            activeNodeType = LabyrinthNodeTypes.SHOP
-            activeNodeArea = persistedCurrentNode.area ?: labyrinthNodeAreaOf(persistedCurrentNode.blockId)
-            enterShop(persistedCurrentNode.blockId)
         }
         if (isEventFreeRoleSelection(result)) {
             if (activeNodeType == null && persistedCurrentNode?.blockType == LabyrinthNodeTypes.EVENT) {

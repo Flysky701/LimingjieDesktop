@@ -22,10 +22,10 @@ import com.landosol.toolbox.labyrinth.node.NodePositionMapping
 import com.landosol.toolbox.labyrinth.node.NodeTopologyBindingKind
 
 /**
- * The node session advances the persisted cursor to the next area's START as soon as an area Boss
- * is entered. After an app restart the game may still be on that Boss challenge/team page, so the
- * immediately preceding selected-route Boss is still the active encounter until a later node is
- * confirmed.
+ * The node session advances the persisted cursor to the next area's START as soon as an area-end
+ * Boss or Shop (such as Area 4 Shop #40801) is entered. After an app restart the game may still be
+ * on that Boss challenge/team page or Shop page, so the immediately preceding selected-route Boss
+ * or Shop is still the active encounter until a later node is confirmed.
  */
 internal fun labyrinthPersistedCurrentNode(route: LabyrinthRouteJson?): LabyrinthNodeJson? {
     route ?: return null
@@ -33,16 +33,25 @@ internal fun labyrinthPersistedCurrentNode(route: LabyrinthRouteJson?): Labyrint
     return route.nodes.firstOrNull { it.blockId == currentBlockId }
 }
 
-internal fun labyrinthPersistedBossNode(route: LabyrinthRouteJson?): LabyrinthNodeJson? {
+internal fun labyrinthPersistedBossNode(route: LabyrinthRouteJson?): LabyrinthNodeJson? =
+    labyrinthPersistedAreaEndNode(route, LabyrinthNodeTypes.BOSS)
+
+internal fun labyrinthPersistedShopNode(route: LabyrinthRouteJson?): LabyrinthNodeJson? =
+    labyrinthPersistedAreaEndNode(route, LabyrinthNodeTypes.SHOP)
+
+private fun labyrinthPersistedAreaEndNode(
+    route: LabyrinthRouteJson?,
+    blockType: Int,
+): LabyrinthNodeJson? {
     route ?: return null
     val current = labyrinthPersistedCurrentNode(route) ?: return null
     val currentIndex = route.nodes.indexOfFirst { it.blockId == current.blockId }
     if (currentIndex < 0) return null
-    if (current.blockType == LabyrinthNodeTypes.BOSS) return current
+    if (current.blockType == blockType) return current
     if (current.blockType != LabyrinthNodeTypes.START || currentIndex == 0) return null
     val previous = route.nodes[currentIndex - 1]
     return previous.takeIf {
-        it.blockType == LabyrinthNodeTypes.BOSS && it.area + 1 == current.area
+        it.blockType == blockType && it.area + 1 == current.area
     }
 }
 
