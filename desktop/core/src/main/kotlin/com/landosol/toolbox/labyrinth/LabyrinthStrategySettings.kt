@@ -136,7 +136,7 @@ data class LabyrinthStrategySettings(
     val debuffPivotTolerance: Int = 2,
     val buyRelics: Boolean = true,
     val refreshShop: Boolean = true,
-    val refreshFromArea: Int = 5,
+    val refreshFromArea: Int = 3,
     val normalWinRate: Int = 95,
     val extremeWinRate: Int = 70,
     val personalRoleScores: Map<String, Int> = emptyMap(),

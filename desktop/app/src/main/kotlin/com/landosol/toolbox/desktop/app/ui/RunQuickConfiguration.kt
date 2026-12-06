@@ -21,13 +21,13 @@ import com.landosol.toolbox.labyrinth.*
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes
 
 internal enum class DesktopRouteMode(val label: String, val summary: String) {
-    VALUE(
-        label = "高价值路线",
-        summary = "不绑定列号，优先拿满 EX、角色、遗物、商店等高价值格，可设每区允许少拿格数（默认推荐）",
-    ),
     OFFICIAL_SCORE(
         label = "官方高分路线",
-        summary = "按官方结算分规则规划总分最高的连通路线，仅卡 Boss 名单与 3/5 区第 3 格偏好",
+        summary = "按官方结算分规则规划总分最高的连通路线，难度 5 至少经过 6 个地图 EX，并卡 Boss 名单与 3/5 区第 3 格偏好（默认推荐）",
+    ),
+    VALUE(
+        label = "高价值路线",
+        summary = "不绑定列号，优先拿满 EX、角色、遗物、商店等高价值格，可设每区允许少拿格数",
     ),
     TEMPLATE(
         label = "节点模板路线",
@@ -245,6 +245,7 @@ internal fun RunTaskSetup(
                         optionLabel = { it.toString() },
                         enabled = canEditSettings,
                         modifier = Modifier.weight(0.75f),
+                        tooltip = "迷宫难度越高，官方分数倍率越高（难度 1–5 为 100%–200%）。追求高分保持难度 5 即可。",
                     ) { draft.settings = draft.settings.copy(difficulty = it) }
 
                     val activeRouteMode = DesktopRouteMode.from(draft.settings.routeEvaluationMode)
@@ -268,18 +269,23 @@ internal fun RunTaskSetup(
                                 optionLabel = { "$it 格" },
                                 enabled = canEditSettings,
                                 modifier = Modifier.weight(1f),
-                                tooltip = "0 格表示每区拿满全部高价值格；1–3 格表示允许少拿对应格数。Boss 始终为硬条件",
+                                tooltip = "0 格拿满每区可达高价值格分数更高但更难刷图；1–3 格允许少拿对应格数更快出图。Boss 始终为硬条件。",
                             ) { draft.settings = draft.settings.copy(valueAllowance = it) }
                         }
                         DesktopRouteMode.OFFICIAL_SCORE -> {
-                            Column(Modifier.weight(1f)) {
-                                Text("模式说明", style = MaterialTheme.typography.bodySmall, color = Muted)
-                                Text(
-                                    "按官方结算分自动选最高分路径",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                            DesktopTooltip(
+                                text = "按官方结算分自动选最高分连通路径；难度 5 默认筛选至少 6 个地图 EX。调整 Boss 名单或 3/5 区第 3 格请点「开局与路线」。",
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Column(Modifier.fillMaxWidth()) {
+                                    Text("模式说明", style = MaterialTheme.typography.bodySmall, color = Muted)
+                                    Text(
+                                        "按官方结算分自动选最高分路径",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
                         DesktopRouteMode.TEMPLATE -> {
@@ -307,24 +313,31 @@ internal fun RunTaskSetup(
                         optionLabel = { if (it) "刷到目标为止" else "限制尝试次数" },
                         enabled = canEditSettings,
                         modifier = Modifier.weight(1.1f),
+                        tooltip = "协议筛图在命中路线与 Boss 条件前允许的重试策略；新手保持「刷到目标为止」即可。",
+                        optionTooltip = { unlimited ->
+                            if (unlimited) "持续刷新直到筛中满足路线与 Boss 条件的开局；遇异常会自动安全停机（默认推荐）。"
+                            else "单轮最多尝试指定次数，未筛中即停止任务，适合限时刷图。"
+                        },
                     ) { draft.settings = draft.settings.copy(rerollUntilFound = it) }
                 }
 
                 if (!draft.settings.rerollUntilFound) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("最大尝试次数", style = MaterialTheme.typography.bodySmall)
-                        RunNumberInput(
-                            value = draft.settings.maxAttempts,
-                            change = { value ->
-                                if (value.length <= 3 && value.all { it in '0'..'9' }) {
-                                    draft.settings = draft.settings.copy(maxAttempts = value)
-                                }
-                            },
-                            label = "最大尝试次数",
-                            enabled = canEditSettings,
-                            modifier = Modifier.width(84.dp),
-                        )
-                        Text("1–${LabyrinthRerollOptions.MAX_ATTEMPTS}", style = MaterialTheme.typography.bodySmall, color = Muted)
+                    DesktopTooltip("关闭「刷到目标为止」后的单轮筛图上限（1–${LabyrinthRerollOptions.MAX_ATTEMPTS} 次），达到上限仍未命中则停止。") {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("最大尝试次数", style = MaterialTheme.typography.bodySmall)
+                            RunNumberInput(
+                                value = draft.settings.maxAttempts,
+                                change = { value ->
+                                    if (value.length <= 3 && value.all { it in '0'..'9' }) {
+                                        draft.settings = draft.settings.copy(maxAttempts = value)
+                                    }
+                                },
+                                label = "最大尝试次数",
+                                enabled = canEditSettings,
+                                modifier = Modifier.width(84.dp),
+                            )
+                            Text("1–${LabyrinthRerollOptions.MAX_ATTEMPTS}", style = MaterialTheme.typography.bodySmall, color = Muted)
+                        }
                     }
                 }
 
@@ -339,7 +352,7 @@ internal fun RunTaskSetup(
                 }
                 val targetScoreError = draft.settings.targetScore.takeIf { it > LabyrinthRerollOptions.MAX_TARGET_SCORE }
                     ?.let { "刷分目标不能超过 ${LabyrinthRerollOptions.MAX_TARGET_SCORE}" }
-                DesktopTooltip("输入最终结算总分目标（如 50000），开局与局内 DP 判为无法达标时自动撤退并重刷下一局；留空或 0 表示关闭") {
+                DesktopTooltip("输入最终结算总分目标（如 50000），开局与局内 DP 判为无法达标时自动撤退重刷；留空或 0 表示关闭（新手默认关闭，避免低练度号反复重刷）。") {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("刷分目标", style = MaterialTheme.typography.bodySmall)
                         RunNumberInput(
@@ -362,13 +375,15 @@ internal fun RunTaskSetup(
                     }
                 }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(
-                        checked = draft.settings.strictProbabilityScreening,
-                        onCheckedChange = { draft.settings = draft.settings.copy(strictProbabilityScreening = it) },
-                        enabled = canEditSettings,
-                    )
-                    Text("严格概率筛图（开局至少 1%，局内至少 2%）", style = MaterialTheme.typography.bodySmall)
+                DesktopTooltip("仅填写「刷分目标」后生效。关闭时只要该图理论上能达标就放行；勾选后会额外卡开局 ≥ 1%、局内 ≥ 2% 达标率，刷图次数会明显变多，新手保持关闭即可。") {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(
+                            checked = draft.settings.strictProbabilityScreening,
+                            onCheckedChange = { draft.settings = draft.settings.copy(strictProbabilityScreening = it) },
+                            enabled = canEditSettings,
+                        )
+                        Text("严格概率筛图（开局至少 1%，局内至少 2%）", style = MaterialTheme.typography.bodySmall)
+                    }
                 }
                 highScoreTargetHint(draft.settings.targetScore)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
 
@@ -457,16 +472,25 @@ private fun TaskPicker(selected: DesktopTask, select: (DesktopTask) -> Unit, ena
     var tools by remember { mutableStateOf(false) }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
         listOf(DesktopTask.BATCH, DesktopTask.REROLL).forEach { task ->
-            FilterChip(selected == task, { select(task) }, label = { Text(task.title) }, enabled = enabled)
+            val tip = when (task) {
+                DesktopTask.BATCH -> "按下方公会次数自动循环「刷开局 → 全程自动通关」，适合日常挂机清票（默认）。"
+                DesktopTask.REROLL -> "仅通过协议筛出符合路线与 Boss 条件的开局并停下，不自动战斗，适合手动游玩或先筛图。"
+                else -> null
+            }
+            DesktopTooltip(tip) {
+                FilterChip(selected == task, { select(task) }, label = { Text(task.title) }, enabled = enabled)
+            }
         }
         Box {
-            FilterChip(
-                selected = selected !in listOf(DesktopTask.BATCH, DesktopTask.REROLL),
-                onClick = { tools = true },
-                enabled = enabled,
-                label = { Text(if (selected in listOf(DesktopTask.BATCH, DesktopTask.REROLL)) "辅助任务" else selected.title) },
-                trailingIcon = { Symbol("expand_more", modifier = Modifier.size(16.dp)) },
-            )
+            DesktopTooltip("包含「读取开局」「只读识别」与「单独执行入口流程」，用于排查画面或继续当前局。") {
+                FilterChip(
+                    selected = selected !in listOf(DesktopTask.BATCH, DesktopTask.REROLL),
+                    onClick = { tools = true },
+                    enabled = enabled,
+                    label = { Text(if (selected in listOf(DesktopTask.BATCH, DesktopTask.REROLL)) "辅助任务" else selected.title) },
+                    trailingIcon = { Symbol("expand_more", modifier = Modifier.size(16.dp)) },
+                )
+            }
             DropdownMenu(tools && LocalControlVisible.current, { tools = false }) {
                 listOf(DesktopTask.READ, DesktopTask.RECOGNIZE, DesktopTask.ENTRY).forEach { task ->
                     DropdownMenuItem(
@@ -544,14 +568,16 @@ private fun GoalCell(
                 placeholder = "跳过",
             )
             Box {
-                TextButton(
-                    onClick = { modes = true },
-                    enabled = enabled,
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
-                    modifier = Modifier.height(28.dp),
-                ) {
-                    Text(if (input.clears) "按通关计" else "按开局计", style = MaterialTheme.typography.labelSmall)
-                    Symbol("expand_more", modifier = Modifier.size(13.dp))
+                DesktopTooltip("按通关计：完整通关 1 次才扣减剩余次数（推荐）；按开局计：筛到目标开局即计 1 次。") {
+                    TextButton(
+                        onClick = { modes = true },
+                        enabled = enabled,
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                        modifier = Modifier.height(28.dp),
+                    ) {
+                        Text(if (input.clears) "按通关计" else "按开局计", style = MaterialTheme.typography.labelSmall)
+                        Symbol("expand_more", modifier = Modifier.size(13.dp))
+                    }
                 }
                 DropdownMenu(modes && LocalControlVisible.current, { modes = false }) {
                     listOf(true, false).forEach { clears ->

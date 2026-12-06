@@ -20,11 +20,11 @@ enum class LabyrinthThirdBlockChoice(val label: String) {
 enum class LabyrinthRouteEvaluationMode(val label: String, val summary: String) {
     VALUE_ROUTE(
         label = "高价值路线",
-        summary = "不绑定列号，优先拿满 EX、角色、遗物、商店等高价值格，可设置每区允许少拿格数（默认推荐）",
+        summary = "不绑定列号，优先拿满 EX、角色、遗物、商店等高价值格，可设置每区允许少拿格数",
     ),
     OFFICIAL_SCORE_DP(
         label = "官方高分路线",
-        summary = "按官方结算分规则规划总分最高的连通路线，仅卡 Boss 名单与 3/5 区第 3 格偏好",
+        summary = "按官方结算分规则规划总分最高的连通路线，难度 5 至少经过 6 个地图 EX，并卡 Boss 名单与 3/5 区第 3 格偏好（默认推荐）",
     ),
     LEGACY_TEMPLATE(
         label = "经典模板路线",
@@ -94,10 +94,10 @@ object LabyrinthRerollOptions {
     const val DEFAULT_GUILD_ID = 1
     const val DEFAULT_DIFFICULTY = 5
     const val DEFAULT_PERFECT_START = true
-    val DEFAULT_ROUTE_EVALUATION_MODE = LabyrinthRouteEvaluationMode.VALUE_ROUTE
+    val DEFAULT_ROUTE_EVALUATION_MODE = LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP
     const val DEFAULT_VALUE_ALLOWANCE = 1
     const val MAX_VALUE_ALLOWANCE = 3
-    val defaultThirdBlockChoice = LabyrinthThirdBlockChoice.RELIC
+    val defaultThirdBlockChoice = LabyrinthThirdBlockChoice.EITHER
     const val MAX_DIFFICULTY = 5
     const val MAX_ATTEMPTS = 800
     const val DEFAULT_TARGET_SCORE = 0L

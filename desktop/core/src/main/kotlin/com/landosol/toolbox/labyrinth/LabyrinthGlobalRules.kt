@@ -26,7 +26,7 @@ data class LabyrinthGlobalRules(
     val rerollAfterThreeBattleFailures: Boolean = true,
     val buyRelics: Boolean = true,
     val refreshShop: Boolean = true,
-    val refreshFromArea: Int = 5,
+    val refreshFromArea: Int = 3,
     /** 事件自定义总开关；首次使用和旧配置缺字段时均关闭，关闭不会清除已保存分支。 */
     val eventCustomizationEnabled: Boolean = false,
     /** 已保存的事件自定义覆盖：运行事件名 -> 运行分支名，必须与 events.placeholder.json 逐字一致。 */

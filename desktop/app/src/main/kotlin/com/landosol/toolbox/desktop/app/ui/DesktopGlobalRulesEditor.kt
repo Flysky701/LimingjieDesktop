@@ -122,8 +122,10 @@ internal fun DesktopGlobalRulesEditor(
                                 Text(desktopOpeningRosterSummary(draft.openingRosters), style = MaterialTheme.typography.bodyMedium)
                                 Text("为每个公会自定义 3 个槽位的候选角色顺序；所有「普通规则」方案与 NN / Path B 共用，公会附赠角色由游戏决定。", style = MaterialTheme.typography.bodySmall, color = Muted)
                                 draft.openingRosterError()?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-                                OutlinedButton(onClick = { editingOpeningRoster = true }, enabled = !saving, shape = MaterialTheme.shapes.small) {
-                                    Text("编辑开局角色")
+                                DesktopTooltip("查看或修改各公会开局 3 槽候选角色顺序。已内置 10 公会常用高分阵容，新手无需修改。") {
+                                    OutlinedButton(onClick = { editingOpeningRoster = true }, enabled = !saving, shape = MaterialTheme.shapes.small) {
+                                        Text("编辑开局角色")
+                                    }
                                 }
                             }
                         }
@@ -136,6 +138,7 @@ internal fun DesktopGlobalRulesEditor(
                                     detail = "按当前角色池自动组成 3/2/1 队并优化总评分。",
                                     selected = draft.bossTeamMode == LabyrinthBossTeamMode.MULTI_TEAM,
                                     enabled = !saving,
+                                    tooltip = "默认推荐。最多编 3 队兜底；开启 NN 时 3 区 Boss 仍会优先冲一刀拿 2300 币奖励，同时避免一刀翻车卡关。",
                                 ) { draft = draft.copy(bossTeamMode = LabyrinthBossTeamMode.MULTI_TEAM) }
                                 StrategyRadioCard(
                                     label = "Boss 单队编组",
@@ -143,6 +146,7 @@ internal fun DesktopGlobalRulesEditor(
                                     detail = "确认第二、三队为空后开战。",
                                     selected = draft.bossTeamMode == LabyrinthBossTeamMode.SINGLE_TEAM,
                                     enabled = !saving,
+                                    tooltip = "仅上第一队强冲一刀，配合下方失败重试与切多队兜底；追求极限一刀时选用，新手保持多队即可。",
                                 ) { draft = draft.copy(bossTeamMode = LabyrinthBossTeamMode.SINGLE_TEAM) }
                                 HorizontalDivider(color = Line)
                                 StrategySwitchRow(
@@ -150,6 +154,7 @@ internal fun DesktopGlobalRulesEditor(
                                     detail = "仅单队模式生效。达到重试次数仍失败时切多队（开启生存门槛时 1 号位放宽到 40 分）；开启 NN 时按 NN 策略风格阈值提前切换。",
                                     checked = draft.singleBossFallbackToMultiAfterThreeFailures,
                                     enabled = !saving,
+                                    tooltip = "仅单队 Boss 模式生效。单队连败达到重试上限后自动改用多队通关，防止卡死（推荐开启）。",
                                 ) { draft = draft.copy(singleBossFallbackToMultiAfterThreeFailures = it) }
                                 StrategySliderRow(
                                     label = "单队 Boss 重新挑战次数",
@@ -157,6 +162,7 @@ internal fun DesktopGlobalRulesEditor(
                                     range = 0..10,
                                     suffix = "次",
                                     enabled = !saving && draft.singleBossFallbackToMultiAfterThreeFailures,
+                                    tooltip = "仅单队 Boss 模式生效。切换多队兜底前允许重打的次数（默认 2 次）。",
                                 ) { draft = draft.copy(singleBossRetryCountBeforeMulti = it) }
                             }
                             Panel("普通战与战败处理") {
@@ -165,6 +171,7 @@ internal fun DesktopGlobalRulesEditor(
                                     detail = "仅普通战首次尝试沿用已确认的满 5 人队伍，跳过重新选人；关闭按推荐阵容编组。",
                                     checked = draft.normalBattleSkipTeamSelectionEnabled,
                                     enabled = !saving,
+                                    tooltip = "开启后普通战直接沿用上次满 5 人队伍以节省点击时间；关闭时每次按最新角色池重编更稳（默认关闭）。",
                                 ) { draft = draft.copy(normalBattleSkipTeamSelectionEnabled = it) }
                                 HorizontalDivider(color = Line)
                                 StrategySwitchRow(
@@ -172,6 +179,7 @@ internal fun DesktopGlobalRulesEditor(
                                     detail = "首次挑战 + 2 次重挑战均失败后停止视觉执行，调用刷开局撤退并重刷。",
                                     checked = draft.rerollAfterThreeBattleFailures,
                                     enabled = !saving,
+                                    tooltip = "同一战斗连败 3 次通常说明当前局练度或遗物不足，自动撤退并刷下一局，避免挂机卡死（推荐开启）。",
                                 ) { draft = draft.copy(rerollAfterThreeBattleFailures = it) }
                             }
                         }
@@ -179,12 +187,33 @@ internal fun DesktopGlobalRulesEditor(
                         GlobalRuleGroup.SHOP -> {
                             Message("此处的商店开关与刷新起始区域同时作用于「普通规则」与 Path B 全局规划，两套引擎均严格遵守。", tone = StatusTone.INFO)
                             Panel("商店购买与刷新") {
-                                StrategySwitchRow("购买遗物", "关闭后进入商店直接退出，不购买也不刷新。", draft.buyRelics, !saving) { draft = draft.copy(buyRelics = it) }
-                                StrategySwitchRow("允许商店刷新", "买完当前可确认遗物后，才花费金币刷新商店。", draft.refreshShop, !saving && draft.buyRelics) { draft = draft.copy(refreshShop = it) }
+                                StrategySwitchRow(
+                                    label = "购买遗物",
+                                    detail = "关闭后进入商店直接退出，不购买也不刷新。",
+                                    checked = draft.buyRelics,
+                                    enabled = !saving,
+                                    tooltip = "商店总开关。关闭后不花 α 币买遗物或印记，会大幅降低结算分，务必保持开启。",
+                                ) { draft = draft.copy(buyRelics = it) }
+                                StrategySwitchRow(
+                                    label = "允许商店刷新",
+                                    detail = "买完当前可确认遗物后，才花费金币刷新商店。",
+                                    checked = draft.refreshShop,
+                                    enabled = !saving && draft.buyRelics,
+                                    tooltip = "开启后在合适时机花费 300 / 600 金币刷新货架，把剩余金币充分转化为遗物与印记分数（推荐开启）。",
+                                ) { draft = draft.copy(refreshShop = it) }
                                 if (draft.buyRelics && draft.refreshShop) {
-                                    StrategySliderRow("允许刷新起始区域", draft.refreshFromArea, 1..5, "区", !saving) { draft = draft.copy(refreshFromArea = it) }
-                                    if (draft.refreshFromArea < 5) {
-                                        Text("注意：提前刷新会消耗后续商店金币。", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                                    StrategySliderRow(
+                                        label = "允许刷新起始区域",
+                                        value = draft.refreshFromArea,
+                                        range = 1..5,
+                                        suffix = "区",
+                                        enabled = !saving,
+                                        tooltip = "允许商店执行刷新的最早区域（默认 3 区）。开启 Path B 时会统筹后续商店预算且 3 区至多刷新 1 次，仅在确认能提分时刷新；若关闭 Path B 想保底留币给 5 区，可调回 5 区。",
+                                    ) { draft = draft.copy(refreshFromArea = it) }
+                                    if (draft.refreshFromArea < 3) {
+                                        Text("注意：1–2 区刷新性价比偏低，提前刷新会消耗后续商店金币。", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                                    } else if (draft.refreshFromArea < 5) {
+                                        Text("开启 Path B 时会结合后续商店预算自动决定是否提前刷新（3 区至多 1 次）；若关闭 Path B 想保底留币到 5 区，可调为 5 区。", color = Muted, style = MaterialTheme.typography.bodySmall)
                                     }
                                 }
                             }
@@ -197,6 +226,7 @@ internal fun DesktopGlobalRulesEditor(
                                     detail = "同时作用于「普通规则」与 Path B；开启后优先点击指定分支，按钮不可用时自动回退默认决策，不硬点。",
                                     checked = draft.eventCustomizationEnabled,
                                     enabled = !saving,
+                                    tooltip = "默认关闭：由 Path B / 收益模型根据当前金币与阵容动态挑选期望得分最高的分支。仅在想按固定习惯手选时开启。",
                                 ) { draft = draft.copy(eventCustomizationEnabled = it) }
                                 val configured = draft.configuredEventChoiceOverrides()
                                 LabyrinthCustomEventCatalog.cards.forEach { card ->
@@ -248,6 +278,7 @@ internal fun DesktopGlobalRulesEditor(
                                     detail = "编组页不触碰特别装备。",
                                     selected = draft.specialEquipmentMode == LabyrinthSpecialEquipmentMode.OFF,
                                     enabled = !saving,
+                                    tooltip = "默认推荐。不操作特别装备，省去多余界面点击，整局流程最快最稳。",
                                 ) { draft = draft.copy(specialEquipmentMode = LabyrinthSpecialEquipmentMode.OFF) }
                                 StrategyRadioCard(
                                     label = "自动穿戴",
@@ -255,6 +286,7 @@ internal fun DesktopGlobalRulesEditor(
                                     detail = "进入所选关卡类型的编组页时自动穿戴。",
                                     selected = draft.specialEquipmentMode == LabyrinthSpecialEquipmentMode.AUTO_EQUIP,
                                     enabled = !saving,
+                                    tooltip = "进所选关卡编组页时自动点击穿戴特别装备，可略增战力与胜率，但会增加每场战斗的界面操作耗时。",
                                 ) { draft = draft.copy(specialEquipmentMode = LabyrinthSpecialEquipmentMode.AUTO_EQUIP) }
                                 if (draft.specialEquipmentMode == LabyrinthSpecialEquipmentMode.AUTO_EQUIP) {
                                     FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -289,18 +321,22 @@ internal fun DesktopGlobalRulesEditor(
                             Panel("识别响应速度") {
                                 Text("采集每 300 ms 产出一帧；300 ms 为每帧处理，500 ms 为每两帧处理一帧（更省 CPU）。", style = MaterialTheme.typography.bodySmall, color = Muted)
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    FilterChip(
-                                        selected = draft.responseIntervalMillis == RESPONSE_INTERVAL_FAST,
-                                        onClick = { draft = draft.copy(responseIntervalMillis = RESPONSE_INTERVAL_FAST) },
-                                        label = { Text("${RESPONSE_INTERVAL_FAST} ms · 快速（默认）") },
-                                        enabled = !saving,
-                                    )
-                                    FilterChip(
-                                        selected = draft.responseIntervalMillis == RESPONSE_INTERVAL_STANDARD,
-                                        onClick = { draft = draft.copy(responseIntervalMillis = RESPONSE_INTERVAL_STANDARD) },
-                                        label = { Text("${RESPONSE_INTERVAL_STANDARD} ms · 标准省电") },
-                                        enabled = !saving,
-                                    )
+                                    DesktopTooltip("每帧都做画面识别，点击更跟手、整局耗时更短（默认推荐）。") {
+                                        FilterChip(
+                                            selected = draft.responseIntervalMillis == RESPONSE_INTERVAL_FAST,
+                                            onClick = { draft = draft.copy(responseIntervalMillis = RESPONSE_INTERVAL_FAST) },
+                                            label = { Text("${RESPONSE_INTERVAL_FAST} ms · 快速（默认）") },
+                                            enabled = !saving,
+                                        )
+                                    }
+                                    DesktopTooltip("每两帧处理一帧，更省 CPU 占用，适合多开模拟器或低配电脑。") {
+                                        FilterChip(
+                                            selected = draft.responseIntervalMillis == RESPONSE_INTERVAL_STANDARD,
+                                            onClick = { draft = draft.copy(responseIntervalMillis = RESPONSE_INTERVAL_STANDARD) },
+                                            label = { Text("${RESPONSE_INTERVAL_STANDARD} ms · 标准省电") },
+                                            enabled = !saving,
+                                        )
+                                    }
                                 }
                             }
                         }

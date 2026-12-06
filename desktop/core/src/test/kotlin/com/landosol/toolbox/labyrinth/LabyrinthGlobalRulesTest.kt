@@ -7,6 +7,7 @@ class LabyrinthGlobalRulesTest {
     @Test fun `defaults match strategy settings defaults and helpers agree`() {
         val defaults = LabyrinthGlobalRules()
         val strategyDefaults = LabyrinthStrategySettings()
+        assertEquals(3, defaults.refreshFromArea)
         assertEquals(strategyDefaults.extractGlobalRules(), defaults)
         assertEquals(strategyDefaults.shopPlanningPolicy(), defaults.shopPlanningPolicy())
         assertEquals(strategyDefaults.configuredEventChoiceOverrides(), defaults.configuredEventChoiceOverrides())

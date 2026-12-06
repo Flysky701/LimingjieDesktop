@@ -97,12 +97,21 @@ internal fun DesktopRerollSettingsDialog(
                     Text("迷宫难度", style = MaterialTheme.typography.labelLarge)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         state.availableDifficulties.forEach { diff ->
-                            FilterChip(
-                                selected = draft.difficulty == diff,
-                                onClick = { draft = draft.copy(difficulty = diff) },
-                                label = { Text("难度 $diff") },
-                                enabled = editable,
-                            )
+                            val rateLabel = when (diff) {
+                                1 -> "100%"
+                                2 -> "120%"
+                                3 -> "140%"
+                                4 -> "170%"
+                                else -> "200%"
+                            }
+                            DesktopTooltip("难度 $diff 对应 $rateLabel 官方结算分倍率；追求高分推荐保持最高已解锁难度（难度 5）。", delayMillis = 150) {
+                                FilterChip(
+                                    selected = draft.difficulty == diff,
+                                    onClick = { draft = draft.copy(difficulty = diff) },
+                                    label = { Text("难度 $diff") },
+                                    enabled = editable,
+                                )
+                            }
                         }
                     }
 
@@ -127,12 +136,18 @@ internal fun DesktopRerollSettingsDialog(
                             Text("每个区域允许少拿贵重格数", style = MaterialTheme.typography.bodySmall, color = Muted)
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 (0..LabyrinthRerollOptions.MAX_VALUE_ALLOWANCE).forEach { allowance ->
-                                    FilterChip(
-                                        selected = draft.valueAllowance == allowance,
-                                        onClick = { draft = draft.copy(valueAllowance = allowance) },
-                                        label = { Text("$allowance 格") },
-                                        enabled = editable,
-                                    )
+                                    DesktopTooltip(
+                                        if (allowance == 0) "每区拿满全部可达高价值格，分数更高但刷图更耗时。"
+                                        else "每区允许少拿最多 $allowance 个高价值格，更容易出图。",
+                                        delayMillis = 150,
+                                    ) {
+                                        FilterChip(
+                                            selected = draft.valueAllowance == allowance,
+                                            onClick = { draft = draft.copy(valueAllowance = allowance) },
+                                            label = { Text("$allowance 格") },
+                                            enabled = editable,
+                                        )
+                                    }
                                 }
                             }
                             Text(
@@ -143,25 +158,27 @@ internal fun DesktopRerollSettingsDialog(
                         }
                         DesktopRouteMode.OFFICIAL_SCORE -> {
                             Text(
-                                "按官方结算分规则规划最高分路线；下方 Boss 名单与 3/5 区第 3 格偏好仍作为硬筛选条件。",
+                                "按官方结算分规则规划最高分路线（难度 5 至少经过 6 个地图 EX）；下方 Boss 名单与 3/5 区第 3 格偏好仍作为硬筛选条件。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Muted,
                             )
                         }
                         DesktopRouteMode.TEMPLATE -> {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Checkbox(
-                                    checked = draft.isTemplateStrict(),
-                                    onCheckedChange = { draft = draft.withTemplateStrict(it, preserveLegacyThirdBlock = true) },
-                                    enabled = editable,
-                                )
-                                Column(Modifier.weight(1f)) {
-                                    Text("严格匹配列位模板", style = MaterialTheme.typography.bodyMedium)
-                                    Text(
-                                        "勾选后按下方各列节点逐列严格匹配连通路线；取消勾选则不限制格子与第 3 格，仅筛选下方 Boss 名单。",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = Muted,
+                            DesktopTooltip("勾选后逐列严格匹配模板格子；取消后仅按下方 Boss 名单筛图，不限制具体格子。", modifier = Modifier.fillMaxWidth()) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(
+                                        checked = draft.isTemplateStrict(),
+                                        onCheckedChange = { draft = draft.withTemplateStrict(it, preserveLegacyThirdBlock = true) },
+                                        enabled = editable,
                                     )
+                                    Column(Modifier.weight(1f)) {
+                                        Text("严格匹配列位模板", style = MaterialTheme.typography.bodyMedium)
+                                        Text(
+                                            "勾选后按下方各列节点逐列严格匹配连通路线；取消勾选则不限制格子与第 3 格，仅筛选下方 Boss 名单。",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = Muted,
+                                        )
+                                    }
                                 }
                             }
                             if (draft.isTemplateStrict()) {
@@ -193,18 +210,28 @@ internal fun DesktopRerollSettingsDialog(
                     Text("区域 3 / 5 第三格偏好（遗物 vs 事件）", style = MaterialTheme.typography.labelLarge)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         LabyrinthThirdBlockChoice.entries.forEach { choice ->
-                            FilterChip(
-                                selected = currentThird == choice,
-                                onClick = {
-                                    draft = if (useCustomThird) {
-                                        draft.copy(customNodePlan = draft.customNodePlan.copy(thirdBlockChoice = choice))
-                                    } else {
-                                        draft.copy(thirdBlockChoice = choice)
-                                    }
-                                },
-                                label = { Text(choice.label) },
-                                enabled = editable && thirdBlockActive,
-                            )
+                            val choiceTooltip = when (choice) {
+                                LabyrinthThirdBlockChoice.EITHER ->
+                                    "默认推荐。官方高分路线下自动比较遗物与事件的期望官方分择优，同时大幅减少筛图次数。"
+                                LabyrinthThirdBlockChoice.RELIC ->
+                                    "强制 3 / 5 区第 3 格必须为遗物格，稳定拿遗物，但会增加筛图次数。"
+                                LabyrinthThirdBlockChoice.EVENT ->
+                                    "强制 3 / 5 区第 3 格必须为事件格，偏赌高收益事件，波动更大。"
+                            }
+                            DesktopTooltip(choiceTooltip, delayMillis = 150) {
+                                FilterChip(
+                                    selected = currentThird == choice,
+                                    onClick = {
+                                        draft = if (useCustomThird) {
+                                            draft.copy(customNodePlan = draft.customNodePlan.copy(thirdBlockChoice = choice))
+                                        } else {
+                                            draft.copy(thirdBlockChoice = choice)
+                                        }
+                                    },
+                                    label = { Text(choice.label) },
+                                    enabled = editable && thirdBlockActive,
+                                )
+                            }
                         }
                     }
                     Text(
@@ -231,106 +258,116 @@ internal fun DesktopRerollSettingsDialog(
                         }
                     }
                     Text("刷分目标（DP 自动撤退门禁）", style = MaterialTheme.typography.labelLarge)
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        OutlinedTextField(
-                            value = targetScoreInput,
-                            onValueChange = { value ->
-                                val filtered = value.filter(Char::isDigit).take(6)
-                                targetScoreInput = filtered
-                                draft = draft.copy(targetScore = filtered.toLongOrNull() ?: 0L)
-                            },
-                            enabled = editable,
-                            singleLine = true,
-                            placeholder = { Text("0（关闭），如 50000") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.width(180.dp),
-                        )
-                        Text(
-                            "按游戏最终结算总分设置目标（0–${LabyrinthRerollOptions.MAX_TARGET_SCORE}，0 为关闭）。开局筛选与局内实时 DP 判定无法达标时自动撤退并重刷下一局。",
-                            Modifier.weight(1f),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Muted,
-                        )
+                    DesktopTooltip("留空或 0 表示关闭（新手默认关闭，避免低练度号反复重刷进不去图）；冲高分时可填 50000 等目标总分。", modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            OutlinedTextField(
+                                value = targetScoreInput,
+                                onValueChange = { value ->
+                                    val filtered = value.filter(Char::isDigit).take(6)
+                                    targetScoreInput = filtered
+                                    draft = draft.copy(targetScore = filtered.toLongOrNull() ?: 0L)
+                                },
+                                enabled = editable,
+                                singleLine = true,
+                                placeholder = { Text("0（关闭），如 50000") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.width(180.dp),
+                            )
+                            Text(
+                                "按游戏最终结算总分设置目标（0–${LabyrinthRerollOptions.MAX_TARGET_SCORE}，0 为关闭）。开局筛选与局内实时 DP 判定无法达标时自动撤退并重刷下一局。",
+                                Modifier.weight(1f),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Muted,
+                            )
+                        }
                     }
                 }
 
                 Panel("Boss 名单过滤（不勾选即全部接受）") {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                        BossChecklistColumn(
-                            title = "区域 3 Boss",
-                            options = state.area3BossOptions,
-                            selectedIds = draft.area3BossIds,
-                            enabled = editable,
-                            modifier = Modifier.weight(1f),
-                            onToggle = { id ->
-                                draft = draft.copy(
-                                    area3BossIds = if (id in draft.area3BossIds) draft.area3BossIds - id else draft.area3BossIds + id,
-                                )
-                            },
-                            onClear = { draft = draft.copy(area3BossIds = emptySet()) },
-                        )
-                        BossChecklistColumn(
-                            title = "区域 5 Boss",
-                            options = state.area5BossOptions,
-                            selectedIds = draft.area5BossIds,
-                            enabled = editable,
-                            modifier = Modifier.weight(1f),
-                            onToggle = { id ->
-                                draft = draft.copy(
-                                    area5BossIds = if (id in draft.area5BossIds) draft.area5BossIds - id else draft.area5BossIds + id,
-                                )
-                            },
-                            onClear = { draft = draft.copy(area5BossIds = emptySet()) },
-                        )
+                    DesktopTooltip("默认只选【简单】Boss，通关率最高且 3 区更容易一刀拿满金币；勾选越多越容易出图，但高难 Boss 翻车风险更高。", modifier = Modifier.fillMaxWidth()) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                            BossChecklistColumn(
+                                title = "区域 3 Boss",
+                                options = state.area3BossOptions,
+                                selectedIds = draft.area3BossIds,
+                                enabled = editable,
+                                modifier = Modifier.weight(1f),
+                                onToggle = { id ->
+                                    draft = draft.copy(
+                                        area3BossIds = if (id in draft.area3BossIds) draft.area3BossIds - id else draft.area3BossIds + id,
+                                    )
+                                },
+                                onClear = { draft = draft.copy(area3BossIds = emptySet()) },
+                            )
+                            BossChecklistColumn(
+                                title = "区域 5 Boss",
+                                options = state.area5BossOptions,
+                                selectedIds = draft.area5BossIds,
+                                enabled = editable,
+                                modifier = Modifier.weight(1f),
+                                onToggle = { id ->
+                                    draft = draft.copy(
+                                        area5BossIds = if (id in draft.area5BossIds) draft.area5BossIds - id else draft.area5BossIds + id,
+                                    )
+                                },
+                                onClear = { draft = draft.copy(area5BossIds = emptySet()) },
+                            )
+                        }
                     }
                 }
 
                 Panel("刷取上限与撤退规则") {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(
-                            checked = draft.rerollUntilFound,
-                            onCheckedChange = { draft = draft.copy(rerollUntilFound = it) },
-                            enabled = editable,
-                        )
-                        Column(Modifier.weight(1f)) {
-                            Text("刷到目标为止", style = MaterialTheme.typography.bodyMedium)
-                            Text("持续刷新直到满足路线与 Boss 条件；遇到状态异常或连续撤退失败会安全停止。", style = MaterialTheme.typography.bodySmall, color = Muted)
+                    DesktopTooltip("持续协议筛图直到命中满足路线与 Boss 条件的开局；遇异常会安全停机（默认推荐）。", modifier = Modifier.fillMaxWidth()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = draft.rerollUntilFound,
+                                onCheckedChange = { draft = draft.copy(rerollUntilFound = it) },
+                                enabled = editable,
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text("刷到目标为止", style = MaterialTheme.typography.bodyMedium)
+                                Text("持续刷新直到满足路线与 Boss 条件；遇到状态异常或连续撤退失败会安全停止。", style = MaterialTheme.typography.bodySmall, color = Muted)
+                            }
                         }
                     }
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Text("最大尝试次数", style = MaterialTheme.typography.bodyMedium)
-                        OutlinedTextField(
-                            value = draft.maxAttempts,
-                            onValueChange = { value ->
-                                if (value.length <= 3 && value.all(Char::isDigit)) {
-                                    draft = draft.copy(maxAttempts = value)
-                                }
-                            },
-                            enabled = editable && !draft.rerollUntilFound,
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.width(120.dp),
-                        )
-                        Text("1–${LabyrinthRerollOptions.MAX_ATTEMPTS} 次（未开启无限刷取时生效）", style = MaterialTheme.typography.bodySmall, color = Muted)
+                    DesktopTooltip("仅关闭「刷到目标为止」时生效，达到次数仍未命中则停止本次刷图。", modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Text("最大尝试次数", style = MaterialTheme.typography.bodyMedium)
+                            OutlinedTextField(
+                                value = draft.maxAttempts,
+                                onValueChange = { value ->
+                                    if (value.length <= 3 && value.all(Char::isDigit)) {
+                                        draft = draft.copy(maxAttempts = value)
+                                    }
+                                },
+                                enabled = editable && !draft.rerollUntilFound,
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.width(120.dp),
+                            )
+                            Text("1–${LabyrinthRerollOptions.MAX_ATTEMPTS} 次（未开启无限刷取时生效）", style = MaterialTheme.typography.bodySmall, color = Muted)
+                        }
                     }
                     HorizontalDivider(color = Line)
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(
-                            checked = draft.retireExisting,
-                            onCheckedChange = { draft = draft.copy(retireExisting = it) },
-                            enabled = editable,
-                        )
-                        Column(Modifier.weight(1f)) {
-                            Text("允许彻底撤退当前开局", style = MaterialTheme.typography.bodyMedium)
-                            Text("只撤退已确认不符合目标的开局；请求发出后若断线会保留检查点并在重连后核对。", style = MaterialTheme.typography.bodySmall, color = Muted)
+                    DesktopTooltip("若账号已有不符合目标的旧开局，允许自动撤退并重开；若当前有想手动打完的局，请先取消勾选。", modifier = Modifier.fillMaxWidth()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = draft.retireExisting,
+                                onCheckedChange = { draft = draft.copy(retireExisting = it) },
+                                enabled = editable,
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text("允许彻底撤退当前开局", style = MaterialTheme.typography.bodyMedium)
+                                Text("只撤退已确认不符合目标的开局；请求发出后若断线会保留检查点并在重连后核对。", style = MaterialTheme.typography.bodySmall, color = Muted)
+                            }
                         }
                     }
                 }

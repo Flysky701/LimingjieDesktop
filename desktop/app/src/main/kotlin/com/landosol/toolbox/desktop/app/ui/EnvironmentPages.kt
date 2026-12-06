@@ -76,10 +76,18 @@ internal fun DevicesPage(graph: ControlSessionUi, managed: Boolean = false) {
                 Detail("屏幕状态", if (device.awake) "已唤醒" else "未唤醒")
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                RadioButton(settings.touchMode == PreferredTouchMode.MAATOUCH, { actions.run { withContext(Dispatchers.IO) { graph.settings.update { it.copy(touchMode = PreferredTouchMode.MAATOUCH) } } } }, enabled = !actions.working && !busy && !connectionBusy)
-                Text("MaaTouch", Modifier.weight(1f))
-                RadioButton(settings.touchMode == PreferredTouchMode.COMPATIBILITY, { actions.run { withContext(Dispatchers.IO) { graph.settings.update { it.copy(touchMode = PreferredTouchMode.COMPATIBILITY) } } } }, enabled = !actions.working && !busy && !connectionBusy)
-                Text("兼容模式", Modifier.weight(1f))
+                DesktopTooltip("默认推荐。支持迷宫地图拖拽与快速点击；仅在模拟器不兼容时再换兼容模式。", modifier = Modifier.weight(1f)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(settings.touchMode == PreferredTouchMode.MAATOUCH, { actions.run { withContext(Dispatchers.IO) { graph.settings.update { it.copy(touchMode = PreferredTouchMode.MAATOUCH) } } } }, enabled = !actions.working && !busy && !connectionBusy)
+                        Text("MaaTouch", Modifier.weight(1f))
+                    }
+                }
+                DesktopTooltip("使用 ADB 常规点击输入，兼容旧模拟器但速度更慢，且不支持地图拖拽。", modifier = Modifier.weight(1f)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(settings.touchMode == PreferredTouchMode.COMPATIBILITY, { actions.run { withContext(Dispatchers.IO) { graph.settings.update { it.copy(touchMode = PreferredTouchMode.COMPATIBILITY) } } } }, enabled = !actions.working && !busy && !connectionBusy)
+                        Text("兼容模式", Modifier.weight(1f))
+                    }
+                }
             }
             Text("MaaTouch 支持独立按住与滑动；兼容模式使用 ADB 输入，动作更慢。切换后重新连接生效。", color = Muted, fontSize = 12.5.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -281,8 +289,16 @@ internal fun SettingsPage(graph: ControlSessionUi, openWizard: () -> Unit, openD
                     }
                     SettingsGroup.NETWORK -> Panel("网络与窗口") {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            RadioButton(saved.networkMode == NetworkMode.SYSTEM, { actions.run { withContext(Dispatchers.IO) { graph.settings.update { it.copy(networkMode = NetworkMode.SYSTEM) } } } }); Text("跟随系统代理", Modifier.weight(1f))
-                            RadioButton(saved.networkMode == NetworkMode.DIRECT, { actions.run { withContext(Dispatchers.IO) { graph.settings.update { it.copy(networkMode = NetworkMode.DIRECT) } } } }); Text("直连", Modifier.weight(1f))
+                            DesktopTooltip("默认。跟随 Windows 系统静态代理发起协议请求；遇代理异常时可切「直连」。", modifier = Modifier.weight(1f)) {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    RadioButton(saved.networkMode == NetworkMode.SYSTEM, { actions.run { withContext(Dispatchers.IO) { graph.settings.update { it.copy(networkMode = NetworkMode.SYSTEM) } } } }); Text("跟随系统代理", Modifier.weight(1f))
+                                }
+                            }
+                            DesktopTooltip("忽略系统代理直接连接服务器，适合开了系统代理却想让助手直连国服时使用。", modifier = Modifier.weight(1f)) {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    RadioButton(saved.networkMode == NetworkMode.DIRECT, { actions.run { withContext(Dispatchers.IO) { graph.settings.update { it.copy(networkMode = NetworkMode.DIRECT) } } } }); Text("直连", Modifier.weight(1f))
+                                }
+                            }
                         }
                         Text("支持静态系统代理；Java 不支持 PAC 自动配置脚本。模式切换后对新请求生效。", color = Muted, fontSize = 12.5.sp)
                         OutlinedButton(shape = MaterialTheme.shapes.small, onClick = { actions.run { networkResult = graph.messageRequest(ControlOps.NETWORK_TEST) } }, enabled = !actions.working) { Text("测试 SDK 连通性") }

@@ -11,22 +11,26 @@ import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DesktopBattleModelLruTest {
     @Test fun pathBSettingRoundTripsAndDefaultsForLegacyJson() {
-        assertFalse(DesktopSettings().pathBPlanningEnabled)
+        assertTrue(DesktopSettings().battleOnnxEnabled)
+        assertTrue(DesktopSettings().pathBPlanningEnabled)
         assertEquals("BALANCED", DesktopSettings().battleModelStyle)
 
         val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
-        val enabled = DesktopSettings(battleOnnxEnabled = true, pathBPlanningEnabled = true, battleModelStyle = "AGGRESSIVE")
-        assertEquals(enabled, json.decodeFromString<DesktopSettings>(json.encodeToString(enabled)))
-        assertEquals(enabled, ControlModelCodec.decode<DesktopSettings>(ControlModelCodec.encode(enabled)))
+        val customized = DesktopSettings(battleOnnxEnabled = false, pathBPlanningEnabled = false, battleModelStyle = "AGGRESSIVE")
+        assertEquals(customized, json.decodeFromString<DesktopSettings>(json.encodeToString(customized)))
+        assertEquals(customized, ControlModelCodec.decode<DesktopSettings>(ControlModelCodec.encode(customized)))
 
-        val legacy = """{"battleOnnxEnabled":true}"""
-        val expected = DesktopSettings(battleOnnxEnabled = true)
+        val legacy = """{"battleOnnxEnabled":false}"""
+        val expected = DesktopSettings(battleOnnxEnabled = false)
         assertEquals(expected, json.decodeFromString<DesktopSettings>(legacy))
         assertEquals(expected, ControlModelCodec.decode<DesktopSettings>(json.parseToJsonElement(legacy)))
+        assertFalse(expected.battleOnnxEnabled)
+        assertTrue(expected.pathBPlanningEnabled)
     }
 
     @Test fun interleavedContextsReuseTowerAAndEvictTheLeastRecentlyUsedEntry() {

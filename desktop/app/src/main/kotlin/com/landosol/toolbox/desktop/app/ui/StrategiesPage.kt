@@ -24,10 +24,10 @@ import com.landosol.toolbox.labyrinth.*
 import java.awt.Toolkit
 import java.awt.datatransfer.DataFlavor
 
-private enum class StrategySection(val label: String) {
-    NN("NN 规则"),
-    REGULAR("普通规则"),
-    GLOBAL("全局规则"),
+private enum class StrategySection(val label: String, val tooltip: String) {
+    NN("NN 规则", "内置神经网络战斗选队（ONNX）与官方结算分全局规划（Path B），默认均已开启，是提分核心。"),
+    REGULAR("普通规则", "传统评分权重与个人角色评分；用于普通战，或在关闭/回退 NN 与 Path B 时兜底。"),
+    GLOBAL("全局规则", "所有方案与 NN 共用的通用偏好：开局角色、Boss 编组、商店刷新、事件自定义、特装与响应速度。"),
 }
 
 @Composable
@@ -90,18 +90,20 @@ internal fun StrategiesPage(graph: ControlSessionUi) {
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 StrategySection.entries.forEach { tab ->
-                    FilterChip(
-                        selected = section == tab,
-                        onClick = {
-                            if (section != tab) {
-                                navigation.request {
-                                    actions.message = null
-                                    section = tab
+                    DesktopTooltip(tab.tooltip) {
+                        FilterChip(
+                            selected = section == tab,
+                            onClick = {
+                                if (section != tab) {
+                                    navigation.request {
+                                        actions.message = null
+                                        section = tab
+                                    }
                                 }
-                            }
-                        },
-                        label = { Text(tab.label) },
-                    )
+                            },
+                            label = { Text(tab.label) },
+                        )
+                    }
                 }
             }
         }
@@ -372,12 +374,21 @@ private fun BattleModelStylePanel(graph: ControlSessionUi) {
                 Text("当前未开启 ONNX 选队模型；下方档位已保存，开启后生效。", color = Muted, style = MaterialTheme.typography.bodySmall)
             }
             LabyrinthBattleModelStyle.entries.forEach { style ->
+                val styleTooltip = when (style) {
+                    LabyrinthBattleModelStyle.CONSERVATIVE ->
+                        "几乎不牺牲胜率换速度，单队 Boss 预估胜率低于 80% 即降级多队；练度偏低或只想稳过时可选。"
+                    LabyrinthBattleModelStyle.BALANCED ->
+                        "默认推荐。高胜率前提下适度提速多赚 α 币，兼顾通关率与高分上限；单队 Boss 低于 70% 自动切多队兜底。"
+                    LabyrinthBattleModelStyle.AGGRESSIVE ->
+                        "更积极追求快打赚币以提高商店购买力，单队 Boss 低于 60% 才降级多队；冲榜可用，练度不足时风险略高。"
+                }
                 StrategyRadioCard(
                     label = style.label,
                     summary = style.summary,
                     detail = style.description,
                     selected = selectedStyle == style,
                     enabled = !actions.working,
+                    tooltip = styleTooltip,
                 ) {
                     actions.run {
                         graph.settings.update { it.copy(battleModelStyle = style.name) }
@@ -451,11 +462,13 @@ private fun BattleValueModelPanel(graph: ControlSessionUi) {
                     }
                     Text("NN 规则 · 开启 ONNX 或 Path B 时生效，更改开关或模型目录后下局生效", style = MaterialTheme.typography.bodySmall, color = Muted)
                 }
-                OutlinedButton(
-                    onClick = { modelActions.run { modelActions.message = graph.messageRequest(ControlOps.BATTLE_MODEL_CHECK) } },
-                    enabled = !modelActions.working,
-                    shape = MaterialTheme.shapes.small,
-                ) { Text("校验并重载") }
+                DesktopTooltip("重新校验模型文件完整性并重载本地 ONNX 战斗模型；一般仅在替换自定义模型后点击。") {
+                    OutlinedButton(
+                        onClick = { modelActions.run { modelActions.message = graph.messageRequest(ControlOps.BATTLE_MODEL_CHECK) } },
+                        enabled = !modelActions.working,
+                        shape = MaterialTheme.shapes.small,
+                    ) { Text("校验并重载") }
+                }
             }
 
             if (battleModel.health in setOf(BattleModelHealth.FAILED, BattleModelHealth.FALLBACK) && !battleModel.detail.isNullOrBlank()) {
@@ -478,6 +491,7 @@ private fun BattleValueModelPanel(graph: ControlSessionUi) {
                         detail = "EX / Boss 战斗生效；关闭时使用「普通规则」编组",
                         checked = saved.battleOnnxEnabled,
                         enabled = !modelActions.working,
+                        tooltip = "默认开启（推荐）。使用内置神经网络为 EX / Boss 挑胜率高且剩时多的队伍，既稳过又多拿金币，3 区 Boss 也会优先冲一刀；缺失或异常时自动回退普通规则。",
                     ) { enabled ->
                         modelActions.run { graph.settings.update { it.copy(battleOnnxEnabled = enabled) } }
                     }
@@ -487,6 +501,7 @@ private fun BattleValueModelPanel(graph: ControlSessionUi) {
                         detail = "开启后商店采用轻量经济规划和固定护栏，无需等待模型推理。关闭 Path B 后，商店沿用原固定规则。",
                         checked = saved.pathBPlanningEnabled,
                         enabled = !modelActions.working,
+                        tooltip = "默认开启（推荐）。按官方结算分精确规划 3–5 区商店买货、刷新与留币，并统一估值角色、遗物与事件，直接抬高最终结算分。",
                     ) { enabled ->
                         modelActions.run { graph.settings.update { it.copy(pathBPlanningEnabled = enabled) } }
                     }
@@ -510,10 +525,12 @@ private fun BattleValueModelPanel(graph: ControlSessionUi) {
                         )
                     }
                 }
-                TextButton(
-                    onClick = { directoryExpanded = !directoryExpanded },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                ) { Text(if (directoryExpanded) "收起目录设置" else "自定义目录", style = MaterialTheme.typography.bodySmall) }
+                DesktopTooltip("安装包已内置默认战斗模型，新手无需设置；仅在需要试用其他模型包时展开填写目录。") {
+                    TextButton(
+                        onClick = { directoryExpanded = !directoryExpanded },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) { Text(if (directoryExpanded) "收起目录设置" else "自定义目录", style = MaterialTheme.typography.bodySmall) }
+                }
             }
 
             if (battleModel.overriddenByEnv) {
@@ -573,19 +590,22 @@ private fun BattleEngineSwitchRow(
     detail: String,
     checked: Boolean,
     enabled: Boolean,
+    tooltip: String? = null,
     onChange: (Boolean) -> Unit,
 ) {
-    Row(
-        Modifier.fillMaxWidth()
-            .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onChange)
-            .padding(vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(label, style = MaterialTheme.typography.bodyMedium, color = if (enabled) LocalContentColor.current else Muted)
-            Text(detail, style = MaterialTheme.typography.bodySmall, color = Muted)
+    DesktopTooltip(tooltip, modifier = Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth()
+                .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onChange)
+                .padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(label, style = MaterialTheme.typography.bodyMedium, color = if (enabled) LocalContentColor.current else Muted)
+                Text(detail, style = MaterialTheme.typography.bodySmall, color = Muted)
+            }
+            Switch(checked = checked, onCheckedChange = null, enabled = enabled)
         }
-        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
     }
 }

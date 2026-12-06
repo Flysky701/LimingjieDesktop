@@ -537,7 +537,9 @@ internal fun EngineStatusPills(
     var pathBMenu by remember { mutableStateOf(false) }
 
     Box {
-        ContextPill(nnLabel, nnTone, onClick = { nnMenu = true })
+        DesktopTooltip("本地 ONNX 神经网络战斗选队开关（EX / Boss 生效，默认开启）。点击可快速开关或进入策略页调整风格。") {
+            ContextPill(nnLabel, nnTone, onClick = { nnMenu = true })
+        }
         DropdownMenu(nnMenu && LocalControlVisible.current, { nnMenu = false }) {
             DropdownMenuItem(
                 text = {
@@ -564,11 +566,13 @@ internal fun EngineStatusPills(
     }
 
     Box {
-        ContextPill(
-            text = if (settings.pathBPlanningEnabled) "Path B 开" else "Path B 关",
-            tone = if (settings.pathBPlanningEnabled) StatusTone.OK else StatusTone.NEUTRAL,
-            onClick = { pathBMenu = true },
-        )
+        DesktopTooltip("Path B 官方结算分全局规划开关（商店 / 角色 / 遗物 / 事件生效，默认开启）。点击可快速开关或前往策略页。") {
+            ContextPill(
+                text = if (settings.pathBPlanningEnabled) "Path B 开" else "Path B 关",
+                tone = if (settings.pathBPlanningEnabled) StatusTone.OK else StatusTone.NEUTRAL,
+                onClick = { pathBMenu = true },
+            )
+        }
         DropdownMenu(pathBMenu && LocalControlVisible.current, { pathBMenu = false }) {
             DropdownMenuItem(
                 text = {

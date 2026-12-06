@@ -66,13 +66,13 @@ class LabyrinthConfigImportPlanTest {
     @Test fun `reroll fields resolve guild bosses modes and units`() {
         val settings = LabyrinthRerollSettings(guildId = 3, difficulty = 2, perfectStart = false,
             routeEvaluationMode = LabyrinthRouteEvaluationMode.LEGACY_TEMPLATE, valueAllowance = 2,
-            thirdBlockChoice = LabyrinthThirdBlockChoice.EITHER, area3BossIds = emptySet(), area5BossIds = setOf(301701),
+            thirdBlockChoice = LabyrinthThirdBlockChoice.RELIC, area3BossIds = emptySet(), area5BossIds = setOf(301701),
             maxAttempts = "25", rerollUntilFound = false, retireExisting = false)
         val changes = rerollSummary(after = settings)
         assertTrue(changes.contains("刷开局默认公会：美食殿堂 → 咲恋救济院"))
         assertTrue(changes.contains("难度：难度 5 → 难度 2"))
-        assertTrue(changes.contains("路线评价模式：高价值路线 → 经典模板路线"))
-        assertTrue(changes.contains("第三格偏好：必须遗物 → 两者都行"))
+        assertTrue(changes.contains("路线评价模式：官方高分路线 → 经典模板路线"))
+        assertTrue(changes.contains("第三格偏好：两者都行 → 必须遗物"))
         assertTrue(changes.contains("每区允许少拿格数：1 格 → 2 格"))
         assertTrue(changes.contains("区域 3 Boss：厄勒克特拉夫人（简单）、冰霜魔狼（简单） → 不限制"))
         assertTrue(changes.contains("区域 5 Boss：愤怒巨龙（简单） → 炸脖龙（普通）"))
@@ -83,7 +83,7 @@ class LabyrinthConfigImportPlanTest {
             assertTrue(rerollSummary(before, settings.copy(thirdBlockChoice = choice))
                 .contains("第三格偏好：${before.thirdBlockChoice.label} → ${choice.label}"))
         }
-        assertTrue(rerollSummary(settings, LabyrinthRerollSettings()).contains("路线评价模式：经典模板路线 → 高价值路线"))
+        assertTrue(rerollSummary(settings, LabyrinthRerollSettings()).contains("路线评价模式：经典模板路线 → 官方高分路线"))
     }
 
     @Test fun `strategy numbers show units and zero baseline meaning`() {
@@ -101,7 +101,7 @@ class LabyrinthConfigImportPlanTest {
         assertTrue(changes.contains("重复纯职能扣分：8 分 → 4 分"))
         assertTrue(changes.contains("基础目标层数：4 层 → 3 层"))
         assertTrue(changes.contains("基础加分截止区域：区域 3 → 不使用前期加分"))
-        assertTrue(changes.contains("允许刷新起始区域：区域 5 → 区域 4"))
+        assertTrue(changes.contains("允许刷新起始区域：区域 3 → 区域 4"))
         assertTrue(changes.contains("普通战估计胜率：95% → 80%"))
         assertTrue(changes.contains("单队重新挑战次数：2 次 → 3 次"))
         assertTrue(changes.contains("响应速度：300 毫秒（最快） → 500 毫秒（最慢）"))

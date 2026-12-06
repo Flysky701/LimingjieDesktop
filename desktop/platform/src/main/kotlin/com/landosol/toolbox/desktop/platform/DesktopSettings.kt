@@ -17,9 +17,9 @@ import kotlinx.serialization.Serializable
     val windowY: Int? = null,
     val wizardCompleted: Boolean = false,
     val gameSettingsConfirmed: Boolean = false,
-    val battleOnnxEnabled: Boolean = false,
+    val battleOnnxEnabled: Boolean = true,
     val battleOnnxBundlePath: String = "",
-    val pathBPlanningEnabled: Boolean = false,
+    val pathBPlanningEnabled: Boolean = true,
     val battleModelStyle: String = "BALANCED",
 )
 
