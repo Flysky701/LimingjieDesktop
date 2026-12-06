@@ -52,7 +52,7 @@ class OfficialRouteSolverRegressionTest {
         assertTrue(requireNotNull(dynamic.shopProjection(emptySet())).shops.isEmpty())
     }
 
-    @Test fun executableFourStarBanLeavesTheRetirementCeilingOptimistic() {
+    @Test fun executableFourStarBanKeepsCeilingConsistentWithLiveAutomation() {
         val graph = route(Node.SHOP).map { it.copy(area = 4) }.toPlanningRouteGraph()
         for (item in listOf(ShopItem("cheap", ShopItemKind.RELIC_4STAR, 1),
                 ShopItem("capstone", ShopItemKind.RELIC_3STAR, 1, relicId = 35006),
@@ -61,7 +61,7 @@ class OfficialRouteSolverRegressionTest {
             val plan = evaluateOfficialScoreRoute(graph, 1, enhanceNodeIds = emptySet(), initialGold = 10_000,
                 shelfModel = stock, config = ScoreTargetGateConfig(shopPolicy = ShopPlanningPolicy(refreshEnabled = false))).dp
             assertEquals(1100.0, plan.expectedScore, 0.0)
-            assertEquals(1300L, plan.hardUpperBound)
+            assertEquals(1100L, plan.hardUpperBound)
         }
     }
 
@@ -143,9 +143,14 @@ class OfficialRouteSolverRegressionTest {
         assertFalse(policy.copy(area4ShelfModel = null).area4Stock(ownedRelicIds = setOf(30001))
             .shelves.single().second.any { it.relicId == 30001 })
         assertTrue(stock.shelves.all { (p, items) -> p > 0 && items.size == 9 })
-        assertEquals(stock.feasibleShelves.toSet(), stock.shelves.map { it.second }.toSet())
+        val ceilingItems = stock.feasibleShelves.single()
+        assertEquals(0, ceilingItems.count { it.bannedEconomicOffer })
+        assertEquals(6, ceilingItems.count { it.kind == ShopItemKind.RELIC_3STAR })
+        assertEquals(1, ceilingItems.count { it.relicId == 30001 })
+        assertEquals(2, ceilingItems.count { it.kind == ShopItemKind.ROLE_IMPRINT })
+        assertEquals(1, ceilingItems.count { it.kind == ShopItemKind.ROLE_CHOICE_IMPRINT })
         val unseen = evaluateOfficialScoreRoute(graph, 1, enhanceNodeIds = emptySet(), initialGold = 20_000).dp
-        assertEquals(1800L, unseen.hardUpperBound)
+        assertEquals(2100L, unseen.hardUpperBound)
         assertEquals(mapOf(1600L to 1.0), unseen.scoreDistribution)
         assertEquals(1600.0, unseen.expectedScore, 1e-8)
         assertEquals(22.0, unseen.expectedTimeSec, 1e-8)
@@ -177,7 +182,7 @@ class OfficialRouteSolverRegressionTest {
         assertEquals(1200.0, overlapping.expectedScore, 0.0)
     }
 
-    @Test fun unreachableFloorKeepsAccumulatedScoreWhenForksHaveDifferentSurvival() {
+    @Test fun clearConditionedExpectationDoesNotDiluteHigherScoringBattleFork() {
         val start = route(Node.START).single().copy(nextBlockIds = listOf(2, 3), isAreaLastPoint = false)
         val safe = start.copy(blockId = 2, column = 2, blockType = Node.LINK, nextBlockIds = emptyList(), isAreaLastPoint = true)
         val risky = safe.copy(blockId = 3, row = 2, blockType = Node.EX_BATTLE)
@@ -186,8 +191,9 @@ class OfficialRouteSolverRegressionTest {
             targetScore = 100_000, config = ScoreTargetGateConfig(openingExWinProb = .5)).dp
         assertEquals(3L, solve(1).bestRoute.last().blockId)
         val high = solve(1000)
-        assertEquals(2L, high.bestRoute.last().blockId)
-        assertEquals(1900.0, high.expectedScore, 0.0)
+        assertEquals(3L, high.bestRoute.last().blockId)
+        assertEquals(2900.0, high.expectedScore, 0.0)
+        assertEquals(.5, high.clearProb, 1e-12)
     }
 
     @Test fun confirmedTargetStaysHitAtClearAfterLinkPointsAreStripped() {
@@ -229,7 +235,7 @@ class OfficialRouteSolverRegressionTest {
                 config = ScoreTargetGateConfig(openingNormalWinProb = .5), confirmedPts = confirmed,
                 scoreRemainder = 1, targetScore = confirmed + 800).dp
             assertEquals(.5, dp.probReachTarget, 1e-12)
-            assertEquals(400.0 + .5 * confirmed, dp.expectedScore, 1e-9)
+            assertEquals((confirmed + 800).toDouble(), dp.expectedScore, 1e-9)
             assertEquals(mapOf(0L to .5, confirmed + 800 to .5), dp.scoreDistribution)
             assertEquals(listOf(1L, 2L, 3L), dp.bestRoute.map { it.blockId })
         }
@@ -328,25 +334,31 @@ class OfficialRouteSolverRegressionTest {
         assertTrue(result.gate.reason, "超出状态预算" in result.gate.reason)
     }
 
-    @Test fun ceilingOnlyDagIgnoresPolicyBudgetAndOnlyMissingGraphReturnsNull() {
+    @Test fun nonStrictDagComputesExpectedScoreAndZeroBudgetFallsBackToCeilingOnly() {
         val nodes = route(Node.START, Node.LINK)
         val state = PlanningState(1, 1, emptySet(), emptySet(), emptyMap(), 0, false, false,
             alphaRupee = 0, enhanceNodeIds = emptySet())
-        fun evaluate(current: Long) = evaluateMidRunScoreTargetOnDag(nodes, current, ScoreCounts(units = 10),
-            1, 1900, state, maxStates = 1)
+        fun evaluate(current: Long, budget: Int) = evaluateMidRunScoreTargetOnDag(nodes, current, ScoreCounts(units = 10),
+            1, 1900, state, maxStates = budget)
 
-        val result = requireNotNull(evaluate(1))
-        assertEquals(ScoreTargetStage.MID_RUN, result.stage)
-        assertEquals(1000L, result.confirmedPts)
-        assertEquals(1900L, result.targetScore)
-        assertEquals(1900L, result.hardUpperBound)
-        assertEquals(PlanningDecision.ACCEPT, result.gate.decision)
-        assertFalse(result.shouldRetire)
-        assertFalse(result.retireLive(dryRun = false))
-        assertTrue(result.bestRoute.isEmpty())
-        assertTrue(result.expectedScore.isNaN())
-        assertTrue(result.gate.reason.contains("已达到目标"))
-        assertNull(evaluate(99))
+        val solved = requireNotNull(evaluate(1, 2))
+        assertEquals(ScoreTargetStage.MID_RUN, solved.stage)
+        assertEquals(1000L, solved.confirmedPts)
+        assertEquals(1900L, solved.targetScore)
+        assertEquals(1900L, solved.hardUpperBound)
+        assertEquals(1900.0, solved.expectedScore, 1e-9)
+        assertEquals(listOf(1L, 2L), solved.bestRoute.map { it.blockId })
+        assertEquals(PlanningDecision.ACCEPT, solved.gate.decision)
+        assertFalse(solved.shouldRetire)
+        assertFalse(solved.retireLive(dryRun = false))
+        assertTrue(solved.gate.reason.contains("已达到目标"))
+
+        val ceilingFallback = requireNotNull(evaluate(1, 1))
+        assertEquals(1900L, ceilingFallback.hardUpperBound)
+        assertEquals(PlanningDecision.ACCEPT, ceilingFallback.gate.decision)
+        assertTrue(ceilingFallback.expectedScore.isNaN())
+        assertTrue(ceilingFallback.gate.reason.contains("已达到目标"))
+        assertNull(evaluate(99, 2))
     }
 
     @Test fun valueRouteBudgetExhaustionPreservesTheOpeningAndCancellationPropagates() {
@@ -423,7 +435,8 @@ class OfficialRouteSolverRegressionTest {
             enhanceNodeIds = emptySet(), confirmedPts = 1000L).dp
         // Area 3 final boss on difficulty 1 (100%): block 100 + area 500 + boss 1500 = 2100 (0 drops).
         assertEquals(3100L, diff1.hardUpperBound)
-        assertEquals(3100.0 * ScoreTargetGateConfig().openingBossWinProb, diff1.expectedScore, 1e-9)
+        assertEquals(3100.0, diff1.expectedScore, 1e-9)
+        assertEquals(ScoreTargetGateConfig().openingBossWinProb, diff1.clearProb, 1e-12)
 
         val diff5 = evaluateOfficialScoreRoute(listOf(boss).toPlanningRouteGraph(), difficulty = 5,
             enhanceNodeIds = emptySet(), confirmedPts = 1000L).dp
@@ -508,7 +521,8 @@ class OfficialRouteSolverRegressionTest {
         // Pending 11172 at 90s pays 1950g (affording the 1800g 1-star relic, +400 d5); expected DP at 54s pays 1590g.
         assertEquals(3200L, result.hardUpperBound)
         assertEquals(2800L, result.scoreDistribution.keys.max())
-        assertEquals(0.98 * 2800.0, result.expectedScore, 1e-6)
+        assertEquals(2800.0, result.expectedScore, 1e-6)
+        assertEquals(0.98, result.clearProb, 1e-12)
     }
 
     @Test fun choiceImprintWithJunInPoolPrefersNonJunRoleBeforeEvent1112() {
@@ -531,5 +545,58 @@ class OfficialRouteSolverRegressionTest {
         assertEquals(withoutJun.hardUpperBound, withJunAndOthers.hardUpperBound)
         assertEquals(withoutJun.expectedScore, withJunAndOthers.expectedScore, 1e-9)
         assertEquals(withoutJun.hardUpperBound - 200L, junOnly.hardUpperBound)
+    }
+
+    @Test fun nonFinalBossTeamCountDistributionWeightsDownstreamShopExpectation() {
+        val boss = LabyrinthMapNode(3, 6, 1, 306L, Node.BOSS, 770330401, listOf(401L), true)
+        val shop = LabyrinthMapNode(4, 1, 1, 401L, Node.SHOP, null, emptyList(), true)
+        val graph = listOf(boss, shop).toPlanningRouteGraph()
+        // Area 3 non-final Boss at D5 (no enhance):
+        // team 1 @ 54s -> 675 + 2300 = 2975g (affords 2500g relic);
+        // team 2 @ 45s -> 600 + 1400 = 2000g (cannot afford 2500g relic);
+        // team 3 @ 45s -> 600 + 0 = 600g (cannot afford 2500g relic).
+        val shelf = ShopShelfModel(listOf(1.0 to listOf(ShopItem("relic-mid", ShopItemKind.RELIC_2STAR, 2500))))
+        val config = ScoreTargetGateConfig(shopPolicy = ShopPlanningPolicy(refreshEnabled = false, area4ShelfModel = shelf))
+        val state = PlanningState(5, 3, (1001..1005).map(Int::toString).toSet(), emptySet(), emptyMap(),
+            1, false, false, alphaRupee = 0, enhanceNodeIds = emptySet())
+
+        // Without estimator, fallback uses 1/2/3-team priors (0.65 team 1 -> buys 2500g relic for +400 d5, 0.35 team 2/3 -> 0).
+        val fallback = evaluateOfficialScoreRoute(graph, 5, planningState = state, config = config, shelfModel = shelf).dp
+        val team1Only = evaluateOfficialScoreRoute(graph, 5, planningState = state, config = config, shelfModel = shelf,
+            passEstimator = BattlePassEstimator { _, _ ->
+                PassEstimate(0.5, 1.0, outcomes = listOf(
+                    BattleOutcome(0.5, BattleOutcomeResult.WIN, 1, 1, null, 54.0, null, 20.0),
+                    BattleOutcome(0.5, BattleOutcomeResult.WIPE, 1, null, null, null, null, 20.0),
+                ))
+            }).dp
+        val halfTeam1HalfTeam3 = evaluateOfficialScoreRoute(graph, 5, planningState = state, config = config, shelfModel = shelf,
+            passEstimator = BattlePassEstimator { _, _ ->
+                PassEstimate(0.8, 2.0, outcomes = listOf(
+                    BattleOutcome(0.4, BattleOutcomeResult.WIN, 1, 1, null, 54.0, null, 20.0),
+                    BattleOutcome(0.4, BattleOutcomeResult.WIN, 3, 3, null, 45.0, null, 60.0),
+                    BattleOutcome(0.2, BattleOutcomeResult.WIPE, 3, null, null, null, null, 90.0),
+                ))
+            }).dp
+        // Team-1-only buys the 2500g relic (+400 d5) 100% of clears (unaffected by 0.5 wipe rate).
+        assertEquals(team1Only.expectedScore - 0.35 * 400.0, fallback.expectedScore, 1e-6)
+        // 50% team-1 / 50% team-3 on clears buys the 2500g relic 50% of clears -> -200 pts vs team-1-only.
+        assertEquals(team1Only.expectedScore - 200.0, halfTeam1HalfTeam3.expectedScore, 1e-6)
+        assertEquals(0.8, halfTeam1HalfTeam3.clearProb, 1e-12)
+    }
+
+    @Test fun initCashPruningMatchesCeilingAtNinetySecondArenaTimer() {
+        val ev = LabyrinthMapNode(5, 1, 1, 501L, Node.EVENT, null, listOf(502L), false)
+        val shop = LabyrinthMapNode(5, 2, 1, 502L, Node.SHOP, null, emptyList(), true)
+        val graph = listOf(ev, shop).toPlanningRouteGraph()
+        // At Area 5 EVENT (1117 EX), 54s yields 1590g (< 1800g relic), while 90s yields 1950g (>= 1800g relic).
+        // With targetScore = 3200 (only reachable at 90s), init cash upper bound must agree with ceiling() and never falsely prune!
+        val shelf = ShopShelfModel(listOf(1.0 to listOf(ShopItem("r1", ShopItemKind.RELIC_1STAR, 1800))))
+        val state = PlanningState(5, 5, emptySet(), emptySet(), emptyMap(), 1, false, false,
+            alphaRupee = 0, enhanceNodeIds = emptySet(), cursorBlockId = 501L, pendingEventId = 1117)
+        val eval = evaluateOfficialScoreRoute(graph, 5, planningState = state, confirmedPts = 1000L,
+            zeroRewardNodeIds = setOf(501L), targetScore = 3200L, shelfModel = shelf,
+            config = ScoreTargetGateConfig(shopPolicy = ShopPlanningPolicy(refreshEnabled = false)))
+        assertEquals(3200L, eval.dp.hardUpperBound)
+        assertEquals(2800.0, eval.dp.expectedScore, 1e-6)
     }
 }

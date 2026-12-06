@@ -415,9 +415,14 @@ private fun checkProbabilityMass(probabilities: Iterable<Double>) {
     require(probabilities.all { it in 0.0..1.0 } && abs(probabilities.sum() - 1.0) <= 1e-12)
 }
 
-private val eventRanking = compareByDescending<EventChoiceEval> { it.totalScore }
-    .thenByDescending { it.collectionDeltaPts + it.shopDeltaPts + it.battleDeltaPts }
-    .thenBy { it.expectedTimeSec }.thenBy { it.choiceId }
+private val eventRanking = Comparator<EventChoiceEval> { a, b ->
+    when {
+        abs(a.totalScore - b.totalScore) > 1e-9 -> b.totalScore.compareTo(a.totalScore)
+        abs(a.probReachTarget - b.probReachTarget) > 1e-9 -> b.probReachTarget.compareTo(a.probReachTarget)
+        abs(a.expectedTimeSec - b.expectedTimeSec) > 1e-9 -> a.expectedTimeSec.compareTo(b.expectedTimeSec)
+        else -> a.choiceId.compareTo(b.choiceId)
+    }
+}
 
 internal fun applyEventBranch(state: PlanningState, principal: Int, branch: EventBranchSpec,
                               settings: ScoreSettings, relicMarks: Map<Int, RelicMarkAward> = emptyMap()): PlanningState {
@@ -536,21 +541,20 @@ fun evaluateEventOptions(
         var hit = 0.0
         var time = 0.0
         var usedModel = initialProfile?.usedModel == true
+        val clearMass = outcomes.sumOf { if (it.terminalWipe) 0.0 else it.probability }
         for (outcome in outcomes) {
             checkPlanningCancellation(state.checkCancelled)
             val (prob, after, elapsed) = outcome
             if (outcome.terminalWipe) {
-                direct -= prob * state.confirmedPts
-                shop -= prob * initialShop
-                battle -= prob * initialBattle
                 time += prob * elapsed
                 continue
             }
+            val scoreWeight = if (clearMass > 0.0) prob / clearMass else 0.0
             if (continuation != null) {
                 val suffix = suffixes.getOrPut(after) { continuation(after) }
                 usedModel = usedModel || suffix.usedModel
-                direct += prob * (after.confirmedPts - state.confirmedPts)
-                shop += prob * (suffix.expectedScore - after.confirmedPts)
+                direct += scoreWeight * (after.confirmedPts - state.confirmedPts)
+                shop += scoreWeight * (suffix.expectedScore - after.confirmedPts)
                 hit += prob * suffix.probReachTarget
                 time += prob * (elapsed + suffix.expectedTimeSec)
                 continue
@@ -560,10 +564,10 @@ fun evaluateEventOptions(
             val afterSeeds = if (after == state || beforeSeeds.isEmpty()) beforeSeeds
             else seedTeamsWithAddedCharacters(beforeSeeds, after.ownedCharacterIds - state.ownedCharacterIds)
             val profile = if (after == state) initialProfile else passProfile(after, exams, estimator, afterSeeds)
-            direct += prob * (after.confirmedPts - state.confirmedPts)
-            shop += prob * (balance - initialShop)
+            direct += scoreWeight * (after.confirmedPts - state.confirmedPts)
+            shop += scoreWeight * (balance - initialShop)
             time += prob * (elapsed + (profile?.expectedTimeSec ?: 0.0))
-            if (initialProfile != null && profile != null) battle += prob * (points(profile) - initialBattle)
+            if (initialProfile != null && profile != null) battle += scoreWeight * (points(profile) - initialBattle)
             usedModel = usedModel || profile?.usedModel == true
             if (targetScore > 0) {
                 val pass = if (exams.isEmpty()) 1.0 else profile?.pPass
@@ -578,7 +582,7 @@ fun evaluateEventOptions(
                 hit += prob * pass * hitGivenPass
             }
         }
-        val total = if (targetScore > 0) hit - lambdaRate * time else direct + shop + battle
+        val total = direct + shop + battle
         return EventChoiceEval(choiceId, total, direct, shop, battle, hit, time, outcomes, usedModel)
     }
 

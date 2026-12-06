@@ -265,15 +265,21 @@ class LabyrinthShopPolicyTest {
             policy.decide(
                 3, disabledRow(), emptyList(), refreshAvailable = true, refreshesUsedInVisit = 0, coinBalance = 999999) is LabyrinthShopDecision.Refresh,
         )
-        // Area 3 now has two refill rounds (300 then 600 coins); the third evaluation closes.
+        // Area 3 uses the unified 1-refresh budget from ShopPlanningPolicy; the second evaluation closes.
+        val spent = policy.decide(
+            3, disabledRow(), emptyList(), refreshAvailable = true, refreshesUsedInVisit = 1, coinBalance = 999999)
+        assertTrue("second decision: $spent", spent is LabyrinthShopDecision.Close)
+        val expanded = LabyrinthShopPolicy(finalArea = 3, refreshLimitsByArea = mapOf(3 to 2))
         assertTrue(
-            "second refill",
-            policy.decide(
+            "configured second refill",
+            expanded.decide(
                 3, disabledRow(), emptyList(), refreshAvailable = true, refreshesUsedInVisit = 1, coinBalance = 999999) is LabyrinthShopDecision.Refresh,
         )
-        val spent = policy.decide(
-            3, disabledRow(), emptyList(), refreshAvailable = true, refreshesUsedInVisit = 2, coinBalance = 999999)
-        assertTrue("third decision: $spent", spent is LabyrinthShopDecision.Close)
+        assertTrue(
+            "configured third closes",
+            expanded.decide(
+                3, disabledRow(), emptyList(), refreshAvailable = true, refreshesUsedInVisit = 2, coinBalance = 999999) is LabyrinthShopDecision.Close,
+        )
     }
 
     @Test

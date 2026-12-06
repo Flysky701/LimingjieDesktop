@@ -316,7 +316,8 @@ class ScoreTargetGateTest {
         )
 
         val lowEval = evaluate(lowProbEstimator)
-        assertFalse(lowEval.usedModel)
+        assertTrue(lowEval.usedModel)
+        assertEquals(50_000.0, lowEval.expectedScore, 1e-9)
         assertEquals(50_000L, lowEval.hardUpperBound)
         assertFalse(lowEval.gate.reason, lowEval.shouldRetire)
 
@@ -388,22 +389,54 @@ class ScoreTargetGateTest {
     }
 
     @Test
-    fun `hard gate returns a feasible clear when the expected score winner cannot reach the target`() {
-        val start = LabyrinthMapNode(1, 1, 1, 1, Node.START, null, listOf(2, 3), false)
-        val safe = LabyrinthMapNode(1, 2, 1, 2, Node.RELIC, null, emptyList(), true)
-        val risky = safe.copy(blockId = 3, row = 2, blockType = Node.BOSS)
-        val graph = listOf(start, safe, risky).toPlanningRouteGraph()
-        val config = ScoreTargetGateConfig(openingBossWinProb = .001)
+    fun `hard gate selects highest expected feasible route instead of low expected max ceiling witness`() {
+        // Branch A (2): deterministic LINK -> E = 1400, U = 1400 (highest E, fails target = 1500).
+        // Branch B (3 -> 5): RELIC + SHOP(1800g 1-star relic) with Area 1 EVENT -> actually construct exact 3-way fork:
+        // Use Area 1 START -> {2: RELIC (E=1300, U=1300), 3: EVENT(1110: 2/3*1000, 1/3*3000) -> 5: SHOP, 4: EVENT(1110) -> 6: LINK -> 7: SHOP}
+        // Simpler deterministic/random 3-way fork at difficulty 1 (confirmed=0, enhanceNodeIds=emptySet, opening=500):
+        // Branch A (2: LINK): 500 + 100(block) + 300(link) + 500(clear) = 1400 deterministic (E=1400, U=1400).
+        // Branch B (3: EVENT -> 5: SHOP, 1800g relic): block(200) + clear(500) + event + shop -> feasible >= 1500, higher E than C.
+        // Branch C (4: EVENT -> 6: SHOP -> 7: SHOP with empty/low-E or 2-step vs 1-step):
+        // Even cleaner: Branch A = LINK (1400), Branch B = RELIC + EVENT (high E, U=1800), Branch C = EVENT + EVENT (lower E, higher U=2200).
+        // Area 3 D1 (opening 500 + 2 blocks 200 + area clear 500 = 1200 base):
+        // Branch A (2 -> 21): LINK -> LINK: E = 1800, U = 1800 (highest E, fails target = 2000).
+        // Branch B (3 -> 31): LINK -> EVENT (1112 up to 5 units = +500): E ~ 1730, U = 2000 (highest E among feasible!).
+        // Branch C (4 -> 41): EVENT -> EVENT: E ~ 1660, U = 2200 (max-ceiling witness, LOWER E than B!).
+        val start = LabyrinthMapNode(3, 1, 1, 1, Node.START, null, listOf(2, 3, 4), false)
+        val a1 = LabyrinthMapNode(3, 2, 1, 2, Node.LINK, null, listOf(21), false)
+        val a2 = LabyrinthMapNode(3, 3, 1, 21, Node.LINK, null, emptyList(), true)
+        val b1 = LabyrinthMapNode(3, 2, 2, 3, Node.LINK, null, listOf(31), false)
+        val b2 = LabyrinthMapNode(3, 3, 2, 31, Node.EVENT, null, emptyList(), true)
+        val c1 = LabyrinthMapNode(3, 2, 3, 4, Node.EVENT, null, listOf(41), false)
+        val c2 = LabyrinthMapNode(3, 3, 3, 41, Node.EVENT, null, emptyList(), true)
+        val graph = listOf(start, a1, a2, b1, b2, c1, c2).toPlanningRouteGraph()
+        val config = ScoreTargetGateConfig()
         fun opening(target: Long, budget: Int) = evaluateOpeningScoreTarget(graph, 1, target,
             enhanceNodeIds = emptySet(), config = config, maxStates = budget)
-        assertEquals(2L, opening(0, 100).bestRoute.last().blockId)
-        for (budget in listOf(0, 100)) {
-            val result = opening(2200, budget)
-            assertEquals(PlanningDecision.ACCEPT, result.gate.decision)
-            assertEquals(listOf(1L, 3L), result.bestRoute.map { it.blockId })
-            assertTrue(result.hardUpperBound >= 2200)
-            if (budget > 0) assertTrue(result.expectedScore.isFinite())
-        }
+
+        val unconstrained = opening(0, 50_000)
+        assertEquals(listOf(1L, 2L, 21L), unconstrained.bestRoute.map { it.blockId })
+        assertEquals(1800.0, unconstrained.expectedScore, 1e-9)
+
+        val branchB = evaluateOpeningScoreTarget(listOf(start.copy(nextBlockIds = listOf(3)), b1, b2).toPlanningRouteGraph(),
+            1, 0, enhanceNodeIds = emptySet(), config = config)
+        val branchC = evaluateOpeningScoreTarget(listOf(start.copy(nextBlockIds = listOf(4)), c1, c2).toPlanningRouteGraph(),
+            1, 0, enhanceNodeIds = emptySet(), config = config)
+        assertTrue("Expected E(B)=${branchB.expectedScore} > E(C)=${branchC.expectedScore}", branchB.expectedScore > branchC.expectedScore)
+        assertEquals(2000L, branchB.hardUpperBound)
+        assertEquals(2100L, branchC.hardUpperBound)
+
+        // Target 2000 eliminates Branch A (U=1800); must pick Branch B (highest E among feasible), NOT Branch C (max ceiling witness)!
+        val feasible = opening(2000, 50_000)
+        assertEquals(PlanningDecision.ACCEPT, feasible.gate.decision)
+        assertEquals(listOf(1L, 3L, 31L), feasible.bestRoute.map { it.blockId })
+        assertEquals(branchB.expectedScore, feasible.expectedScore, 1e-9)
+        assertEquals(2100L, feasible.hardUpperBound)
+
+        // Zero DP budget still returns a legal feasible witness route cleanly without crashing.
+        val zeroBudget = opening(2000, 0)
+        assertEquals(PlanningDecision.ACCEPT, zeroBudget.gate.decision)
+        assertEquals(2100L, zeroBudget.hardUpperBound)
     }
 
     @Test
@@ -434,9 +467,10 @@ class ScoreTargetGateTest {
         assertTrue(replan.shouldSwitch)
         assertEquals(3L, replan.bestRemainingRoute.last().blockId)
         assertEquals(2L, evaluate(.021, strict).bestRoute.last().blockId)
+        // Time is only a final tie-breaker; lambdaRate does not sacrifice hit/score to pick the shorter 1.9% branch.
         val weighted = evaluate(.019, strict.copy(lambdaRate = .0001))
-        assertEquals(2L, weighted.bestRoute.last().blockId)
-        assertEquals(PlanningDecision.RETIRE, weighted.gate.decision)
+        assertEquals(3L, weighted.bestRoute.last().blockId)
+        assertEquals(PlanningDecision.ACCEPT, weighted.gate.decision)
     }
 
     @Test fun `equal hit probability switches to the slower higher scoring fork`() {
@@ -712,6 +746,25 @@ class ScoreTargetGateTest {
                 else -> PassEstimate(pPass = 1.0, expectedTeams = 1.0)
             }
         }
+        // Under clear-conditioned expectation, low EX pass probability alone does NOT dilute EX's score below a weak shop.
+        val noWipeSwitch = replanMidRunRouteFromCurrentNode(
+            allMapNodes = allNodes,
+            incumbentRemainingRoute = listOf(riskyUpper, boss),
+            currentNodeId = 200L,
+            confirmedCounts = ScoreCounts(areasCleared = AreaClears.Count(2)),
+            difficulty = 5,
+            targetScore = 0L,
+            planningState = planningState.copy(alphaRupee = 0),
+            passEstimator = nnEstimator,
+            settings = official,
+        )
+        assertTrue(noWipeSwitch != null)
+        assertTrue(noWipeSwitch!!.usedModel)
+        assertFalse(noWipeSwitch.reason, noWipeSwitch.shouldSwitch)
+
+        // With a rich wallet at the fork, the shop converts gold into >200 more expected clear points than EX (2800) and switches.
+        val richShop = ShopShelfModel(listOf(1.0 to (1..8).map { ShopItem("r$it", ShopItemKind.RELIC_1STAR, 1800) }))
+        val noRefresh = ScoreTargetGateConfig(shopPolicy = ShopPlanningPolicy(refreshEnabled = false))
         val replan = replanMidRunRouteFromCurrentNode(
             allMapNodes = allNodes,
             incumbentRemainingRoute = listOf(riskyUpper, boss),
@@ -719,9 +772,11 @@ class ScoreTargetGateTest {
             confirmedCounts = ScoreCounts(areasCleared = AreaClears.Count(2)),
             difficulty = 5,
             targetScore = 0L,
-            planningState = planningState,
+            planningState = planningState.copy(alphaRupee = 14_400),
             passEstimator = nnEstimator,
             settings = official,
+            config = noRefresh,
+            shelfModel = richShop,
         )
         assertTrue(replan != null)
         assertTrue(replan!!.usedModel)
@@ -735,12 +790,34 @@ class ScoreTargetGateTest {
             confirmedCounts = ScoreCounts(areasCleared = AreaClears.Count(2)),
             difficulty = 5,
             targetScore = 0L,
-            planningState = planningState,
+            planningState = planningState.copy(alphaRupee = 14_400),
             passEstimator = nnEstimator,
             settings = official,
+            config = noRefresh,
+            shelfModel = richShop,
         )
         assertTrue(noSwitchSamePath != null)
         assertFalse(noSwitchSamePath!!.shouldSwitch)
+
+        // 200-pt hysteresis holds the incumbent when the alternative only improves expected score by <= 200 pts (3000 vs 2800).
+        val narrowShop = ShopShelfModel(listOf(1.0 to (1..7).map { ShopItem("r$it", ShopItemKind.RELIC_1STAR, 1800) }))
+        val hysteresisHold = replanMidRunRouteFromCurrentNode(
+            allMapNodes = allNodes,
+            incumbentRemainingRoute = listOf(riskyUpper, boss),
+            currentNodeId = 200L,
+            confirmedCounts = ScoreCounts(areasCleared = AreaClears.Count(2)),
+            difficulty = 5,
+            targetScore = 0L,
+            planningState = planningState.copy(alphaRupee = 12_600),
+            passEstimator = nnEstimator,
+            settings = official,
+            config = noRefresh,
+            shelfModel = narrowShop,
+        )
+        assertTrue(hysteresisHold != null)
+        assertTrue(hysteresisHold!!.expectedScore > hysteresisHold.incumbentExpectedScore)
+        assertTrue(hysteresisHold.expectedScore - hysteresisHold.incumbentExpectedScore <= 200.0 + 1e-6)
+        assertFalse(hysteresisHold.reason, hysteresisHold.shouldSwitch)
     }
 
     @Test
@@ -835,5 +912,30 @@ class ScoreTargetGateTest {
         val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000.0
         println("branching 5-area 6-EX 4-shop guild-3 (unknown enhancements) = $elapsedMs ms, upper=${eval.hardUpperBound}, prob=${eval.probReachTarget}")
         assertTrue("expected non-zero upper bound", eval.hardUpperBound > 0L)
+    }
+
+    @Test
+    fun `mid-run evaluation with targetScore zero computes real expectedScore and never retires`() {
+        val ex = LabyrinthMapNode(5, 6, 1, 506L, Node.EX_BATTLE, 770520101, listOf(507L), false)
+        val boss = LabyrinthMapNode(5, 7, 1, 507L, Node.BOSS, 770530301, emptyList(), true)
+        val start = LabyrinthMapNode(5, 5, 1, 505L, Node.CLEAR, null, listOf(506L), false)
+        val counts = ScoreCounts(areasCleared = AreaClears.Count(4), blocksCleared = BlockClears.Count(25), units = 12, relics = 6, exWins = 4)
+        val state = PlanningState(5, 5, (1001..1006).map(Int::toString).toSet(), emptySet(), emptyMap(),
+            0, false, false, alphaRupee = 0, enhanceNodeIds = emptySet())
+        val lowPass = BattlePassEstimator { _, _ -> PassEstimate(pPass = 0.05, expectedTeams = 1.0) }
+
+        val fixed = evaluateMidRunScoreTarget(listOf(ex, boss), counts, 5, 0L, state, lowPass, official)
+        assertFalse(fixed.shouldRetire)
+        assertNull(fixed.probReachTarget)
+        assertTrue(fixed.expectedScore.isFinite())
+        assertEquals(fixed.hardUpperBound.toDouble(), fixed.expectedScore, 1e-6)
+        assertTrue(fixed.usedModel)
+
+        val dag = requireNotNull(evaluateMidRunScoreTargetOnDag(listOf(start, ex, boss), 505L, counts, 5, 0L, state, lowPass, settings = official))
+        assertFalse(dag.shouldRetire)
+        assertNull(dag.probReachTarget)
+        assertEquals(fixed.expectedScore, dag.expectedScore, 1e-6)
+        assertEquals(fixed.hardUpperBound, dag.hardUpperBound)
+        assertTrue(dag.usedModel)
     }
 }

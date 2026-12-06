@@ -114,7 +114,7 @@ object LabyrinthRoutePreviewBuilder {
                 try {
                     evaluateOfficialScoreRoute(path.toPlanningRouteGraph(), route.difficulty, settings, route.guildId,
                         route.openingRelics?.enhanceNodeIds, config = ScoreTargetGateConfig(shopPolicy = route.shopPolicy),
-                        targetScore = route.targetScore, includeDistribution = false).dp
+                        targetScore = 0L, includeDistribution = false).dp
                 } catch (_: OfficialRouteSolverBudgetExceededException) {
                     null
                 }
@@ -132,8 +132,7 @@ object LabyrinthRoutePreviewBuilder {
             issues = issues,
             floors = floors,
             note = when {
-                score != null && score.expectedScore.isFinite() -> "官方预计分 ${score.expectedScore.toLong()} · 路线上限 ${score.hardUpperBound}" +
-                    if (score.clearProb > 0) " · 通关时预计 ${(score.expectedScore / score.clearProb).toLong()} 分" else ""
+                score != null && score.expectedScore.isFinite() -> "官方预计分 ${score.expectedScore.toLong()} · 路线上限 ${score.hardUpperBound}"
                 score != null -> "路线上限 ${score.hardUpperBound}"
                 mode == LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP -> "官方分数暂不可用"
                 else -> "仅路线结构，不含收益估算"

@@ -136,7 +136,9 @@ class LabyrinthGlobalShopPolicyTest {
         val event = BattleExam(0, 4, false, origin = BattleEncounterOrigin.EVENT, blockId = 404, eventAward = -200)
         val eventContext = ctx.copy(remainingGraph = eventNodes.toPlanningRouteGraph(),
             confirmedBlockIds = setOf(401), eventExam = event)
-        assertEquals(DownstreamShop(501, 5, 682, 430), requireNotNull(eventContext.shopProjection(ctx.observedRelicIds)).shops.single())
+        // Known-award arena battle accounts for timed battle gold (+567 expected / +315 conservative) plus eventAward (-200) and unsettled block + unit drop.
+        assertEquals(DownstreamShop(501, 5, 1249, 745), requireNotNull(eventContext.shopProjection(ctx.observedRelicIds)).shops.single())
+        assertEquals(projection.fixedTicks + 40_000L, requireNotNull(eventContext.shopProjection(ctx.observedRelicIds)).fixedTicks)
         val unknown = requireNotNull(eventContext.copy(eventExam = null).shopProjection(ctx.observedRelicIds))
         assertTrue(unknown.shops.single().incomeBefore > 882)
         assertEquals(630, unknown.shops.single().conservativeIncomeBefore)
@@ -414,7 +416,7 @@ class LabyrinthGlobalShopPolicyTest {
         val roles = (1001..1005).mapTo(sortedSetOf()) { it.toString() }
         for (relic in listOf(50003, 50009)) {
             val wallets = mutableListOf<Int>()
-            val ctx = context(5, 15_000, route).copy(observedRelicIds = setOf(relic),
+            val ctx = context(5, 15_000, route).copy(observedRelicIds = setOf(relic), targetScore = 4000,
                 passEstimator = BattlePassEstimator { state, _ ->
                     assertEquals(roles, state.ownedCharacterIds)
                     assertTrue(relic in state.relicIds)
@@ -425,8 +427,10 @@ class LabyrinthGlobalShopPolicyTest {
             val exit = ShopExitState(13_000, 0, roles, setOf(relic), emptyMap(), false, concreteAssets = false)
             fun forecast(gold: Int) = model.evaluate(model.support.canonicalizeAnonymousExit!!.invoke(exit.copy(gold = gold)))
             assertTrue(forecast(13_000).usedBattleModel)
+            // Expected score is clear-conditioned (not diluted by pass probability), while hitProbability reflects wallet-dependent pPass.
             assertEquals(forecast(13_000).expectedScore, forecast(12_000).expectedScore, 0.0)
-            assertTrue(forecast(9000).expectedScore < forecast(12_000).expectedScore)
+            assertEquals(forecast(9000).expectedScore, forecast(12_000).expectedScore, 0.0)
+            assertTrue(forecast(9000).hitProbability < forecast(12_000).hitProbability)
             listOf(4320, 4360, 4400, 4500).forEach { forecast(it) }
             assertEquals(listOf(10_000, 9000, 4000, 4500), wallets)
         }
@@ -464,14 +468,15 @@ class LabyrinthGlobalShopPolicyTest {
         }
     }
 
-    @Test fun finalTargetPrefersTheThreeOneStarRefreshOverCertainSubtargetPurchases() {
+    @Test fun finalTargetMaximizesExpectedScoreOverLowerExpectedHitGamble() {
         val ctx = context(5, 4110, listOf(node(50701, 5, Node.SHOP))).copy(
             confirmedBlockIds = setOf(50701), confirmedAreaIds = setOf(5), targetScore = 1200, enhanceNodeIds = setOf(21),
             observedRelicIds = setOf(40003) + (11001..11007) + (21001..21003) + listOf(31001, 32001))
         val stock = listOf(relic(), imprint("a"), imprint("b"), imprint("choice", true))
-        val result = decide(LabyrinthShopPolicy(), stock, ctx, used = 1, enabled = true) as LabyrinthShopDecision.Refresh
-        assertEquals(600, result.quote?.expectedFee)
-        assertTrue(result.reason, result.reason.replace(',', '.').contains("20.26%"))
+        // Even with targetScore = 1200, expected score ranks first (buying imprints then refreshing yields ~988.13 pts,
+        // beating an immediate 600g refresh gamble for 3x 1★ relics with lower expected score).
+        val firstAtTarget = decide(LabyrinthShopPolicy(), stock, ctx, used = 1, enabled = true) as LabyrinthShopDecision.BuyRoleImprint
+        assertTrue(firstAtTarget.item.slotId in setOf("a", "b"))
         val secured = ctx.copy(confirmedPts = 1200)
         val policy = LabyrinthShopPolicy()
         val first = decide(policy, stock, secured, 1, enabled = true) as LabyrinthShopDecision.BuyRoleImprint
@@ -591,6 +596,72 @@ class LabyrinthGlobalShopPolicyTest {
         assertTrue(unaffordable is LabyrinthShopDecision.Close)
         val affordable = decide(policy, listOf(festivalRandom), context(5, 1800, route), used = 0) as LabyrinthShopDecision.BuyRoleImprint
         assertTrue(affordable.princessFestival)
+    }
+
+    @Test fun shopProjectionUsesBossTeamCountPriorsAndPreservesEventGoldBranchSupport() {
+        // Area 3 SHOP -> Area 3 BOSS (non-final) -> Area 4 SHOP:
+        // Expected Boss income uses 1/2/3-team priors (0.65 / 0.25 / 0.10) instead of hardcoding team-1 54s,
+        // and conservativeIncomeBefore uses team-3 @ 30s (0 team bonus).
+        val bossRoute = listOf(node(306, 3, Node.SHOP, 307), node(307, 3, Node.BOSS, 401), node(401, 4, Node.SHOP))
+        val bossCtx = context(3, 0, bossRoute)
+        val bossShop = requireNotNull(bossCtx.shopProjection(emptySet())).shops.single()
+        assertEquals(3, bossShop.incomePmf.size)
+        assertEquals(1.0, bossShop.incomePmf.values.sum(), 1e-12)
+        // Team-3 @ 30s in Area 3 non-final Boss (no enhance 41): 0 + 10 * 30 = 300g (vs team-1 @ 54s: 2,840g).
+        assertEquals(300, bossShop.conservativeIncomeBefore)
+        assertTrue("Expected Boss income ${bossShop.incomeBefore} < team-1 2840", bossShop.incomeBefore in 2100..2600)
+
+        // Random event gold PMF (2/3 * 1000g, 1/3 * 3000g) crosses a 2500g downstream shop threshold on the 1/3 branch
+        // even though the scalar average (1667g) cannot afford 2500g.
+        val shelf = ShopShelfModel(listOf(1.0 to listOf(ShopItem("relic-2500", ShopItemKind.RELIC_2STAR, 2500))))
+        val pmfProjection = ShopProjection(
+            shops = listOf(DownstreamShop(401, 4, incomeBefore = 1667, conservativeIncomeBefore = 1000,
+                incomePmf = mapOf(1000 to 2.0 / 3.0, 3000 to 1.0 / 3.0))),
+            fixedTicks = 0L,
+        )
+        val collapsedProjection = ShopProjection(
+            shops = listOf(DownstreamShop(401, 4, incomeBefore = 1667, conservativeIncomeBefore = 1000,
+                incomePmf = mapOf(1667 to 1.0))),
+            fixedTicks = 0L,
+        )
+        val shopPolicy = ShopPlanningPolicy(refreshEnabled = false, area4ShelfModel = shelf)
+        val ctx = context(3, 0, listOf(node(306, 3, Node.SHOP)))
+        val withBranches = planEconomicShop(emptyList(), 0, 3, ctx, pmfProjection, emptySet(), emptySet(),
+            shopPolicy, shelf, shelf, 0, null, ShopStockVersion(1, 0))
+        val collapsed = planEconomicShop(emptyList(), 0, 3, ctx, collapsedProjection, emptySet(), emptySet(),
+            shopPolicy, shelf, shelf, 0, null, ShopStockVersion(1, 0))
+        assertEquals(400.0 / 3.0, withBranches.expectedPoints, 1e-6)
+        assertEquals(0.0, collapsed.expectedPoints, 1e-9)
+    }
+
+    @Test fun planGlobalShopVisitRepricesObservedItemsAfterDiscountRelicAndExcludesCapstones() {
+        val settings = ScoreSettings.currentOfficial()
+        val config = ScoreTargetGateConfig(shopPolicy = ShopPlanningPolicy(refreshEnabled = false))
+        val emptyShelf = ShopShelfModel(listOf(1.0 to emptyList()))
+        val discount = ShopItem("disc", ShopItemKind.RELIC_2STAR, 2800, relicId = 40003, observedPrice = 1000)
+        // observedPrice was 1800 before buying 40003; after buying 40003 (10% discount), 1800 -> 1620 (affordable with 1620g left!).
+        val relic = ShopItem("r1", ShopItemKind.RELIC_1STAR, 1800, relicId = 11001, observedPrice = 1800)
+        val bannedCapstone = ShopItem("cap", ShopItemKind.RELIC_3STAR, 9999, relicId = 35006, observedPrice = 100)
+        val start = ShopExitState(gold = 2620, scoreTicks = 0L, roles = emptySet(), relics = emptySet(), marks = emptyMap(), reviveAvailable = false)
+        val plan = planGlobalShopVisit(
+            offers = listOf(discount, relic, bannedCapstone),
+            initial = start,
+            settings = settings,
+            difficulty = 5,
+            discountFor = { state -> ShopDiscountModel(relic40003 = 40003 in state.relics) },
+            shelfModel = emptyShelf,
+            stock = ShopStockVersion(1, 0),
+            used = 0,
+            isLastReachableShop = true,
+            area = 5,
+            refreshButtonEnabled = false,
+            targetScore = 0L,
+            config = config,
+        )
+        // Must buy 40003 first, then buy 11001 at repriced 1620g (+800 d5), and NEVER buy banned 35006 despite 100g observedPrice!
+        assertEquals(ShopFirstAction.Buy(discount.itemId), plan.firstAction)
+        assertEquals(800.0, plan.value.expectedScore, 1e-6)
+        assertTrue(plan.exitStates.value.all { 35006 !in it.relics && 40003 in it.relics && 11001 in it.relics })
     }
 
     private fun decide(

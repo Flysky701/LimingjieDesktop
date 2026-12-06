@@ -526,7 +526,8 @@ class LabyrinthOpeningRouteMatcher(
                 config = ScoreTargetGateConfig(shopPolicy = policy.shopPolicy, strictProbabilityScreening = policy.strictProbabilityScreening),
                 maxStates = maxOfficialStates,
                 checkCancelled = checkCancelled,
-                includeDistribution = false, targetScore = targetScore,
+                includeDistribution = false,
+                targetScore = 0L,
             ).dp.bestRoute,
         )
     }

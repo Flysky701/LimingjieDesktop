@@ -5,6 +5,7 @@ import com.landosol.toolbox.core.logging.AppLogger
 import com.landosol.toolbox.labyrinth.kernel.planning.SHOP_PLANNING_TIMEOUT_MS
 import com.landosol.toolbox.labyrinth.kernel.planning.SHOP_MODEL_ESTIMATE_LIMIT
 import com.landosol.toolbox.labyrinth.kernel.planning.PlanningBudget
+import com.landosol.toolbox.labyrinth.kernel.planning.ScoreSettings
 import com.landosol.toolbox.labyrinth.kernel.planning.ShopPlanningPolicy
 import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext
 import com.landosol.toolbox.labyrinth.kernel.planning.RelicMarkAward
@@ -240,9 +241,14 @@ class LabyrinthShopPolicy(
         stockVersion: ShopStockVersion,
     ): LabyrinthShopDecision {
         if (!buyRelics) return LabyrinthShopDecision.Close("策略已关闭商店购买，退出商店", immediate = true)
+        val settings = planningContext?.scoreSettings ?: ScoreSettings.currentOfficial()
         val refreshAllowed = planningPolicy.refreshEnabled && currentArea != null && currentArea >= planningPolicy.refreshFromArea
         val configuredBudget = currentArea?.let { planningPolicy.refreshLimitsByArea[it] }
-        val refreshBudget = if (currentArea in 1..5) minOf(configuredBudget ?: 2, 2) else configuredBudget
+        val refreshBudget = when {
+            currentArea == null -> null
+            currentArea in 1..5 -> planningPolicy.refreshLimit(currentArea, settings)
+            else -> configuredBudget
+        }
         val refreshPermitted = refreshAllowed && (refreshBudget == null || refreshesUsedInVisit < refreshBudget)
 
         if (currentArea != null && currentArea in 3..5 && planningContext?.enabled == true) {
@@ -251,9 +257,9 @@ class LabyrinthShopPolicy(
                 planningContext, acquiredCharacterIds)
         }
 
-        if (currentArea == 3) return decideArea3(items, acquired, calibratedStacks, refreshAllowed, refreshAvailable, lockedFocus, refreshAvailabilityKnown, refreshesUsedInVisit, coinBalance, stockScanComplete, allowSecondaryPurchases, planningContext, acquiredCharacterIds)
-        if (currentArea == 4) return decideArea4(items, acquired, calibratedStacks, refreshAllowed, refreshAvailable, lockedFocus, refreshAvailabilityKnown, refreshesUsedInVisit, coinBalance, stockScanComplete, allowSecondaryPurchases)
-        if (currentArea == 5) return decideArea5(items, acquired, calibratedStacks, refreshAllowed, refreshAvailable, lockedFocus, refreshAvailabilityKnown, refreshesUsedInVisit, coinBalance, stockScanComplete, allowSecondaryPurchases, allowClearancePurchases, planningContext, acquiredCharacterIds)
+        if (currentArea == 3) return decideArea3(items, acquired, calibratedStacks, refreshBudget ?: 0, settings, refreshAvailable, lockedFocus, refreshAvailabilityKnown, refreshesUsedInVisit, coinBalance, stockScanComplete, allowSecondaryPurchases, planningContext, acquiredCharacterIds)
+        if (currentArea == 4) return decideArea4(items, acquired, calibratedStacks, refreshBudget ?: 0, settings, refreshAvailable, lockedFocus, refreshAvailabilityKnown, refreshesUsedInVisit, coinBalance, stockScanComplete, allowSecondaryPurchases)
+        if (currentArea == 5) return decideArea5(items, acquired, calibratedStacks, refreshBudget ?: 0, settings, refreshAvailable, lockedFocus, refreshAvailabilityKnown, refreshesUsedInVisit, coinBalance, stockScanComplete, allowSecondaryPurchases, allowClearancePurchases, planningContext, acquiredCharacterIds)
         if (currentArea in noPurchaseAreas) return LabyrinthShopDecision.Close("区域${currentArea}按策略不购买商店商品，直接退出")
 
         fun local(context: LabyrinthRunPlanningContext?, budget: PlanningBudget?) = decideLocalStock(
@@ -737,7 +743,8 @@ class LabyrinthShopPolicy(
         items: List<LabyrinthShopItemMatch>,
         acquired: List<LabyrinthObservedRelic>,
         calibratedStacks: Map<LabyrinthRelicMark, Int>,
-        refreshAllowed: Boolean,
+        refreshLimit: Int,
+        settings: ScoreSettings,
         refreshAvailable: Boolean,
         lockedFocus: LabyrinthRelicMark?,
         refreshAvailabilityKnown: Boolean,
@@ -767,11 +774,8 @@ class LabyrinthShopPolicy(
         }
         waitForUnresolved(items)?.let { return it }
         if (!stockScanComplete) return scanWait()
-        if (refreshAllowed && refreshesUsedInVisit < 2) {
-            val cost = if (refreshesUsedInVisit == 0) 300 else 600
-            if (refreshesUsedInVisit == 1 && coinBalance < 1769) {
-                return LabyrinthShopDecision.Close("3图第二次刷新前余额<1769，退出商店")
-            }
+        val cost = settings.refreshFeeOrNull(refreshesUsedInVisit)
+        if (refreshesUsedInVisit < refreshLimit && cost != null) {
             if (!refreshAvailabilityKnown) return LabyrinthShopDecision.Wait("等待刷新按钮稳定识别（3图）")
             if (refreshAvailable && coinBalance >= cost) {
                 return LabyrinthShopDecision.Refresh("3图第" + (refreshesUsedInVisit + 1) + "次刷新（" + cost + "金币）")
@@ -784,7 +788,8 @@ class LabyrinthShopPolicy(
         items: List<LabyrinthShopItemMatch>,
         acquired: List<LabyrinthObservedRelic>,
         calibratedStacks: Map<LabyrinthRelicMark, Int>,
-        refreshAllowed: Boolean,
+        refreshLimit: Int,
+        settings: ScoreSettings,
         refreshAvailable: Boolean,
         lockedFocus: LabyrinthRelicMark?,
         refreshAvailabilityKnown: Boolean,
@@ -802,8 +807,8 @@ class LabyrinthShopPolicy(
         }
         waitForUnresolved(items)?.let { return it }
         if (!stockScanComplete) return scanWait()
-        if (refreshAllowed && refreshesUsedInVisit < 2) {
-            val cost = if (refreshesUsedInVisit == 0) 300 else 600
+        val cost = settings.refreshFeeOrNull(refreshesUsedInVisit)
+        if (refreshesUsedInVisit < refreshLimit && cost != null) {
             if (coinBalance - cost <= savingBalance)
                 return LabyrinthShopDecision.Close("4图刷新后余额≤" + savingBalance + "，不刷新，停手退出商店")
             if (!refreshAvailabilityKnown) return LabyrinthShopDecision.Wait("等待刷新按钮稳定识别（4图）")
@@ -823,7 +828,8 @@ class LabyrinthShopPolicy(
         items: List<LabyrinthShopItemMatch>,
         acquired: List<LabyrinthObservedRelic>,
         calibratedStacks: Map<LabyrinthRelicMark, Int>,
-        refreshAllowed: Boolean,
+        refreshLimit: Int,
+        settings: ScoreSettings,
         refreshAvailable: Boolean,
         lockedFocus: LabyrinthRelicMark?,
         refreshAvailabilityKnown: Boolean,
@@ -876,8 +882,8 @@ class LabyrinthShopPolicy(
         }
         waitForUnresolved(items)?.let { return it }
         if (!stockScanComplete) return scanWait()
-        if (refreshAllowed && refreshesUsedInVisit < 2) {
-            val cost = if (refreshesUsedInVisit == 0) 300 else 600
+        val cost = settings.refreshFeeOrNull(refreshesUsedInVisit)
+        if (refreshesUsedInVisit < refreshLimit && cost != null) {
             val minCheapestOffer = planningContext?.let {
                 ShopDiscountModel(it.enhanceNode21, 40003 in it.observedRelicIds).price(1200)
             } ?: MIN_DISCOUNTED_IMPRINT_PRICE

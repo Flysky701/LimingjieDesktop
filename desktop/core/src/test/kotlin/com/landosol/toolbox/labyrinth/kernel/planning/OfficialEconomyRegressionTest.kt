@@ -344,28 +344,41 @@ class OfficialEconomyRegressionTest {
         val unseen = rich.copy(openShop = ShopVisitState(1, 2, null))
         val specialStock = ShopShelfModel.unseenArea4.shelves.single().second
         val observed = unseen.copy(openShop = ShopVisitState(1, 2, specialStock))
-        assertEquals(bound(unseen), bound(observed))
+        // Unseen Area 4 ceiling covers up to 6 regular 3★ relics + 3 imprints (7,200);
+        // observed special stock bans the 5 × 9,999g capstones, leaving 30001 + 3 imprints (5,200).
+        assertEquals(7200L, bound(unseen))
+        assertEquals(5200L, bound(observed))
         val afterPurchase = observed.copy(alphaRupee = 29_800, relicIds = setOf(30001),
             openShop = ShopVisitState(1, 2, specialStock.filterNot { it.relicId == 30001 }))
         assertEquals(bound(observed), 400 + bound(afterPurchase))
     }
 
     @Test fun shopContinuationProjectsAllSupportedEnhancementsWhenTheListIsUnknown() {
-        val graph = listOf(tile(1, 4, Node.SHOP, 2), tile(2, 4, Node.NORMAL_BATTLE, 3), tile(3, 5, Node.BOSS))
-            .toPlanningRouteGraph()
+        val graph = listOf(
+            tile(1, 3, Node.SHOP, 2),
+            tile(2, 3, Node.BOSS, 3),
+            tile(3, 4, Node.SHOP, 4),
+            tile(4, 5, Node.BOSS),
+        ).toPlanningRouteGraph()
         val scanned = mutableSetOf<Set<Int>>()
-        val model = BattlePassEstimator { s, _ ->
+        val model = BattlePassEstimator { s, exam ->
             val ids = requireNotNull(s.enhanceNodeIds)
             scanned += ids
-            PassEstimate(if (41 in ids) .5 else 1.0, 1.0)
+            // 41 triggers a 3-team Area 3 Boss clear (0 team bonus vs 1-team +2,300g), lowering downstream shop score.
+            val team = if (exam.area == 3 && 41 in ids) 3 else 1
+            PassEstimate(1.0, team.toDouble(), outcomes = listOf(
+                BattleOutcome(1.0, BattleOutcomeResult.WIN, team, team, null, 54.0, null, 20.0),
+            ))
         }
-        val planning = LabyrinthRunPlanningContext(true, 5, 4, emptyList(), 1, true, false, setOf(50003),
+        val cheapRelic = ShopShelfModel(listOf(1.0 to listOf(ShopItem("r1", ShopItemKind.RELIC_1STAR, 1800))))
+        val planning = LabyrinthRunPlanningContext(true, 5, 3, emptyList(), 2, true, false, setOf(50003),
             emptyMap(), 0, passEstimator = model, cacheFingerprint = "enhancement-test", cursorBlockId = 1,
-            remainingGraph = graph)
-        val state = planning.planningState(state(4, 0).ownedCharacterIds)
+            remainingGraph = graph, regularShopShelfModel = cheapRelic)
+        val state = planning.planningState(state(3, 0).ownedCharacterIds)
         val exit = ShopExitState(0, 0, state.ownedCharacterIds, state.relicIds, emptyMap(), false)
+        val cfg = ScoreTargetGateConfig(shopPolicy = ShopPlanningPolicy(refreshEnabled = false, area4ShelfModel = cheapRelic))
         fun forecast(context: LabyrinthRunPlanningContext) =
-            requireNotNull(officialShopContinuation(context, state, ScoreTargetGateConfig(shopPolicy = ShopPlanningPolicy(refreshEnabled = false))))(exit)
+            requireNotNull(officialShopContinuation(context, state, cfg))(exit)
         val unknown = forecast(planning)
         val supported = setOf(setOf(21, 31), setOf(11, 21, 31), setOf(21, 31, 41), setOf(11, 21, 31, 41))
         assertEquals(supported, scanned)

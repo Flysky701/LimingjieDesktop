@@ -93,12 +93,26 @@ data class ShopShelfModel(
         )
 
         internal val unseenArea4 = unseenArea4()
-        internal fun unseenArea4(ownedRelicIds: Set<Int> = emptySet()) = ShopShelfModel(listOf(1.0 to buildList {
-            if (30001 !in ownedRelicIds) add(ShopItem("area4-30001", ShopItemKind.RELIC_3STAR, 3800, relicId = 30001))
-            repeat(5) { add(ShopItem("area4-capstone-$it", ShopItemKind.RELIC_4STAR, 9999)) }
-            add(ShopItem("area4-choice-0", ShopItemKind.ROLE_CHOICE_IMPRINT, 2800))
-            repeat(2) { add(ShopItem("area4-imprint-$it", ShopItemKind.ROLE_IMPRINT, 1200)) }
-        }))
+        internal fun unseenArea4(ownedRelicIds: Set<Int> = emptySet()): ShopShelfModel {
+            val expectedShelf = buildList {
+                if (30001 !in ownedRelicIds) add(ShopItem("area4-30001", ShopItemKind.RELIC_3STAR, 3800, relicId = 30001))
+                repeat(5) { add(ShopItem("area4-capstone-$it", ShopItemKind.RELIC_4STAR, 9999)) }
+                add(ShopItem("area4-choice-0", ShopItemKind.ROLE_CHOICE_IMPRINT, 2800))
+                repeat(2) { add(ShopItem("area4-imprint-$it", ShopItemKind.ROLE_IMPRINT, 1200)) }
+            }
+            // Live automation bans 9,999g capstones (31006..35006); ceiling support covers up to
+            // 6 regular 3★ relics (incl. 30001 if unowned) + 3 imprints without unreachable 9,999g capstones.
+            val ceilingShelf = buildList {
+                val regularRelics = if (30001 !in ownedRelicIds) {
+                    add(ShopItem("area4-30001", ShopItemKind.RELIC_3STAR, 3800, relicId = 30001))
+                    5
+                } else 6
+                repeat(regularRelics) { add(ShopItem("area4-regular-3star-$it", ShopItemKind.RELIC_3STAR, 3800)) }
+                add(ShopItem("area4-choice-0", ShopItemKind.ROLE_CHOICE_IMPRINT, 2800))
+                repeat(2) { add(ShopItem("area4-imprint-$it", ShopItemKind.ROLE_IMPRINT, 1200)) }
+            }
+            return ShopShelfModel(listOf(1.0 to expectedShelf), listOf(ceilingShelf))
+        }
 
         /**
          * Exact weighted without-replacement 3-slot relic shelf distribution over the remaining
@@ -118,7 +132,8 @@ data class ShopShelfModel(
 
         /**
          * Depletes the regular 25/25/25 purchasable relic pool by [ownedRelicIds]
-         * (excluding 4xxxx/5xxxx guild relics and 3x006 4★ relics) and returns the resulting shelf model.
+         * (excluding 4xxxx/5xxxx guild relics, Area 4 special relic 30001, and 3x006 4★ capstones)
+         * and returns the resulting shelf model.
          */
         fun forOwnedRelics(ownedRelicIds: Set<Int>): ShopShelfModel {
             if (ownedRelicIds.isEmpty()) return forRemainingRelicPool(
@@ -494,9 +509,9 @@ internal data class EconomicShopPlan(val action: ShopFirstAction, val tiedRelics
 
 private data class ShopPayout(val hit: Double, val points: Double, val seconds: Double) {
     fun compare(other: ShopPayout): Int = when {
+        abs(points - other.points) > 1e-9 -> points.compareTo(other.points)
         hit != other.hit && (hit == 0.0 || other.hit == 0.0 ||
             abs(hit - other.hit) > 8 * maxOf(Math.ulp(hit), Math.ulp(other.hit))) -> hit.compareTo(other.hit)
-        abs(points - other.points) > 1e-9 -> points.compareTo(other.points)
         abs(seconds - other.seconds) > 1e-9 -> other.seconds.compareTo(seconds)
         else -> 0
     }
@@ -554,7 +569,7 @@ private data class EconomicWallet(val gold: Int, val gap: Long, val remainder: I
 /** Before a draw, average the optimal action on each shelf. After a draw, compare leaving
  * for the next shop with paying for the next round. Only reachable wallet/gap pairs are indexed. */
 private class EconomicRound(
-    private val stock: EconomicStock, val nextShop: EconomicRound?, val income: Int,
+    private val stock: EconomicStock, val nextShop: EconomicRound?, private val incomePmf: Map<Int, Double>,
     val refill: EconomicRound?, val fee: Int, val allowOverflow: Boolean, conservativeIncome: Int,
     private val nonShopPmf: Map<Long, Double>,
 ) {
@@ -563,15 +578,31 @@ private class EconomicRound(
     val reserve = ((nextShop?.saturation ?: 0) - conservativeIncome).coerceAtLeast(0)
     val saturation: Int = stock.fullCost + (refill?.let { fee + it.saturation } ?: reserve)
     val maxTicks: Long = stock.maxTicks + (refill?.maxTicks ?: nextShop?.maxTicks ?: terminalMaxTicks)
+    private val maxIncomeStep: Long = incomePmf.keys.maxOrNull()?.coerceAtLeast(0)?.toLong() ?: 0L
     private val futureIncome: Long = if (refill != null) refill.futureIncome
-        else income.coerceAtLeast(0).toLong() + (nextShop?.futureIncome ?: 0L)
+        else maxIncomeStep + (nextShop?.futureIncome ?: 0L)
     private val maxTicksPerGold: Double = maxOf(refill?.maxTicksPerGold ?: nextShop?.maxTicksPerGold ?: 0.0,
         stock.maxTicksPerGold)
 
     fun leave(gold: Int, gap: Long, remainder: Int, ownsSpecial: Boolean): ShopPayout {
         if (nextShop != null) {
-            val wallet = (gold.toLong() + income).coerceIn(0L, nextShop.saturation.toLong()).toInt()
-            return nextShop.value(wallet, gap, remainder, ownsSpecial)
+            if (incomePmf.size == 1) {
+                val inc = incomePmf.keys.single()
+                val wallet = (gold.toLong() + inc).coerceIn(0L, nextShop.saturation.toLong()).toInt()
+                return nextShop.value(wallet, gap, remainder, ownsSpecial)
+            }
+            var hit = 0.0
+            var points = 0.0
+            var seconds = 0.0
+            for ((inc, p) in incomePmf) {
+                if (p <= 0.0) continue
+                val wallet = (gold.toLong() + inc).coerceIn(0L, nextShop.saturation.toLong()).toInt()
+                val branch = nextShop.value(wallet, gap, remainder, ownsSpecial)
+                hit += p * branch.hit
+                points += p * branch.points
+                seconds += p * branch.seconds
+            }
+            return ShopPayout(hit, points, seconds)
         }
         val hit = when (gap) {
             EXPECTED_ONLY -> 0.0
@@ -646,26 +677,26 @@ internal fun planEconomicShop(
         val menuCache = mutableMapOf<ShopShelfModel, EconomicStock>()
         fun menus(model: ShopShelfModel) = menuCache.getOrPut(model) { EconomicStock(model.menus(prices, settings, rate, policy)) }
         var next: EconomicRound? = null
-        var income = 0
+        var incomePmf: Map<Int, Double> = mapOf(0 to 1.0)
         var conservativeIncome = 0
         for (shop in projection?.shops.orEmpty().asReversed()) {
             val menu = menus(if (shop.area == 4) policy.area4Stock(ownedRelicIds = ownedRelics) else regular)
             var round: EconomicRound? = null
             for (i in policy.refreshLimit(shop.area, settings) downTo 0) {
-                round = EconomicRound(menu, next, income, round, settings.refreshFeeOrNull(i) ?: 0, overflowProven, conservativeIncome, nonShopPmf)
+                round = EconomicRound(menu, next, incomePmf, round, settings.refreshFeeOrNull(i) ?: 0, overflowProven, conservativeIncome, nonShopPmf)
             }
             next = round
             conservativeIncome = shop.conservativeIncomeBefore
-            income = shop.incomeBefore
+            incomePmf = shop.incomePmf
         }
         var refill: EconomicRound? = null
         if (refreshFee != null && projection != null) {
             val menu = menus(currentModel)
             for (i in policy.refreshLimit(area, settings) downTo (used + 1)) {
-                refill = EconomicRound(menu, next, income, refill, settings.refreshFeeOrNull(i) ?: 0, overflowProven, conservativeIncome, nonShopPmf)
+                refill = EconomicRound(menu, next, incomePmf, refill, settings.refreshFeeOrNull(i) ?: 0, overflowProven, conservativeIncome, nonShopPmf)
             }
         }
-        EconomicRound(noEconomicStock, next, income, refill, refreshFee ?: 0, overflowProven, conservativeIncome, nonShopPmf)
+        EconomicRound(noEconomicStock, next, incomePmf, refill, refreshFee ?: 0, overflowProven, conservativeIncome, nonShopPmf)
     }
 
     // Role assignment can be deferred until a winning basket is known. Augmenting
@@ -816,9 +847,11 @@ internal fun planGlobalShopVisit(
 ): GlobalShopPlan {
     require(used >= 0 && initial.gold >= 0 && offers.map { it.itemId }.distinct().size == offers.size)
     require(isLastReachableShop || onExit != null)
+    val eligibleOffers = offers.filterNot { it.bannedEconomicOffer }
     val rate = settings.scoreRates.getValue(difficulty)
     val refreshLimit = config.shopPolicy.refreshLimit(area, settings)
     val positiveShelves = shelfModel.shelves.filter { it.first > 0.0 }
+        .map { (p, items) -> p to items.filterNot { it.bannedEconomicOffer } }
     val anonymousRefreshes = positiveShelves.all { (_, items) ->
         items.all {
             it.relicId == null && it.characterId == null && it.markAward == null &&
@@ -841,14 +874,14 @@ internal fun planGlobalShopVisit(
         checkCancelled?.invoke()
     }
 
-    fun objective(value: ShopContinuation) = if (targetScore > 0)
-        value.hitProbability - config.lambdaRate * value.timeSeconds else value.expectedScore
+    fun objective(value: ShopContinuation) = value.expectedScore
 
     fun betterValue(candidate: ShopContinuation, best: ShopContinuation): Boolean {
-        val difference = objective(candidate) - objective(best)
-        return difference > 1e-9 || (abs(difference) <= 1e-9 &&
-            (candidate.expectedScore > best.expectedScore + 1e-9 ||
-                (abs(candidate.expectedScore - best.expectedScore) <= 1e-9 && candidate.timeSeconds + 1e-9 < best.timeSeconds)))
+        val scoreDiff = candidate.expectedScore - best.expectedScore
+        if (abs(scoreDiff) > 1e-9) return scoreDiff > 0.0
+        val hitDiff = candidate.hitProbability - best.hitProbability
+        if (abs(hitDiff) > 1e-9) return hitDiff > 0.0
+        return candidate.timeSeconds + 1e-9 < best.timeSeconds
     }
 
     fun better(candidate: GlobalShopPlan, best: GlobalShopPlan): Boolean = betterValue(candidate.value, best.value)
@@ -891,7 +924,7 @@ internal fun planGlobalShopVisit(
     }
 
     fun ShopItem.queriedRoles() = choicePool + listOfNotNull(characterId)
-    val queriedRoles = offers.flatMapTo(mutableSetOf()) { it.queriedRoles() }
+    val queriedRoles = eligibleOffers.flatMapTo(mutableSetOf()) { it.queriedRoles() }
     if (!anonymousRefreshes) positiveShelves.forEach { (_, shelf) -> shelf.forEach { queriedRoles += it.queriedRoles() } }
     val start = initial.copy(eligibleOwnedRoles = (initial.roles + initial.eligibleOwnedRoles).intersect(queriedRoles))
 
@@ -930,8 +963,8 @@ internal fun planGlobalShopVisit(
     fun consider(plan: GlobalShopPlan, priority: Int) {
         val current = bestPlan
         if (current != null && !better(plan, current)) {
-            val winsTie = priority < bestPriority && abs(objective(plan.value) - objective(current.value)) <= 1e-9 &&
-                abs(plan.value.expectedScore - current.value.expectedScore) <= 1e-9 &&
+            val winsTie = priority < bestPriority && abs(plan.value.expectedScore - current.value.expectedScore) <= 1e-9 &&
+                abs(plan.value.hitProbability - current.value.hitProbability) <= 1e-9 &&
                 abs(plan.value.timeSeconds - current.value.timeSeconds) <= 1e-9
             if (!winsTie) return
         }
@@ -941,12 +974,15 @@ internal fun planGlobalShopVisit(
     }
 
     val discount0 = discountFor(start)
-    val prices0 = IntArray(offers.size) { i -> offers[i].observedPrice ?: discount0.price(offers[i].basePrice) }
-    val seconds0 = DoubleArray(offers.size) { i -> config.shopPolicy.purchaseTime(offers[i]) }
+    fun effectivePrice(item: ShopItem, discount: ShopDiscountModel): Int =
+        if (discount != discount0) minOf(item.observedPrice ?: Int.MAX_VALUE, discount.price(item.basePrice))
+        else item.observedPrice ?: discount.price(item.basePrice)
+    val prices0 = IntArray(eligibleOffers.size) { i -> eligibleOffers[i].observedPrice ?: discount0.price(eligibleOffers[i].basePrice) }
+    val seconds0 = DoubleArray(eligibleOffers.size) { i -> config.shopPolicy.purchaseTime(eligibleOffers[i]) }
     if (onBestPlan != null) {
         val scoreExit = continuationSupport.boundedExit ?: ::exitValue
         consider(GlobalShopPlan(ShopFirstAction.Exit, scoreExit(start)), -1)
-        for ((index, item) in offers.withIndex()) {
+        for ((index, item) in eligibleOffers.withIndex()) {
             val price = prices0[index]
             if (price > start.gold || item.relicId in start.relics) continue
             val role = if (item.choicePool.isEmpty()) item.characterId
@@ -973,7 +1009,7 @@ internal fun planGlobalShopVisit(
             if (root) consider(best, -1)
             val discount = discountFor(state)
             for ((index, item) in shelf.withIndex()) {
-                val price = item.observedPrice ?: discount.price(item.basePrice)
+                val price = effectivePrice(item, discount)
                 if (price > state.gold || item.relicId in state.relics) continue
                 val roles = if (item.choicePool.isEmpty()) listOf(item.characterId)
                     else (item.choicePool - state.eligibleOwnedRoles).sorted()
@@ -1008,7 +1044,7 @@ internal fun planGlobalShopVisit(
             fallbackPlans[position] = best
             return best
         }
-        return solveFallback(FallbackPosition(start, offers, used), root = true)
+        return solveFallback(FallbackPosition(start, eligibleOffers, used), root = true)
     }
 
     data class AnonymousBasket(val price: Int, val base: Long, val seconds: Double, val nonEmpty: Boolean)
@@ -1157,8 +1193,8 @@ internal fun planGlobalShopVisit(
         return ShopContinuation(expectedScore, hitProbability, timeSeconds, usedModel)
     }
 
-    val hasDiscountRelicOnShelf = offers.any { it.relicId == 40003 }
-    val hasDuplicateRelicIdOnShelf = offers.mapNotNull { it.relicId }.let { it.size != it.distinct().size }
+    val hasDiscountRelicOnShelf = eligibleOffers.any { it.relicId == 40003 }
+    val hasDuplicateRelicIdOnShelf = eligibleOffers.mapNotNull { it.relicId }.let { it.size != it.distinct().size }
     val fee0 = settings.refreshFeeOrNull(used)
     val canRefresh0 = used < refreshLimit && refreshButtonEnabled && fee0 != null
 
@@ -1171,7 +1207,7 @@ internal fun planGlobalShopVisit(
             if (root) consider(best, -1)
             val discount = discountFor(state)
             for ((index, item) in shelf.withIndex()) {
-                val price = item.observedPrice ?: discount.price(item.basePrice)
+                val price = effectivePrice(item, discount)
                 if (price > state.gold || item.relicId in state.relics) continue
                 val remaining = shelf.filterIndexed { slot, _ -> slot != index }
                 val roles = if (item.choicePool.isEmpty()) listOf(item.characterId) else choiceRoles(item, state, remaining)
@@ -1196,7 +1232,7 @@ internal fun planGlobalShopVisit(
             fallbackPlans[pos] = best
             return best
         }
-        return solveOrderSensitive(start, offers, root = true)
+        return solveOrderSensitive(start, eligibleOffers, root = true)
     }
 
     // Without relic 40003 on the shelf, purchase order on the visible shelf does not change cost or state.
@@ -1204,8 +1240,8 @@ internal fun planGlobalShopVisit(
     val anonIndices = mutableListOf<Int>()
     val concreteNoChoiceIndices = mutableListOf<Int>()
     val choiceIndices = mutableListOf<Int>()
-    for (i in offers.indices) {
-        val item = offers[i]
+    for (i in eligibleOffers.indices) {
+        val item = eligibleOffers[i]
         when {
             item.choicePool.isNotEmpty() -> choiceIndices += i
             item.collectionCount > 0 && item.relicId == null && item.characterId == null -> anonIndices += i
@@ -1215,7 +1251,7 @@ internal fun planGlobalShopVisit(
     val ordered = anonIndices + concreteNoChoiceIndices + choiceIndices
     val remainingQueries = Array<Set<String>>(ordered.size + 1) { emptySet() }
     for (i in ordered.indices.reversed()) {
-        remainingQueries[i] = remainingQueries[i + 1] + offers[ordered[i]].queriedRoles()
+        remainingQueries[i] = remainingQueries[i + 1] + eligibleOffers[ordered[i]].queriedRoles()
     }
 
     fun allRefreshedLevelsBeatBound(afterConcrete: ShopExitState, ub: Double): Boolean {
@@ -1249,7 +1285,7 @@ internal fun planGlobalShopVisit(
             visitedAnon[key] = accSec to firstOrigIdx
         }
         if (step == ordered.size) {
-            val buy = if (firstOrigIdx == Int.MAX_VALUE) null else ShopFirstAction.Buy(offers[firstOrigIdx].itemId, firstRole)
+            val buy = if (firstOrigIdx == Int.MAX_VALUE) null else ShopFirstAction.Buy(eligibleOffers[firstOrigIdx].itemId, firstRole)
             val currentBest = bestPlan
             val ub = if (firstOrigIdx != Int.MAX_VALUE && state.concreteAssets && currentBest != null)
                 continuationSupport.exitUpperBound?.invoke(state, accSec) else null
@@ -1267,7 +1303,7 @@ internal fun planGlobalShopVisit(
         }
 
         val origIdx = ordered[step]
-        val item = offers[origIdx]
+        val item = eligibleOffers[origIdx]
         val price = prices0[origIdx]
         val itemSec = seconds0[origIdx]
 
@@ -1275,7 +1311,7 @@ internal fun planGlobalShopVisit(
             // Explore skip first so bestPlan is already populated before evaluating choice roles.
             dfs(step + 1, state, accSec, firstOrigIdx, firstRole)
             if (price > state.gold) return
-            val unowned = choiceRoles(item, state, ordered.drop(step + 1).map(offers::get))
+            val unowned = choiceRoles(item, state, ordered.drop(step + 1).map(eligibleOffers::get))
             if (unowned.isEmpty()) return
             val rolesToTry = when {
                 step == ordered.lastIndex && !continuationSupport.rolesMatterForAnonymousExit -> {

@@ -15,12 +15,14 @@ internal data class UnknownEventReward(val base: Long, val coins: Int, val colle
 
 internal class UnknownEventPool(private val settings: ScoreSettings, exWinProb: Double, hasBattleGoldBonus: Boolean = false) {
     private val trees = listOf(false, true).associateWith { officialEventTree(1.0, exWinProb, it, hasBattleGoldBonus) }
+    private val clearTrees = listOf(false, true).associateWith { officialEventTree(1.0, 1.0, it, hasBattleGoldBonus) }
     private val ceilingTrees = listOf(false, true).associateWith {
         officialEventTree(1.0, 1.0, it, hasBattleGoldBonus, battleRemainingSec = 90.0)
     }
     private data class Draw(val area: Int, val reduced: Boolean, val funds: Int, val hasFutureShop: Boolean,
         val ownsJun: Boolean, val revive: Boolean)
     private val cache = mutableMapOf<Draw, Map<UnknownEventReward, Double>>()
+    private val clearCache = mutableMapOf<Draw, Map<UnknownEventReward, Double>>()
     private val ceilingCache = mutableMapOf<Draw, List<UnknownEventReward>>()
 
     private fun collection(branch: EventBranchSpec, ownsJun: Boolean): Long {
@@ -30,17 +32,25 @@ internal class UnknownEventPool(private val settings: ScoreSettings, exWinProb: 
 
     fun walletDependent(area: Int, reduced: Boolean) = reduced && 1316 in eventRoots.getValue(area)
 
+    private fun walletTier(area: Int, reduced: Boolean, wallet: Int): Int = when {
+        !walletDependent(area, reduced) || wallet < 600 -> 0
+        wallet < 1800 -> 600
+        else -> 1800
+    }
+
     fun outcomes(area: Int, reduced: Boolean, wallet: Int, hasFutureShop: Boolean = true,
         ownedRoles: Set<String> = emptySet(), revive: Boolean = false): Map<UnknownEventReward, Double> {
         // A reduced 2000 prize leaves a 600 shortfall for round two. Winning that
         // round leaves a total net 2200, requiring 1800 starting coins for round three.
-        val funds = when {
-            !walletDependent(area, reduced) || wallet < 600 -> 0
-            wallet < 1800 -> 600
-            else -> 1800
-        }
-        val draw = Draw(area, reduced, funds, hasFutureShop, "1047" in ownedRoles, revive)
-        return cache.getOrPut(draw) { aggregate(draw) }
+        val draw = Draw(area, reduced, walletTier(area, reduced, wallet), hasFutureShop, "1047" in ownedRoles, revive)
+        return cache.getOrPut(draw) { aggregate(draw, trees.getValue(draw.reduced)) }
+    }
+
+    /** Clear-conditioned unknown event distribution (arena battles assumed cleared; non-battle randomness preserved). */
+    fun clearOutcomes(area: Int, reduced: Boolean, wallet: Int, hasFutureShop: Boolean = true,
+        ownedRoles: Set<String> = emptySet()): Map<UnknownEventReward, Double> {
+        val draw = Draw(area, reduced, walletTier(area, reduced, wallet), hasFutureShop, "1047" in ownedRoles, false)
+        return clearCache.getOrPut(draw) { aggregate(draw, clearTrees.getValue(draw.reduced)) }
     }
 
     /** Feasible Pareto hull across all legal player choices and branches (independent of pass probabilities). */
@@ -86,10 +96,9 @@ internal class UnknownEventPool(private val settings: ScoreSettings, exWinProb: 
         }
     }
 
-    private fun aggregate(draw: Draw): Map<UnknownEventReward, Double> {
+    private fun aggregate(draw: Draw, tree: Map<Int, List<EventOptionSpec>>): Map<UnknownEventReward, Double> {
         val roots = eventRoots.getValue(draw.area)
         val result = mutableMapOf<UnknownEventReward, Double>()
-        val tree = trees.getValue(draw.reduced)
         fun emit(p: Double, reward: UnknownEventReward) {
             if (p > 0) result[reward] = result.getOrDefault(reward, 0.0) + p / roots.size
         }

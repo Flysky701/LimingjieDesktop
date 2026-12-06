@@ -171,10 +171,12 @@ class PathBPlanningTest {
         assertEquals(33162, rank(state).first().choiceId)
         assertEquals(33161, rank(state, deduct = false).first().choiceId)
         assertEquals(listOf(500, 8000), rank(state).last().outcomes.mapNotNull { it.state.alphaRupee }.sorted())
-        val behind = rank(state, target = 52_500).first()
-        assertEquals(33161, behind.choiceId)
+        // targetScore acts as a lower bound; expected clear score still ranks options first.
+        val rankedTarget = rank(state, target = 52_500)
+        assertEquals(33162, rankedTarget.first().choiceId)
+        val behind = rankedTarget.single { it.choiceId == 33161 }
         assertEquals(.5, behind.probReachTarget, 0.0)
-        assertEquals(.49, behind.totalScore, 0.0)
+        assertEquals(-675.0, behind.totalScore, 0.0)
         assertEquals(33162, rank(state.copy(confirmedPts = 50_500), target = 52_500).first().choiceId)
         assertEquals(listOf(33162), rank(state.copy(alphaRupee = 3999), deduct = false).map { it.choiceId })
     }
@@ -183,16 +185,17 @@ class PathBPlanningTest {
         val tree = defaultEventTree()
         val state = baseState.copy(alphaRupee = 0, confirmedPts = 50_100, targetScore = 52_500, remainingShops = 1)
         val play = evaluateEventOptions(state, tree.getValue(1316), eventTree = tree, shopCurve = ::slotCurve).single()
-        assertEquals(.125, play.probReachTarget, 0.0)
-        assertEquals(1.75, play.expectedTimeSec, 0.0)
-        assertEquals(listOf(.125, .125, .25, .5), play.outcomes.map { it.probability }.sorted())
-        assertTrue(play.outcomes.any { it.choices == listOf(13161, 23161, 33161) && it.state.alphaRupee == 8000 })
+        assertEquals(0.0, play.probReachTarget, 0.0)
+        assertEquals(1.5, play.expectedTimeSec, 0.0)
+        assertEquals(listOf(.25, .25, .5), play.outcomes.map { it.probability }.sorted())
+        assertTrue(play.outcomes.any { it.choices == listOf(13161, 23161, 33162) })
         val options = listOf(EventOptionSpec(1), EventOptionSpec(2, listOf(EventBranchSpec(goldDelta = 1))))
         val results = evaluateEventOptions(
             state.copy(confirmedPts = 52_100), options,
             shopDistributionFn = { if (it.alphaRupee == 0) mapOf(200L to 1.0) else mapOf(0L to .75, 800L to .25) },
             futureScoreDistribution = mapOf(0L to .5, 200L to .5),
         )
+        // Both options have identical expected score (200); higher probReachTarget breaks the tie.
         assertEquals(listOf(1 to .5, 2 to .25), results.map { it.choiceId to it.probReachTarget })
     }
 

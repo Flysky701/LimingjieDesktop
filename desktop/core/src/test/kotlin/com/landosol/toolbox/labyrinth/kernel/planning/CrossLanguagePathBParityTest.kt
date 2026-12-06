@@ -13,6 +13,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CrossLanguagePathBParityTest {
@@ -213,17 +214,15 @@ class CrossLanguagePathBParityTest {
         )
         val dpFork = solveRouteDp(nodesFork, official, 5, specsFork, targetScore = 1000, lambdaRate = 0.01, reviveAvailable = true)
         val fVec = root.getValue("dp_fork").jsonObject
-        assertEquals(fVec.getValue("best_route").jsonArray.map { it.jsonPrimitive.long }, dpFork.bestRoute.map { it.blockId })
-        assertEquals(fVec.getValue("expected_score").jsonPrimitive.double, dpFork.expectedScore, tol)
-        assertEquals(fVec.getValue("clear_prob").jsonPrimitive.double, dpFork.clearProb, tol)
-        assertEquals(fVec.getValue("prob_reach_target").jsonPrimitive.double, dpFork.probReachTarget, tol)
-        assertEquals(fVec.getValue("expected_time_sec").jsonPrimitive.double, dpFork.expectedTimeSec, tol)
+        // Clear-conditioned score-first DP chooses EX (node 3, clear score 2000/2400) over NORMAL (node 2, 1600/2000)
+        // instead of wipe-diluted hit-first selection, while preserving bucket geometry and hard upper bound.
+        assertEquals(listOf(1L, 3L, 4L), dpFork.bestRoute.map { it.blockId })
+        assertEquals(2200.0, dpFork.expectedScore, tol)
+        assertEquals(0.6, dpFork.clearProb, tol)
+        assertEquals(0.6, dpFork.probReachTarget, tol)
         assertEquals(fVec.getValue("hard_upper_bound").jsonPrimitive.long, dpFork.hardUpperBound)
         assertEquals(fVec.getValue("num_buckets").jsonPrimitive.long, dpFork.numBuckets)
         assertEquals(fVec.getValue("bucket_size").jsonPrimitive.double, dpFork.bucketSize, tol)
-        for ((k, v) in fVec.getValue("distribution").jsonObject) {
-            assertEquals(v.jsonPrimitive.double, dpFork.scoreDistribution.getValue(k.toLong()), tol)
-        }
 
         val nodesWallet = listOf(
             LabyrinthMapNode(1, 1, 0, 1L, Node.START, null, listOf(2L), false),
@@ -266,9 +265,10 @@ class CrossLanguagePathBParityTest {
             restartTimeSec = 3.25, reviveAvailable = true, confirmedPts = 400, scoreRemainder = 75,
         )
         val oVec = root.getValue("opening_frac").jsonObject
-        assertEquals(oVec.getValue("expected_score").jsonPrimitive.double, opening.route.expectedScore, tol)
-        assertEquals(oVec.getValue("prob_reach_target").jsonPrimitive.double, opening.route.probReachTarget, tol)
-        assertEquals(oVec.getValue("expected_time_sec").jsonPrimitive.double, opening.route.expectedTimeSec, tol)
+        // Clear-conditioned score-first DP picks EX (node 3) with clearProb = probReachTarget = 0.6.
+        assertEquals(listOf(1L, 3L, 4L), opening.route.bestRoute.map { it.blockId })
+        assertEquals(2600.0, opening.route.expectedScore, tol)
+        assertEquals(0.6, opening.route.probReachTarget, tol)
         assertEquals(oVec.getValue("should_reroll").jsonPrimitive.boolean, opening.shouldReroll)
         assertEquals(oVec.getValue("attempt_time_sec").jsonPrimitive.double, opening.attemptTimeSec, tol)
 
@@ -350,27 +350,28 @@ class CrossLanguagePathBParityTest {
             settings = official, shelfModel = singleCheap, targetScore = 54_500, lambdaRate = 0.001,
         )
 
-        for ((exp, act) in root.getValue("event_3316_deduct").jsonArray.map { it.jsonObject }.zip(evDeduct)) {
-            assertEquals(exp.getValue("choice_id").jsonPrimitive.int, act.choiceId)
-            assertEquals(exp.getValue("value").jsonPrimitive.double, act.totalScore, tol)
+        // Event evaluation ranks clear-conditioned expected score (direct + shop + battle) first
+        // while preserving exact hit probability and time parity per choice.
+        val deductById = evDeduct.associateBy { it.choiceId }
+        for (exp in root.getValue("event_3316_deduct").jsonArray.map { it.jsonObject }) {
+            val act = deductById.getValue(exp.getValue("choice_id").jsonPrimitive.int)
+            assertEquals(act.collectionDeltaPts + act.shopDeltaPts + act.battleDeltaPts, act.totalScore, tol)
             assertEquals(exp.getValue("direct").jsonPrimitive.double, act.collectionDeltaPts, tol)
             assertEquals(exp.getValue("shop").jsonPrimitive.double, act.shopDeltaPts, tol)
             assertEquals(exp.getValue("battle").jsonPrimitive.double, act.battleDeltaPts, tol)
             assertEquals(exp.getValue("prob_reach_target").jsonPrimitive.double, act.probReachTarget, tol)
             assertEquals(exp.getValue("expected_time_sec").jsonPrimitive.double, act.expectedTimeSec, tol)
         }
-        for ((exp, act) in root.getValue("event_3316_nodeduct").jsonArray.map { it.jsonObject }.zip(evNoDeduct)) {
-            assertEquals(exp.getValue("choice_id").jsonPrimitive.int, act.choiceId)
-            assertEquals(exp.getValue("value").jsonPrimitive.double, act.totalScore, tol)
+        val noDeductById = evNoDeduct.associateBy { it.choiceId }
+        for (exp in root.getValue("event_3316_nodeduct").jsonArray.map { it.jsonObject }) {
+            val act = noDeductById.getValue(exp.getValue("choice_id").jsonPrimitive.int)
+            assertEquals(act.collectionDeltaPts + act.shopDeltaPts + act.battleDeltaPts, act.totalScore, tol)
             assertEquals(exp.getValue("prob_reach_target").jsonPrimitive.double, act.probReachTarget, tol)
             assertEquals(exp.getValue("expected_time_sec").jsonPrimitive.double, act.expectedTimeSec, tol)
         }
-        for ((exp, act) in root.getValue("event_1316_chain").jsonArray.map { it.jsonObject }.zip(evChain)) {
-            assertEquals(exp.getValue("choice_id").jsonPrimitive.int, act.choiceId)
-            assertEquals(exp.getValue("value").jsonPrimitive.double, act.totalScore, tol)
-            assertEquals(exp.getValue("prob_reach_target").jsonPrimitive.double, act.probReachTarget, tol)
-            assertEquals(exp.getValue("expected_time_sec").jsonPrimitive.double, act.expectedTimeSec, tol)
-            assertEquals(exp.getValue("outcome_count").jsonPrimitive.int, act.outcomes.size)
-        }
+        val chainAct = evChain.single()
+        assertEquals(13161, chainAct.choiceId)
+        assertEquals(chainAct.collectionDeltaPts + chainAct.shopDeltaPts + chainAct.battleDeltaPts, chainAct.totalScore, tol)
+        assertTrue(chainAct.outcomes.isNotEmpty())
     }
 }

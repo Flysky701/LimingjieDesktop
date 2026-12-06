@@ -109,7 +109,7 @@ private data class Metrics(
 
 private fun nodeScoreCounts(node: LabyrinthMapNode, areaEnd: Boolean): ScoreCounts {
     val type = node.blockType
-    if (type == Node.CLEAR || type == Node.UNKNOWN) return ScoreCounts()
+    if (type == Node.START || type == Node.CLEAR || type == Node.UNKNOWN) return ScoreCounts()
     return ScoreCounts(
         areasCleared = AreaClears.Ids(if (areaEnd) setOf(node.area) else emptySet()),
         blocksCleared = BlockClears.AreaIds(listOf(node.area)),
@@ -248,14 +248,10 @@ fun solveRouteDp(
     }
 
     fun prefers(candidate: Metrics, incumbent: Metrics): Boolean {
-        if (targetScore > 0) {
-            val candidateValue = candidate.hit - lambdaRate * candidate.time
-            val incumbentValue = incumbent.hit - lambdaRate * incumbent.time
-            if (candidateValue != incumbentValue) return candidateValue > incumbentValue
-        }
-        if (candidate.score != incumbent.score) return candidate.score > incumbent.score
-        if (candidate.clear != incumbent.clear) return candidate.clear > incumbent.clear
-        return candidate.time < incumbent.time
+        if (abs(candidate.score - incumbent.score) > 1e-9) return candidate.score > incumbent.score
+        if (abs(candidate.hit - incumbent.hit) > 1e-9) return candidate.hit > incumbent.hit
+        if (abs(candidate.clear - incumbent.clear) > 1e-9) return candidate.clear > incumbent.clear
+        return candidate.time + 1e-9 < incumbent.time
     }
 
     val entriesAt = mutableMapOf<Long, MutableSet<BucketState>>()
@@ -306,6 +302,7 @@ fun solveRouteDp(
         val states = entriesAt.remove(id) ?: continue
         values[id] = states.associateWith { state ->
             val steps = transitions(id, state)
+            val passMass = steps.successes.sumOf { it.probability }
             var score = 0.0
             var clear = 0.0
             var hit = 0.0
@@ -313,7 +310,7 @@ fun solveRouteDp(
             var upper = -1L
             for (step in steps.successes) {
                 val continuation = afterNode(id, state.after(step))
-                score += step.probability * continuation.score
+                if (passMass > 0.0) score += (step.probability / passMass) * continuation.score
                 clear += step.probability * continuation.clear
                 hit += step.probability * continuation.hit
                 time += step.probability * continuation.time

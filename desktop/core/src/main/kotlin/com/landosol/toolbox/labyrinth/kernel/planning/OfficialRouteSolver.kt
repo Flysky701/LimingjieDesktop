@@ -109,7 +109,9 @@ private data class Eval(
     val tailPmf: Map<Long, Double>? = null,
     val nextMode: Int = -1,
     val usedModel: Boolean = false,
+    val reachesClear: Boolean = clear > 0.0,
 )
+private data class WeightedEval(val massProb: Double, val scoreProb: Double, val eval: Eval)
 private data class ShopDecision(val prob: Double, val bought: Position, val refreshed: Boolean, val fee: Int)
 internal fun ScoreSettings.nodeDropBase(type: Int, final: Boolean = false): Long = when (type) {
     Node.NORMAL_BATTLE -> unitPts.toLong()
@@ -120,15 +122,21 @@ internal fun ScoreSettings.nodeDropBase(type: Int, final: Boolean = false): Long
     else -> 0L
 }
 
-private fun evalOrder(target: Long, lambda: Double) =
-    compareBy<Eval> { if (target > 0) it.hit - lambda * it.time else it.score }
-        .thenBy { it.score }.thenByDescending { it.time }
+private fun evalOrder(): Comparator<Eval> = Comparator { a, b ->
+    val scoreDiff = a.score - b.score
+    if (kotlin.math.abs(scoreDiff) > 1e-9) return@Comparator scoreDiff.compareTo(0.0)
+    val hitDiff = a.hit - b.hit
+    if (kotlin.math.abs(hitDiff) > 1e-9) return@Comparator hitDiff.compareTo(0.0)
+    val timeDiff = b.time - a.time
+    if (kotlin.math.abs(timeDiff) > 1e-9) return@Comparator timeDiff.compareTo(0.0)
+    0
+}
 
 private fun pendingOpeningRandomRelic(state: PlanningState, opening: Set<Int>): Int =
     if (50005 in opening && !(state.openingRandomRelicObserved ?: state.relicIds.any { it in 10_000..19_999 })) 1 else 0
 
-private val wipe = Eval(0.0, 0.0, 0.0, 0.0)
-private val wipeWithPmf = Eval(0.0, 0.0, 0.0, 0.0, tailPmf = mapOf(0L to 1.0))
+private val wipe = Eval(0.0, 0.0, 0.0, 0.0, reachesClear = false)
+private val wipeWithPmf = Eval(0.0, 0.0, 0.0, 0.0, tailPmf = mapOf(0L to 1.0), reachesClear = false)
 // Whole points are relative throughout this decision-free suffix. Only its caller knows the absolute score.
 private const val RELATIVE_TAIL = 3
 
@@ -141,8 +149,11 @@ private fun enhancementAlternatives(known: Set<Int>?, state: PlanningState?): Li
 private fun canInferRevive(state: PlanningState?, relics: Set<Int>): Boolean =
     REVIVE_RELIC_ID in relics && (state == null || (state.reviveUsed == 0 && REVIVE_RELIC_ID !in state.relicIds))
 
-private fun mix(values: List<Pair<Double, Eval>>, computeTailPmf: Boolean = false): Eval {
-    if (values.size == 1 && values[0].first == 1.0) return values[0].second
+private fun mix(values: List<Pair<Double, Eval>>, computeTailPmf: Boolean = false): Eval =
+    mixWeighted(values.map { WeightedEval(it.first, it.first, it.second) }, computeTailPmf)
+
+private fun mixWeighted(values: List<WeightedEval>, computeTailPmf: Boolean = false): Eval {
+    if (values.size == 1 && values[0].massProb == 1.0 && values[0].scoreProb == 1.0) return values[0].eval
     var score = 0.0
     var hit = 0.0
     var clear = 0.0
@@ -152,31 +163,41 @@ private fun mix(values: List<Pair<Double, Eval>>, computeTailPmf: Boolean = fals
     var nextPos: Position? = null
     var nextMode = -1
     var hasRoute = false
-    for ((p, v) in values) {
-        if (p <= 0) continue
-        score += p * v.score
-        hit += p * v.hit
-        clear += p * v.clear
-        time += p * v.time
-        if (v.hasRoute && p * v.clear > weight) {
+    var usedModel = false
+    var reachesClear = false
+    for ((mp, sp, v) in values) {
+        if (sp > 0.0) {
+            score += sp * v.score
+            if (v.usedModel) usedModel = true
+            if (v.reachesClear) reachesClear = true
+        }
+        if (mp > 0.0) {
+            hit += mp * v.hit
+            clear += mp * v.clear
+            time += mp * v.time
+            if (v.usedModel) usedModel = true
+            if (v.reachesClear) reachesClear = true
+        }
+        val routeWeight = if (mp > 0.0 && v.clear > 0.0) mp * v.clear else if (sp > 0.0 && v.reachesClear) sp * 1e-12 else -1.0
+        if (v.hasRoute && (mp > 0.0 || sp > 0.0) && routeWeight > weight) {
             nextId = v.nextId
             nextPos = v.nextPos
             nextMode = v.nextMode
             hasRoute = true
-            weight = p * v.clear
+            weight = routeWeight
         }
     }
     val pmf = if (!computeTailPmf) null else {
         val merged = mutableMapOf<Long, Double>()
-        for ((p, v) in values) {
-            if (p <= 0) continue
+        for ((mp, _, v) in values) {
+            if (mp <= 0.0) continue
             for ((points, mass) in requireNotNull(v.tailPmf)) {
-                merged[points] = merged.getOrDefault(points, 0.0) + p * mass
+                merged[points] = merged.getOrDefault(points, 0.0) + mp * mass
             }
         }
         merged
     }
-    return Eval(score, hit, clear, time, nextId, nextPos, hasRoute, pmf, nextMode, values.any { it.first > 0 && it.second.usedModel })
+    return Eval(score, hit, clear, time, nextId, nextPos, hasRoute, pmf, nextMode, usedModel, reachesClear)
 }
 
 /** A shelf is observed before choosing a basket. Only baskets with the same future assets and
@@ -260,7 +281,7 @@ private class OfficialRouteSolver(
         return if (node.blockId == state?.openShop?.blockId) observedArea4 ?: area4Shelves else area4Shelves
     }
 
-    // The feasible ceiling keeps the full support. Only executable forecasts apply the shop ban.
+    // Both executable forecasts and feasible ceilings apply the Area 3-5 ban on 9,999g capstones (31006..35006).
     private fun executableShelf(id: Long, shelf: List<ShopItem>) =
         if (graph.nodes.getValue(id).area in 3..5 && shelf.any { it.bannedEconomicOffer })
             shelf.filterNot { it.bannedEconomicOffer } else shelf
@@ -310,7 +331,7 @@ private class OfficialRouteSolver(
     }
 
     private fun shift(v: Eval, by: Long, mode: Int, inheritedMode: Int): Eval {
-        val score = v.score + by * v.clear
+        val score = if (v.reachesClear) v.score + by else 0.0
         if (mode != RELATIVE_TAIL) return if (by == 0L) v else v.copy(score = score)
         val pmf = shiftPmf(requireNotNull(v.tailPmf), v.clear, by)
         val hit = if (inheritedMode == 0) pmf.entries.sumOf { (pts, mass) -> if (pts >= target) mass else 0.0 } else v.hit
@@ -319,7 +340,7 @@ private class OfficialRouteSolver(
     private data class NodeKey(val id: Long, val pos: Position, val mode: Int)
     private data class VisitKey(val id: Long, val pos: Position, val used: Int, val mode: Int)
 
-    private data class SegmentOutcome(val deltaTicks: Long, val deltaGold: Int, val prob: Double)
+    private data class SegmentOutcome(val deltaTicks: Long, val deltaGold: Int, val prob: Double, val clearProb: Double)
     private data class Segment(
         val nodesInChain: List<Long>,
         val anchorId: Long,
@@ -385,8 +406,6 @@ private class OfficialRouteSolver(
     private val maxAfterNonShopGoldWith40009: Map<Long, Int>
     private val maxAllShopBase: Map<Long, Long>
     private val maxAfterShopBase: Map<Long, Long>
-    private val minTimeClearUniform: Set<Long>
-    private val maxClearTimeUniform: Set<Long>
     private val minGoldPerBasePtNo40003: Double
     private val minGoldPerBasePtWith40003: Double
     private val simulatedMaxShelfBaseVal: Long
@@ -402,20 +421,21 @@ private class OfficialRouteSolver(
         val afterGoldMapWith40009 = mutableMapOf<Long, Int>()
         val shopBaseMap = mutableMapOf<Long, Long>()
         val afterShopBaseMap = mutableMapOf<Long, Long>()
-        val minTimeSet = mutableSetOf<Long>()
-        val maxValSet = mutableSetOf<Long>()
-        val minTimeData = mutableMapOf<Long, Pair<Double, Double>>() // time to clear
-        val maxValData = mutableMapOf<Long, Triple<Double, Double, Double>>() // val (clear - lambda*time), time, clear
 
         val unit = settings.unitPts.toLong()
         val relic = settings.relicPts.toLong()
         val effectsNo40009 = EnhancementEffects(enhancements, emptySet())
         val effectsWith40009 = EnhancementEffects(enhancements, setOf(40009))
-        val simulatedMaxShelfBase = shelves.shelves.maxOfOrNull { (_, items) ->
-            items.sumOf { it.collectionCount.toLong() * (if (it.isRelic) relic else unit) }
-        } ?: 0L
+        val simulatedMaxShelfBase = (shelves.shelves.asSequence().map { it.second } + shelves.feasibleShelves.asSequence())
+            .maxOfOrNull { items ->
+                items.filterNot { it.bannedEconomicOffer }
+                    .sumOf { it.collectionCount.toLong() * (if (it.isRelic) relic else unit) }
+            } ?: 0L
         val area4MaxShelfBase = listOfNotNull(area4Shelves, observedArea4).maxOf { model ->
-            model.shelves.maxOf { (_, items) -> items.sumOf { it.collectionCount.toLong() * (if (it.isRelic) relic else unit) } }
+            (model.shelves.asSequence().map { it.second } + model.feasibleShelves.asSequence()).maxOfOrNull { items ->
+                items.filterNot { it.bannedEconomicOffer }
+                    .sumOf { it.collectionCount.toLong() * (if (it.isRelic) relic else unit) }
+            } ?: 0L
         }
         simulatedMaxShelfBaseVal = simulatedMaxShelfBase
         area4MaxShelfBaseVal = area4MaxShelfBase
@@ -425,12 +445,14 @@ private class OfficialRouteSolver(
             var minRatio = Double.POSITIVE_INFINITY
             val allShelves = sequence {
                 yieldAll(shelves.shelves.asSequence().map { it.second })
+                yieldAll(shelves.feasibleShelves.asSequence())
                 yieldAll(area4Shelves.shelves.asSequence().map { it.second })
+                yieldAll(area4Shelves.feasibleShelves.asSequence())
                 state?.openShop?.shelf?.let { yield(it) }
             }
             for (shelf in allShelves) {
                 for (item in shelf) {
-                    if (item.collectionCount <= 0) continue
+                    if (item.collectionCount <= 0 || item.bannedEconomicOffer) continue
                     val itemBase = item.collectionCount.toDouble() * (if (item.isRelic) relic else unit)
                     val price = minOf(item.observedPrice ?: Int.MAX_VALUE, discount.price(item.basePrice)).toDouble()
                     if (price <= 0.0) return 0.0
@@ -468,18 +490,19 @@ private class OfficialRouteSolver(
                 else -> 0
             }
             minClearTicks[id] = baseTicks + winBase.toLong() * rate + minChildClearTicks(id)
+            // Keep pruning gold upper bounds synchronized with ceiling() (90s battles + ceilingOutcomes).
             val selfGoldNo40009 = if (!scored) 0 else when (n.blockType) {
-                Node.NORMAL_BATTLE -> BattleIncomeRules.goldOnWin(LabyrinthCombatKind.NORMAL, 1, 54.0, false, effectsNo40009) ?: 0
-                Node.EX_BATTLE -> BattleIncomeRules.goldOnWin(LabyrinthCombatKind.EX, 1, 54.0, false, effectsNo40009) ?: 0
-                Node.BOSS -> BattleIncomeRules.goldOnWin(LabyrinthCombatKind.BOSS, 1, 54.0, n.area == finalArea, effectsNo40009) ?: 0
-                Node.EVENT -> unknownEvents.outcomes(n.area, false, 0).keys.maxOf { it.coins }
+                Node.NORMAL_BATTLE -> BattleIncomeRules.goldOnWin(LabyrinthCombatKind.NORMAL, 1, 90.0, false, effectsNo40009) ?: 0
+                Node.EX_BATTLE -> BattleIncomeRules.goldOnWin(LabyrinthCombatKind.EX, 1, 90.0, false, effectsNo40009) ?: 0
+                Node.BOSS -> BattleIncomeRules.goldOnWin(LabyrinthCombatKind.BOSS, 1, 90.0, n.area == finalArea, effectsNo40009) ?: 0
+                Node.EVENT -> unknownEvents.ceilingOutcomes(n.area, false, 2000).maxOf { it.coins }.coerceAtLeast(0)
                 else -> 0
             }
             val selfGoldWith40009 = if (!scored) 0 else when (n.blockType) {
-                Node.NORMAL_BATTLE -> BattleIncomeRules.goldOnWin(LabyrinthCombatKind.NORMAL, 1, 54.0, false, effectsWith40009) ?: 0
-                Node.EX_BATTLE -> BattleIncomeRules.goldOnWin(LabyrinthCombatKind.EX, 1, 54.0, false, effectsWith40009) ?: 0
-                Node.BOSS -> BattleIncomeRules.goldOnWin(LabyrinthCombatKind.BOSS, 1, 54.0, n.area == finalArea, effectsWith40009) ?: 0
-                Node.EVENT -> unknownEvents.outcomes(n.area, true, 1800).keys.maxOf { it.coins }
+                Node.NORMAL_BATTLE -> BattleIncomeRules.goldOnWin(LabyrinthCombatKind.NORMAL, 1, 90.0, false, effectsWith40009) ?: 0
+                Node.EX_BATTLE -> BattleIncomeRules.goldOnWin(LabyrinthCombatKind.EX, 1, 90.0, false, effectsWith40009) ?: 0
+                Node.BOSS -> BattleIncomeRules.goldOnWin(LabyrinthCombatKind.BOSS, 1, 90.0, n.area == finalArea, effectsWith40009) ?: 0
+                Node.EVENT -> unknownEvents.ceilingOutcomes(n.area, true, 2000).maxOf { it.coins }.coerceAtLeast(0)
                 else -> 0
             }
             val selfShopBase = if (canShop(n, skip)) {
@@ -487,7 +510,7 @@ private class OfficialRouteSolver(
                 var totalShop = 0L
                 for (used in remainingRounds(id, open?.refreshesUsed ?: 0)) {
                     val shelfBase = if (open != null && used == open.refreshesUsed && open.shelf != null) {
-                        open.shelf.sumOf { it.collectionCount.toLong() * (if (it.isRelic) relic else unit) }
+                        executableShelf(id, open.shelf).sumOf { it.collectionCount.toLong() * (if (it.isRelic) relic else unit) }
                     } else if (n.area == 4) area4MaxShelfBase else simulatedMaxShelfBase
                     totalShop += shelfBase
                 }
@@ -507,71 +530,6 @@ private class OfficialRouteSolver(
             goldMapNo40009[id] = selfGoldNo40009 + childGoldNo40009
             goldMapWith40009[id] = selfGoldWith40009 + childGoldWith40009
             shopBaseMap[id] = selfShopBase + childShopBase
-
-            // Uniform-clear check for non-revive paths (deterministic node clear/time per node).
-            val (nodeClear, nodeTime) = if (!scored) {
-                1.0 to 0.0
-            } else when (n.blockType) {
-                Node.NORMAL_BATTLE, Node.EX_BATTLE, Node.BOSS -> {
-                    val boss = n.blockType == Node.BOSS
-                    val ex = n.blockType == Node.EX_BATTLE
-                    val p = when {
-                        boss -> if (state == null) config.openingBossWinProb else config.midRunBossWinProb
-                        ex -> if (state == null) config.openingExWinProb else config.midRunExWinProb
-                        else -> if (state == null) config.openingNormalWinProb else config.midRunNormalWinProb
-                    }
-                    val t = p * timing.realElapsedSec(BattleOutcomeResult.WIN, 1, 90.0, 54.0, 0.0) +
-                        (1.0 - p) * timing.realElapsedSec(BattleOutcomeResult.WIPE, 1, 90.0, priorTeamsPlaySec = 0.0)
-                    p to t
-                }
-                Node.EVENT -> (1.0 - unknownEvents.outcomes(n.area, false, 0).entries.sumOf { (o, p) -> if (o.wipe) p else 0.0 }) to 4.0
-                Node.SHOP -> 1.0 to 12.0
-                else -> 1.0 to 4.0
-            }
-            if (children.isEmpty()) {
-                val c = if (id in graph.clearEnds) nodeClear else 0.0
-                val t = nodeTime
-                minTimeData[id] = t to c
-                maxValData[id] = Triple(c - config.lambdaRate * t, t, c)
-                minTimeSet += id
-                maxValSet += id
-            } else {
-                var bestMinTime = Double.POSITIVE_INFINITY
-                var minTimeClear = -1.0
-                var minUniform = true
-                var bestMaxVal = Double.NEGATIVE_INFINITY
-                var maxValTime = 0.0
-                var maxValClear = -1.0
-                var maxUniform = true
-                for (child in children) {
-                    val (ct, cc) = minTimeData.getValue(child)
-                    val totalT = nodeTime + nodeClear * ct
-                    val totalC = nodeClear * cc
-                    if (totalT < bestMinTime - 1e-12) {
-                        bestMinTime = totalT
-                        minTimeClear = totalC
-                        minUniform = child in minTimeSet
-                    } else if (kotlin.math.abs(totalT - bestMinTime) <= 1e-12) {
-                        if (child !in minTimeSet || kotlin.math.abs(totalC - minTimeClear) > 1e-12) minUniform = false
-                    }
-                    val (cv, cvt, cvc) = maxValData.getValue(child)
-                    val totalValT = nodeTime + nodeClear * cvt
-                    val totalValC = nodeClear * cvc
-                    val totalVal = totalValC - config.lambdaRate * totalValT
-                    if (totalVal > bestMaxVal + 1e-12) {
-                        bestMaxVal = totalVal
-                        maxValTime = totalValT
-                        maxValClear = totalValC
-                        maxUniform = child in maxValSet
-                    } else if (kotlin.math.abs(totalVal - bestMaxVal) <= 1e-12) {
-                        if (child !in maxValSet || kotlin.math.abs(totalValC - maxValClear) > 1e-12) maxUniform = false
-                    }
-                }
-                minTimeData[id] = bestMinTime to minTimeClear
-                maxValData[id] = Triple(bestMaxVal, maxValTime, maxValClear)
-                if (minUniform) minTimeSet += id
-                if (maxUniform) maxValSet += id
-            }
         }
         hasPendingEvent = pendingSet
         maxNonShopTicks = ticksMap
@@ -582,8 +540,6 @@ private class OfficialRouteSolver(
         maxAfterNonShopGoldWith40009 = afterGoldMapWith40009
         maxAllShopBase = shopBaseMap
         maxAfterShopBase = afterShopBaseMap
-        minTimeClearUniform = minTimeSet
-        maxClearTimeUniform = maxValSet
     }
 
     private fun maxShelfBaseAt(id: Long, used: Int): Long {
@@ -592,7 +548,7 @@ private class OfficialRouteSolver(
         val unit = settings.unitPts.toLong()
         val relic = settings.relicPts.toLong()
         if (open != null && used == open.refreshesUsed && open.shelf != null) {
-            return open.shelf.sumOf { it.collectionCount.toLong() * (if (it.isRelic) relic else unit) }
+            return executableShelf(id, open.shelf).sumOf { it.collectionCount.toLong() * (if (it.isRelic) relic else unit) }
         }
         return if (n.area == 4) area4MaxShelfBaseVal else simulatedMaxShelfBaseVal
     }
@@ -630,7 +586,7 @@ private class OfficialRouteSolver(
             val menu = baskets.getOrPut(discount) { ShopBaskets(settings, discount, config.shopPolicy) }
             val stock = open?.takeIf { it.refreshesUsed == used }?.shelf?.let { listOf(1.0 to it) } ?: shelvesAt(id).shelves
             stock.asSequence().filter { it.first > 0.0 }.maxOfOrNull { (_, shelf) ->
-                menu.on(shelf, entered.assets).filter { it.price <= entered.gold }.maxOfOrNull { it.base } ?: 0L
+                menu.on(executableShelf(id, shelf), entered.assets).filter { it.price <= entered.gold }.maxOfOrNull { it.base } ?: 0L
             } ?: 0L
         } else {
             val costPerPt = if (40003 in entered.assets.relics) minGoldPerBasePtWith40003 else minGoldPerBasePtNo40003
@@ -643,7 +599,7 @@ private class OfficialRouteSolver(
         return entered.ticks + afterNonShopTicks + shopBase * rate
     }
 
-    private val order = evalOrder(target, config.lambdaRate)
+    private val order = evalOrder()
     private fun better(a: Eval, b: Eval) = order.compare(a, b) > 0
 
     /** Propagate the feasible support independently of pass probabilities and the selected policy.
@@ -681,7 +637,7 @@ private class OfficialRouteSolver(
                             checkStep()
                             val discount = ShopDiscountModel(21 in enhancements, 40003 in pos.assets.relics)
                             val menu = baskets.getOrPut(discount) { ShopBaskets(settings, discount, config.shopPolicy) }
-                            stock.asSequence().flatMap { menu.on(it, pos.assets) }.distinct().filter { it.price <= pos.gold }.map {
+                            stock.asSequence().flatMap { menu.on(executableShelf(id, it), pos.assets) }.distinct().filter { it.price <= pos.gold }.map {
                                 reward(pos.copy(assets = it.assets), it.base, -it.price)
                             }
                         }.chunked(DEFAULT_MAX_CEILING_FRONTIER_SIZE).fold(emptyList<Position>()) { kept, batch ->
@@ -763,17 +719,19 @@ private class OfficialRouteSolver(
         val time: Double,
         val route: List<LabyrinthMapNode>,
         val distribution: Map<Long, Double>,
+        val routeIds: List<Long> = emptyList(),
     )
 
     fun start(pos: Position): SolvedStart {
         val (bestId, bestEval) = bestChildChoice(graph.starts, pos, inheritedMode = 0)
-        val route = if (bestId < 0L) emptyList() else traceRoute(bestId, pos)
+        val routeIds = if (bestId < 0L) emptyList() else traceRouteIds(bestId, pos)
+        val route = routeIds.map { graph.nodes.getValue(it) }
         val distribution = if (!collectDistribution || bestId < 0L) {
             emptyMap()
         } else {
             collectPolicyDistribution(bestId, pos)
         }
-        return SolvedStart(bestEval.score, bestEval.clear, bestEval.hit, bestEval.time, route, distribution)
+        return SolvedStart(bestEval.score, bestEval.clear, bestEval.hit, bestEval.time, route, distribution, routeIds)
     }
 
     fun continueAfterShop(id: Long, pos: Position): Eval = after(id, pos, needTailPmf = false, mode = 0)
@@ -913,21 +871,21 @@ private class OfficialRouteSolver(
         }
         if (canPruneByTarget) {
             val hopeless = mode == 1 || (mode == 0 && upperAtShop() / 100 < target)
-            if (hopeless && (id in linear || (config.lambdaRate > 0 && !pos.revive && id in minTimeClearUniform))) {
+            if (hopeless) {
                 shiftBy = pos.ticks / 100
                 workingPos = pos.copy(ticks = pos.ticks % 100)
                 effMode = 1
             } else {
                 val alreadyHit = mode == 2 || (mode == 0 && (pos.ticks + minChildClearTicks(id)) / 100 >= target)
-                if (alreadyHit && (config.lambdaRate == 0.0 || id in linear || (!pos.revive && id in maxClearTimeUniform))) {
+                if (alreadyHit) {
                     shiftBy = pos.ticks / 100
                     workingPos = pos.copy(ticks = pos.ticks % 100)
                     effMode = 2
                 }
             }
         }
-        val skipRefresh = fee == null || (config.lambdaRate > 0 && canPruneByTarget &&
-            (effMode != 0 || upperAtShop() / 100 < target || pos.ticks / 100 >= target))
+        // Never skip refresh just because targetScore is already reached or unreachable: always maximize expectedScore.
+        val skipRefresh = fee == null
         val noFutureCash = graph.children.getValue(id).none { it in cashNeeded } && fixedAssets && anonymousStock
         val effPos = if (!noFutureCash) {
             workingPos
@@ -959,12 +917,6 @@ private class OfficialRouteSolver(
     private fun resolveShop(visitKey: VisitKey, st: ShopLookupState): Eval {
         val (id, effPos, used, effMode) = visitKey
         val (discount, fee, skipRefresh, noFutureCash) = st
-        if (config.lambdaRate > 0 && noFutureCash && skipRefresh && effMode in 1..2 &&
-            config.shopPolicy.purchaseSeconds > 0 && config.shopPolicy.choiceImprintSeconds > 0) {
-            // Every purchase costs time and the target outcome on a clear is already fixed.
-            if (collectDistribution) shopChoices[visitKey] = listOf(ShopDecision(1.0, effPos, false, 0))
-            return after(id, effPos, needTailPmf = false, mode = effMode)
-        }
         val menu = baskets.getOrPut(discount) { ShopBaskets(settings, discount, config.shopPolicy) }
         val open = state?.openShop?.takeIf { it.blockId == graph.nodes.getValue(id).blockId && it.refreshesUsed == used }
         val stock = open?.shelf?.let { listOf(1.0 to it) } ?: shelvesAt(id).shelves
@@ -1005,10 +957,7 @@ private class OfficialRouteSolver(
             var bestDecision: ShopDecision? = null
             val affordable = menu.on(executableShelf(id, shelf), effPos.assets, modelAssets(effPos.assets)).filter { it.price <= effPos.gold }
             val bestExit = compareBy<Action> { it.base }.thenByDescending { it.seconds }
-            val candidates = if (config.lambdaRate > 0 && noFutureCash && effMode in 1..2) {
-                // Hit probability is fixed; finish this shelf in minimum time.
-                listOf(affordable.filter { it.seconds == 0.0 }.maxWith(bestExit))
-            } else if (!noFutureCash || target > 0 && effMode !in 1..2) {
+            val candidates = if (!noFutureCash || (target > 0 && effMode !in 1..2)) {
                 affordable
             } else if (skipRefresh) {
                 listOf(affordable.maxWith(bestExit))
@@ -1076,13 +1025,8 @@ private class OfficialRouteSolver(
         }, concrete = false)
     }
 
-    private fun fixedTargetKey(id: Long, pos: Position, mode: Int): NormalizedNodeKey {
-        // On a fixed path with a fixed hit outcome, positive-time anonymous purchases cannot help.
-        // The reduced-income event can still read the wallet even when no purchase is selected.
-        val gold = if (config.lambdaRate > 0 && id in linear && 40009 !in pos.assets.relics &&
-            config.shopPolicy.purchaseSeconds > 0 && config.shopPolicy.choiceImprintSeconds > 0) 0 else pos.gold
-        return NormalizedNodeKey(pos.ticks / 100, pos.copy(ticks = pos.ticks % 100, gold = gold), mode)
-    }
+    private fun fixedTargetKey(id: Long, pos: Position, mode: Int): NormalizedNodeKey =
+        NormalizedNodeKey(pos.ticks / 100, pos.copy(ticks = pos.ticks % 100), mode)
 
     private fun normalizeNodeKey(id: Long, incoming: Position, inheritedMode: Int): NormalizedNodeKey {
         var pos = if (incoming.gold != 0 && id !in cashNeeded && (!modelAssets(incoming.assets)))
@@ -1098,20 +1042,13 @@ private class OfficialRouteSolver(
         val fixedAssets = !modelAssets(pos.assets)
         if (target > 0 && fixedAssets && anonymousStock && id !in hasPendingEvent) {
             val hopeless = inheritedMode == 1 || (inheritedMode == 0 && upperTicksFrom(id, pos) / 100 < target)
-            if (hopeless) {
-                if (id in linear || (config.lambdaRate > 0 && !pos.revive && id in minTimeClearUniform)) {
-                    return fixedTargetKey(id, pos, 1)
-                }
-            } else {
-                val alreadyHit = inheritedMode == 2 || (inheritedMode == 0 && (pos.ticks + minClearTicks.getValue(id)) / 100 >= target)
-                if (alreadyHit && (config.lambdaRate == 0.0 || id in linear || (!pos.revive && id in maxClearTimeUniform))) {
-                    return fixedTargetKey(id, pos, 2)
-                }
-            }
+            if (hopeless) return fixedTargetKey(id, pos, 1)
+            val alreadyHit = inheritedMode == 2 || (inheritedMode == 0 && (pos.ticks + minClearTicks.getValue(id)) / 100 >= target)
+            if (alreadyHit) return fixedTargetKey(id, pos, 2)
         }
-        // The score shifts the payout on a clear. Even a wallet-sensitive battle reads no accumulated points.
+        // Clear-conditioned expectedScore shifts additively by whole points even across forks when target <= 0.
         val noDecisions = id in linear && id !in cashNeeded
-        val affine = target <= 0 && id in linear && fixedAssets && anonymousStock
+        val affine = target <= 0 && fixedAssets && anonymousStock && id !in hasPendingEvent
         val by = if (noDecisions || affine) pos.ticks / 100 else 0L
         val key = if (by == 0L) pos else pos.copy(ticks = pos.ticks % 100)
         val mode = if (inheritedMode == 0 && target > 0 && noDecisions) RELATIVE_TAIL else inheritedMode
@@ -1149,6 +1086,7 @@ private class OfficialRouteSolver(
             val anchorId = cur
             val keepGold = anchorId in cashNeeded
             var dist = mapOf((0L to 0) to 1.0)
+            var clearDist = mapOf((0L to 0) to 1.0)
             var survProb = 1.0
             var expectedTime = 0.0
             val effects = EnhancementEffects(enhancements, if (hasRelic40009) setOf(40009) else emptySet())
@@ -1162,6 +1100,7 @@ private class OfficialRouteSolver(
                 val nodeSurvProb: Double
                 val nodeTime: Double
                 val branches: List<Pair<Pair<Long, Int>, Double>>
+                val clearBranches: List<Pair<Pair<Long, Int>, Double>>
                 if (n.blockType in listOf(Node.NORMAL_BATTLE, Node.EX_BATTLE, Node.BOSS)) {
                     val boss = n.blockType == Node.BOSS
                     val ex = n.blockType == Node.EX_BATTLE
@@ -1172,46 +1111,84 @@ private class OfficialRouteSolver(
                         ex -> if (state == null) config.openingExWinProb else config.midRunExWinProb
                         else -> if (state == null) config.openingNormalWinProb else config.midRunNormalWinProb
                     }
-                    val tWin = timing.realElapsedSec(BattleOutcomeResult.WIN, 1, 90.0, 54.0, 0.0)
-                    val tWipe = timing.realElapsedSec(BattleOutcomeResult.WIPE, 1, 90.0, priorTeamsPlaySec = 0.0)
-                    val pWin = if (p > 0.0) p else 0.0
-                    val pWipe = if (1.0 - p > 0.0) 1.0 - p else 0.0
-                    nodeSurvProb = pWin
-                    nodeTime = pWin * tWin + pWipe * tWipe
-                    val coins = if (keepGold) (BattleIncomeRules.goldOnWin(kind, 1, 54.0, final, effects) ?: 0) else 0
+                    val battleOutcomes = BattleIncomeRules.fallbackBattleOutcomes(kind, final, effects, p, timing)
+                    val winOutcomes = battleOutcomes.filter { it.result == BattleOutcomeResult.WIN }
+                    val winSum = winOutcomes.sumOf { it.probability }
+                    nodeSurvProb = winSum.coerceIn(0.0, 1.0)
+                    nodeTime = battleOutcomes.sumOf { it.probability * it.realElapsedSec }
                     val winPts = if (boss) settings.bossPts else if (ex) settings.exPts else settings.normalPts
                     val base = winPts + settings.nodeDropBase(n.blockType, final)
-                    branches = listOf((baseTicks + base * rate to coins) to pWin)
+                    val deltaTicks = baseTicks + base * rate
+                    val rawBranches = mutableMapOf<Pair<Long, Int>, Double>()
+                    val rawClear = mutableMapOf<Pair<Long, Int>, Double>()
+                    val priors = BattleIncomeRules.fallbackClearPriors(kind, final)
+                    for ((idx, o) in winOutcomes.withIndex()) {
+                        val coins = if (keepGold) (o.goldEstimate ?: 0) else 0
+                        val key = deltaTicks to coins
+                        if (o.probability > 0.0) rawBranches[key] = rawBranches.getOrDefault(key, 0.0) + o.probability
+                        val clearW = if (winSum > 0.0) o.probability / winSum else priors[idx].weight
+                        if (clearW > 0.0) rawClear[key] = rawClear.getOrDefault(key, 0.0) + clearW
+                    }
+                    branches = rawBranches.entries.map { it.key to it.value }
+                    clearBranches = rawClear.entries.map { it.key to it.value }
                 } else {
                     nodeTime = if (n.blockType == Node.SHOP) 12.0 else 4.0
-                    branches = when (n.blockType) {
-                        Node.LINK, Node.RELIC -> listOf((baseTicks + settings.nodeDropBase(n.blockType) * rate to 0) to 1.0)
-                        Node.EVENT -> unknownEvents.outcomes(n.area, hasRelic40009, 0,
-                            !hasNoDownstreamShopsAfter(nodeId), if (ownsJun) setOf("1047") else emptySet()).filterKeys { !it.wipe }.map { (outcome, p) ->
-                            (baseTicks + outcome.base * rate to if (keepGold) outcome.coins else 0) to p
+                    when (n.blockType) {
+                        Node.LINK, Node.RELIC -> {
+                            val b = listOf((baseTicks + settings.nodeDropBase(n.blockType) * rate to 0) to 1.0)
+                            branches = b
+                            clearBranches = b
                         }
-                        else -> listOf((baseTicks to 0) to 1.0)
+                        Node.EVENT -> {
+                            val hasShop = !hasNoDownstreamShopsAfter(nodeId)
+                            val roles = if (ownsJun) setOf("1047") else emptySet()
+                            branches = unknownEvents.outcomes(n.area, hasRelic40009, 0, hasShop, roles)
+                                .filterKeys { !it.wipe }.map { (outcome, p) ->
+                                    (baseTicks + outcome.base * rate to if (keepGold) outcome.coins else 0) to p
+                                }
+                            clearBranches = unknownEvents.clearOutcomes(n.area, hasRelic40009, 0, hasShop, roles)
+                                .map { (outcome, p) ->
+                                    (baseTicks + outcome.base * rate to if (keepGold) outcome.coins else 0) to p
+                                }
+                        }
+                        else -> {
+                            val b = listOf((baseTicks to 0) to 1.0)
+                            branches = b
+                            clearBranches = b
+                        }
                     }
                     nodeSurvProb = branches.sumOf { it.second }.coerceAtMost(1.0)
                 }
                 expectedTime += survProb * nodeTime
                 survProb *= nodeSurvProb
-                val nextDist = mutableMapOf<Pair<Long, Int>, Double>()
-                for ((stateKey, pState) in dist) {
-                    checkStep()
-                    if (pState <= 0.0) continue
-                    for ((delta, pBranch) in branches) {
-                        if (pBranch <= 0.0) continue
-                        val key = (stateKey.first + delta.first) to (stateKey.second + delta.second)
-                        nextDist[key] = nextDist.getOrDefault(key, 0.0) + pState * pBranch
-                        if (nextDist.size > DEFAULT_MAX_CEILING_FRONTIER_SIZE) {
-                            throw OfficialRouteSolverBudgetExceededException(nextDist.size, DEFAULT_MAX_CEILING_FRONTIER_SIZE)
+                fun convolve(
+                    prior: Map<Pair<Long, Int>, Double>,
+                    step: List<Pair<Pair<Long, Int>, Double>>,
+                ): Map<Pair<Long, Int>, Double> {
+                    val next = mutableMapOf<Pair<Long, Int>, Double>()
+                    for ((stateKey, pState) in prior) {
+                        checkStep()
+                        if (pState <= 0.0) continue
+                        for ((delta, pBranch) in step) {
+                            if (pBranch <= 0.0) continue
+                            val key = (stateKey.first + delta.first) to (stateKey.second + delta.second)
+                            next[key] = next.getOrDefault(key, 0.0) + pState * pBranch
+                            if (next.size > DEFAULT_MAX_CEILING_FRONTIER_SIZE) {
+                                throw OfficialRouteSolverBudgetExceededException(next.size, DEFAULT_MAX_CEILING_FRONTIER_SIZE)
+                            }
                         }
                     }
+                    return next
                 }
-                dist = nextDist
+                dist = convolve(dist, branches)
+                clearDist = convolve(clearDist, clearBranches)
             }
-            val outcomes = dist.entries.filter { it.value > 0.0 }.map { (k, p) -> SegmentOutcome(k.first, k.second, p) }
+            val keys = (dist.keys + clearDist.keys)
+            val outcomes = keys.mapNotNull { k ->
+                val p = dist[k] ?: 0.0
+                val cp = clearDist[k] ?: 0.0
+                if (p > 0.0 || cp > 0.0) SegmentOutcome(k.first, k.second, p, cp) else null
+            }
             val wipeProb = (1.0 - survProb).coerceAtLeast(0.0)
             budget.reserve(outcomes.size)
             Segment(chain, anchorId, outcomes, wipeProb, expectedTime)
@@ -1225,14 +1202,14 @@ private class OfficialRouteSolver(
                 val outcomes = seg.outcomes.map { o ->
                     val nextPos = pos.copy(ticks = pos.ticks + o.deltaTicks, gold = pos.gold + o.deltaGold)
                     val ev = node(seg.anchorId, nextPos, mode)
-                    o.prob to ev.copy(nextId = seg.anchorId, nextPos = nextPos, nextMode = mode, hasRoute = true)
+                    WeightedEval(o.prob, o.clearProb, ev.copy(nextId = seg.anchorId, nextPos = nextPos, nextMode = mode, hasRoute = true))
                 }
                 val values = if (seg.wipeProb > 0.0) {
-                    outcomes + (seg.wipeProb to if (needTailPmf) wipeWithPmf else wipe)
+                    outcomes + WeightedEval(seg.wipeProb, 0.0, if (needTailPmf) wipeWithPmf else wipe)
                 } else {
                     outcomes
                 }
-                val mixed = mix(values, needTailPmf)
+                val mixed = mixWeighted(values, needTailPmf)
                 return mixed.copy(time = mixed.time + seg.expectedTime, hasRoute = true)
             }
         }
@@ -1253,11 +1230,27 @@ private class OfficialRouteSolver(
                 fun gain(base: Long, coins: Int = 0) = after(id, reward(entered, base, coins, base != 0L), needTailPmf, mode)
                 val result = when (n.blockType) {
                     Node.LINK, Node.RELIC -> gain(settings.nodeDropBase(n.blockType))
-                    Node.EVENT -> mix(eventOutcomes(id, entered).map { (o, p) ->
-                        val tail = if (o.wipe) { if (needTailPmf) wipeWithPmf else wipe }
-                            else after(id, eventReward(entered, o), needTailPmf, mode)
-                        p to tail.copy(time = tail.time + o.extraSeconds)
-                    }, needTailPmf)
+                    Node.EVENT -> {
+                        val raw = eventOutcomes(id, entered)
+                        val clearOnly = clearEventOutcomes(id, entered)
+                        val evaluated = mutableMapOf<Position, Eval>()
+                        fun tailFor(o: UnknownEventReward): Eval {
+                            val nextPos = eventReward(entered, o)
+                            return evaluated.getOrPut(nextPos) { after(id, nextPos, needTailPmf, mode) }
+                        }
+                        val weighted = buildList {
+                            for ((o, p) in raw) {
+                                if (p <= 0.0) continue
+                                val tail = if (o.wipe) (if (needTailPmf) wipeWithPmf else wipe) else tailFor(o)
+                                add(WeightedEval(p, 0.0, tail.copy(time = tail.time + o.extraSeconds)))
+                            }
+                            for ((o, q) in clearOnly) {
+                                if (q <= 0.0) continue
+                                add(WeightedEval(0.0, q, tailFor(o)))
+                            }
+                        }
+                        mixWeighted(weighted, needTailPmf)
+                    }
                     else -> gain(0)
                 }
                 result.copy(time = result.time + if (n.blockType == Node.SHOP) 12.0 else 4.0)
@@ -1266,18 +1259,18 @@ private class OfficialRouteSolver(
         return v.copy(hasRoute = true)
     }
 
-    private fun traceRoute(startId: Long, startPos: Position): List<LabyrinthMapNode> {
-        val route = mutableListOf<LabyrinthMapNode>()
+    private fun traceRouteIds(startId: Long, startPos: Position): List<Long> {
+        val route = mutableListOf<Long>()
         var curId: Long? = startId
         var curPos: Position? = startPos
         var curMode = 0
         while (curId != null && curId >= 0L && curPos != null) {
-            route += graph.nodes.getValue(curId)
+            route += curId
             val (_, key, mode) = normalizeNodeKey(curId, curPos, curMode)
             val nodeKey = NodeKey(curId, key, mode)
             contracted[nodeKey]?.let { seg ->
                 for (i in 1 until seg.nodesInChain.size) {
-                    route += graph.nodes.getValue(seg.nodesInChain[i])
+                    route += seg.nodesInChain[i]
                 }
             }
             val ev = nodes.getValue(nodeKey)
@@ -1353,14 +1346,10 @@ private class OfficialRouteSolver(
                 ex -> if (state == null) config.openingExWinProb else config.midRunExWinProb
                 else -> if (state == null) config.openingNormalWinProb else config.midRunNormalWinProb
             }
-            val seconds = 54.0
             val p = estimate?.pPass ?: fallbackP
             fun payout(team: Int?, sec: Double?) = BattleIncomeRules.goldOnWin(kind, team, sec, final, effects)
-            val outcomes = estimate?.outcomes?.takeIf { it.isNotEmpty() } ?: listOf(
-                BattleOutcome(p, BattleOutcomeResult.WIN, 1, 1, null, seconds, payout(1, seconds),
-                    timing.realElapsedSec(BattleOutcomeResult.WIN, 1, 90.0, seconds, 0.0)),
-                BattleOutcome(1 - p, BattleOutcomeResult.WIPE, 1, null, null, null, 0,
-                    timing.realElapsedSec(BattleOutcomeResult.WIPE, 1, 90.0, priorTeamsPlaySec = 0.0)))
+            val outcomes = estimate?.outcomes?.takeIf { it.isNotEmpty() }
+                ?: BattleIncomeRules.fallbackBattleOutcomes(kind, final, effects, p, timing, estimate)
             val winPts = if (boss) settings.bossPts else if (ex) settings.exPts else settings.normalPts
             val drop = settings.nodeDropBase(n.blockType, final)
             fun attemptDist(start: Position, retry: Boolean): Map<Long, Double> =
@@ -1415,6 +1404,9 @@ private class OfficialRouteSolver(
     private fun eventOutcomes(id: Long, pos: Position) = unknownEvents.outcomes(graph.nodes.getValue(id).area,
         40009 in pos.assets.relics, pos.gold, !hasNoDownstreamShopsAfter(id), pos.assets.roles, pos.revive)
 
+    private fun clearEventOutcomes(id: Long, pos: Position) = unknownEvents.clearOutcomes(graph.nodes.getValue(id).area,
+        40009 in pos.assets.relics, pos.gold, !hasNoDownstreamShopsAfter(id), pos.assets.roles)
+
     private fun eventReward(pos: Position, o: UnknownEventReward): Position {
         var next = reward(pos, o.base, o.coins, o.collection)
         if (o.usedRevive) next = next.copy(revive = false, reviveUsed = next.reviveUsed + 1)
@@ -1446,11 +1438,35 @@ private class OfficialRouteSolver(
         var best: Eval? = null
         var bestOption: EventOptionSpec? = null
         for (option in events.getValue(stage).filter { it.conditionValue <= pos.gold }) {
-            val branches = eventBranches(pos, option).map { (branch, next) ->
-                val v = if (branch.terminalWipe) wipe else branch.nextEventId?.let { event(id, it, next, mode) } ?: after(id, next, needTailPmf = false, mode = mode)
-                branch.probability to v.copy(time = v.time + option.timeSec + branch.elapsedSec)
+            val hasBattleWipe = option.branches.any { it.terminalWipe }
+            val v = if (!hasBattleWipe) {
+                val branches = eventBranches(pos, option).map { (branch, next) ->
+                    val sub = branch.nextEventId?.let { event(id, it, next, mode) } ?: after(id, next, needTailPmf = false, mode = mode)
+                    branch.probability to sub.copy(time = sub.time + option.timeSec + branch.elapsedSec)
+                }
+                mix(branches, computeTailPmf = false)
+            } else {
+                val evaluated = mutableMapOf<Pair<Int?, Position>, Eval>()
+                fun evalBranch(branch: EventBranchSpec, next: Position): Eval =
+                    if (branch.terminalWipe) wipe
+                    else evaluated.getOrPut(branch.nextEventId to next) {
+                        branch.nextEventId?.let { event(id, it, next, mode) } ?: after(id, next, needTailPmf = false, mode = mode)
+                    }
+                val weighted = mutableListOf<WeightedEval>()
+                for ((branch, next) in eventBranches(pos, option)) {
+                    if (branch.probability <= 0.0) continue
+                    val sub = evalBranch(branch, next)
+                    weighted += WeightedEval(branch.probability, 0.0, sub.copy(time = sub.time + option.timeSec + branch.elapsedSec))
+                }
+                val firstTryNonWipe = eventBranches(pos.copy(revive = false), option).filterNot { it.first.terminalWipe }
+                val winMass = firstTryNonWipe.sumOf { it.first.probability }
+                for ((branch, next) in firstTryNonWipe) {
+                    val q = if (winMass > 0.0) branch.probability / winMass else 1.0 / firstTryNonWipe.size
+                    val nextWithRevive = next.copy(revive = pos.revive, reviveUsed = pos.reviveUsed)
+                    weighted += WeightedEval(0.0, q, evalBranch(branch, nextWithRevive))
+                }
+                mixWeighted(weighted, computeTailPmf = false)
             }
-            val v = mix(branches, computeTailPmf = false)
             if (best == null || better(v, best)) {
                 best = v
                 bestOption = option
@@ -1494,32 +1510,63 @@ private class OfficialRouteSolver(
             ex -> if (state == null) config.openingExWinProb else config.midRunExWinProb
             else -> if (state == null) config.openingNormalWinProb else config.midRunNormalWinProb
         }
-        val seconds = 54.0
         val p = estimate?.pPass ?: fallbackP
         fun payout(team: Int?, sec: Double?) = BattleIncomeRules.goldOnWin(kind, team, sec, final, effects)
-        val outcomes = estimate?.outcomes?.takeIf { it.isNotEmpty() } ?: listOf(
-            BattleOutcome(p, BattleOutcomeResult.WIN, 1, 1, null, seconds, payout(1, seconds),
-                timing.realElapsedSec(BattleOutcomeResult.WIN, 1, 90.0, seconds, 0.0)),
-            BattleOutcome(1-p, BattleOutcomeResult.WIPE, 1, null, null, null, 0,
-                timing.realElapsedSec(BattleOutcomeResult.WIPE, 1, 90.0, priorTeamsPlaySec = 0.0)))
+        val outcomes = estimate?.outcomes?.takeIf { it.isNotEmpty() }
+            ?: BattleIncomeRules.fallbackBattleOutcomes(kind, final, effects, p, timing, estimate)
         val winPts = if (boss) settings.bossPts else if (ex) settings.exPts else settings.normalPts
         // Anonymous drops can add collection score, but do not provide an identity for inference.
         val drop = settings.nodeDropBase(n.blockType, final)
-        fun attempt(start: Position, retry: Boolean): Eval {
-            val branches = outcomes.filter { it.probability > 0 }.map { o ->
+        val winOutcomes = outcomes.filter { it.result == BattleOutcomeResult.WIN }
+        val firstTryWinEvals = mutableMapOf<Int, Eval>()
+        fun winAfter(start: Position, o: BattleOutcome): Eval {
+            val coins = o.goldEstimate ?: payout(o.winningTeamIndex, o.gameRemainingSec) ?: 0
+            return after(id, reward(start, winPts + drop, coins, anonymous = !final && drop > 0), needTailPmf, mode)
+        }
+        fun attempt(start: Position, retry: Boolean, firstTry: Boolean): Eval {
+            val branches = outcomes.mapIndexedNotNull { index, o ->
+                if (o.probability <= 0.0) return@mapIndexedNotNull null
                 val result = if (o.result == BattleOutcomeResult.WIN) {
-                    val coins = o.goldEstimate ?: payout(o.winningTeamIndex, o.gameRemainingSec) ?: 0
-                    after(id, reward(start, winPts + drop, coins, anonymous = !final && drop > 0), needTailPmf, mode)
+                    winAfter(start, o).also { if (firstTry) firstTryWinEvals[index] = it }
                 } else if (retry) {
-                    val again = attempt(start.copy(revive = false, reviveUsed = start.reviveUsed + 1), false)
+                    val again = attempt(start.copy(revive = false, reviveUsed = start.reviveUsed + 1), retry = false, firstTry = false)
                     again.copy(time = again.time + (estimate?.retryOverheadSec ?: timing.retrySec))
                 } else if (needTailPmf) wipeWithPmf else wipe
                 o.probability to result.copy(time = result.time + o.realElapsedSec)
             }
             return mix(branches, needTailPmf)
         }
-        val result = attempt(pos, pos.revive && !boss)
-        return if (estimate != null) result.copy(usedModel = true) else result
+        val attemptResult = attempt(pos, pos.revive && !boss, firstTry = true)
+        val winMass = winOutcomes.sumOf { it.probability }
+        var clearScore = 0.0
+        var reachesClear = false
+        var bestWinEval: Eval? = null
+        var bestWinWeight = -1.0
+        for ((index, o) in outcomes.withIndex()) {
+            if (o.result != BattleOutcomeResult.WIN) continue
+            val q = if (winMass > 0.0) o.probability / winMass else 1.0 / winOutcomes.size
+            if (q <= 0.0) continue
+            val winEval = firstTryWinEvals[index] ?: winAfter(pos, o)
+            clearScore += q * winEval.score
+            if (winEval.reachesClear) reachesClear = true
+            if (winEval.hasRoute && q > bestWinWeight) {
+                bestWinWeight = q
+                bestWinEval = winEval
+            }
+        }
+        val withScore = if (!attemptResult.hasRoute && bestWinEval != null) {
+            attemptResult.copy(
+                score = clearScore,
+                reachesClear = reachesClear,
+                nextId = bestWinEval.nextId,
+                nextPos = bestWinEval.nextPos,
+                nextMode = bestWinEval.nextMode,
+                hasRoute = true,
+            )
+        } else {
+            attemptResult.copy(score = clearScore, reachesClear = reachesClear)
+        }
+        return if (estimate != null) withScore.copy(usedModel = true) else withScore
     }
 }
 
@@ -1550,7 +1597,7 @@ internal fun officialEventContinuation(
     val blockPts = if (block in planning.confirmedBlockIds) 0 else settings.blockPts.getValue(node.area)
     val areaPts = if (id in graph.areaEnds && node.area !in planning.confirmedAreaIds)
         settings.areaClearPts.getValue(node.area) else 0
-    val order = evalOrder(initial.targetScore, config.lambdaRate)
+    val order = evalOrder()
     return { after ->
         val evidence = after.walletEvidence.takeIf { after.alphaRupee == null }
         val support = evidence?.enhancementBalances.orEmpty()
@@ -1619,7 +1666,7 @@ internal fun officialShopContinuationModel(
                 Assets(exit.roles, relics, exit.concreteAssets, exit.marks), state.reviveUsed))
         }
         // As in the route evaluator, missing enhancement ownership has no calibrated prior.
-        val forecast = forecasts.minWith(evalOrder(planning.targetScore, config.lambdaRate))
+        val forecast = forecasts.minWith(evalOrder())
         return ShopContinuation(forecast.score, forecast.hit, forecast.time, solvers.any { (_, solver) -> solver.usedModel })
     }
 
@@ -1681,11 +1728,11 @@ internal fun officialShopContinuationModel(
                     val revive = revives[0]
                     val idx = if (revive) 1 else 0
                     if (!clearProbsComputed[idx]) {
-                        val clears = alternatives.map { (_, solver) ->
+                        val slopes = alternatives.map { (_, solver) ->
                             val probe = Position(0L, 0, revive, Assets(emptySet(), emptySet(), concrete = false), state.reviveUsed)
-                            solver.continueAfterShop(id, probe).clear
+                            if (solver.continueAfterShop(id, probe).reachesClear) 1.0 else 0.0
                         }
-                        clearProbsByRevive[idx] = if (clears.distinct().size == 1) clears[0] else null
+                        clearProbsByRevive[idx] = if (slopes.distinct().size == 1) slopes[0] else null
                         clearProbsComputed[idx] = true
                     }
                     clearProbsByRevive[idx]
@@ -1705,12 +1752,7 @@ internal fun officialShopContinuationModel(
                     val newTicks = (blockPts.toLong() + areaPts + inferredPts) * solverRate
                     val maxTicks = exit.scoreTicks + newTicks + requireNotNull(afterTicks)
                     val maxPts = Math.floorDiv(maxTicks, 100L)
-                    val altBound = if (planning.targetScore > 0L) {
-                        val maxHit = if (maxPts >= planning.targetScore) 1.0 else 0.0
-                        maxHit - config.lambdaRate * extraTimeSeconds
-                    } else {
-                        maxPts.toDouble()
-                    }
+                    val altBound = maxPts.toDouble()
                     if (altBound < bound) bound = altBound
                 }
                 bound
@@ -1763,11 +1805,29 @@ private fun RouteGraph.fixedClearRoute(route: List<LabyrinthMapNode>): RouteGrap
         ids += id
         next = children.getValue(id)
     }
-    if (ids.lastOrNull() !in clearEnds) return null
+    return fixedClearRouteIds(ids)
+}
+
+private fun RouteGraph.fixedClearRouteIds(ids: List<Long>): RouteGraph? {
+    if (ids.isEmpty() || ids.last() !in clearEnds) return null
     val selected = ids.toSet()
     return RouteGraph(nodes.filterKeys(selected::contains), ids.mapIndexed { i, id -> id to listOfNotNull(ids.getOrNull(i + 1)) }.toMap(),
         listOf(ids.first()), ids, areaEnds.intersect(selected), setOf(ids.last()))
 }
+
+private fun RouteGraph.withForcedPrefixAndEdge(prefixIds: List<Long>, forcedNextId: Long): RouteGraph {
+    val updatedChildren = children.toMutableMap()
+    for (i in 0 until prefixIds.lastIndex) {
+        updatedChildren[prefixIds[i]] = listOf(prefixIds[i + 1])
+    }
+    if (prefixIds.isNotEmpty()) {
+        updatedChildren[prefixIds.last()] = listOf(forcedNextId)
+        return RouteGraph(nodes, updatedChildren, listOf(prefixIds.first()), order, areaEnds, clearEnds)
+    }
+    return RouteGraph(nodes, updatedChildren, listOf(forcedNextId), order, areaEnds, clearEnds)
+}
+
+private const val MAX_FEASIBLE_SEARCH_EXPANSIONS = 64
 
 fun evaluateOfficialScoreRoute(
     graph: RouteGraph, difficulty: Int, settings: ScoreSettings = ScoreSettings.currentOfficial(),
@@ -1864,9 +1924,20 @@ fun evaluateOfficialScoreRoute(
         plans += AlternativePlan(masses, balancePlans)
     }
 
-    fun objective(v: RouteDpResult) = if (policyTarget > 0) v.probReachTarget - config.lambdaRate * v.expectedTimeSec
-        else v.expectedScore.takeIf { it.isFinite() } ?: Double.NEGATIVE_INFINITY
-    val order = compareBy<RouteDpResult>(::objective).thenBy { it.expectedScore }.thenByDescending { it.expectedTimeSec }
+    val order = Comparator<RouteDpResult> { a, b ->
+        val aScore = a.expectedScore.takeIf { it.isFinite() } ?: Double.NEGATIVE_INFINITY
+        val bScore = b.expectedScore.takeIf { it.isFinite() } ?: Double.NEGATIVE_INFINITY
+        val scoreDiff = aScore - bScore
+        if (kotlin.math.abs(scoreDiff) > 1e-9) return@Comparator scoreDiff.compareTo(0.0)
+        val aHit = a.probReachTarget.takeIf { it.isFinite() } ?: Double.NEGATIVE_INFINITY
+        val bHit = b.probReachTarget.takeIf { it.isFinite() } ?: Double.NEGATIVE_INFINITY
+        val hitDiff = aHit - bHit
+        if (kotlin.math.abs(hitDiff) > 1e-9) return@Comparator hitDiff.compareTo(0.0)
+        val timeDiff = b.expectedTimeSec - a.expectedTimeSec
+        if (kotlin.math.abs(timeDiff) > 1e-9) return@Comparator timeDiff.compareTo(0.0)
+        0
+    }
+    val minReachProb = if (state == null) config.minOpeningReachProb else config.minMidRunReachProb
     val buckets = scoreGcd(settings, difficulty).toDouble()
     var fullCeiling: Long? = null
     if (ceilingOnly || (allowCeilingShortCircuit && targetScore > 0L)) {
@@ -1877,7 +1948,7 @@ fun evaluateOfficialScoreRoute(
                 if (Thread.currentThread().isInterrupted) throw CancellationException("路线规划已取消")
                 checkCancelled?.invoke()
                 val bound = bp.cached?.hardUpperBound ?: ceilingCache.getOrPut(bp.economics) {
-                    newSolver(bp.ids).ceiling(bp.pos, recordRoute = hardGateOnly)
+                    newSolver(bp.ids).ceiling(bp.pos, recordRoute = !config.strictProbabilityScreening && targetScore > 0L)
                 }.let {
                     bp.ceiling = it
                     it.score
@@ -1939,24 +2010,98 @@ fun evaluateOfficialScoreRoute(
                 continue
             }
             val policy = newSolver(bp.ids)
-            val ceiling = bp.ceiling ?: policy.ceiling(bp.pos)
+            val ceiling = bp.ceiling ?: policy.ceiling(bp.pos, recordRoute = targetScore > 0L)
+            fun passesTargetFloor(routeGraph: RouteGraph, solved: OfficialRouteSolver.SolvedStart): Boolean {
+                if (targetScore <= 0L) return true
+                val fixed = routeGraph.fixedClearRouteIds(solved.routeIds) ?: return false
+                val routeCeil = newSolver(bp.ids, fixed).ceiling(bp.pos).score
+                if (routeCeil < targetScore) return false
+                return !config.strictProbabilityScreening || solved.hit >= minReachProb
+            }
+            fun selectBestFeasible(initialSolved: OfficialRouteSolver.SolvedStart): OfficialRouteSolver.SolvedStart {
+                if (targetScore <= 0L || ceiling.score < targetScore || passesTargetFloor(graph, initialSolved)) {
+                    return initialSolved
+                }
+                data class Partition(
+                    val subGraph: RouteGraph,
+                    val fixedLen: Int,
+                    val solved: OfficialRouteSolver.SolvedStart,
+                    val subCeiling: FeasibleCeiling,
+                )
+                val queue = java.util.PriorityQueue<Partition> { a, b ->
+                    val scoreDiff = b.solved.score - a.solved.score
+                    if (kotlin.math.abs(scoreDiff) > 1e-9) return@PriorityQueue scoreDiff.compareTo(0.0)
+                    val hitDiff = b.solved.hit - a.solved.hit
+                    if (kotlin.math.abs(hitDiff) > 1e-9) return@PriorityQueue hitDiff.compareTo(0.0)
+                    a.solved.time.compareTo(b.solved.time)
+                }
+                fun enqueueBranch(parent: RouteGraph, prefix: List<Long>, forcedNext: Long, nextFixedLen: Int) {
+                    val restricted = parent.withForcedPrefixAndEdge(prefix, forcedNext)
+                    val subSolver = newSolver(bp.ids, restricted)
+                    val subCeil = subSolver.ceiling(bp.pos)
+                    if (subCeil.score < targetScore) return
+                    val subSolved = subSolver.start(bp.pos)
+                    model = model || subSolver.usedModel
+                    if (subSolved.routeIds.isNotEmpty()) {
+                        queue.add(Partition(restricted, nextFixedLen, subSolved, subCeil))
+                    }
+                }
+                fun expand(subGraph: RouteGraph, fixedLen: Int, routeIds: List<Long>) {
+                    if (routeIds.isEmpty()) return
+                    if (fixedLen == 0 && subGraph.starts.size > 1) {
+                        for (altStart in subGraph.starts) {
+                            if (altStart != routeIds[0]) enqueueBranch(subGraph, emptyList(), altStart, 1)
+                        }
+                    }
+                    val startFork = maxOf(0, fixedLen - 1)
+                    for (i in startFork until routeIds.lastIndex) {
+                        val u = routeIds[i]
+                        val chosenChild = routeIds[i + 1]
+                        val uChildren = subGraph.children.getValue(u)
+                        if (uChildren.size <= 1) continue
+                        val prefix = routeIds.subList(0, i + 1)
+                        for (altChild in uChildren) {
+                            if (altChild != chosenChild) enqueueBranch(subGraph, prefix, altChild, i + 2)
+                        }
+                    }
+                }
+                expand(graph, 0, initialSolved.routeIds)
+                var bestHitCandidate = initialSolved
+                var expansions = 0
+                while (queue.isNotEmpty() && expansions < MAX_FEASIBLE_SEARCH_EXPANSIONS) {
+                    checkPlanningCancellation(checkCancelled)
+                    val top = queue.poll()
+                    expansions++
+                    if (passesTargetFloor(top.subGraph, top.solved)) return top.solved
+                    if (top.solved.hit > bestHitCandidate.hit + 1e-9 ||
+                        (kotlin.math.abs(top.solved.hit - bestHitCandidate.hit) <= 1e-9 && top.solved.score > bestHitCandidate.score + 1e-9)
+                    ) {
+                        bestHitCandidate = top.solved
+                    }
+                    expand(top.subGraph, top.fixedLen, top.solved.routeIds)
+                }
+                if (config.strictProbabilityScreening) return bestHitCandidate
+                val witnessGraph = graph.fixedClearRoute(ceiling.route) ?: return initialSolved
+                val fixedSolver = newSolver(bp.ids, witnessGraph)
+                return fixedSolver.start(bp.pos).copy(route = ceiling.route).also {
+                    model = model || fixedSolver.usedModel
+                }
+            }
             val v = try {
-                val selected = policy.start(bp.pos)
-                if (hardGateOnly && ceiling.score >= targetScore && selected.route != ceiling.route &&
-                    graph.fixedClearRoute(selected.route)?.let { newSolver(bp.ids, it).ceiling(bp.pos).score >= targetScore } != true) {
-                    val fixed = newSolver(bp.ids, requireNotNull(graph.fixedClearRoute(ceiling.route)))
-                    fixed.start(bp.pos).copy(route = ceiling.route)
-                } else selected
+                selectBestFeasible(policy.start(bp.pos))
             } catch (e: OfficialRouteSolverBudgetExceededException) {
                 if (!hardGateOnly) {
-                    e.hardUpperBound = fullCeiling
+                    e.hardUpperBound = fullCeiling ?: ceiling.score
                     throw e
                 }
                 // The ceiling pass has already finished for every supported opening balance.
-                val legal = plans.flatMap { it.balances }.maxBy { it.upperBound }
-                val witness = legal.cached ?: RouteDpResult(requireNotNull(legal.ceiling).route, emptyMap(),
-                    Double.NaN, 0.0, Double.NaN, 0.0, legal.upperBound, 300, buckets, emptyMap())
-                val alternatives = plans.flatMap { plan -> plan.balances.map { witness.copy(hardUpperBound = it.upperBound) } }
+                val legal = plans.flatMap { it.balances }.filter { it.cached != null || it.ceiling != null }
+                    .maxByOrNull { it.upperBound }
+                val witness = legal?.cached ?: RouteDpResult(legal?.ceiling?.route ?: ceiling.route, emptyMap(),
+                    Double.NaN, 0.0, Double.NaN, 0.0, legal?.upperBound ?: ceiling.score, 300, buckets, emptyMap())
+                val alternatives = plans.flatMap { plan -> plan.balances.map {
+                    witness.copy(hardUpperBound = it.cached?.hardUpperBound ?: it.ceiling?.score ?: ceiling.score)
+                } }
                 return OfficialScoreRouteEval(witness, false, confirmed, alternatives)
             }
             model = model || policy.usedModel

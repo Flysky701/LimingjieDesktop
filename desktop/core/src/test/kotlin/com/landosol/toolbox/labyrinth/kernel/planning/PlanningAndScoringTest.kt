@@ -150,9 +150,9 @@ class PlanningAndScoringTest {
         val graph = entered.map.toPlanningRouteGraph()
         val result = scoreOpeningMap(graph, official, 5)
         assertEquals(listOf(1L, 3L, 4L), result.route.bestRoute.map { it.blockId })
-        assertEquals(6600L, result.route.hardUpperBound)
-        assertEquals(6600.0, result.route.expectedScore, 0.0)
-        val reject = scoreOpeningMap(graph, official, 5, targetScore = 6800, restartTimeSec = 7.0)
+        assertEquals(6400L, result.route.hardUpperBound)
+        assertEquals(6400.0, result.route.expectedScore, 0.0)
+        val reject = scoreOpeningMap(graph, official, 5, targetScore = 6600, restartTimeSec = 7.0)
         assertEquals(PlanningDecision.RETIRE, reject.gate.decision)
         assertTrue(reject.shouldReroll)
         assertEquals(7.0, reject.attemptTimeSec, 0.0)
@@ -208,12 +208,13 @@ class PlanningAndScoringTest {
             3L to NodeOutcomeSpec(1000, winProb = .5, expectedTimeSec = 1.0),
         )
         val result = solveRouteDp(nodes.toPlanningRouteGraph(), official, 5, specs, targetScore = 1000)
+        // Expected score is conditioned on battle clear (no wipe dilution), so node 3 beats node 2 in both states.
         assertEquals(3L, result.policy.getValue(RoutePolicyKey(1, 0, false)))
-        assertEquals(2L, result.policy.getValue(RoutePolicyKey(1, 2, false)))
-        assertEquals(mapOf(0L to .25, 1000L to .75), result.scoreDistribution)
-        assertEquals(750.0, result.expectedScore, 0.0)
-        assertEquals(.75, result.clearProb, 0.0)
-        assertEquals(.75, result.probReachTarget, 0.0)
+        assertEquals(3L, result.policy.getValue(RoutePolicyKey(1, 2, false)))
+        assertEquals(mapOf(0L to .5, 1000L to .25, 1400L to .25), result.scoreDistribution)
+        assertEquals(1200.0, result.expectedScore, 1e-9)
+        assertEquals(.5, result.clearProb, 1e-12)
+        assertEquals(.5, result.probReachTarget, 1e-12)
         assertEquals(1400L, result.hardUpperBound)
     }
 
@@ -223,18 +224,26 @@ class PlanningAndScoringTest {
             1L to NodeOutcomeSpec(1000, winProb = .9, expectedTimeSec = 100.0),
             2L to NodeOutcomeSpec(1000, winProb = .75, expectedTimeSec = 2.0),
         )
-        val fast = scoreOpeningMap(graph, official, 5, specs, targetScore = 1000, lambdaRate = .01)
+        // Score and hit probability outrank time; time only breaks ties on equal score and hit.
+        val ranked = scoreOpeningMap(graph, official, 5, specs, targetScore = 1000, lambdaRate = .01)
+        assertEquals(1L, ranked.route.bestRoute.first().blockId)
+        assertEquals(.9, ranked.route.probReachTarget, 0.0)
+        val tiedSpecs = mapOf(
+            1L to NodeOutcomeSpec(1000, winProb = .75, expectedTimeSec = 100.0),
+            2L to NodeOutcomeSpec(1000, winProb = .75, expectedTimeSec = 2.0),
+        )
+        val fast = scoreOpeningMap(graph, official, 5, tiedSpecs, targetScore = 1000, lambdaRate = .01)
         assertEquals(2L, fast.route.bestRoute.first().blockId)
         assertEquals(2.0, fast.attemptTimeSec, 0.0)
         assertEquals(.75, fast.route.probReachTarget, 0.0)
-        assertTrue(scoreOpeningMap(graph, official, 5, specs, targetScore = 1000, lambdaRate = .4).shouldReroll)
+        assertTrue(scoreOpeningMap(graph, official, 5, tiedSpecs, targetScore = 1000, lambdaRate = .4).shouldReroll)
         assertFalse(evaluateEarlyStop(0, 1000, 1000, .75, 2.0, .375).shouldRetire)
     }
 
     @Test fun fractionalRewardsAndPartialScoreShareOneFinalFloor() {
         val settings = official.copy(areaClearPts = mapOf(1 to 0), blockPts = mapOf(1 to 1), scoreRates = mapOf(7 to 125))
-        val nodes = listOf(node(1, edges = listOf(2)), node(2, edges = listOf(3)), node(3))
-        val four = (nodes.take(2) + node(3, edges = listOf(4)) + node(4)).toPlanningRouteGraph()
+        val nodes = listOf(node(1, Node.SHOP, edges = listOf(2)), node(2, Node.SHOP, edges = listOf(3)), node(3, Node.SHOP))
+        val four = (nodes.take(2) + node(3, Node.SHOP, edges = listOf(4)) + node(4, Node.SHOP)).toPlanningRouteGraph()
         assertEquals(mapOf(5L to 1.0), solveRouteDp(four, settings, 7).scoreDistribution)
         val result = scoreOpeningMap(
             nodes.toPlanningRouteGraph(), settings, 7,

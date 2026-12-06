@@ -11,8 +11,13 @@ import kotlin.math.roundToInt
 
 data class ReachableShop(val blockId: Long, val area: Int, val maxRefreshes: Int = 2, val refreshesUsed: Int = 0)
 
-internal data class DownstreamShop(val blockId: Long, val area: Int, val incomeBefore: Int,
-    val conservativeIncomeBefore: Int = incomeBefore)
+internal data class DownstreamShop(
+    val blockId: Long,
+    val area: Int,
+    val incomeBefore: Int,
+    val conservativeIncomeBefore: Int = incomeBefore,
+    val incomePmf: Map<Int, Double> = mapOf(incomeBefore to 1.0),
+)
 internal data class ShopProjection(val shops: List<DownstreamShop>, val fixedTicks: Long, val reachesFinalArea: Boolean = true,
     val nonShopPmf: Map<Long, Double> = mapOf(0L to 1.0))
 
@@ -73,9 +78,26 @@ data class LabyrinthRunPlanningContext(
         val rate = scoreSettings.scoreRates.getValue(difficulty)
         data class EventScore(val ticks: Long, val ownsJun: Boolean)
         var eventScores = mapOf(EventScore(0, "1047" in ownedRoles) to 1.0)
-        var income = 0.0
+        var incomeDist = mapOf(0 to 1.0)
         var conservative = 0
         var base = 0L
+        fun addIncomeBranches(branches: List<Pair<Int, Double>>) {
+            if (branches.size == 1 && branches[0].second == 1.0) {
+                val delta = branches[0].first
+                if (delta != 0) incomeDist = incomeDist.mapKeys { (gold, _) -> gold + delta }
+                return
+            }
+            val next = mutableMapOf<Int, Double>()
+            for ((prior, pPrior) in incomeDist) {
+                if (pPrior <= 0.0) continue
+                for ((delta, pDelta) in branches) {
+                    if (pDelta <= 0.0) continue
+                    val total = prior + delta
+                    next[total] = next.getOrDefault(total, 0.0) + pPrior * pDelta
+                }
+            }
+            if (next.isNotEmpty()) incomeDist = next
+        }
         for ((index, id) in path.withIndex()) {
             val node = graph.nodes.getValue(id)
             if (id in graph.areaEnds && clearedAreas.add(node.area)) base += scoreSettings.areaClearPts.getValue(node.area)
@@ -90,39 +112,63 @@ data class LabyrinthRunPlanningContext(
                 else -> null
             }
             if (kind != null) {
-                income += requireNotNull(BattleIncomeRules.goldOnWin(kind, 1, 54.0, final, effects))
-                conservative += requireNotNull(BattleIncomeRules.goldOnWin(kind, 1, 30.0, final, effects))
+                val priors = BattleIncomeRules.fallbackClearPriors(kind, final)
+                addIncomeBranches(priors.map { prior ->
+                    requireNotNull(BattleIncomeRules.goldOnWin(kind, prior.winningTeamIndex, prior.gameRemainingSec, final, effects)) to prior.weight
+                })
+                conservative += BattleIncomeRules.conservativeGoldOnWin(kind, final, effects)
                 base += when (kind) {
                     LabyrinthCombatKind.NORMAL -> scoreSettings.normalPts
                     LabyrinthCombatKind.EX -> scoreSettings.exPts
                     LabyrinthCombatKind.BOSS -> scoreSettings.bossPts
                 }
             } else if (node.blockType == Node.EVENT) {
-                val award = eventExam?.takeIf { it.blockId == node.blockId }?.eventAward ?: selectedExams.firstOrNull {
-                    it.blockId == node.blockId && it.origin == BattleEncounterOrigin.EVENT
-                }?.eventAward
-                if (award != null) {
-                    income += award
-                    conservative += award
+                val knownArena = eventExam?.takeIf { it.blockId == node.blockId && it.origin == BattleEncounterOrigin.EVENT && it.eventAward != null }
+                    ?: selectedExams.firstOrNull {
+                        it.blockId == node.blockId && it.origin == BattleEncounterOrigin.EVENT && it.eventAward != null
+                    }
+                if (knownArena != null) {
+                    val expectedGold = requireNotNull(BattleIncomeRules.goldOnWin(
+                        knownArena.kind, 1, BattleIncomeRules.DEFAULT_WIN_REMAINING_SEC, knownArena.isFinalBoss,
+                        effects, BattleEncounterOrigin.EVENT, knownArena.eventAward,
+                    ))
+                    val conservativeGold = BattleIncomeRules.conservativeGoldOnWin(
+                        knownArena.kind, knownArena.isFinalBoss, effects, BattleEncounterOrigin.EVENT, knownArena.eventAward,
+                    )
+                    addIncomeBranches(listOf(expectedGold to 1.0))
+                    conservative += conservativeGold
+                    base += scoreSettings.unitPts.toLong() + if (knownArena.isEx) scoreSettings.relicPts.toLong() else 0L
                 } else {
-                    val wallet = (alphaRupee ?: 0) + income.roundToInt()
+                    val expectedSoFar = incomeDist.entries.sumOf { (g, p) -> g * p }.roundToInt()
+                    val wallet = (alphaRupee ?: 0) + expectedSoFar
                     val next = mutableMapOf<EventScore, Double>()
+                    val eventCoinDist = mutableMapOf<Int, Double>()
+                    var minEventCoins = Int.MAX_VALUE
                     for ((ownsJun, scores) in eventScores.entries.groupBy { it.key.ownsJun }) {
-                        val outcomes = pool.outcomes(node.area, effects.hasRelic40009, wallet,
+                        val groupWeight = scores.sumOf { it.value }
+                        val outcomes = pool.clearOutcomes(node.area, effects.hasRelic40009, wallet,
                             hasFutureShop = index < lastShop, ownedRoles = if (ownsJun) setOf("1047") else emptySet())
-                            .filterKeys { !it.wipe }
-                        val mass = outcomes.values.sum()
-                        income += scores.sumOf { it.value } * outcomes.entries.sumOf { (o, p) -> o.coins * p } / mass
-                        for ((prior, weight) in scores) for ((o, p) in outcomes) {
-                            val score = EventScore(prior.ticks + o.base * rate, ownsJun || o.addsJun)
-                            next[score] = next.getOrDefault(score, 0.0) + weight * p / mass
+                        for ((o, p) in outcomes) {
+                            if (p <= 0.0) continue
+                            eventCoinDist[o.coins] = eventCoinDist.getOrDefault(o.coins, 0.0) + groupWeight * p
+                            if (o.coins < minEventCoins) minEventCoins = o.coins
                         }
+                        for ((prior, weight) in scores) for ((o, p) in outcomes) {
+                            if (p <= 0.0) continue
+                            val score = EventScore(prior.ticks + o.base * rate, ownsJun || o.addsJun)
+                            next[score] = next.getOrDefault(score, 0.0) + weight * p
+                        }
+                    }
+                    if (eventCoinDist.isNotEmpty()) {
+                        addIncomeBranches(eventCoinDist.entries.map { it.key to it.value })
+                        if (minEventCoins != Int.MAX_VALUE && minEventCoins > 0) conservative += minEventCoins
                     }
                     eventScores = next
                 }
             } else if (index > 0 && node.blockType == Node.SHOP) {
-                shops += DownstreamShop(node.blockId, node.area, income.roundToInt(), conservative)
-                income = 0.0
+                val expectedIncome = incomeDist.entries.sumOf { (g, p) -> g * p }.roundToInt()
+                shops += DownstreamShop(node.blockId, node.area, expectedIncome, conservative, incomeDist)
+                incomeDist = mapOf(0 to 1.0)
                 conservative = 0
             }
         }

@@ -15,6 +15,8 @@ import com.landosol.toolbox.labyrinth.kernel.event.*
 import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext
 import com.landosol.toolbox.labyrinth.kernel.planning.OfficialRouteSolverBudgetExceededException
 import com.landosol.toolbox.labyrinth.kernel.planning.BattleEncounterOrigin
+import com.landosol.toolbox.labyrinth.kernel.planning.BattleIncomeRules
+import com.landosol.toolbox.labyrinth.kernel.planning.EnhancementEffects
 import com.landosol.toolbox.labyrinth.kernel.planning.EventBranchSpec
 import com.landosol.toolbox.labyrinth.kernel.planning.EventOptionSpec
 import com.landosol.toolbox.labyrinth.kernel.planning.officialEventTree
@@ -176,8 +178,11 @@ class LabyrinthEventChoicePlanner(
             if (externalRule.action != GameEventRuleAction.UseUtilityModel)
                 return policyChoice(externalRule.id, choice, observation, acquiredCharacterIds, rejectedChoiceIds, planningContext, balance)
         }
-        if (planningContext?.enabled == true && event.id.toIntOrNull() in plannedEventIds) {
-            return chooseOfficialEvent(observation, acquiredCharacterIds, rejectedChoiceIds, planningContext,
+        val officialEventId = if (planningContext?.enabled == true) {
+            officialEventIdFor(event.id, planningContext.currentArea)
+        } else null
+        if (officialEventId != null && planningContext != null) {
+            return chooseOfficialEvent(observation, officialEventId, acquiredCharacterIds, rejectedChoiceIds, planningContext,
                 strategy.effectiveEventChoiceOverrides()[event.name].takeIf { externalRule == null })
         }
         val fixedId = (rule?.action as? GameEventRuleAction.SelectByChoiceId)?.choiceId?.takeIf { externalRule == null }
@@ -450,9 +455,10 @@ class LabyrinthEventChoicePlanner(
         // Fixed guild/slate policies intentionally do not perform role-pool estimation or require
         // owned profile coverage. Revalidation must not silently reintroduce that old gate.
         val guildChoice = fixedGuildChoiceFor(event.id)
-        val official = decision.planningSource?.startsWith("PathB") == true && event.id.toIntOrNull() in plannedEventIds
+        val officialEventId = officialEventIdFor(event.id, planningContext?.currentArea ?: event.area)
+        val official = decision.planningSource?.startsWith("PathB") == true && officialEventId != null
         if (official && planningContext?.enabled == true && decision.planningFingerprint != planningContext.cacheFingerprint) {
-            return chooseOfficialEvent(observation, acquiredCharacterIds, rejectedChoiceIds, planningContext,
+            return chooseOfficialEvent(observation, officialEventId, acquiredCharacterIds, rejectedChoiceIds, planningContext,
                 strategy.effectiveEventChoiceOverrides()[event.name])
         }
         val cost = when (choice.id) {
@@ -462,8 +468,18 @@ class LabyrinthEventChoicePlanner(
         }
         val affordable = event.id != choice.id.dropLast(1) || cost <= 0 ||
             (if (official) (balance ?: 0) >= cost else balance == null || balance >= cost)
-        if (official && screenSlot(event.id.toInt(), choice.id.toInt()) != choice.slot)
-            return LabyrinthEventChoiceDecision.Wait("当前选项位置与目录不一致")
+        if (official) {
+            val expectedSlot = if (event.id == LabyrinthArenaEvent.ID) {
+                when (choice.id) {
+                    "arena.normal" -> 1
+                    "arena.extreme" -> 2
+                    else -> -1
+                }
+            } else {
+                choice.id.toIntOrNull()?.let { screenSlot(officialEventId, it) } ?: -1
+            }
+            if (expectedSlot != choice.slot) return LabyrinthEventChoiceDecision.Wait("当前选项位置与目录不一致")
+        }
         if (!official && decision.policyRuleId == null && event.id == "1107" && (event.name != "发现了不可思议的石板！要怎么办？" ||
                 choice.id != "11073" || choice.slot != 1 || choice.name != "摸一下 应该没关系吧？")) {
             return LabyrinthEventChoiceDecision.Wait("石板固定分支与当前目录不一致")
@@ -508,26 +524,48 @@ class LabyrinthEventChoicePlanner(
     private val plannedEventIds = setOf(1101, 1102, 1103, 1104, 1105, 1107, 1108, 1109, 1110, 1111, 1112, 1113, 1117,
         1315, 2315, 3315, 1316, 2316, 3316)
 
+    private fun officialEventIdFor(eventId: String, area: Int): Int? = when (eventId) {
+        LabyrinthArenaEvent.ID -> when (area) {
+            1 -> 1105
+            2 -> 1109
+            3 -> 1113
+            4, 5 -> 1117
+            else -> null
+        }
+        else -> eventId.toIntOrNull()?.takeIf { it in plannedEventIds }
+    }
+
     private fun screenSlot(event: Int, choice: Int): Int = when (event) {
         1107 -> 4 - choice % 10
         1108, 2315, 3315, 2316, 3316 -> 3 - choice % 10
         else -> choice % 10
     }
 
-    private fun chooseOfficialEvent(observation: LabyrinthEventChoiceObservation, owned: Set<String>,
+    private fun chooseOfficialEvent(observation: LabyrinthEventChoiceObservation, id: Int, owned: Set<String>,
                                     rejected: Set<String>, planning: LabyrinthRunPlanningContext,
                                     overrideName: String?): LabyrinthEventChoiceDecision {
         val event = observation.event
-        val id = event.id.toInt()
+        val symbolicArena = event.id == LabyrinthArenaEvent.ID
+        fun choiceIdForOption(optionChoiceId: Int): String = if (symbolicArena) {
+            if (optionChoiceId % 10 == 1) "arena.normal" else "arena.extreme"
+        } else optionChoiceId.toString()
+        fun slotForOption(optionChoiceId: Int): Int = if (symbolicArena) {
+            if (optionChoiceId % 10 == 1) 1 else 2
+        } else screenSlot(id, optionChoiceId)
         val checkpoint = LabyrinthFourThreadRuntime.currentToken()?.let { it::checkpoint }
         val state = planning.planningState(owned.mapTo(sortedSetOf(), ::canonicalLabyrinthRoleId)).copy(checkCancelled = checkpoint)
-        val legal = officialEventTree(1.0, 1.0, false).getValue(id).mapNotNull { option ->
-            val choice = event.choices.singleOrNull { it.id == option.choiceId.toString() && it.slot == screenSlot(id, option.choiceId) }
-            choice?.takeIf {
-                it.id !in rejected && (currentVisual(observation, it)?.enabledConfidence ?: 0.0) >= MINIMUM_ENABLED_BUTTON_CONFIDENCE &&
-                    (planning.alphaRupee ?: 0) >= option.conditionValue
-            }
+        val legalByOptionId = linkedMapOf<Int, EventChoiceResource>()
+        for (option in officialEventTree(1.0, 1.0, false).getValue(id)) {
+            val expectedId = choiceIdForOption(option.choiceId)
+            val expectedSlot = slotForOption(option.choiceId)
+            val choice = event.choices.singleOrNull { it.id == expectedId && it.slot == expectedSlot }
+                ?.takeIf {
+                    it.id !in rejected && (currentVisual(observation, it)?.enabledConfidence ?: 0.0) >= MINIMUM_ENABLED_BUTTON_CONFIDENCE &&
+                        (planning.alphaRupee ?: 0) >= option.conditionValue
+                }
+            if (choice != null) legalByOptionId[option.choiceId] = choice
         }
+        val legal = legalByOptionId.values.toList()
         if (legal.isEmpty()) return LabyrinthEventChoiceDecision.Wait("没有满足余额及按钮条件的选项")
         fun select(choice: EventChoiceResource, utility: Double, explanation: String, source: String, estimated: Boolean) =
             revalidateDecision(LabyrinthEventChoiceDecision.Select(event.id, choice.id, choice.name,
@@ -542,7 +580,8 @@ class LabyrinthEventChoicePlanner(
         var eventModel = false
         fun winRate(ex: Boolean): Double = planning.eventExam?.takeIf { exam ->
             id * 10 + (if (ex) 2 else 1) in BATTLE_REWARDS &&
-            exam.origin == BattleEncounterOrigin.EVENT && exam.eventInstance == event.id &&
+            exam.origin == BattleEncounterOrigin.EVENT &&
+                (exam.eventInstance == event.id || exam.eventInstance == id.toString()) &&
                 exam.isEx == ex && !exam.isBoss && exam.area == planning.currentArea
         }?.let { planning.passEstimator?.estimate(state, it)?.pPass }?.also { eventModel = true }
             ?: (if (ex) strategy.extremeWinRate else strategy.normalWinRate) / 100.0
@@ -553,7 +592,7 @@ class LabyrinthEventChoicePlanner(
             optimizer.bestFormation(state.ownedCharacterIds.mapNotNull(profiles::get)
                 .sortedByDescending { individualPriority(it, teamContext.targetCount) }.take(EVENT_OWNED_ROSTER_LIMIT), teamContext)
             else null
-        val options = tree.getValue(id).filter { option -> legal.any { it.id.toInt() == option.choiceId } }.map { option ->
+        val options = tree.getValue(id).filter { option -> option.choiceId in legalByOptionId }.map { option ->
             if (id !in 1101..1104) option else {
                 val pool = profiles.values.filter { it.roleClass == ROLE_CLASS_BY_CHOICE[option.choiceId] }
                     .distinctBy { canonicalLabyrinthRoleId(it.characterId) }
@@ -588,7 +627,7 @@ class LabyrinthEventChoicePlanner(
                 }).first()
         }
         val source = pathBSource(best.usedModel || eventModel)
-        return select(legal.single { it.id.toInt() == best.choiceId }, best.totalScore,
+        return select(legalByOptionId.getValue(best.choiceId), best.totalScore,
             degraded?.let { "$it，按当前选项收益选择" } ?: "按官方分数与后续收益选择",
             degraded?.let { "$source·$it" } ?: source, true)
     }
@@ -636,9 +675,25 @@ class LabyrinthEventChoicePlanner(
             )
         }
         BATTLE_REWARDS[choiceId]?.let { (normal, reward) ->
-            val (rate, battlePoints) = challengeUtility(!normal, evaluation)
+            val planning = evaluation.planning
+            if (planning != null) {
+                val effects = EnhancementEffects(planning.enhanceNodeIds, planning.observedRelicIds)
+                val adjustedPrize = if (effects.hasRelic40009) reward * 7 / 10 else reward
+                val kind = if (normal) LabyrinthCombatKind.NORMAL else LabyrinthCombatKind.EX
+                val totalCoins = BattleIncomeRules.goldOnWin(
+                    kind, 1, BattleIncomeRules.DEFAULT_WIN_REMAINING_SEC, false, effects,
+                    BattleEncounterOrigin.EVENT, adjustedPrize,
+                ) ?: adjustedPrize
+                val dropPts = unitDeltaPts(planning.scoreSettings, planning.difficulty).toDouble() +
+                    if (normal) 0.0 else relicDeltaPts(planning.scoreSettings, planning.difficulty).toDouble()
+                return Utility(
+                    coinUtility(totalCoins, evaluation) + dropPts,
+                    "${if (normal) "普通" else "极难"}斗技场（按过关估算：掉落${dropPts.toInt()}分＋预计α币$totalCoins）",
+                )
+            }
+            val rate = (if (normal) strategy.normalWinRate else strategy.extremeWinRate) / 100.0
             return Utility(
-                coinUtility(reward, evaluation) * rate + battlePoints,
+                coinUtility(reward, evaluation) * rate,
                 "${if (normal) "普通" else "极难"}战斗奖励α币$reward；按${(rate * 100).toInt()}%胜率估值",
             )
         }
@@ -898,6 +953,13 @@ class LabyrinthEventChoicePlanner(
     private fun challengeUtility(extreme: Boolean, evaluation: EvaluationContext): Pair<Double, Double> {
         val ruleRate = (if (extreme) strategy.extremeWinRate else strategy.normalWinRate) / 100.0
         val planning = evaluation.planning ?: return ruleRate to 0.0
+        val isArena = evaluation.eventId == LabyrinthArenaEvent.ID ||
+            evaluation.eventId?.toIntOrNull() in setOf(1105, 1109, 1113, 1117)
+        if (isArena) {
+            val dropPts = unitDeltaPts(planning.scoreSettings, planning.difficulty).toDouble() +
+                if (extreme) relicDeltaPts(planning.scoreSettings, planning.difficulty).toDouble() else 0.0
+            return 1.0 to dropPts
+        }
         val normal = normalWinDeltaPts(planning.scoreSettings, planning.difficulty)
         val reward = if (extreme) exWinDeltaPts(planning.scoreSettings, planning.difficulty) else normal
         val exam = planning.eventExam?.takeIf { it.origin == BattleEncounterOrigin.EVENT &&

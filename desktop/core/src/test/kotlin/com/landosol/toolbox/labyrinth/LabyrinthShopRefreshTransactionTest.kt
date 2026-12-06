@@ -246,12 +246,12 @@ class LabyrinthShopRefreshTransactionTest {
             // The original rule still permits a purchase above the line, even if it falls below afterward.
             assertTrue(decide(policy, 4, listOf(imprint()), 8_001, round) is LabyrinthShopDecision.BuyRoleImprint)
         }
-        for ((refreshes, below, threshold) in listOf(Triple(0, 7_619, 7_620), Triple(1, 3_509, 3_510))) {
-            assertTrue(decide(policy, 3, listOf(imprint()), below, refreshes) is LabyrinthShopDecision.Refresh)
-            assertTrue(decide(policy, 3, listOf(imprint()), threshold, refreshes) is LabyrinthShopDecision.BuyRoleImprint)
-        }
+        assertTrue(decide(policy, 3, listOf(imprint()), 7_619, 0) is LabyrinthShopDecision.Refresh)
+        assertTrue(decide(policy, 3, listOf(imprint()), 7_620, 0) is LabyrinthShopDecision.BuyRoleImprint)
+        assertTrue(decide(policy, 3, listOf(imprint()), 3_509, 1) is LabyrinthShopDecision.Close)
+        assertTrue(decide(policy, 3, listOf(imprint()), 3_510, 1) is LabyrinthShopDecision.BuyRoleImprint)
         assertTrue(decide(policy, 3, emptyList(), 1_768, 1) is LabyrinthShopDecision.Close)
-        assertTrue(decide(policy, 3, emptyList(), 1_769, 1) is LabyrinthShopDecision.Refresh)
+        assertTrue(decide(policy, 3, emptyList(), 1_769, 1) is LabyrinthShopDecision.Close)
         assertTrue(decide(policy, 5, listOf(imprint()), 780, 2) is LabyrinthShopDecision.BuyRoleImprint)
         assertTrue(decide(policy, 5, listOf(imprint().copy(choiceRoleImprint = true)), 10_000, 2) is LabyrinthShopDecision.BuyRoleImprint)
     }

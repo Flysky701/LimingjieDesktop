@@ -142,7 +142,7 @@ fun evaluateMidRunScoreTarget(
             confirmedPts = confirmedPts,
             expectedScore = emptyDp.expectedScore,
             hardUpperBound = emptyDp.hardUpperBound,
-            probReachTarget = emptyDp.probReachTarget,
+            probReachTarget = if (targetScore <= 0L) null else emptyDp.probReachTarget,
             expectedTimeSec = emptyDp.expectedTimeSec,
             gate = gate,
             bestRoute = emptyList(),
@@ -155,7 +155,7 @@ fun evaluateMidRunScoreTarget(
             planningState = planningState.copy(confirmedAreaIds = confirmedCounts.areaIds(settings)),
             passEstimator = passEstimator, config = config, confirmedPts = confirmedPts, scoreRemainder = scoreRemainder,
             shelfModel = shelfModel, targetScore = targetScore, maxStates = maxStates,
-            allowCeilingShortCircuit = true, includeDistribution = false, ceilingOnly = !config.strictProbabilityScreening)
+            allowCeilingShortCircuit = targetScore > 0L, includeDistribution = false, ceilingOnly = false)
             .targetEvaluation(ScoreTargetStage.MID_RUN, targetScore, config)
     } catch (e: OfficialRouteSolverBudgetExceededException) {
         e.keepCurrentRun(targetScore, confirmedPts, "固定路线")
@@ -188,8 +188,8 @@ fun evaluateMidRunScoreTargetOnDag(
         evaluateOfficialScoreRoute(graph, difficulty, settings, planningState = planningState.copy(confirmedAreaIds = confirmedCounts.areaIds(settings)),
             passEstimator = passEstimator, config = config, confirmedPts = confirmedPts, scoreRemainder = scoreRemainder,
             zeroRewardNodeIds = setOf(currentNodeId), shelfModel = shelfModel, targetScore = targetScore,
-            maxStates = maxStates, allowCeilingShortCircuit = true, includeDistribution = false,
-            ceilingOnly = !config.strictProbabilityScreening)
+            maxStates = maxStates, allowCeilingShortCircuit = targetScore > 0L, includeDistribution = false,
+            ceilingOnly = false)
             .targetEvaluation(ScoreTargetStage.MID_RUN, targetScore, config)
     } catch (e: OfficialRouteSolverBudgetExceededException) {
         e.keepCurrentRun(targetScore, confirmedPts, "全图")
@@ -225,9 +225,13 @@ private fun OfficialScoreRouteEval.targetEvaluation(stage: ScoreTargetStage, tar
             applyScoreTargetGate(stage, target, confirmedPts, dp, config).takeIf { it.shouldRetire } ?: decisions.first()
         else -> applyScoreTargetGate(stage, target, confirmedPts, dp, config)
     }
+    val prob = when {
+        target <= 0L -> null
+        dp.hardUpperBound < target -> 0.0
+        else -> dp.probReachTarget.takeIf(Double::isFinite)
+    }
     return ScoreTargetEvaluation(stage, target, confirmedPts, dp.expectedScore, dp.hardUpperBound,
-        if (dp.hardUpperBound < target) 0.0 else dp.probReachTarget.takeIf(Double::isFinite),
-        dp.expectedTimeSec, gate, dp.bestRoute, usedModel)
+        prob, dp.expectedTimeSec, gate, dp.bestRoute, usedModel)
 }
 
 data class MidRunRouteReplanResult(
@@ -408,12 +412,12 @@ fun replanMidRunRouteFromCurrentNode(
     val candidate = try {
         evaluate(dag)
     } catch (e: OfficialRouteSolverBudgetExceededException) {
-        if (targetScore > 0L && !config.strictProbabilityScreening) {
+        if (!config.strictProbabilityScreening) {
             onScoreTargetEvaluated?.invoke(e.keepCurrentRun(targetScore, confirmedPts, "分叉复核"))
         }
         return null
     }
-    if (targetScore > 0L) onScoreTargetEvaluated?.invoke(candidate.targetEvaluation(ScoreTargetStage.MID_RUN, targetScore, config))
+    onScoreTargetEvaluated?.invoke(candidate.targetEvaluation(ScoreTargetStage.MID_RUN, targetScore, config))
     val incumbent = try {
         incumbentGraph?.let(::evaluate)
     } catch (_: OfficialRouteSolverBudgetExceededException) {
@@ -426,26 +430,22 @@ fun replanMidRunRouteFromCurrentNode(
     val newNext = candidateDp.bestRoute.getOrNull(1)?.blockId
     val incNext = incumbentRemainingRoute?.firstOrNull()?.blockId
     val branchChanged = newNext != null && newNext != incNext && candidateDp.bestRoute.firstOrNull()?.blockId == currentNodeId
+    fun isFeasible(dp: RouteDpResult): Boolean = when {
+        targetScore <= 0L -> true
+        dp.hardUpperBound < targetScore -> false
+        config.strictProbabilityScreening -> dp.probReachTarget >= config.minMidRunReachProb
+        else -> true
+    }
     val switchByTarget = if (incumbentDp == null) {
         true
-    } else if (targetScore > 0L && config.strictProbabilityScreening && config.lambdaRate == 0.0) {
-        val hit = candidateDp.probReachTarget
-        val previousHit = incumbentDp.probReachTarget
-        when {
-            previousHit < config.minMidRunReachProb && hit >= config.minMidRunReachProb -> true
-            abs(hit - previousHit) > 1e-9 -> hit > previousHit + REPLAN_PROB_HYSTERESIS
-            abs(candidateDp.expectedScore - incumbentDp.expectedScore) > 1e-9 ->
-                candidateDp.expectedScore > incumbentDp.expectedScore + REPLAN_SCORE_HYSTERESIS
-            else -> candidateDp.expectedTimeSec + 1e-9 < incumbentDp.expectedTimeSec
-        }
-    } else if (targetScore > 0L && config.strictProbabilityScreening) {
-        candidateDp.probReachTarget - config.lambdaRate * candidateDp.expectedTimeSec >
-            incumbentDp.probReachTarget - config.lambdaRate * incumbentDp.expectedTimeSec + REPLAN_PROB_HYSTERESIS
-    } else if (targetScore > 0L && incumbentDp.hardUpperBound < targetScore) {
-        candidateDp.hardUpperBound >= targetScore
     } else {
-        (targetScore <= 0L || candidateDp.hardUpperBound >= targetScore) &&
-            candidateDp.expectedScore > incumbentDp.expectedScore + REPLAN_SCORE_HYSTERESIS
+        val incFeasible = isFeasible(incumbentDp)
+        val candFeasible = isFeasible(candidateDp)
+        when {
+            !incFeasible && candFeasible -> true
+            incFeasible && !candFeasible -> false
+            else -> candidateDp.expectedScore > incumbentDp.expectedScore + REPLAN_SCORE_HYSTERESIS
+        }
     }
     val shouldSwitch = branchChanged && switchByTarget
     val reason = when {
@@ -457,8 +457,8 @@ fun replanMidRunRouteFromCurrentNode(
         bestRemainingRoute = candidateDp.bestRoute,
         expectedScore = candidateDp.expectedScore,
         incumbentExpectedScore = incumbentDp?.expectedScore ?: Double.NaN,
-        probReachTarget = candidateDp.probReachTarget.takeIf { it.isFinite() },
-        incumbentProbReachTarget = incumbentDp?.probReachTarget?.takeIf { it.isFinite() },
+        probReachTarget = if (targetScore <= 0L) null else candidateDp.probReachTarget.takeIf { it.isFinite() },
+        incumbentProbReachTarget = if (targetScore <= 0L) null else incumbentDp?.probReachTarget?.takeIf { it.isFinite() },
         hardUpperBound = candidateDp.hardUpperBound,
         incumbentHardUpperBound = incumbentDp?.hardUpperBound ?: 0L,
         usedModel = usedModel,

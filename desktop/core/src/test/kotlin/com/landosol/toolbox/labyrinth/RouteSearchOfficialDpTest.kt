@@ -29,7 +29,7 @@ class RouteSearchOfficialDpTest {
         )
         assertTrue(unrestricted.nodes.filter { it.blockType == Node.BOSS }.all { it.row == 2 })
 
-        val restricted = found(search(map))
+        val restricted = found(search(map, policy.copy(area5BossIds = setOf(310103))))
         val bosses = restricted.nodes.filter { it.blockType == Node.BOSS }
         assertEquals(listOf(3, 5), bosses.map { it.area })
         assertEquals(listOf(312505, 310103), bosses.map { LabyrinthBossCatalog.unitIdForQuest(it.area, it.questId) })
@@ -84,9 +84,9 @@ class RouteSearchOfficialDpTest {
         val map = scoreFork()
         val score = scoreRouteOfficialDp(map)
         assertEquals(listOf(101L, 112L, 113L, 104L, 105L, 106L), score.bestRoute.map { it.blockId })
-        assertEquals(7400.0, score.expectedScore, 0.0)
-        assertEquals(7400L, score.hardUpperBound)
-        assertEquals(mapOf(3700L to 1.0), scoreRouteOfficialDp(map, difficulty = 1).scoreDistribution)
+        assertEquals(7200.0, score.expectedScore, 0.0)
+        assertEquals(7200L, score.hardUpperBound)
+        assertEquals(mapOf(3600L to 1.0), scoreRouteOfficialDp(map, difficulty = 1).scoreDistribution)
 
         val route = found(LabyrinthOpeningRouteMatcher().search(7, map + basicArea(2) + bossArea(3), 1, policy))
         assertEquals(score.bestRoute, route.nodes.filter { it.area == 1 })
@@ -161,7 +161,7 @@ class RouteSearchOfficialDpTest {
         assertEquals(expected.expectedScore, requireNotNull(preview.expectedScore), 1e-9)
         assertEquals(expected.hardUpperBound, preview.hardUpperBound)
         assertTrue(preview.note.contains(expected.expectedScore.toLong().toString()))
-        assertTrue(preview.note.contains((expected.expectedScore / expected.clearProb).toLong().toString()))
+        assertFalse(preview.note.contains("通关期望"))
         val forged = decoded.copy(allNodes = decoded.allNodes.map {
             if (it.blockId == decoded.blockIds.first()) it.copy(nextBlockIds = emptyList()) else it
         })
@@ -227,7 +227,7 @@ class RouteSearchOfficialDpTest {
         )
         val full = fork + basicArea(2) + bossArea(3) + basicArea(4) + bossArea(5)
         val relaxed = policy.copy(perfectStart = false, thirdBlockChoice = LabyrinthThirdBlockChoice.EITHER, targetScore = 0L)
-        val route = found(LabyrinthOpeningRouteMatcher().search(7, full, difficulty = 5, policy = relaxed, guildId = 1, enhanceNodeIds = setOf(21)))
+        val route = found(LabyrinthOpeningRouteMatcher().search(7, full, difficulty = 5, policy = relaxed, guildId = 1, enhanceNodeIds = setOf(11, 21)))
         assertTrue("Expected EVENT->SHOP branch, got ${route.blockIds}", 112L in route.blockIds && 113L in route.blockIds)
     }
 
@@ -270,7 +270,7 @@ class RouteSearchOfficialDpTest {
         val enhancements = setOf(11, 21, 31, 41)
         val bound = evaluateOpeningScoreTarget(map.toPlanningRouteGraph(), 5, 52_000, guildId = 3,
             enhanceNodeIds = enhancements, maxStates = 0)
-        assertEquals(56_000L, bound.hardUpperBound)
+        assertEquals(56_400L, bound.hardUpperBound)
         assertEquals(map.map { it.blockId }, bound.bestRoute.map { it.blockId })
         for (mode in listOf(LabyrinthRouteEvaluationMode.VALUE_ROUTE, LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP)) {
             val result = LabyrinthOpeningRouteMatcher().search(7, map, 5,
@@ -365,6 +365,29 @@ class RouteSearchOfficialDpTest {
         }.exceptionOrNull()
         assertTrue(cancelled)
         assertTrue(error is kotlinx.coroutines.CancellationException)
+    }
+
+    @Test
+    fun `resumed route search and preview maximize clear-conditioned expectedScore regardless of targetScore`() {
+        val map = scoreFork() + basicArea(2) + bossArea(3) + basicArea(4) + bossArea(5)
+        val highTarget = policy.copy(perfectStart = false, area3BossIds = emptySet(), area5BossIds = emptySet(),
+            targetScore = 99_999L, strictProbabilityScreening = true)
+        val resumed = found(LabyrinthOpeningRouteMatcher().search(7, map, difficulty = 5, policy = highTarget, currentBlockId = 101L))
+        // Must pick higher-expected EX branch (112 -> 113) even when targetScore is unreachable.
+        assertTrue("Expected EX branch 112 in resumed route ${resumed.blockIds}", 112L in resumed.blockIds)
+
+        val snapshot = LabyrinthRouteJson(
+            enterId = 7, guildId = 1, difficulty = 5, attempt = 1, rerollUntilFound = true, perfectStart = false,
+            thirdBlockChoice = policy.thirdBlockChoice.name, area3BossIds = emptyList(), area5BossIds = emptyList(),
+            nodes = scoreFork().filter { it.row == 1 }.map(::snapshotNode),
+            allNodes = scoreFork().map(::snapshotNode),
+            routeEvaluationMode = policy.evaluationMode.name,
+            targetScore = 99_999L,
+        )
+        val preview = LabyrinthRoutePreviewBuilder.build(snapshot)
+        val previewZeroTarget = LabyrinthRoutePreviewBuilder.build(snapshot.copy(targetScore = 0L))
+        assertEquals(requireNotNull(previewZeroTarget.expectedScore), requireNotNull(preview.expectedScore), 1e-9)
+        assertTrue(preview.hardUpperBound == previewZeroTarget.hardUpperBound)
     }
 
     private fun search(nodes: List<LabyrinthMapNode>, policy: LabyrinthRoutePolicy = this.policy): RouteSearchResult =

@@ -39,12 +39,12 @@ class LabyrinthShopFlowPolicyTest {
             (decide(4, emptyList(), 8_001, complete = false) as LabyrinthShopDecision.Wait).kind)
     }
 
-    @Test fun `area three retains exact imprint and second refresh thresholds`() {
+    @Test fun `area three retains exact imprint gates and unified single refresh limit`() {
         data class Case(val refreshes: Int, val coins: Int, val hasImprint: Boolean, val expected: String)
         val cases = listOf(
             Case(0, 7_619, true, "refresh"), Case(0, 7_620, true, "imprint"),
-            Case(1, 3_509, true, "refresh"), Case(1, 3_510, true, "imprint"),
-            Case(1, 1_768, false, "close"), Case(1, 1_769, false, "refresh"),
+            Case(1, 3_509, true, "close"), Case(1, 3_510, true, "imprint"),
+            Case(1, 1_768, false, "close"), Case(1, 1_769, false, "close"),
             Case(2, 780, true, "imprint"), Case(2, 10_000, false, "close"),
         )
         for (case in cases) {

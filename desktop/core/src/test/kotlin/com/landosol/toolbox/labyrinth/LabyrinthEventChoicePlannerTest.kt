@@ -6,6 +6,7 @@ import com.landosol.toolbox.labyrinth.kernel.event.GameEventCondition
 import com.landosol.toolbox.labyrinth.kernel.event.GameEventRule
 import com.landosol.toolbox.labyrinth.kernel.event.GameEventRuleAction
 import com.landosol.toolbox.labyrinth.kernel.event.KernelEventExtensionPack
+import com.landosol.toolbox.labyrinth.kernel.planning.toPlanningRouteGraph
 import com.landosol.toolbox.labyrinth.vision.EntryPixelRect
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEventChoiceObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEventChoiceVisual
@@ -266,5 +267,57 @@ class LabyrinthEventChoicePlannerTest {
             })
             assertTrue(decide(enabled, observed = wrongIdentity) is LabyrinthEventChoiceDecision.Wait)
         }
+    }
+
+    @Test
+    fun `symbolic and numeric arena choices use official arena evaluation without map battle clear points`() {
+        val planner = LabyrinthEventChoicePlanner(
+            emptyMap(), LabyrinthTeamOptimizer(LabyrinthTeamScorer(
+                LabyrinthTeamScoringConfig(attributeDamageBonus = (1..5).associateWith { 0.0 }),
+            )), LabyrinthStrategySettings(),
+        )
+        val route = listOf(
+            com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode(
+                area = 5, column = 1, row = 1, blockId = 501L,
+                blockType = com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes.EVENT,
+                questId = null, nextBlockIds = emptyList(), isAreaLastPoint = true,
+            ),
+        )
+        val planning = com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext(
+            enabled = true, difficulty = 5, currentArea = 5, upcomingExams = emptyList(), remainingShops = 0,
+            enhanceNode21 = false, reviveAvailable = false, observedRelicIds = emptySet(), markStacks = emptyMap(),
+            alphaRupee = 0, passEstimator = null, cacheFingerprint = "arena-test", enhanceNodeIds = emptySet(),
+            cursorBlockId = 501L,
+            remainingGraph = route.toPlanningRouteGraph(),
+        )
+        fun obsFor(event: EventResource): LabyrinthEventChoiceObservation = LabyrinthEventChoiceObservation(
+            event = event,
+            choices = event.choices.mapIndexed { idx, c ->
+                LabyrinthEventChoiceVisual(c, EntryPixelRect(100 + idx * 400, 800, 250, 80), 0.95)
+            },
+            rawText = event.name, confidence = 1.0, rivalMargin = 0.3, stableFrames = 2, trusted = true,
+        )
+        val numericEvent = EventResource(
+            id = "1117", name = com.landosol.toolbox.labyrinth.vision.LabyrinthArenaEvent.NAME, area = 5,
+            choices = listOf(
+                EventChoiceResource("11171", com.landosol.toolbox.labyrinth.vision.LabyrinthArenaEvent.NORMAL, slot = 1),
+                EventChoiceResource("11172", com.landosol.toolbox.labyrinth.vision.LabyrinthArenaEvent.EXTREME, slot = 2),
+            ),
+        )
+        val numeric = planner.decide(
+            obsFor(numericEvent), emptySet(), LabyrinthRoleDecisionContext(0),
+            emptyMap(), planningContext = planning,
+        ) as LabyrinthEventChoiceDecision.Select
+        val symbolic = planner.decide(
+            obsFor(com.landosol.toolbox.labyrinth.vision.LabyrinthArenaEvent.event),
+            emptySet(), LabyrinthRoleDecisionContext(0), emptyMap(), planningContext = planning,
+        ) as LabyrinthEventChoiceDecision.Select
+
+        assertEquals("11172", numeric.choiceId)
+        assertEquals("arena.extreme", symbolic.choiceId)
+        // Official arena EX on Area 5 last block = 200 block + 1000 area clear + 600 arena EX drop (unit + relic) = 1800 d5
+        // (NO legacy map EX clear bonus +2000, which would inflate utility to 3800).
+        assertEquals(1800.0, numeric.utility, 1e-6)
+        assertEquals(1800.0, symbolic.utility, 1e-6)
     }
 }
