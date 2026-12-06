@@ -158,7 +158,7 @@ internal fun DesktopRerollSettingsDialog(
                         }
                         DesktopRouteMode.OFFICIAL_SCORE -> {
                             Text(
-                                "按官方结算分规则规划最高分路线（难度 5 至少经过 6 个地图 EX；开启 Path B 且局内更优路径预期差 ≥ 200 分时自动重规划）；下方 Boss 名单与 3/5 区第 3 格偏好仍作为硬筛选条件。",
+                                "按官方结算分规则规划最高分路线（难度 5 至少经过 6 个地图 EX；局内新分支期望高出超过 200 分时自动改线）；下方 Boss 名单与 3/5 区第 3 格偏好仍作为硬筛选条件。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Muted,
                             )

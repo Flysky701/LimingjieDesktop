@@ -629,6 +629,59 @@ class LabyrinthEntryRecognitionSessionTest {
             } finally {
                 estimateSession.stop()
             }
+
+            // Concurrent sidecar backfill firing during stopOnControl cleanup must NOT be clobbered
+            // by a stale pre-cleanup scoreTargetStatus snapshot.
+            lateinit var raceSession: LabyrinthEntryRecognitionSession
+            var raceRecordId = ""
+            var backfillInvokedDuringStop = false
+            raceSession = LabyrinthEntryRecognitionSession(
+                sessionManager = manager,
+                actionScope = this,
+                actionExecutor = SessionBoundActionExecutor(manager) { AutomationBackendResult.Completed },
+                actionsAvailable = { true },
+                captureActive = { true },
+                captureStop = {
+                    if (raceRecordId.isNotEmpty() && !backfillInvokedDuringStop) {
+                        backfillInvokedDuringStop = true
+                        raceSession.supplementSettledScoreForRecord(raceRecordId, 58_400L)
+                    }
+                },
+                processorFactory = { { error("offline fixture") } },
+            )
+            try {
+                assertTrue(raceSession.startAutomation() is LabyrinthEntryRecognitionStartResult.Started)
+                val raceId = requireNotNull(manager.current()).id
+                raceRecordId = "recognition:$raceId"
+                field("validatedRoute").set(raceSession, route.copy(targetScore = 50_000L))
+                field("activeRunTargetScore").setLong(raceSession, 50_000L)
+                val raceLedger = field("alphaRupeeLedger").get(raceSession) as LabyrinthAlphaRupeeLedger
+                raceLedger.onAssetsConfirmed((1001..1005).map(Int::toString), listOf("40001"), 100L, blockId = null)
+                val raceState = field("_state").get(raceSession) as kotlinx.coroutines.flow.MutableStateFlow<LabyrinthEntryRecognitionSessionState>
+                raceState.value = raceState.value.copy(
+                    scoreTargetStatus = LabyrinthScoreTargetStatus(
+                        targetScore = 50_000L,
+                        confirmedPts = 42_000L,
+                        expectedScore = 54_000L,
+                        hardUpperBound = 60_000L,
+                        probReachTarget = 0.8,
+                        willRetire = false,
+                        usedModel = true,
+                        reason = "pre-clear",
+                    ),
+                )
+                markCleared.invoke(raceSession, raceId.value)
+                runCurrent()
+                assertTrue("captureStop hook must fire during stopOnControl", backfillInvokedDuringStop)
+                assertEquals(LabyrinthEntryRecognitionStatus.STOPPED, raceSession.state.value.status)
+                val raceStatus = requireNotNull(raceSession.state.value.scoreTargetStatus)
+                assertEquals(58_400L, raceStatus.settledScore)
+                assertEquals(58_400L, raceSession.state.value.runSummary?.score)
+                assertEquals(1.0, requireNotNull(raceStatus.probReachTarget), 0.0)
+                assertEquals(58_400L, raceLedger.entries.single { it.kind == LedgerKind.END }.settledScore)
+            } finally {
+                raceSession.stop()
+            }
         } finally {
             session.stop()
         }

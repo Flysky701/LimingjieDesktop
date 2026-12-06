@@ -661,4 +661,57 @@ class ScoreAccountingRegressionTest {
         assertEquals(f.ledger.entries, episode.ledgerEntries)
         assertEquals(3, episode.ledgerEntries.count { it.kind == LedgerKind.RELIC })
     }
+
+    @Test fun completionFrameShopPurchaseDoesNotSwallowEarlierUnidentifiedShopRelic() = runTest {
+        val root = temp.newFolder()
+        val f = SessionFixture(this, root)
+        f.start()
+        try {
+            f.node(40801, Node.SHOP, 4)
+            f.ledger.onShopCoinsObserved(15_000, confirmed = true, timestampMillis = f.now, blockId = 40801L)
+
+            val purchaseCls = f.host.javaClass.declaredClasses.single { it.simpleName == "LedgerPurchase" }
+                .declaredConstructors.single().apply { isAccessible = true }
+            // Purchase A on block 40801 creates an unidentified shop relic placeholder.
+            f.field("ledgerPurchase").set(f.host, purchaseCls.newInstance("purchase:40801:1200", null, null, null))
+            f.field("ledgerPurchaseIsRelic").setBoolean(f.host, true)
+            f.call("commitLedgerPurchase", 1200L)
+            assertEquals(1, f.ledger.confirmedCounts().relics)
+            assertTrue(f.ledger.entries.any { it.txKey == "relic:unidentified:purchase:40801:1200" })
+
+            // Purchase B on the SAME shop block is identified on its SHOP_PURCHASE_COMPLETE frame.
+            // It must record independently without stealing purchase A's unidentified placeholder.
+            val shopDomain = f.field("shopDomain").get(f.host)
+            val relicB = LabyrinthRelicMatch(
+                slotId = "shop_item_1",
+                relicId = "20002",
+                displayName = "商店遗物B",
+                attribute = null,
+                attributeBonus = null,
+                effect = null,
+                confidence = 0.99,
+                screenRect = EntryPixelRect(10, 10, 80, 80),
+                iconRect = EntryPixelRect(10, 10, 80, 80),
+                rarity = 2,
+            )
+            f.field("plannedShopPurchaseRelicId").set(f.host, "20002")
+            f.field("pendingShopPurchase").set(f.host, relicB)
+            shopDomain.javaClass.getDeclaredField("plannedPurchaseCounted").apply { isAccessible = true }.setBoolean(shopDomain, false)
+            f.field("ledgerPurchase").set(f.host, purchaseCls.newInstance("purchase:40801:1400", "20002", false, false))
+            f.field("ledgerPurchaseIsRelic").setBoolean(f.host, true)
+
+            f.feed(frame(LabyrinthEntryPageState.SHOP_PURCHASE_COMPLETE))
+            assertEquals(2, f.ledger.confirmedCounts().relics)
+            assertTrue("purchase A placeholder must survive",
+                f.ledger.entries.any { it.txKey == "relic:unidentified:purchase:40801:1200" && it.itemId == null })
+            assertTrue("purchase B relic must be recorded",
+                f.ledger.entries.any { it.txKey == "relic:20002" && it.itemId == "20002" })
+
+            // Later confirmation of purchase A's real relicId still reconciles its placeholder cleanly (count stays 2).
+            assertTrue(f.ledger.onAssetsConfirmed(emptyList(), listOf("20001"), 1600L, 40801L))
+            assertEquals(2, f.ledger.confirmedCounts().relics)
+            assertEquals(setOf("20001", "20002"),
+                f.ledger.entries.filter { it.kind == LedgerKind.RELIC }.mapNotNull { it.itemId }.toSet())
+        } finally { f.host.stop() }
+    }
 }

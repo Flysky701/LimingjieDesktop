@@ -2080,7 +2080,9 @@ fun evaluateOfficialScoreRoute(
                     }
                     expand(top.subGraph, top.fixedLen, top.solved.routeIds)
                 }
-                if (config.strictProbabilityScreening) return bestHitCandidate
+                if (config.strictProbabilityScreening) {
+                    return if (queue.isNotEmpty()) bestHitCandidate.copy(hit = Double.NaN) else bestHitCandidate
+                }
                 val witnessGraph = graph.fixedClearRoute(ceiling.route) ?: return initialSolved
                 val fixedSolver = newSolver(bp.ids, witnessGraph)
                 return fixedSolver.start(bp.pos).copy(route = ceiling.route).also {

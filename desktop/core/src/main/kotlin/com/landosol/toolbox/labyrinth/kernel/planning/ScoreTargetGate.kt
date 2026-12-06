@@ -49,7 +49,7 @@ data class ScoreTargetEvaluation(
 }
 
 fun formatReachProbability(probability: Double?): String {
-    if (probability == null) return "未计算"
+    if (probability == null || !probability.isFinite()) return "未计算"
     if (probability > 0.0 && probability < 0.0001) return "<0.01%"
     val percent = BigDecimal.valueOf(probability.coerceIn(0.0, 1.0)).movePointRight(2)
     return percent.setScale(2, RoundingMode.DOWN).stripTrailingZeros().toPlainString() + "%"
@@ -77,6 +77,12 @@ fun applyScoreTargetGate(
     }
     val pct = formatReachProbability(routeResult.probReachTarget)
     val exp = routeResult.expectedScore.toLong()
+    if (!routeResult.probReachTarget.isFinite()) {
+        return EarlyStopDecision(
+            PlanningDecision.ACCEPT,
+            "刷分目标 $targetScore 概率筛选未穷尽候选路径，保守保留（期望 $exp，上界 $upper）",
+        )
+    }
     if (routeResult.probReachTarget < minProb) {
         val minPct = formatReachProbability(minProb)
         return EarlyStopDecision(
@@ -433,7 +439,7 @@ fun replanMidRunRouteFromCurrentNode(
     fun isFeasible(dp: RouteDpResult): Boolean = when {
         targetScore <= 0L -> true
         dp.hardUpperBound < targetScore -> false
-        config.strictProbabilityScreening -> dp.probReachTarget >= config.minMidRunReachProb
+        config.strictProbabilityScreening -> !dp.probReachTarget.isFinite() || dp.probReachTarget >= config.minMidRunReachProb
         else -> true
     }
     val switchByTarget = if (incumbentDp == null) {

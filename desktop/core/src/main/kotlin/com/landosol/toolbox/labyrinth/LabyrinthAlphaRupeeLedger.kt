@@ -559,6 +559,27 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
     fun resolveUnidentifiedRelic(unidentifiedTxKey: String, relicId: String, timestampMillis: Long, blockId: Long?) =
         resolveAsset(unidentifiedTxKey, LedgerKind.RELIC, relicId, timestampMillis, blockId)
 
+    /**
+     * Records a shop relic identified on its purchase completion frame. Reconciles ONLY against its
+     * own exact purchase receipt placeholder, never stealing an earlier unidentified shop purchase
+     * placeholder on the same [blockId].
+     */
+    @Synchronized
+    fun onShopRelicConfirmed(
+        unidentifiedTxKey: String,
+        relicId: String,
+        timestampMillis: Long,
+        blockId: Long?,
+    ): Boolean = resolveAsset(unidentifiedTxKey, LedgerKind.RELIC, relicId, timestampMillis, blockId) ||
+        onAssetsConfirmed(
+            emptyList(),
+            listOf(relicId),
+            timestampMillis,
+            blockId,
+            initial = false,
+            reconcileShopPlaceholders = false,
+        )
+
     fun resolveUnidentifiedUnit(unidentifiedTxKey: String, unitId: String, timestampMillis: Long, blockId: Long?) =
         resolveAsset(unidentifiedTxKey, LedgerKind.UNIT, canonicalLabyrinthRoleId(unitId), timestampMillis, blockId)
 

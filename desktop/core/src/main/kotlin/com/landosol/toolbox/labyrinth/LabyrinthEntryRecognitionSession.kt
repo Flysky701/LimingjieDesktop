@@ -2104,9 +2104,10 @@ class LabyrinthEntryRecognitionSession(
         roleRewardJoinedSequenceStarted = false
         lastObservedRoleRewardSelectionSignature = null
         existingRunResumeHandoffArmed = false
-        val terminalScoreStatus = _state.value.scoreTargetStatus.takeIf { pendingTerminalOutcome == LabyrinthRunTerminalOutcome.CLEARED }
+        val keepTerminalScoreStatus = pendingTerminalOutcome == LabyrinthRunTerminalOutcome.CLEARED
+        val recordId = scoreRecordId(sessionId)
         relicStackLedger.clearPending()
-        resetNodeExecutionState()
+        resetNodeExecutionState(preserveScoreTargetStatus = keepTerminalScoreStatus)
         clearQueuedFrame()
         lease?.let(CaptureFrameBus::unregister)
         lease = null
@@ -2117,14 +2118,41 @@ class LabyrinthEntryRecognitionSession(
         } else {
             nodeLog("run-stopped-capture-retained reason=$reason")
         }
-        _state.value = _state.value.copy(
-            status = LabyrinthEntryRecognitionStatus.STOPPED,
-            sessionId = null,
-            paused = false,
-            nodeBindings = null,
-            scoreTargetStatus = terminalScoreStatus,
-            message = reason,
-        )
+        _state.update { current ->
+            val backfilled = supplementedActiveRunScore?.takeIf { it.first == recordId }?.second
+            val baseStatus = current.scoreTargetStatus.takeIf { keepTerminalScoreStatus }
+            val mergedStatus = if (keepTerminalScoreStatus && backfilled != null) {
+                baseStatus?.let { status ->
+                    if (status.settledScore != null) {
+                        status
+                    } else {
+                        val target = status.targetScore
+                        status.copy(
+                            settledScore = backfilled,
+                            probReachTarget = if (target > 0L) (if (backfilled >= target) 1.0 else 0.0) else null,
+                            willRetire = false,
+                            reason = settledScoreReason(backfilled, status.confirmedPts),
+                        )
+                    }
+                }
+            } else {
+                baseStatus
+            }
+            val mergedSummary = if (keepTerminalScoreStatus && backfilled != null) {
+                current.runSummary?.let { if (it.score != null) it else it.copy(score = backfilled) }
+            } else {
+                current.runSummary
+            }
+            current.copy(
+                status = LabyrinthEntryRecognitionStatus.STOPPED,
+                sessionId = null,
+                paused = false,
+                nodeBindings = null,
+                runSummary = mergedSummary,
+                scoreTargetStatus = mergedStatus,
+                message = reason,
+            )
+        }
         if (balancedMode) {
             publishBalancedDiagnostics()
             latestFastObservation?.let { fast -> runCatching { fastFramePublisher?.invoke(fast, _state.value) } }
@@ -4121,7 +4149,9 @@ class LabyrinthEntryRecognitionSession(
                     pendingAcquiredCharacterId = pendingAcquiredCharacterId,
                 )
                 val receiptRelicIds = receiptRelics.mapNotNull { it.relicId }.toSet()
-                val regularRelicIds = relics.mapNotNull { it.relicId }.filterNot { it in receiptRelicIds }
+                val purchasedRelicId = purchasedRelic?.relicId
+                val regularRelicIds = relics.mapNotNull { it.relicId }
+                    .filterNot { it in receiptRelicIds || it == purchasedRelicId }
                 val block = currentLedgerNode()?.blockId
                 var resolvedUnidentified = false
                 if (result.observation.state == LabyrinthEntryPageState.CHARACTER_JOINED) {
@@ -4140,10 +4170,14 @@ class LabyrinthEntryRecognitionSession(
                                 requireNotNull(match.relicId), timestampMillis, block)) resolvedUnidentified = true
                     }
                 }
-                if (purchasedRelic?.relicId != null && alphaRupeeLedger.resolveUnidentifiedRelic(
-                        "relic:unidentified:$relicReceiptKey", purchasedRelic.relicId, timestampMillis, block)) {
-                    resolvedUnidentified = true
-                }
+                val purchasedAdded = if (purchasedRelicId != null) {
+                    alphaRupeeLedger.onShopRelicConfirmed(
+                        unidentifiedShopRelicKey(relicReceiptKey),
+                        purchasedRelicId,
+                        timestampMillis,
+                        block,
+                    )
+                } else false
                 val regularAdded = alphaRupeeLedger.onAssetsConfirmed(characters.mapNotNull { it.characterId }, regularRelicIds,
                     timestampMillis, currentLedgerNode()?.blockId, initial = initialSelection)
                 val receiptAdded = if (receiptRelicIds.isNotEmpty()) {
@@ -4151,7 +4185,7 @@ class LabyrinthEntryRecognitionSession(
                         timestampMillis, currentLedgerNode()?.blockId,
                         initial = reward?.kind == LabyrinthRelicRewardKind.RELIC_EFFECT && isOpeningRelicReceiptContext())
                 } else false
-                if ((regularAdded || receiptAdded || resolvedUnidentified) && !initialSelection) forkReviewDirty.set(true)
+                if ((purchasedAdded || regularAdded || receiptAdded || resolvedUnidentified) && !initialSelection) forkReviewDirty.set(true)
                 true
             }
         } catch (failure: Exception) {
@@ -4962,12 +4996,7 @@ class LabyrinthEntryRecognitionSession(
                 alphaRupeeLedger.onAssetsConfirmed(emptyList(), listOf(relicId), now, blockId,
                     reconcileShopPlaceholders = false)
             } else {
-                val unidentifiedKey = if (purchase.key.startsWith("purchase:")) {
-                    "relic:unidentified:${purchase.key}"
-                } else {
-                    "relic:unidentified:purchase:${purchase.key}"
-                }
-                alphaRupeeLedger.onUnidentifiedRelicAcquired(unidentifiedKey, now, blockId)
+                alphaRupeeLedger.onUnidentifiedRelicAcquired(unidentifiedShopRelicKey(purchase.key), now, blockId)
             }
         }
         ledgerPurchase = null
@@ -4977,6 +5006,10 @@ class LabyrinthEntryRecognitionSession(
         forkReviewDirty.set(true)
         syncAlphaRupeeState()
     }
+
+    private fun unidentifiedShopRelicKey(receiptKey: String): String =
+        if (receiptKey.startsWith("purchase:")) "relic:unidentified:$receiptKey"
+        else "relic:unidentified:purchase:$receiptKey"
 
     private fun syncAlphaRupeeState() {
         val balance = alphaRupeeLedger.currentBalance
@@ -9842,11 +9875,29 @@ class LabyrinthEntryRecognitionSession(
                 settledScore = resolvedScore,
             )
         } else null
-        _state.value = current.copy(
-            routeProgress = progress.copy(complete = true),
-            runSummary = summary,
-            scoreTargetStatus = settledStatus,
-        )
+        _state.update { latest ->
+            val effectiveScore = resolvedScore
+                ?: latest.scoreTargetStatus?.settledScore
+                ?: latest.runSummary?.score
+                ?: supplementedActiveRunScore?.takeIf { it.first == recordId }?.second
+            val effectiveSummary = if (effectiveScore == summary.score) summary else summary.copy(score = effectiveScore)
+            val effectiveStatus = settledStatus?.let { status ->
+                if (effectiveScore == status.settledScore) {
+                    status
+                } else {
+                    status.copy(
+                        settledScore = effectiveScore,
+                        probReachTarget = if (targetScore > 0L) effectiveScore?.let { if (it >= targetScore) 1.0 else 0.0 } else null,
+                        reason = settledScoreReason(effectiveScore, finalConfirmedPts ?: previousStatus?.confirmedPts),
+                    )
+                }
+            }
+            latest.copy(
+                routeProgress = progress.copy(complete = true),
+                runSummary = effectiveSummary,
+                scoreTargetStatus = effectiveStatus,
+            )
+        }
         nodeLog(
             "run-result-complete durationMs=${summary.durationMillis} score=${summary.score ?: "unread"} " +
                 "confirmed=${finalConfirmedPts ?: "n/a"} lastUpper=${lastUpper ?: "n/a"} " +
@@ -9868,7 +9919,7 @@ class LabyrinthEntryRecognitionSession(
         shopDomain.clearChoiceImprintRolePending()
     }
 
-    private fun resetNodeExecutionState() {
+    private fun resetNodeExecutionState(preserveScoreTargetStatus: Boolean = false) {
         clearBattleCompletionSettle()
         nodeMoveConfirmationInFlightBlockId = null
         lastEventChoiceOnBlock = null
@@ -9987,13 +10038,15 @@ class LabyrinthEntryRecognitionSession(
         activeNodeArea = null
         activeRunTargetScore = 0L
         invalidateScoreTargetCache()
-        _state.value = _state.value.copy(
-            combatContext = null,
-            battleTeamRecommendation = null,
-            battleTeamRecommendationUnavailableReason = null,
-            battleTeamSelectionPlan = null,
-            scoreTargetStatus = null,
-        )
+        _state.update { current ->
+            current.copy(
+                combatContext = null,
+                battleTeamRecommendation = null,
+                battleTeamRecommendationUnavailableReason = null,
+                battleTeamSelectionPlan = null,
+                scoreTargetStatus = if (preserveScoreTargetStatus) current.scoreTargetStatus else null,
+            )
+        }
         resetSessionRecoveryTracking()
     }
 

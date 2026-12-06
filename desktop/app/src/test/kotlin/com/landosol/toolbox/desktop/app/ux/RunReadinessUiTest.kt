@@ -32,10 +32,15 @@ class RunReadinessUiTest {
         val global = ControlSessionUi(host)
         var busy by mutableStateOf(false)
         var destination: Page? = null
+        var showSettings by mutableStateOf(false)
         try {
             compose.setContent {
                 DesktopTheme(DesktopPreferences()) {
-                    RunReadiness(runtime, worker.console.copy(busy = busy), DesktopTask.BATCH, true, { destination = it }, global)
+                    if (showSettings) {
+                        SettingsPage(global, {}, {}, shared = true)
+                    } else {
+                        RunReadiness(runtime, worker.console.copy(busy = busy), DesktopTask.BATCH, true, { destination = it }, global)
+                    }
                 }
             }
             compose.onNodeWithText("待确认游戏设置").assertIsDisplayed()
@@ -44,12 +49,13 @@ class RunReadinessUiTest {
             compose.onNodeWithContentDescription("确认已关闭角色加入动画").performClick()
             compose.waitUntil(5_000) {
                 global.settings.state.value.gameSettingsConfirmed &&
+                    global.ux.preferences.state.value.animationConfirmedVersion == AppVersion.name &&
                     runtime.ux.preferences.state.value.animationConfirmedVersion == AppVersion.name
             }
             compose.onNodeWithContentDescription("确认已关闭角色加入动画").assertIsOn()
             compose.onNodeWithText("准备完成").assertIsDisplayed()
             compose.onNodeWithText("操作未完成", substring = true).assertDoesNotExist()
-            assertEquals(listOf(ControlOps.SETTINGS_PATCH), host.requests.toList())
+            assertEquals(listOf(ControlOps.SETTINGS_PATCH, ControlOps.PREFS_PATCH), host.requests.toList())
             assertEquals(listOf(ControlOps.PREFS_PATCH), worker.requests.toList())
             assertFalse(runtime.settings.state.value.gameSettingsConfirmed) // A stale worker snapshot must not undo confirmation.
             compose.onNodeWithText("展开检查项").performClick()
@@ -58,6 +64,11 @@ class RunReadinessUiTest {
             compose.onNodeWithText("打开设置").performClick()
             compose.runOnIdle { assertEquals(Page.Settings, destination); busy = true }
             compose.onNodeWithContentDescription("确认已关闭角色加入动画").assertIsNotEnabled()
+
+            // SettingsPage on global immediately reflects the confirmation made in managed RunReadiness.
+            compose.runOnIdle { showSettings = true }
+            compose.onNodeWithText("运行环境").performClick()
+            compose.onNodeWithContentDescription("设置页确认已关闭角色加入动画").assertIsOn()
         } finally { compose.runOnIdle { runtime.close(); global.close() } }
     }
 

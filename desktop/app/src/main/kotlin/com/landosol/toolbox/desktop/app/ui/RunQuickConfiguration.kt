@@ -23,7 +23,7 @@ import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes
 internal enum class DesktopRouteMode(val label: String, val summary: String) {
     OFFICIAL_SCORE(
         label = "官方高分路线",
-        summary = "按官方结算分规则规划总分最高的连通路线，难度 5 至少经过 6 个地图 EX，卡 Boss 名单与 3/5 区第 3 格偏好；开启 Path B 且局内更优路径差 ≥ 200 分时自动重规划（默认推荐）",
+        summary = "按官方结算分规则规划总分最高的连通路线，难度 5 至少经过 6 个地图 EX，卡 Boss 名单与 3/5 区第 3 格偏好；局内新分支期望高出超过 200 分时自动改线（默认推荐）",
     ),
     VALUE(
         label = "高价值路线",
@@ -304,7 +304,7 @@ internal fun RunTaskSetup(
                             ) { draft.settings = draft.settings.copy(valueAllowance = it) }
                         }
                         DesktopRouteMode.OFFICIAL_SCORE -> {
-                            val officialTip = "按官方结算分自动选最高分连通路径；难度 5 默认至少经过 6 个地图 EX；开启 Path B 且局内更优路径预期差 ≥ 200 分时会自动重规划。调整 Boss 名单或 3/5 区第 3 格请点「开局与路线」。"
+                            val officialTip = "按官方结算分自动选最高分连通路径；难度 5 默认至少经过 6 个地图 EX；局内新分支期望高出超过 200 分时会自动改线。调整 Boss 名单或 3/5 区第 3 格请点「开局与路线」。"
                             DesktopTooltip(
                                 text = officialTip,
                                 modifier = Modifier.weight(1f),

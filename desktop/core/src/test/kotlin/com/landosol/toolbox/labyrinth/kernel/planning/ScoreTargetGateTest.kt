@@ -440,6 +440,32 @@ class ScoreTargetGateTest {
     }
 
     @Test
+    fun `strict gate conservatively accepts indeterminate NaN probability without crashing`() {
+        val indeterminate = RouteDpResult(
+            bestRoute = emptyList(),
+            scoreDistribution = emptyMap(),
+            expectedScore = 51_000.0,
+            clearProb = 0.9,
+            probReachTarget = Double.NaN,
+            expectedTimeSec = 120.0,
+            hardUpperBound = 55_000L,
+            numBuckets = 300L,
+            bucketSize = 100.0,
+            policy = emptyMap(),
+        )
+        assertEquals("未计算", formatReachProbability(Double.NaN))
+        val decision = applyScoreTargetGate(
+            ScoreTargetStage.OPENING,
+            50_000L,
+            0L,
+            indeterminate,
+            ScoreTargetGateConfig(strictProbabilityScreening = true),
+        )
+        assertEquals(PlanningDecision.ACCEPT, decision.decision)
+        assertFalse(decision.shouldRetire)
+    }
+
+    @Test
     fun `strict mid-run fork chooses 2_1 percent at 55 seconds over 1_9 percent at 20 seconds`() {
         val start = LabyrinthMapNode(5, 1, 1, 1, Node.START, null, listOf(2, 3), false)
         val fast = LabyrinthMapNode(5, 2, 1, 2, Node.BOSS, 2, emptyList(), true)

@@ -566,7 +566,7 @@ internal fun EngineStatusPills(
     }
 
     Box {
-        DesktopTooltip("Path B 官方结算分全局规划开关（商店 / 角色 / 遗物 / 事件生效，默认开启；局内更优路线预期收益差 ≥ 200 分时自动重规划）。点击可快速开关或前往策略页。") {
+        DesktopTooltip("Path B 官方结算分全局规划开关（商店 / 角色 / 遗物 / 事件生效，默认开启）。点击可快速开关或前往策略页。") {
             ContextPill(
                 text = if (settings.pathBPlanningEnabled) "Path B 开" else "Path B 关",
                 tone = if (settings.pathBPlanningEnabled) StatusTone.OK else StatusTone.NEUTRAL,
@@ -578,7 +578,7 @@ internal fun EngineStatusPills(
                 text = {
                     Column {
                         Text(if (settings.pathBPlanningEnabled) "已启用 Path B 全局规划" else "已关闭 Path B 全局规划")
-                        Text("角色 / 遗物 / 商店 / 事件 · ≥ 200 分重规划 · 下局生效", style = MaterialTheme.typography.labelSmall, color = Muted)
+                        Text("角色 / 遗物 / 商店 / 事件 · 下局生效", style = MaterialTheme.typography.labelSmall, color = Muted)
                     }
                 },
                 onClick = {

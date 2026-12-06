@@ -604,9 +604,13 @@ internal fun RunReadiness(
                         enabled = !s.busy && !actions.working && !LocalTaskBusy.current,
                         role = Role.Checkbox,
                         onValueChange = { checked ->
+                            val version = if (checked) AppVersion.name else ""
                             actions.run {
                                 settingsOwner.settings.update { it.copy(gameSettingsConfirmed = checked) }
-                                graph.ux.preferences.update { it.copy(animationConfirmedVersion = if (checked) AppVersion.name else "") }
+                                settingsOwner.ux.preferences.update { it.copy(animationConfirmedVersion = version) }
+                                if (settingsOwner !== graph) {
+                                    graph.ux.preferences.update { it.copy(animationConfirmedVersion = version) }
+                                }
                             }
                         },
                     ),

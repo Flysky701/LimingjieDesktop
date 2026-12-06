@@ -25,7 +25,7 @@ import java.awt.Toolkit
 import java.awt.datatransfer.DataFlavor
 
 private enum class StrategySection(val label: String, val tooltip: String) {
-    NN("NN 规则", "内置神经网络战斗选队（ONNX，覆盖普通 / EX / Boss 战）与官方结算分全局规划（Path B，局内差值 ≥ 200 分自动重规划），默认均已开启，是提分核心。"),
+    NN("NN 规则", "内置神经网络战斗选队（ONNX，覆盖普通 / EX / Boss 战）与官方结算分全局规划（Path B，商店 / 角色 / 遗物 / 事件生效），默认均已开启，是提分核心。"),
     REGULAR("普通规则", "传统评分权重与个人角色评分；在关闭 ONNX / Path B，或关卡不受支持、低置信与模型异常回退时兜底。"),
     GLOBAL("全局规则", "所有方案与 NN 共用的通用偏好：开局角色、Boss 编组、商店刷新、事件自定义、特装与响应速度。"),
 }
@@ -398,7 +398,7 @@ private fun BattleModelStylePanel(graph: ControlSessionUi) {
             }
             HorizontalDivider(color = Line)
             Text(
-                "启用 ONNX 后由内置 v3 模型决策普通 / EX / Boss 战（关卡不受支持或低置信时回退「普通规则」）；启用 Path B 后由规划负责角色、遗物、商店和事件估值（局内差值 ≥ 200 分自动重规划）。开局选人、Boss 编组与重试、商店开关与刷新起始区、事件自定义、特装及响应速度由「全局规则」控制。",
+                "启用 ONNX 后由内置 v3 模型决策普通 / EX / Boss 战（关卡不受支持或低置信时回退「普通规则」）；启用 Path B 后由规划负责角色、遗物、商店和事件估值。开局选人、Boss 编组与重试、商店开关与刷新起始区、事件自定义、特装及响应速度由「全局规则」控制。",
                 style = MaterialTheme.typography.bodySmall,
                 color = Muted,
             )
@@ -498,10 +498,10 @@ private fun BattleValueModelPanel(graph: ControlSessionUi) {
                     HorizontalDivider(color = Line)
                     BattleEngineSwitchRow(
                         label = "启用 Path B 全局收益规划",
-                        detail = "统一规划商店买货/刷新、角色、遗物与事件，局内路线收益差 ≥ 200 分自动重规划；关闭后商店沿用原固定规则。",
+                        detail = "统一规划商店买货/刷新、角色、遗物与事件；关闭后商店沿用原固定规则。",
                         checked = saved.pathBPlanningEnabled,
                         enabled = !modelActions.working,
-                        tooltip = "默认开启（推荐）。按官方结算分精确规划 3–5 区商店买货、刷新与留币，统一估值角色、遗物与事件，并在局内出现 ≥ 200 分更优路径时自动重规划。",
+                        tooltip = "默认开启（推荐）。按官方结算分精确规划 3–5 区商店买货、刷新与留币，统一估值角色、遗物与事件。",
                     ) { enabled ->
                         modelActions.run { graph.settings.update { it.copy(pathBPlanningEnabled = enabled) } }
                     }
