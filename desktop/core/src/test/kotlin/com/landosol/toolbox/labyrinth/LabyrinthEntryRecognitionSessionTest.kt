@@ -10,7 +10,12 @@ import com.landosol.toolbox.labyrinth.batch.LabyrinthRunTerminalEvent
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeSession
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes as Node
 import com.landosol.toolbox.labyrinth.node.NodeTemplateSet
+import com.landosol.toolbox.labyrinth.vision.LabyrinthArenaEvent
+import com.landosol.toolbox.labyrinth.vision.LabyrinthAnchorScores
+import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryFrameResult
+import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
+import com.landosol.toolbox.labyrinth.vision.LabyrinthEventChoiceObservation
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -20,6 +25,8 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.runCurrent
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
@@ -530,6 +537,20 @@ class LabyrinthEntryRecognitionSessionTest {
             ledger.onAssetsConfirmed((1001..1005).map(Int::toString), listOf("40001"), 100L, blockId = null)
             ledger.onBlockCleared(508L, 5, Node.BOSS, areaEnd = true, timestampMillis = 200L)
             ledger.onBattleWon(508L, 5, LabyrinthCombatKind.BOSS, timestampMillis = 210L, isFinalBoss = true)
+            // Seed a pre-settlement scoreTargetStatus so we verify expectedScore & hardUpperBound are preserved.
+            val stateFlow = field("_state").get(session) as kotlinx.coroutines.flow.MutableStateFlow<LabyrinthEntryRecognitionSessionState>
+            stateFlow.value = stateFlow.value.copy(
+                scoreTargetStatus = LabyrinthScoreTargetStatus(
+                    targetScore = 50_000L,
+                    confirmedPts = 40_000L,
+                    expectedScore = 51_200L,
+                    hardUpperBound = 54_800L,
+                    probReachTarget = 0.72,
+                    willRetire = false,
+                    usedModel = true,
+                    reason = "pre-clear",
+                ),
+            )
 
             val markCleared = session.javaClass.declaredMethods.single { it.name.startsWith("markRunCleared") }
                 .apply { isAccessible = true }
@@ -546,38 +567,272 @@ class LabyrinthEntryRecognitionSessionTest {
             )
             assertEquals(50_000L, status.targetScore)
             assertEquals(expectedConfirmed, status.confirmedPts)
-            assertEquals(52_000L, status.hardUpperBound)
-            assertEquals(52_000L, status.expectedScore)
+            assertEquals(52_000L, status.settledScore)
+            assertEquals(51_200L, status.expectedScore)
+            assertEquals(54_800L, status.hardUpperBound)
             assertEquals(1.0, requireNotNull(status.probReachTarget), 0.0)
             assertFalse(status.willRetire)
             assertTrue(status.reason, status.reason.contains("实得 52000") && status.reason.contains("账本 $expectedConfirmed"))
 
-            // When settled score OCR is unavailable, ledger-only fallback must not claim definite hit/miss.
+            // When settled score OCR is unavailable at clear time, ledger-only status has settledScore = null,
+            // and later async sidecar backfill populates BOTH scoreTargetStatus.settledScore AND runSummary.score
+            // (even when targetScore == 0L).
             val estimateSession = LabyrinthEntryRecognitionSession(
                 sessionManager = manager,
                 actionScope = this,
+                actionExecutor = SessionBoundActionExecutor(manager) { AutomationBackendResult.Completed },
+                actionsAvailable = { true },
                 captureActive = { true },
                 captureStop = {},
                 processorFactory = { { error("offline fixture") } },
             )
             try {
-                assertTrue(estimateSession.start() is LabyrinthEntryRecognitionStartResult.Started)
+                assertTrue(estimateSession.startAutomation(runId = "late-sidecar") is LabyrinthEntryRecognitionStartResult.Started)
                 val estId = requireNotNull(manager.current()).id
-                field("validatedRoute").set(estimateSession, route)
-                field("activeRunTargetScore").setLong(estimateSession, 50_000L)
+                field("validatedRoute").set(estimateSession, route.copy(targetScore = 0L))
+                field("activeRunTargetScore").setLong(estimateSession, 0L)
                 val estLedger = field("alphaRupeeLedger").get(estimateSession) as LabyrinthAlphaRupeeLedger
                 estLedger.onAssetsConfirmed((1001..1005).map(Int::toString), listOf("40001"), 100L, blockId = null)
+                val estState = field("_state").get(estimateSession) as kotlinx.coroutines.flow.MutableStateFlow<LabyrinthEntryRecognitionSessionState>
+                estState.value = estState.value.copy(
+                    scoreTargetStatus = LabyrinthScoreTargetStatus(
+                        targetScore = 0L,
+                        confirmedPts = 10_000L,
+                        expectedScore = 47_500L,
+                        hardUpperBound = 53_000L,
+                        probReachTarget = null,
+                        willRetire = false,
+                        usedModel = false,
+                        reason = "刷分目标未开启",
+                    ),
+                )
                 markCleared.invoke(estimateSession, estId.value)
                 runCurrent()
                 assertEquals(LabyrinthEntryRecognitionStatus.STOPPED, estimateSession.state.value.status)
                 val estStatus = requireNotNull(estimateSession.state.value.scoreTargetStatus)
+                assertEquals(0L, estStatus.targetScore)
+                assertNull(estStatus.settledScore)
                 assertNull(estStatus.probReachTarget)
-                assertEquals(estStatus.confirmedPts, estStatus.hardUpperBound)
+                assertEquals(47_500L, estStatus.expectedScore)
+                assertEquals(53_000L, estStatus.hardUpperBound)
+                assertNull(estimateSession.state.value.runSummary?.score)
+
+                // Async sidecar backfill arrives after stop: updates ledger END, runSummary.score, and settledScore.
+                estimateSession.supplementSettledScoreForRecord("run:late-sidecar", 49_300L)
+                val backfilledStatus = requireNotNull(estimateSession.state.value.scoreTargetStatus)
+                assertEquals(49_300L, backfilledStatus.settledScore)
+                assertEquals(47_500L, backfilledStatus.expectedScore)
+                assertEquals(53_000L, backfilledStatus.hardUpperBound)
+                assertNull(backfilledStatus.probReachTarget)
+                assertEquals(49_300L, estimateSession.state.value.runSummary?.score)
+                assertEquals(49_300L, estLedger.entries.single { it.kind == LedgerKind.END }.settledScore)
             } finally {
                 estimateSession.stop()
             }
         } finally {
             session.stop()
+        }
+    }
+
+    @Test
+    fun `arena title fast-match maps numeric pendingEventId and eventExam rejects stale EX strategy`() = runTest {
+        val manager = AutomationSessionManager()
+        val host = LabyrinthEntryRecognitionSession(
+            sessionManager = manager,
+            actionScope = this,
+            captureActive = { true },
+            captureStop = {},
+            processorFactory = { { error("offline fixture") } },
+        )
+        fun field(name: String) = host.javaClass.getDeclaredField(name).apply { isAccessible = true }
+        val buildSnapshot = host.javaClass.declaredMethods.single { it.name == "buildMidRunPlanningSnapshot" }
+            .apply { isAccessible = true }
+        val buildPlanning = host.javaClass.declaredMethods.single { it.name == "buildRunPlanningContext" }
+            .apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val stateFlow = field("_state").get(host) as kotlinx.coroutines.flow.MutableStateFlow<LabyrinthEntryRecognitionSessionState>
+        val arenaFrame = LabyrinthEntryFrameResult(
+            observation = LabyrinthEntryPageObservation(
+                LabyrinthEntryPageState.EVENT_CHOICE, 1.0, mapOf(LabyrinthEntryPageState.EVENT_CHOICE to 1.0),
+                LabyrinthAnchorScores(emptyMap()),
+            ),
+            matchedFeatures = emptyList(),
+            elapsedMillis = 0,
+            eventChoiceSelection = LabyrinthEventChoiceObservation(
+                event = LabyrinthArenaEvent.event,
+                choices = emptyList(),
+                rawText = LabyrinthArenaEvent.NAME,
+                confidence = 0.99,
+                rivalMargin = 0.5,
+                stableFrames = 2,
+                trusted = true,
+            ),
+            frameWidth = 1920,
+            frameHeight = 1080,
+        )
+        try {
+            field("pathBPlanningEnabled").setBoolean(host, true)
+            val roster = (1001..1005).map(Int::toString)
+            @Suppress("UNCHECKED_CAST")
+            (field("pendingAcquiredCharacterIds").get(host) as MutableSet<String>).addAll(roster)
+            (field("alphaRupeeLedger").get(host) as LabyrinthAlphaRupeeLedger)
+                .onAssetsConfirmed(roster, emptyList(), 0L, blockId = null)
+
+            for ((area, expectedEventId) in listOf(1 to 1105, 2 to 1109, 3 to 1113, 4 to 1117, 5 to 1117)) {
+                val eventNode = LabyrinthMapNode(area, 2, 1, area * 10000L + 201, Node.EVENT, null, listOf(area * 10000L + 301), false)
+                val nextNode = LabyrinthMapNode(area, 3, 1, area * 10000L + 301, Node.NORMAL_BATTLE, null, emptyList(), true)
+                val routeNodes = listOf(eventNode, nextNode)
+                val nodeSession = LabyrinthNodeSession().apply { initialize(routeNodes, routeNodes, NodeTemplateSet(emptyMap())) }
+                val route = LabyrinthRouteJson(1, 1, 5, 1, false, false, LabyrinthThirdBlockChoice.EITHER.name,
+                    emptyList(), emptyList(), routeNodes.map { it.toLabyrinthNodeJson() }, routeNodes.map { it.toLabyrinthNodeJson() },
+                    routeEvaluationMode = LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP.name)
+                field("validatedRoute").set(host, route)
+                field("ledgerNode").set(host, eventNode)
+                field("activeNodeArea").set(host, area)
+                stateFlow.value = stateFlow.value.copy(lastResult = arenaFrame)
+
+                val snapshot = requireNotNull(buildSnapshot.invoke(host, route, nodeSession.getState(), 0L))
+                val planningState = snapshot.javaClass.getDeclaredField("planningState").apply { isAccessible = true }
+                    .get(snapshot) as com.landosol.toolbox.labyrinth.kernel.planning.PlanningState
+                assertEquals("area $area arena pendingEventId", expectedEventId, planningState.pendingEventId)
+            }
+
+            // Stale exEncounter.strategy from a prior EX node in the same area (30401) must NOT leak into EVENT 30501.
+            val area3Event = LabyrinthMapNode(3, 5, 1, 30501L, Node.EVENT, null, listOf(30601L), false)
+            val area3Next = LabyrinthMapNode(3, 6, 1, 30601L, Node.BOSS, null, emptyList(), true)
+            val area3Route = LabyrinthRouteJson(1, 1, 5, 1, false, false, LabyrinthThirdBlockChoice.EITHER.name,
+                emptyList(), emptyList(), listOf(area3Event, area3Next).map { it.toLabyrinthNodeJson() },
+                listOf(area3Event, area3Next).map { it.toLabyrinthNodeJson() },
+                routeEvaluationMode = LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP.name)
+            field("validatedRoute").set(host, area3Route)
+            field("ledgerNode").set(host, area3Event)
+            field("activeNodeArea").set(host, 3)
+            stateFlow.value = stateFlow.value.copy(lastResult = arenaFrame)
+
+            val exEncounter = field("exEncounter").get(host)
+            val strategyField = LabyrinthSessionExEncounter::class.java.getDeclaredField("strategy").apply { isAccessible = true }
+            val area3Strategy = LabyrinthExEncounterCatalog.all.first { LabyrinthExEncounterCatalog.questIdFor(3, it) != null }
+            strategyField.set(exEncounter, area3Strategy)
+            field("exEncounterStrategyBlockId").set(host, 30401L) // Prior EX node in Area 3!
+
+            val leakedCtx = requireNotNull(buildPlanning.invoke(host, false) as com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext?)
+            assertNull("Prior EX strategy from 30401 must not leak into EVENT 30501", leakedCtx.eventExam)
+
+            // When exEncounterStrategyBlockId matches the current EVENT block, eventExam populates accurate eventAward.
+            field("exEncounterStrategyBlockId").set(host, 30501L)
+            val boundCtx = requireNotNull(buildPlanning.invoke(host, false) as com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext?)
+            val exam = requireNotNull(boundCtx.eventExam)
+            assertEquals(600, exam.eventAward)
+            assertEquals(30501L, exam.blockId)
+
+            // With relic 40009, Area 3 arena EX award is 600 * 7 / 10 = 420.
+            stateFlow.value = stateFlow.value.copy(observedRelics = listOf(
+                LabyrinthObservedRelic("40009", "relic", "特殊", "0", "", 1.0, 1, 1),
+            ))
+            val bound40009Ctx = requireNotNull(buildPlanning.invoke(host, false) as com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext?)
+            assertEquals(420, requireNotNull(bound40009Ctx.eventExam).eventAward)
+        } finally {
+            host.stop()
+        }
+    }
+
+    @Test
+    fun `buildRunPlanningContext forShop updates cacheFingerprint on live state changes`() = runTest {
+        val host = LabyrinthEntryRecognitionSession(
+            sessionManager = AutomationSessionManager(),
+            actionScope = this,
+            captureActive = { true },
+            captureStop = {},
+            processorFactory = { { error("offline fixture") } },
+        )
+        fun field(name: String) = host.javaClass.getDeclaredField(name).apply { isAccessible = true }
+        val buildPlanning = host.javaClass.declaredMethods.single { it.name == "buildRunPlanningContext" }
+            .apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val stateFlow = field("_state").get(host) as kotlinx.coroutines.flow.MutableStateFlow<LabyrinthEntryRecognitionSessionState>
+        try {
+            val shopNode = LabyrinthMapNode(4, 8, 1, 40801L, Node.SHOP, null, listOf(50101L), true)
+            val nextStart = LabyrinthMapNode(5, 1, 1, 50101L, Node.START, null, emptyList(), true)
+            val route = LabyrinthRouteJson(7, 1, 5, 1, false, false, LabyrinthThirdBlockChoice.EITHER.name,
+                emptyList(), emptyList(), listOf(shopNode, nextStart).map { it.toLabyrinthNodeJson() },
+                listOf(shopNode, nextStart).map { it.toLabyrinthNodeJson() },
+                routeEvaluationMode = LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP.name)
+            field("pathBPlanningEnabled").setBoolean(host, true)
+            field("validatedRoute").set(host, route)
+            field("ledgerNode").set(host, shopNode)
+            field("activeNodeType").set(host, Node.SHOP)
+            field("activeNodeArea").set(host, 4)
+            val ledger = field("alphaRupeeLedger").get(host) as LabyrinthAlphaRupeeLedger
+            ledger.onShopCoinsObserved(3000, confirmed = true, timestampMillis = 100L, blockId = 40801L)
+
+            val ctx1 = requireNotNull(buildPlanning.invoke(host, true) as com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext?)
+            // Mutate wallet balance -> cacheFingerprint MUST change.
+            ledger.onShopCoinsObserved(5200, confirmed = true, timestampMillis = 200L, blockId = 40801L)
+            val ctx2 = requireNotNull(buildPlanning.invoke(host, true) as com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext?)
+            assertNotEquals(ctx1.cacheFingerprint, ctx2.cacheFingerprint)
+
+            // Mutate targetScore -> cacheFingerprint MUST change.
+            field("activeRunTargetScore").setLong(host, 48_000L)
+            val ctx3 = requireNotNull(buildPlanning.invoke(host, true) as com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext?)
+            assertNotEquals(ctx2.cacheFingerprint, ctx3.cacheFingerprint)
+
+            // Mutate observedRelics / confirmedPts -> cacheFingerprint MUST change.
+            ledger.onAssetsConfirmed(emptyList(), listOf("20001"), 300L, blockId = 40801L)
+            stateFlow.value = stateFlow.value.copy(observedRelics = listOf(
+                LabyrinthObservedRelic("20001", "遗物", "加速", "1", "", 1.0, 1, 1),
+            ))
+            val ctx4 = requireNotNull(buildPlanning.invoke(host, true) as com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext?)
+            assertNotEquals(ctx3.cacheFingerprint, ctx4.cacheFingerprint)
+        } finally {
+            host.stop()
+        }
+    }
+
+    @Test
+    fun `evaluateMidRunScoreTargetIfNeeded publishes scoreTargetStatus when targetScore is zero`() = runTest {
+        fun node(id: Long, column: Int, type: Int, vararg next: Long) =
+            LabyrinthMapNode(1, column, 1, id, type, null, next.toList(), next.isEmpty())
+        val routeNodes = listOf(
+            node(1, 1, Node.START, 2),
+            node(2, 2, Node.NORMAL_BATTLE, 3),
+            node(3, 3, Node.BOSS),
+        )
+        val nodeSession = LabyrinthNodeSession().apply { initialize(routeNodes, routeNodes, NodeTemplateSet(emptyMap())) }
+        val host = LabyrinthEntryRecognitionSession(
+            sessionManager = AutomationSessionManager(),
+            actionScope = this,
+            captureActive = { true },
+            captureStop = {},
+            processorFactory = { { error("offline fixture") } },
+        )
+        fun field(name: String) = host.javaClass.getDeclaredField(name).apply { isAccessible = true }
+        val evaluate = host.javaClass.declaredMethods.single { it.name.substringBefore('-') == "evaluateMidRunScoreTargetIfNeeded" }
+            .apply { isAccessible = true }
+        val route = LabyrinthRouteJson(1, 1, 1, 1, false, false, LabyrinthThirdBlockChoice.EITHER.name,
+            emptyList(), emptyList(), routeNodes.map { it.toLabyrinthNodeJson() }, routeNodes.map { it.toLabyrinthNodeJson() },
+            routeEvaluationMode = LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP.name, targetScore = 0L)
+        try {
+            field("validatedRoute").set(host, route)
+            field("nodeSession").set(host, nodeSession)
+            field("activeRunTargetScore").setLong(host, 0L)
+            field("openingRelicBaselineKnown").setBoolean(host, true)
+            val roster = (1001..1005).map(Int::toString)
+            @Suppress("UNCHECKED_CAST")
+            (field("pendingAcquiredCharacterIds").get(host) as MutableSet<String>).addAll(roster)
+            (field("alphaRupeeLedger").get(host) as LabyrinthAlphaRupeeLedger)
+                .onAssetsConfirmed(roster, emptyList(), 0L, blockId = null)
+
+            val retired = evaluate.invoke(host, 1L, nodeSession.getState()) as Boolean
+            assertFalse(retired)
+            val status = host.state.value.scoreTargetStatus
+            assertNotNull("scoreTargetStatus must be published even when targetScore == 0", status)
+            assertEquals(0L, status!!.targetScore)
+            assertTrue(status.confirmedPts > 0L)
+            assertTrue(status.hardUpperBound >= status.confirmedPts)
+            assertNull(status.probReachTarget)
+            assertFalse(status.willRetire)
+        } finally {
+            host.stop()
         }
     }
 

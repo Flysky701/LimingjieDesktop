@@ -1,5 +1,19 @@
 package com.landosol.toolbox.desktop.app.adapters.score
 
+import com.landosol.toolbox.automation.AutomationBackendResult
+import com.landosol.toolbox.automation.AutomationSessionManager
+import com.landosol.toolbox.automation.SessionBoundActionExecutor
+import com.landosol.toolbox.desktop.app.UserLog
+import com.landosol.toolbox.desktop.app.adapters.storage.DesktopRunRecord
+import com.landosol.toolbox.desktop.app.adapters.storage.RunHistoryStore
+import com.landosol.toolbox.desktop.app.handleSidecarSettledScore
+import com.landosol.toolbox.labyrinth.LabyrinthAlphaRupeeLedger
+import com.landosol.toolbox.labyrinth.LabyrinthEntryRecognitionSession
+import com.landosol.toolbox.labyrinth.LabyrinthEntryRecognitionSessionState
+import com.landosol.toolbox.labyrinth.LabyrinthEntryRecognitionStartResult
+import com.landosol.toolbox.labyrinth.LabyrinthRouteJson
+import com.landosol.toolbox.labyrinth.LabyrinthScoreTargetStatus
+import com.landosol.toolbox.labyrinth.LedgerKind
 import com.landosol.toolbox.vision.NativeBitmap
 import com.landosol.toolbox.desktop.ocr.OcrEngine
 import com.landosol.toolbox.desktop.ocr.OcrEngineStatus
@@ -12,6 +26,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
+import java.nio.file.Files
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -208,6 +223,127 @@ class RunScoreSidecarTest {
             image.recycle()
         }
         assertEquals(listOf("valid-span" to 46_000L), saved)
+    }
+
+    @Test fun highFps30And120FpsCaptureAcrossMinFrameSpanReliablySealsScore() = runBlocking {
+        val saved = mutableListOf<Pair<String, Long>>()
+        val engine = object : FakeEngine() {
+            override fun submit(width: Int, height: Int, pixels: IntArray, onResult: (String?) -> Unit) {
+                if (width == 165) {
+                    onResult("分数明细")
+                } else {
+                    // Encode score in first pixel so early count-up frames differ from settled frames.
+                    val encoded = pixels[0] and 0xFFFFFF
+                    onResult(encoded.toString())
+                }
+            }
+        }
+        val sidecar = RunScoreSidecar(
+            save = { id, value -> saved += id to value },
+            notice = {},
+            engineFactory = { engine },
+            minFrameSpanMillis = 250L,
+        )
+        fun bitmapWithScore(score: Int): NativeBitmap {
+            val pixels = IntArray(1920 * 1080) { 0xff000000.toInt() or score }
+            return NativeBitmap.create(pixels, 1920, 1080)
+        }
+        val settledBitmap = bitmapWithScore(48_200)
+        val countingBitmap = bitmapWithScore(12_000)
+        try {
+            // 30fps (33 ms/frame) for 12 frames = 363 ms (>6 frames, >=250 ms) -> MUST capture!
+            for (i in 0 until 12) {
+                sidecar.observe("run-30fps-short", LabyrinthEntryPageState.RUN_CLEAR_RESULT, settledBitmap, 1_000L + i * 33L)
+            }
+            sidecar.observe("run-30fps-short", LabyrinthEntryPageState.UNKNOWN, settledBitmap, 1_500L)
+
+            // 30fps for 45 frames (~1.5s): first 10 frames counting up, next 35 frames settled -> slides past count-up & seals!
+            for (i in 0 until 45) {
+                val bmp = if (i < 10) countingBitmap else settledBitmap
+                sidecar.observe("run-30fps-long", LabyrinthEntryPageState.RUN_CLEAR_RESULT, bmp, 5_000L + i * 33L)
+            }
+            sidecar.observe("run-30fps-long", LabyrinthEntryPageState.UNKNOWN, settledBitmap, 7_000L)
+
+            // 120fps (8 ms/frame) for 45 frames = 352 ms (>30 frames, >=250 ms) -> anchor thinning retains >=250 ms span!
+            for (i in 0 until 45) {
+                sidecar.observe("run-120fps", LabyrinthEntryPageState.RUN_CLEAR_RESULT, settledBitmap, 10_000L + i * 8L)
+            }
+            sidecar.observe("run-120fps", LabyrinthEntryPageState.UNKNOWN, settledBitmap, 11_000L)
+
+            // 30fps for only 6 frames = 165 ms (< 250 ms) -> still rejected!
+            for (i in 0 until 6) {
+                sidecar.observe("run-30fps-too-short", LabyrinthEntryPageState.RUN_CLEAR_RESULT, settledBitmap, 20_000L + i * 33L)
+            }
+            sidecar.observe("run-30fps-too-short", LabyrinthEntryPageState.UNKNOWN, settledBitmap, 20_300L)
+        } finally {
+            sidecar.closeAndJoin()
+            settledBitmap.recycle()
+            countingBitmap.recycle()
+        }
+        assertEquals(
+            listOf("run-30fps-short" to 48_200L, "run-30fps-long" to 48_200L, "run-120fps" to 48_200L),
+            saved,
+        )
+    }
+
+    @Test fun sidecarCallbackBackfillsSessionAndLedgerEvenWhenHistoryQueuesScore() = runBlocking {
+        val dir = Files.createTempDirectory("sidecar-backfill-test")
+        try {
+            val runHistory = RunHistoryStore(dir, {})
+            val log = UserLog()
+            val manager = AutomationSessionManager()
+            val session = LabyrinthEntryRecognitionSession(
+                sessionManager = manager,
+                actionExecutor = SessionBoundActionExecutor(manager) { AutomationBackendResult.Completed },
+                actionsAvailable = { true },
+                captureActive = { true },
+                captureStop = {},
+                processorFactory = { { error("offline") } },
+                journalDirectoryProvider = { dir.toFile() },
+            )
+            fun field(name: String) = session.javaClass.getDeclaredField(name).apply { isAccessible = true }
+            val route = LabyrinthRouteJson(7, 1, 5, 1, false, false, "", emptyList(), emptyList(), emptyList())
+            try {
+                assertTrue(session.startAutomation(runId = "queued-run") is LabyrinthEntryRecognitionStartResult.Started)
+                field("validatedRoute").set(session, route)
+                session.javaClass.declaredMethods.single { it.name.substringBefore('-') == "bindLedger" }
+                    .apply { isAccessible = true }.invoke(session, route, false, false)
+                @Suppress("UNCHECKED_CAST")
+                val stateFlow = field("_state").get(session) as MutableStateFlow<LabyrinthEntryRecognitionSessionState>
+                stateFlow.value = stateFlow.value.copy(
+                    scoreTargetStatus = LabyrinthScoreTargetStatus(
+                        targetScore = 0L,
+                        confirmedPts = 41_000L,
+                        expectedScore = 47_000L,
+                        hardUpperBound = 51_000L,
+                        probReachTarget = null,
+                        willRetire = false,
+                        usedModel = false,
+                        reason = "刷分目标未开启",
+                    ),
+                )
+
+                // History has NO row for "run:queued-run" yet -> runHistory.supplementScore returns false (queued).
+                handleSidecarSettledScore("run:queued-run", 48_600L, runHistory, session, log)
+
+                // Queued score is stored in runHistory AND session ledger END + live scoreTargetStatus are updated!
+                assertEquals(48_600L, runHistory.scoreFor("run:queued-run"))
+                val ledger = field("alphaRupeeLedger").get(session) as LabyrinthAlphaRupeeLedger
+                assertEquals(48_600L, ledger.entries.single { it.kind == LedgerKind.END }.settledScore)
+                assertEquals(48_600L, session.state.value.scoreTargetStatus?.settledScore)
+                assertEquals(47_000L, session.state.value.scoreTargetStatus?.expectedScore)
+                assertEquals(51_000L, session.state.value.scoreTargetStatus?.hardUpperBound)
+
+                // Once the run row exists without a score, a late sidecar callback patches history + logs + live UI.
+                runHistory.put(DesktopRunRecord("run:after-finish", 1_000L, "acc", "labyrinth", "1", singleRun = true))
+                handleSidecarSettledScore("run:after-finish", 49_100L, runHistory, session, log)
+                assertEquals(49_100L, runHistory.scoreFor("run:after-finish"))
+            } finally {
+                session.stop()
+            }
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
     }
 
     private open class FakeEngine : OcrEngine {

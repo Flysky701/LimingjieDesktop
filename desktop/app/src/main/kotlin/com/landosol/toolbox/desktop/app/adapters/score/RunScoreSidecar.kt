@@ -80,12 +80,39 @@ internal class RunScoreSidecar(
             val title = crop(bitmap, EntryReferenceRect(245, 447, 165, 51)) ?: return
             val total = crop(bitmap, EntryReferenceRect(730, 195, 460, 105)) ?: return
             current.frames.addLast(Frame(timestamp, title, total))
-            // Keep a bounded window so high-FPS capture still retains an earlier frame >= 250 ms back.
-            while (current.frames.size > MAX_BUFFERED_FRAMES) current.frames.removeFirst()
+            // Keep a bounded window so high-FPS capture still retains an earlier frame >= minFrameSpanMillis back.
+            trimFrames(current.frames)
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (failure: Exception) {
             pending = null
             notice("分数画面未缓存，保留原任务流程：${failure.message}")
+        }
+    }
+
+    private fun trimFrames(frames: ArrayDeque<Frame>) {
+        if (frames.size <= MAX_BUFFERED_FRAMES) return
+        if (minFrameSpanMillis <= 0L) {
+            while (frames.size > MAX_BUFFERED_FRAMES) frames.removeFirst()
+            return
+        }
+        val latestTs = frames.last().timestamp
+        while (frames.size > MAX_BUFFERED_FRAMES) {
+            if (frames.size >= 2 && latestTs - frames[1].timestamp >= minFrameSpanMillis) {
+                // Slide past earlier count-up frames once the remaining window still spans >= minFrameSpanMillis.
+                frames.removeFirst()
+            } else {
+                // Ultra-high FPS (>120fps): preserve the anchor at index 0 and thin the densest interior gap.
+                var dropIndex = 1
+                var smallestGap = Long.MAX_VALUE
+                for (i in 1 until frames.size - 1) {
+                    val gap = frames[i + 1].timestamp - frames[i - 1].timestamp
+                    if (gap < smallestGap) {
+                        smallestGap = gap
+                        dropIndex = i
+                    }
+                }
+                frames.removeAt(dropIndex)
+            }
         }
     }
 
@@ -162,7 +189,7 @@ internal class RunScoreSidecar(
     }
 
     private companion object {
-        const val MAX_BUFFERED_FRAMES = 6
+        const val MAX_BUFFERED_FRAMES = 30
     }
 }
 

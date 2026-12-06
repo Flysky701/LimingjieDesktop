@@ -377,4 +377,100 @@ class LabyrinthAlphaRupeeLedgerAndShadowSampleTest {
         assertEquals(1500, ledger.currentBalance)
         assertEquals(0, ledger.entries.last().goldDelta)
     }
+
+    @Test fun syntheticOcrUnknownEventMarksWalletUncertainAndAppliesAreaRange() {
+        val ledger = LabyrinthAlphaRupeeLedger()
+        ledger.onShopCoinsObserved(4000, confirmed = true, timestampMillis = 100L)
+        assertEquals(4000, ledger.currentBalance)
+
+        // Known 0-gold choices and symbolic arena choices must remain exact (not smeared as unknown).
+        ledger.onEventChoiceCommitted("11081", timestampMillis = 110L, txKey = "event:11081", blockId = 21L, area = 2)
+        assertEquals(4000, ledger.currentBalance)
+        assertFalse(ledger.entries.last().uncertain)
+        ledger.onEventChoiceCommitted("11112", timestampMillis = 115L, txKey = "event:11112", blockId = 22L, area = 2)
+        assertEquals(4000, ledger.currentBalance)
+        assertFalse(ledger.entries.last().uncertain)
+        ledger.onEventChoiceCommitted("11122", timestampMillis = 120L, txKey = "event:11122", blockId = 23L, area = 2)
+        assertEquals(4000, ledger.currentBalance)
+        assertFalse(ledger.entries.last().uncertain)
+        ledger.onEventChoiceCommitted("arena.normal", timestampMillis = 125L, txKey = "event:arena", blockId = 24L, area = 2)
+        assertEquals(4000, ledger.currentBalance)
+        assertFalse(ledger.entries.last().uncertain)
+
+        // Synthetic OCR choice IDs like "ocr/<layout>/<uuid>/<slot>" must widen by the area gold range and clear exact balance.
+        val syntheticChoice = "ocr/2/12345678-1234-1234-1234-1234567890ab/1"
+        ledger.onEventChoiceCommitted(syntheticChoice, timestampMillis = 130L, txKey = "event:ocr-area2", blockId = 25L, area = 2)
+        assertNull(ledger.currentBalance)
+        val entry = ledger.entries.last()
+        assertTrue(entry.uncertain)
+        assertNull(entry.goldDelta)
+        assertEquals(-2000, entry.minGoldDelta)
+        assertEquals(2000, entry.maxGoldDelta)
+        assertEquals(2000, ledger.walletEvidence().minBalance)
+        assertEquals(6000, ledger.walletEvidence().maxBalance)
+        assertNull(ledger.walletEvidence().masses)
+
+        // Area 1 synthetic OCR choice respects Area 1's 0..500 cap (and 40009 70% acquisition modifier).
+        val area1 = LabyrinthAlphaRupeeLedger()
+        area1.onAssetsConfirmed(emptyList(), listOf("40009"), timestampMillis = 1L, blockId = null, initial = true)
+        area1.onShopCoinsObserved(2500, confirmed = true, timestampMillis = 10L)
+        area1.onEventChoiceCommitted("ocr/3/00000000-0000-0000-0000-000000000001/2", timestampMillis = 20L,
+            txKey = "event:ocr-area1", blockId = 12L, area = 1)
+        assertNull(area1.currentBalance)
+        assertTrue(area1.entries.last().uncertain)
+        assertEquals(0, area1.entries.last().minGoldDelta)
+        assertEquals(350, area1.entries.last().maxGoldDelta)
+        assertEquals(2500, area1.walletEvidence().minBalance)
+        assertEquals(2850, area1.walletEvidence().maxBalance)
+    }
+
+    @Test fun capstoneRelicPricingAndUnidentifiedShopRelicReconciliation() {
+        // 31006..35006 capstones carry DB rarity 3 but cost 9,999g base; regular 3-star relics stay 3,800g.
+        for (capstone in listOf(31006, 32006, 33006, 34006, 35006)) {
+            assertEquals(9999, LabyrinthAlphaRupeeLedger.estimatedShopItemPrice(
+                rarity = 3, isRoleImprint = false, isChoiceImprint = false,
+                enhanceNode21 = false, hasRelic40003 = false, relicId = capstone,
+            ))
+            // 25% node 21 + 10% relic 40003 = 65% of 9999 -> 6499.
+            assertEquals(6499, LabyrinthAlphaRupeeLedger.estimatedShopItemPrice(
+                rarity = 3, isRoleImprint = false, isChoiceImprint = false,
+                enhanceNode21 = true, hasRelic40003 = true, relicId = capstone,
+            ))
+        }
+        assertEquals(3800, LabyrinthAlphaRupeeLedger.estimatedShopItemPrice(
+            rarity = 3, isRoleImprint = false, isChoiceImprint = false,
+            enhanceNode21 = false, hasRelic40003 = false, relicId = 31001,
+        ))
+        assertEquals(3800, LabyrinthAlphaRupeeLedger.estimatedShopItemPrice(
+            rarity = 3, isRoleImprint = false, isChoiceImprint = false,
+            enhanceNode21 = false, hasRelic40003 = false, relicId = 30001,
+        ))
+
+        val ledger = LabyrinthAlphaRupeeLedger()
+        ledger.onShopCoinsObserved(15_000, confirmed = true, timestampMillis = 100L, blockId = 40801L)
+        ledger.onShelfObserved(listOf(
+            LedgerShelfItem("slot:0", "RELIC", "AVAILABLE", "31006", null, false, 3),
+            LedgerShelfItem("slot:1", "RELIC", "AVAILABLE", "31001", null, false, 3),
+        ), blockId = 40801L, refreshIndex = 0, timestampMillis = 110L, edge = "full")
+        val shelf = requireNotNull(ledger.observedShelf(40801L, 0))
+        assertEquals(listOf(9999, 3800), shelf.map { it.basePrice })
+        assertEquals(com.landosol.toolbox.labyrinth.kernel.planning.ShopItemKind.RELIC_4STAR, shelf[0].kind)
+        assertEquals(com.landosol.toolbox.labyrinth.kernel.planning.ShopItemKind.RELIC_3STAR, shelf[1].kind)
+
+        ledger.onEstimatedPurchase(rarity = 3, imprint = false, choice = false, nodes = emptySet(),
+            relic40003 = false, now = 120L, txKey = "purchase:40801:120", itemId = "31006", blockId = 40801L,
+            relicId = 31006)
+        assertEquals(-9999, ledger.entries.last().goldDelta)
+        assertEquals(5001, ledger.currentBalance)
+
+        // Unidentified shop relic placeholder reconciles and tombstones when real relicId arrives via onAssetsConfirmed.
+        val shopPlaceholderKey = "relic:unidentified:purchase:40801:200"
+        assertTrue(ledger.onUnidentifiedRelicAcquired(shopPlaceholderKey, timestampMillis = 200L, blockId = 40801L))
+        assertEquals(1, ledger.confirmedCounts().relics)
+        assertTrue(ledger.onAssetsConfirmed(emptyList(), listOf("20001"), timestampMillis = 210L, blockId = 40801L))
+        assertEquals(1, ledger.confirmedCounts().relics)
+        assertEquals(listOf("20001"), ledger.entries.filter { it.kind == LedgerKind.RELIC }.map { it.itemId })
+        assertFalse(ledger.onUnidentifiedRelicAcquired(shopPlaceholderKey, timestampMillis = 220L, blockId = 40801L))
+        assertEquals(1, ledger.confirmedCounts().relics)
+    }
 }

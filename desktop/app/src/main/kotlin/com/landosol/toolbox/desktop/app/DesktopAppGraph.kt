@@ -190,10 +190,7 @@ class DesktopAppGraph(
     val ocr: OcrEngine = if (dataOnly) DataOnlyOcr() else OnnxOcrEngine(warn = { text, error -> AppLogger.w("OcrEngine", text, error) })
     private val scoreSidecar = if (dataOnly) null else RunScoreSidecar(
         save = { id, score ->
-            if (runHistory.supplementScore(id, score)) {
-                labyrinthEntryRecognitionSession.supplementSettledScoreForRecord(id, score)
-                log.add("本局分数已补记：$score", kind = UserLogKind.KEY)
-            }
+            handleSidecarSettledScore(id, score, runHistory, labyrinthEntryRecognitionSession, log)
         },
         notice = { log.add(it) },
         minFrameSpanMillis = 250L,
@@ -1550,5 +1547,21 @@ class DesktopAppGraph(
             @Suppress("unused")
         val SESSION_EXPIRY_TRIGGER_POINT = ScreenPoint(1735f, 805f)
             val SESSION_RETURN_TITLE_POINT = ScreenPoint(961f, 739f)
+    }
+}
+
+internal fun handleSidecarSettledScore(
+    recordId: String,
+    score: Long,
+    runHistory: RunHistoryStore,
+    session: LabyrinthEntryRecognitionSession,
+    log: UserLog,
+) {
+    if (score <= 0L) return
+    val patchedHistory = runHistory.supplementScore(recordId, score)
+    // Always backfill ledger END and live UI even when runHistory queued the score before the row existed.
+    session.supplementSettledScoreForRecord(recordId, score)
+    if (patchedHistory) {
+        log.add("本局分数已补记：$score", kind = UserLogKind.KEY)
     }
 }

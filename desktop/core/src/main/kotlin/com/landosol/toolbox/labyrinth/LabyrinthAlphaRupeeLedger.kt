@@ -294,10 +294,13 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
                 if (item.status == "DISABLED") continue
                 if (item.status != "AVAILABLE") return null
                 val imprint = item.kind == "ROLE_IMPRINT" && (item.role != null || item.characterId != null || item.choicePool.isNotEmpty())
-                val price = estimatedShopItemPrice(item.rarity, imprint, item.choiceImprint, false, false, item.princessFestival) ?: return null
+                val relicId = item.relicId?.toIntOrNull()
+                val price = estimatedShopItemPrice(item.rarity, imprint, item.choiceImprint, false, false,
+                    item.princessFestival, relicId) ?: return null
                 val kind = when {
                     imprint -> if (item.choiceImprint) ShopItemKind.ROLE_CHOICE_IMPRINT else ShopItemKind.ROLE_IMPRINT
-                    item.relicId?.toIntOrNull() == null -> return null
+                    relicId == null -> return null
+                    relicId in CAPSTONE_RELIC_IDS -> ShopItemKind.RELIC_4STAR
                     else -> when (item.rarity) {
                         1 -> ShopItemKind.RELIC_1STAR
                         2 -> ShopItemKind.RELIC_2STAR
@@ -306,7 +309,7 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
                         else -> return null
                     }
                 }
-                add(ShopItem("slot:$slot", kind, price, relicId = item.relicId?.toIntOrNull(),
+                add(ShopItem("slot:$slot", kind, price, relicId = relicId,
                     characterId = item.characterId, choicePool = item.choicePool, observedPrice = item.observedPrice))
             }
         }
@@ -328,14 +331,15 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
     }
 
     fun onEstimatedPurchase(rarity: Int?, imprint: Boolean, choice: Boolean?, nodes: Set<Int>?, relic40003: Boolean,
-                            now: Long, txKey: String, itemId: String?, blockId: Long?, princessFestival: Boolean? = false) {
+                            now: Long, txKey: String, itemId: String?, blockId: Long?, princessFestival: Boolean? = false,
+                            relicId: Int? = itemId?.toIntOrNull()?.takeUnless { imprint }) {
         val rarities = if (imprint) listOf(rarity) else rarity?.let(::listOf) ?: listOf(1, 2, 3)
         val choices = if (!imprint) listOf(false) else choice?.let(::listOf) ?: listOf(false, true)
         val prices = OpeningEconomy.alternatives(nodes).flatMap { ids ->
             rarities.flatMap { r ->
                 val festivals = if (imprint && princessFestival == null) listOf(false, true) else listOf(princessFestival == true)
                 choices.flatMap { choiceImprint -> festivals.mapNotNull { festival ->
-                    estimatedShopItemPrice(r, imprint, choiceImprint, 21 in ids, relic40003, festival)
+                    estimatedShopItemPrice(r, imprint, choiceImprint, 21 in ids, relic40003, festival, relicId)
                         ?.let { price -> OpeningEconomy.mask(ids) to -price }
                 } }
             }
@@ -376,13 +380,14 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
 
     private fun eventChoiceEntry(choiceId: String?, timestampMillis: Long, txKey: String, blockId: Long?,
                                  outcome: String?, confirmedDebit: Int?, observedAward: Int?, area: Int?): LedgerEntry {
-        val id = choiceId?.trim()
+        val id = choiceId?.trim()?.takeIf { it.isNotEmpty() }
         // Arena prize is credited with the winning battle receipt.
-        val arena = id?.toIntOrNull() in arenaPrizes
+        val arena = id == "arena.normal" || id == "arena.extreme" || id?.toIntOrNull() in arenaPrizes
         val nextEvent = outcome?.substringAfter("event:", "")?.toIntOrNull()
         val has40009 = "relic:40009" in book
         fun acquisition(coins: Int) = if (has40009 && coins > 0) coins * 7 / 10 else coins
         val option = eventOptionsByChoice[id]
+        val known = arena || option != null || id in eventRanges || id in DETERMINISTIC_GOLD_EVENT_DELTAS
         val observedDelta = option?.let {
             val branch = when {
                 outcome == "ITEM_REWARD_RELIC" -> it.branches.singleOrNull { b -> b.newRelics > 0 }
@@ -405,7 +410,7 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
         val range = when {
             arena -> null
             possibilities != null -> possibilities.keys.min()..possibilities.keys.max()
-            id == null -> when (area) {
+            !known -> when (area) {
                 1 -> 0..acquisition(500)
                 2 -> -2000..acquisition(2000)
                 3 -> -2000..acquisition(3000)
@@ -423,7 +428,7 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
         return LedgerEntry(txKey, LedgerKind.EVENT_CHOICE, timestampMillis, blockId, area = area, choiceId = id, outcome = outcome,
             goldDelta = delta, minGoldDelta = delta ?: range?.first, maxGoldDelta = if (unresolvedDebit) 0 else delta ?: range?.last,
             goldMasses = possibilities?.takeIf { delta == null && !unresolvedDebit && !arena },
-            uncertain = unresolvedDebit || (range != null && delta == null) || id == null)
+            uncertain = unresolvedDebit || (range != null && delta == null) || !known)
     }
 
     @Synchronized
@@ -513,7 +518,8 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
 
     @Synchronized
     fun onAssetsConfirmed(units: Collection<String>, relics: Collection<String>, timestampMillis: Long,
-                          blockId: Long?, initial: Boolean = false): Boolean {
+                          blockId: Long?, initial: Boolean = false,
+                          reconcileShopPlaceholders: Boolean = true): Boolean {
         var added = false
         for (unit in units.map(::canonicalLabyrinthRoleId)) {
             if (commit(LedgerEntry("unit:$unit", LedgerKind.UNIT, timestampMillis, blockId, itemId = unit, initial = initial))) {
@@ -521,7 +527,19 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
             }
         }
         for (relic in relics) {
-            if (commit(LedgerEntry("relic:$relic", LedgerKind.RELIC, timestampMillis, blockId, itemId = relic, initial = initial))) {
+            val key = "relic:$relic"
+            if (key in book) continue
+            val pendingShop = if (!initial && reconcileShopPlaceholders) {
+                book.values.firstOrNull {
+                    it.kind == LedgerKind.RELIC && it.itemId == null && it.blockId == blockId &&
+                        isUnidentifiedShopRelicKey(it.txKey)
+                }
+            } else null
+            if (pendingShop != null) {
+                if (resolveAsset(pendingShop.txKey, LedgerKind.RELIC, relic, timestampMillis, blockId)) {
+                    added = true
+                }
+            } else if (commit(LedgerEntry(key, LedgerKind.RELIC, timestampMillis, blockId, itemId = relic, initial = initial))) {
                 added = true
             }
         }
@@ -622,14 +640,20 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
     }
 
     companion object {
+        private const val UNIDENTIFIED_SHOP_RELIC_PREFIX = "relic:unidentified:purchase:"
+        private val CAPSTONE_RELIC_IDS = setOf(31006, 32006, 33006, 34006, 35006)
+
+        private fun isUnidentifiedShopRelicKey(txKey: String): Boolean =
+            txKey.startsWith(UNIDENTIFIED_SHOP_RELIC_PREFIX) || txKey.startsWith("relic:unidentified:shop:")
+
         private val DETERMINISTIC_GOLD_EVENT_DELTAS: Map<String, Int> = mapOf(
             "11011" to 200, "11012" to 200,
             "11021" to 200, "11022" to 200,
             "11031" to 200, "11032" to 200,
             "11041" to 200, "11042" to 200,
-            "11082" to 1000,
-            "11111" to 2000,
-            "11121" to 2000,
+            "11081" to 0, "11082" to 1000,
+            "11111" to 2000, "11112" to 0,
+            "11121" to 2000, "11122" to 0,
             "11071" to -2000,
             "11072" to -2000,
         )
@@ -654,10 +678,12 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
             enhanceNode21: Boolean,
             hasRelic40003: Boolean,
             princessFestival: Boolean = false,
+            relicId: Int? = null,
         ): Int? {
             val basePrice = when {
                 isRoleImprint && princessFestival -> if (isChoiceImprint) 3600 else 1800
                 isRoleImprint -> if (isChoiceImprint) 2800 else 1200
+                relicId != null && relicId in CAPSTONE_RELIC_IDS -> 9999
                 rarity == 1 -> 1800
                 rarity == 2 -> 2800
                 rarity == 3 -> 3800

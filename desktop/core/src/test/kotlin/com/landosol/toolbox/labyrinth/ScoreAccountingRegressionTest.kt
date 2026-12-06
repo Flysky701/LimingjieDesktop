@@ -618,4 +618,47 @@ class ScoreAccountingRegressionTest {
             assertFalse(f.call("canTriggerRelic50002Revive") as Boolean)
         } finally { f.host.stop() }
     }
+
+    @Test fun unidentifiedShopRelicReconcilesWithoutDoubleCountAndCapstonePurchaseUses9999Price() = runTest {
+        val root = temp.newFolder()
+        val f = SessionFixture(this, root)
+        f.start()
+        val trace = f.host.kernelRuntime.traceId
+        try {
+            f.node(40801, Node.SHOP, 4)
+            f.ledger.onShopCoinsObserved(15_000, confirmed = true, timestampMillis = f.now, blockId = 40801L)
+
+            // 1) Unidentified shop relic booked via commitLedgerPurchase reconciles when real relicId is confirmed.
+            val purchaseCls = f.host.javaClass.declaredClasses.single { it.simpleName == "LedgerPurchase" }
+                .declaredConstructors.single().apply { isAccessible = true }
+            f.field("ledgerPurchase").set(f.host, purchaseCls.newInstance("purchase:40801:1200", null, null, null))
+            f.field("ledgerPurchaseIsRelic").setBoolean(f.host, true)
+            f.call("commitLedgerPurchase", 1200L)
+            assertEquals(1, f.ledger.confirmedCounts().relics)
+            assertTrue(f.ledger.entries.any { it.txKey == "relic:unidentified:purchase:40801:1200" })
+
+            // Confirming real relicId on the same shop block reconciles the placeholder instead of adding a 2nd relic.
+            assertTrue(f.ledger.onAssetsConfirmed(emptyList(), listOf("20001"), 1300L, 40801L))
+            assertEquals(1, f.ledger.confirmedCounts().relics)
+            assertEquals(listOf("20001"), f.ledger.entries.filter { it.kind == LedgerKind.RELIC }.map { it.itemId })
+            assertFalse(f.ledger.onUnidentifiedRelicAcquired("relic:unidentified:purchase:40801:1200", 1310L, 40801L))
+
+            // 2) Buying an unidentified relic followed by a second identified relic keeps both (count == 2).
+            f.field("ledgerPurchase").set(f.host, purchaseCls.newInstance("purchase:40801:1400", null, null, null))
+            f.field("ledgerPurchaseIsRelic").setBoolean(f.host, true)
+            f.call("commitLedgerPurchase", 1400L)
+            f.field("ledgerPurchase").set(f.host, purchaseCls.newInstance("purchase:40801:1500", "31006", null, null))
+            f.field("ledgerPurchaseIsRelic").setBoolean(f.host, true)
+            f.call("commitLedgerPurchase", 1500L)
+            assertEquals(3, f.ledger.confirmedCounts().relics)
+            // Capstone 31006 purchase estimate must use 9,999g (not 3,800g) with known opening nodes = emptySet().
+            val capstonePurchase = f.ledger.entries.single { it.txKey == "purchase:40801:1500" }
+            assertEquals(-9999, capstonePurchase.minGoldDelta)
+        } finally { f.host.stop() }
+        // Journal replay reproduces the exact reconciled relic count without double-counting.
+        val episode = LabyrinthReplayExporter.fromJournalEvents(route,
+            KernelJournalReader.verifyAndLoad(KernelJournalSink.sessionDirFor(root, trace)).events)
+        assertEquals(f.ledger.entries, episode.ledgerEntries)
+        assertEquals(3, episode.ledgerEntries.count { it.kind == LedgerKind.RELIC })
+    }
 }
