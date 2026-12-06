@@ -66,6 +66,34 @@ data class ShopShelfModel(
         require(shelves.all { (p, _) -> p in 0.0..1.0 } && abs(shelves.sumOf { it.first } - 1.0) <= 1e-12)
     }
 
+    /**
+     * Shelves used when computing the score ceiling at [quantile] (`1.0` = full feasible support;
+     * `< 1.0`, e.g. `0.90`, picks the single shelf at the upper `(1 - quantile)` tail of shelf
+     * favorability, and uses the executable expected shelf for singleton models such as unseen Area 4).
+     */
+    internal fun ceilingShelves(quantile: Double): List<List<ShopItem>> {
+        if (quantile >= 1.0 || shelves.isEmpty()) return feasibleShelves
+        if (shelves.size == 1) return listOf(shelves[0].second)
+        val tailThreshold = (1.0 - quantile).coerceIn(0.0, 1.0)
+        val ranked = shelves.filter { it.first > 0.0 }.sortedWith(
+            compareByDescending<Pair<Double, List<ShopItem>>> { (_, items) ->
+                items.count { it.kind == ShopItemKind.RELIC_1STAR }
+            }.thenByDescending { (_, items) ->
+                items.count { it.kind == ShopItemKind.RELIC_2STAR }
+            }.thenByDescending { (_, items) ->
+                items.count { it.isRelic && !it.bannedEconomicOffer }
+            }.thenBy { (_, items) ->
+                items.filterNot { it.bannedEconomicOffer }.sumOf { it.basePrice }
+            },
+        )
+        var cumulative = 0.0
+        for ((p, items) in ranked) {
+            cumulative += p
+            if (cumulative + 1e-12 >= tailThreshold) return listOf(items)
+        }
+        return listOf(ranked.last().second)
+    }
+
     companion object {
         private const val REGULAR_SHOP_POOL_1STAR = 25
         private const val REGULAR_SHOP_POOL_2STAR = 25

@@ -56,6 +56,7 @@ class ScoreTargetGateTest {
     @Test
     fun `standard five-area six-EX difficulty five map passes reachable target and rejects impossible target`() {
         val graph = fullStandardFiveAreaMap().toPlanningRouteGraph()
+        val strictCeiling = ScoreTargetGateConfig(ceilingQuantile = 1.0, fallbackCeilingRemainingSec = 90.0)
         val reachable = evaluateOpeningScoreTarget(
             graph = graph,
             difficulty = 5,
@@ -66,14 +67,16 @@ class ScoreTargetGateTest {
         )
         assertFalse(reachable.gate.reason, reachable.shouldRetire)
         assertTrue("expectedScore=${reachable.expectedScore}", reachable.expectedScore > 0 && reachable.expectedScore < reachable.hardUpperBound)
-        assertEquals(50_400L, reachable.hardUpperBound)
+        assertEquals(49_200L, reachable.hardUpperBound)
 
         val started = System.nanoTime()
-        val formerTarget = evaluateOpeningScoreTarget(graph, 5, 50_000L, official, guildId = 1, enhanceNodeIds = setOf(21, 31))
+        val formerTarget = evaluateOpeningScoreTarget(
+            graph, 5, 50_000L, official, guildId = 1, enhanceNodeIds = setOf(21, 31), config = strictCeiling,
+        )
         val openingElapsedMs = (System.nanoTime() - started) / 1_000_000.0
-        assertTrue(formerTarget.hardUpperBound >= 50_000L)
+        assertEquals(50_400L, formerTarget.hardUpperBound)
         assertFalse(formerTarget.gate.reason, formerTarget.shouldRetire)
-        val strict = ScoreTargetGateConfig(strictProbabilityScreening = true)
+        val strict = strictCeiling.copy(strictProbabilityScreening = true)
         val strictGate = evaluateOpeningScoreTarget(graph, 5, 50_000L, official, guildId = 1,
             enhanceNodeIds = setOf(21, 31), config = strict)
         assertNull(formerTarget.probReachTarget)
@@ -347,12 +350,13 @@ class ScoreTargetGateTest {
         }
         val current = linear.first { it.area == 1 && it.column == 3 }
         val state = areaOneNodeThreeState(5, 50_000L).copy(alphaRupee = 1200, enhanceNodeIds = setOf(21, 31))
+        val exactBoundConfig = ScoreTargetGateConfig(ceilingQuantile = 1.0, fallbackCeilingRemainingSec = 90.0)
         val reference = evaluateMidRunScoreTarget(linear.dropWhile { it != current }.drop(1),
-            areaOneNodeThreeCounts, 5, 50_000L, state, maxStates = 0)
+            areaOneNodeThreeCounts, 5, 50_000L, state, config = exactBoundConfig, maxStates = 0)
         val estimator = BattlePassEstimator { _, _ -> error("The hard upper bound must not run model inference") }
         val started = System.nanoTime()
         val result = requireNotNull(evaluateMidRunScoreTargetOnDag(map, current.blockId,
-            areaOneNodeThreeCounts, 5, 50_000L, state, estimator, maxStates = 0))
+            areaOneNodeThreeCounts, 5, 50_000L, state, estimator, config = exactBoundConfig, maxStates = 0))
         val elapsedMs = (System.nanoTime() - started) / 1_000_000.0
         println("Five-floor DAG (${map.size} nodes): hardUpperBound=${result.hardUpperBound}, elapsedMs=$elapsedMs")
         assertTrue("elapsedMs=$elapsedMs", elapsedMs < 500.0)
@@ -410,7 +414,7 @@ class ScoreTargetGateTest {
         val c1 = LabyrinthMapNode(3, 2, 3, 4, Node.EVENT, null, listOf(41), false)
         val c2 = LabyrinthMapNode(3, 3, 3, 41, Node.EVENT, null, emptyList(), true)
         val graph = listOf(start, a1, a2, b1, b2, c1, c2).toPlanningRouteGraph()
-        val config = ScoreTargetGateConfig()
+        val config = ScoreTargetGateConfig(ceilingQuantile = 1.0, fallbackCeilingRemainingSec = 90.0)
         fun opening(target: Long, budget: Int) = evaluateOpeningScoreTarget(graph, 1, target,
             enhanceNodeIds = emptySet(), config = config, maxStates = budget)
 

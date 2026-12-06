@@ -183,6 +183,7 @@ internal class OrderedBattlePackEvaluator(
             passed, expectedTeams, values.map { it.pWin }, teams.map { it.unitIds }, source = BattleValueSource.MODEL,
             firstTeamKillProb = if (startingTeamIndex == 1) values.first().conservativeWinProbability(exam.questId) else 0.0,
             predictedWinRemRatio = if (startingTeamIndex == 1) values.first().winRemTime.coerceIn(0.0, 1.0) else continuationWinRemRatio,
+            predictedWinRemRatioStd = if (startingTeamIndex == 1) values.first().winRemTimeStd else null,
             outcomes = outcomes,
             expectedGold = outcomes.sumOf { it.probability * (it.goldEstimate ?: 0) },
             expectedRealTimeSec = outcomes.sumOf { it.probability * it.realElapsedSec }, retryOverheadSec = timing.retrySec,

@@ -268,10 +268,13 @@ class RouteSearchOfficialDpTest {
         assertEquals(36, map.size)
         assertEquals(8, map.count { it.blockType == Node.EVENT })
         val enhancements = setOf(11, 21, 31, 41)
-        val bound = evaluateOpeningScoreTarget(map.toPlanningRouteGraph(), 5, 52_000, guildId = 3,
+        val practicalBound = evaluateOpeningScoreTarget(map.toPlanningRouteGraph(), 5, 52_000, guildId = 3,
             enhanceNodeIds = enhancements, maxStates = 0)
-        assertEquals(56_400L, bound.hardUpperBound)
-        assertEquals(map.map { it.blockId }, bound.bestRoute.map { it.blockId })
+        assertEquals(54_000L, practicalBound.hardUpperBound)
+        assertEquals(map.map { it.blockId }, practicalBound.bestRoute.map { it.blockId })
+        val strictBound = evaluateOpeningScoreTarget(map.toPlanningRouteGraph(), 5, 52_000, guildId = 3,
+            enhanceNodeIds = enhancements, config = ScoreTargetGateConfig(ceilingQuantile = 1.0, fallbackCeilingRemainingSec = 90.0), maxStates = 0)
+        assertEquals(56_400L, strictBound.hardUpperBound)
         for (mode in listOf(LabyrinthRouteEvaluationMode.VALUE_ROUTE, LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP)) {
             val result = LabyrinthOpeningRouteMatcher().search(7, map, 5,
                 policy.copy(evaluationMode = mode, targetScore = 52_000, perfectStart = false),

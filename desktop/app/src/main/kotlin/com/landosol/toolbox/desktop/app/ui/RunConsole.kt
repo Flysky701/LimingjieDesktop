@@ -648,13 +648,17 @@ internal fun formatScoreTargetBadge(score: LabyrinthScoreTargetStatus): String {
         return parts.joinToString(" · ")
     }
     val upperText = if (score.hardUpperBound == Long.MAX_VALUE) "未确认（超预算）" else score.hardUpperBound.toString()
+    val targetReached = score.targetScore > 0L && score.confirmedPts >= score.targetScore
     val suffix = if (score.willRetire) " · 准备撤退" else ""
     val parts = buildList {
         if (score.targetScore > 0L) add("目标 ${score.targetScore}")
         add("已确认 ${score.confirmedPts}")
         score.expectedScore?.let { add("期望 $it") }
-        add("上界 $upperText")
-        if (score.targetScore > 0L && score.probReachTarget != null) {
+        when {
+            targetReached && score.hardUpperBound <= 0L -> add("已达标")
+            score.hardUpperBound > 0L -> add("上界 $upperText")
+        }
+        if (score.targetScore > 0L && score.probReachTarget != null && !(targetReached && score.hardUpperBound <= 0L)) {
             add("达标率 ${formatReachProbability(score.probReachTarget)}")
         }
     }

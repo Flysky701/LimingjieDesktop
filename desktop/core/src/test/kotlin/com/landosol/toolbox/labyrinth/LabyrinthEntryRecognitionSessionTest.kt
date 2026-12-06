@@ -73,7 +73,7 @@ class LabyrinthEntryRecognitionSessionTest {
             (field("alphaRupeeLedger").get(host) as LabyrinthAlphaRupeeLedger)
                 .onAssetsConfirmed(roster, emptyList(), 0L, blockId = null)
             val dirty = field("forkReviewDirty").get(host) as AtomicBoolean
-            val cache = field("lastScoreTargetEvaluation")
+            val cache = field("lastCeilingEvaluation")
 
             review()
             nodeSession.afterClick(normal.blockId)
@@ -881,7 +881,8 @@ class LabyrinthEntryRecognitionSessionTest {
             assertNotNull("scoreTargetStatus must be published even when targetScore == 0", status)
             assertEquals(0L, status!!.targetScore)
             assertTrue(status.confirmedPts > 0L)
-            assertTrue(status.hardUpperBound >= status.confirmedPts)
+            assertEquals(0L, status.hardUpperBound)
+            assertNull(status.expectedScore)
             assertNull(status.probReachTarget)
             assertFalse(status.willRetire)
         } finally {

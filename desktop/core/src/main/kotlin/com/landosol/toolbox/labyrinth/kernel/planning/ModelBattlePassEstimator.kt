@@ -29,6 +29,72 @@ class ModelBattlePassEstimator(
 ) : SeedAwareBattlePassEstimator {
     override val supportsUnknownNormal: Boolean get() = estimator.supportsUnknownNormal
 
+    private data class EstimateCacheKey(
+        val routeStateOnly: Boolean,
+        val questId: Int,
+        val area: Int,
+        val difficulty: Int,
+        val isBoss: Boolean,
+        val isEx: Boolean,
+        val isFinalBoss: Boolean,
+        val maxTeams: Int,
+        val origin: BattleEncounterOrigin,
+        val eventAward: Int?,
+        val owned: List<String>,
+        val relics: List<Int>,
+        val marks: Map<LabyrinthRelicMark, Int>,
+        val enhanceNodeIds: Set<Int>?,
+        val reviveAvailable: Boolean,
+        val supportsUnknownNormal: Boolean,
+        val seedTeams: List<List<Int>>,
+    )
+
+    private val estimateCacheLock = Any()
+    private val estimateCache = object : LinkedHashMap<EstimateCacheKey, PassEstimate?>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<EstimateCacheKey, PassEstimate?>): Boolean =
+            size > MAX_ESTIMATE_CACHE_ENTRIES
+    }
+
+    private fun cacheKey(
+        routeStateOnly: Boolean,
+        state: PlanningState,
+        exam: BattleExam,
+        seedTeams: List<List<Int>> = emptyList(),
+    ): EstimateCacheKey = EstimateCacheKey(
+        routeStateOnly = routeStateOnly,
+        questId = exam.questId,
+        area = exam.area,
+        difficulty = state.difficulty,
+        isBoss = exam.isBoss,
+        isEx = exam.isEx,
+        isFinalBoss = exam.isFinalBoss,
+        maxTeams = exam.maxTeams,
+        origin = exam.origin,
+        eventAward = exam.eventAward,
+        owned = state.ownedCharacterIds.map(::canonicalLabyrinthRoleId).distinct().sorted(),
+        relics = state.relicIds.sorted(),
+        marks = state.markStacks,
+        enhanceNodeIds = state.enhanceNodeIds,
+        reviveAvailable = state.reviveAvailable,
+        supportsUnknownNormal = supportsUnknownNormal,
+        seedTeams = seedTeams,
+    )
+
+    internal fun clearCache() = synchronized(estimateCacheLock) { estimateCache.clear() }
+
+    internal fun cachedEstimate(state: PlanningState, exam: BattleExam, routeStateOnly: Boolean = false): PassEstimate? {
+        val key = cacheKey(routeStateOnly, state, exam)
+        return synchronized(estimateCacheLock) { estimateCache[key] }
+    }
+
+    /** Zero-latency view that returns only previously computed NN estimates without invoking ONNX. */
+    fun cacheOnlyView(): BattlePassEstimator = object : BattlePassEstimator {
+        override val supportsUnknownNormal: Boolean get() = this@ModelBattlePassEstimator.supportsUnknownNormal
+        override fun estimate(state: PlanningState, exam: BattleExam): PassEstimate? =
+            cachedEstimate(state, exam, routeStateOnly = false)
+                ?: cachedEstimate(state, exam, routeStateOnly = true)
+    }
+
     private fun context(state: PlanningState, exam: BattleExam): BattleValueContext? {
         checkPlanningCancellation(state.checkCancelled)
         val owned = state.ownedCharacterIds.map(::canonicalLabyrinthRoleId).distinct().sorted()
@@ -66,6 +132,10 @@ class ModelBattlePassEstimator(
         if (exam.isBoss || exam.isEx || exam.origin != BattleEncounterOrigin.MAP ||
             (exam.questId == BattleExam.UNRECOGNIZED_QUEST && !supportsUnknownNormal)
         ) return null
+        val key = cacheKey(routeStateOnly = true, state, exam)
+        synchronized(estimateCacheLock) {
+            if (key in estimateCache) return estimateCache[key]
+        }
         val context = context(state, exam) ?: return null
         if (context.ownedUnits.size <= TEAM_SIZE) return null
         val remainingRatio = estimator.stateValueRemTime(context)?.takeIf { it in 0.0..1.0 } ?: return null
@@ -74,10 +144,16 @@ class ModelBattlePassEstimator(
 
         // The state heads have no timeout/wipe split. Use the route solver's wipe prior for a loss.
         val value = BattleValue(pWin, 0.0, 1.0 - pWin, 0.0, 0.0, remainingRatio)
-        return packEvaluator(state, exam).evaluate(listOf(EvaluatedTeam(emptyList(), value))).copy(selectedTeams = emptyList())
+        return packEvaluator(state, exam).evaluate(listOf(EvaluatedTeam(emptyList(), value))).copy(selectedTeams = emptyList()).also { result ->
+            synchronized(estimateCacheLock) { estimateCache[key] = result }
+        }
     }
 
     override fun estimate(state: PlanningState, exam: BattleExam, seedTeams: List<List<Int>>): PassEstimate? {
+        val key = cacheKey(routeStateOnly = false, state, exam, seedTeams)
+        synchronized(estimateCacheLock) {
+            if (key in estimateCache) return estimateCache[key]
+        }
         val context = context(state, exam) ?: return null
         val rule = context.ruleContext
         val affinities = estimator.unitAffinities(context).orEmpty()
@@ -114,7 +190,9 @@ class ModelBattlePassEstimator(
         val legalLeads = if (rule.frontlineSurvivalGateEnabled) evaluated.keys.filterTo(hashSetOf()) { ids ->
             ids.map { byId.getValue(it).profile }.hasEligibleVanguardAtActualFront(rule, gate)
         } else null
-        return evaluator.select(evaluated.values.toList(), teamCount, legalLeads, withinTier = false, checkCancelled = state.checkCancelled)
+        return evaluator.select(evaluated.values.toList(), teamCount, legalLeads, withinTier = false, checkCancelled = state.checkCancelled).also { result ->
+            if (result != null) synchronized(estimateCacheLock) { estimateCache[key] = result }
+        }
     }
 
     private fun packEvaluator(state: PlanningState, exam: BattleExam) =
@@ -197,5 +275,6 @@ class ModelBattlePassEstimator(
         const val MAX_CANDIDATES = 48
         const val MAX_RULE_SEEDS = 6
         const val RULE_SEED_ROSTER_SIZE = 12
+        const val MAX_ESTIMATE_CACHE_ENTRIES = 128
     }
 }

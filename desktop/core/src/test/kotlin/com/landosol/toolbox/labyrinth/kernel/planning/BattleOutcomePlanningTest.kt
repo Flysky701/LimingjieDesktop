@@ -157,6 +157,7 @@ class BattleOutcomePlanningTest {
         assertNull(estimator.estimateRouteState(owned, boss))
         assertNull(estimator.estimateRouteState(owned, ordinary.copy(isEx = true)))
         timer = null
+        estimator.clearCache()
         assertNull(estimator.estimateRouteState(owned, ordinary))
         val full = requireNotNull(estimator.estimate(owned.copy(ownedCharacterIds = roster.keys - "6006"), ordinary))
         assertEquals(1, scored)

@@ -18,7 +18,7 @@ import kotlinx.serialization.Serializable
 enum class LedgerKind {
     OPENING, BALANCE, PURCHASE, REFRESH, EVENT_CHOICE, BATTLE_WIN, UNIT, RELIC,
     NODE_ENTERED, BLOCK_CLEARED, AREA_CLEARED, SHELF, END, BATTLE_PAYOUT, BATTLE_ATTEMPT,
-    RESET, RETRACT, REVIVE_CONSUMED,
+    RESET, RETRACT, REVIVE_CONSUMED, HUD_SYNC,
 }
 
 @Serializable
@@ -67,6 +67,8 @@ data class LedgerEntry(
     val battleOrigin: BattleEncounterOrigin? = null,
     val retractedTxKeys: Set<String> = emptySet(),
     val resolvedFromTxKeys: Set<String> = emptySet(),
+    val hudUnitCount: Int? = null,
+    val hudRelicCount: Int? = null,
 )
 
 data class WalletEvidence(
@@ -260,6 +262,98 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
         if (!confirmed || coins == null || coins < 0 || timestampMillis < lastUpdatedAtMillis) return
         if (walletAnchored && blockId == anchorBlockId && coins == balanceBaseline) return
         commit(LedgerEntry(txKey, LedgerKind.BALANCE, timestampMillis, blockId, balanceAfter = coins))
+    }
+
+    /**
+     * Records a confirmed top-right α-coin balance from the map HUD and, when the preceding
+     * confirmed anchor brackets a single map NORMAL/EX battle win, returns the inferred battle
+     * remaining seconds (`0..90s`) for automatic ceiling calibration.
+     */
+    @Synchronized
+    fun onMapCoinsObserved(
+        coins: Int,
+        timestampMillis: Long,
+        blockId: Long?,
+        enhanceNodeIds: Set<Int>?,
+        relicIds: Collection<Int>,
+    ): Double? {
+        if (coins < 0 || timestampMillis < lastUpdatedAtMillis) return null
+        val inferred = inferSingleBattleRemainingSeconds(coins, enhanceNodeIds, relicIds)
+        onShopCoinsObserved(
+            coins = coins,
+            confirmed = true,
+            timestampMillis = timestampMillis,
+            blockId = blockId,
+            txKey = "map-ocr:${blockId ?: "map"}:$coins:$timestampMillis",
+        )
+        return inferred
+    }
+
+    private fun inferSingleBattleRemainingSeconds(
+        coinsAfter: Int,
+        enhanceNodeIds: Set<Int>?,
+        relicIds: Collection<Int>,
+    ): Double? {
+        if (enhanceNodeIds == null) return null
+        val ordered = book.values.toList()
+        val anchorIdx = ordered.indexOfLast {
+            (it.kind == LedgerKind.BALANCE || it.kind == LedgerKind.OPENING) && !it.estimated && it.balanceAfter != null
+        }
+        if (anchorIdx < 0) return null
+        val previousBalance = ordered[anchorIdx].balanceAfter ?: return null
+        val between = ordered.subList(anchorIdx + 1, ordered.size)
+        if (between.any {
+            it.kind == LedgerKind.PURCHASE || it.kind == LedgerKind.REFRESH ||
+                it.kind == LedgerKind.EVENT_CHOICE || it.kind == LedgerKind.OPENING
+        }) return null
+        val battleWins = between.filter { it.kind == LedgerKind.BATTLE_WIN }
+        if (battleWins.size != 1) return null
+        val win = battleWins.single()
+        val isMapOrigin = when (win.battleOrigin) {
+            BattleEncounterOrigin.MAP -> true
+            BattleEncounterOrigin.EVENT -> false
+            null -> win.choiceId == null && ":event:" !in win.txKey && win.encounterKey?.contains(":event:") != true
+        }
+        if (!isMapOrigin || win.observedAward != null) return null
+        val kind = win.battleKind ?: return null
+        return BattleIncomeRules.inferRemainingSecondsFromGold(
+            kind = kind,
+            observedDelta = coinsAfter - previousBalance,
+            effects = EnhancementEffects(enhanceNodeIds, relicIds),
+        )
+    }
+
+    /**
+     * Calibrates the ledger's unit and relic totals against confirmed map-HUD bottom-left counters.
+     * Monotonic within a single run so transient OCR glitches cannot drop counts backwards.
+     */
+    @Synchronized
+    fun onMapHudCountsObserved(
+        unitCount: Int?,
+        relicCount: Int?,
+        timestampMillis: Long,
+        blockId: Long?,
+    ): Boolean {
+        val prevHudUnit = book.values.mapNotNull { it.takeIf { e -> e.kind == LedgerKind.HUD_SYNC }?.hudUnitCount }.maxOrNull()
+        val prevHudRelic = book.values.mapNotNull { it.takeIf { e -> e.kind == LedgerKind.HUD_SYNC }?.hudRelicCount }.maxOrNull()
+        val validUnit = unitCount?.takeIf { it in 1..99 && (prevHudUnit == null || it >= prevHudUnit) }
+        val validRelic = relicCount?.takeIf { it in 0..99 && (prevHudRelic == null || it >= prevHudRelic) }
+        if (validUnit == null && validRelic == null) return false
+        val current = confirmedCounts()
+        val unitChanged = validUnit != null && (validUnit != current.units || prevHudUnit == null || validUnit > prevHudUnit)
+        val relicChanged = validRelic != null && (validRelic != current.relics || prevHudRelic == null || validRelic > prevHudRelic)
+        if (!unitChanged && !relicChanged) return false
+        val key = "hud:${blockId ?: "map"}:${validUnit ?: "_"}:${validRelic ?: "_"}:$timestampMillis"
+        return commit(
+            LedgerEntry(
+                txKey = key,
+                kind = LedgerKind.HUD_SYNC,
+                timestampMillis = timestampMillis,
+                blockId = blockId,
+                hudUnitCount = validUnit,
+                hudRelicCount = validRelic,
+            ),
+        )
     }
 
     @Synchronized
@@ -590,7 +684,7 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
         val newKey = "${kind.name.lowercase()}:$id"
         val known = book[newKey]
         val identified = known?.copy(resolvedFromTxKeys = known.resolvedFromTxKeys + key)
-            ?: applyEntry(unknown.copy(txKey = newKey, itemId = id, timestampMillis = now, resolvedFromTxKeys = setOf(key)))
+            ?: applyEntry(unknown.copy(txKey = newKey, itemId = id, timestampMillis = minOf(unknown.timestampMillis, now), resolvedFromTxKeys = setOf(key)))
         book[newKey] = identified
         emitRetraction(block, now, setOf(key))
         onEntry(identified)
@@ -650,10 +744,28 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
             null -> it.blockId !in eventBlocks && it.choiceId == null && ":event:" !in it.txKey &&
                 it.encounterKey?.contains(":event:") != true
         } }
+        val lastUnitHudIdx = all.indexOfLast { it.kind == LedgerKind.HUD_SYNC && it.hudUnitCount != null }
+        val lastRelicHudIdx = all.indexOfLast { it.kind == LedgerKind.HUD_SYNC && it.hudRelicCount != null }
+        val unitTotal = if (lastUnitHudIdx < 0) {
+            all.count { it.kind == LedgerKind.UNIT }
+        } else {
+            val hud = all[lastUnitHudIdx]
+            hud.hudUnitCount!! + all.withIndex().count { (idx, entry) ->
+                idx > lastUnitHudIdx && entry.kind == LedgerKind.UNIT && entry.timestampMillis >= hud.timestampMillis
+            }
+        }
+        val relicTotal = if (lastRelicHudIdx < 0) {
+            all.count { it.kind == LedgerKind.RELIC }
+        } else {
+            val hud = all[lastRelicHudIdx]
+            hud.hudRelicCount!! + all.withIndex().count { (idx, entry) ->
+                idx > lastRelicHudIdx && entry.kind == LedgerKind.RELIC && entry.timestampMillis >= hud.timestampMillis
+            }
+        }
         return ScoreCounts(
             areasCleared = AreaClears.Ids(all.filter { it.kind == LedgerKind.AREA_CLEARED }.mapNotNull { it.area }.toSet()),
             blocksCleared = BlockClears.AreaIds(all.filter { it.kind == LedgerKind.BLOCK_CLEARED }.mapNotNull { it.area }),
-            units = all.count { it.kind == LedgerKind.UNIT }, relics = all.count { it.kind == LedgerKind.RELIC },
+            units = unitTotal, relics = relicTotal,
             normalWins = wins.count { it.battleKind == LabyrinthCombatKind.NORMAL },
             exWins = wins.count { it.battleKind == LabyrinthCombatKind.EX },
             bossWins = wins.count { it.battleKind == LabyrinthCombatKind.BOSS },

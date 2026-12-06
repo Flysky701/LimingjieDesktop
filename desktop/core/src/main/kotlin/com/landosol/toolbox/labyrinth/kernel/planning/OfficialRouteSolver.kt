@@ -626,7 +626,7 @@ private class OfficialRouteSolver(
             return when {
                 canShop(n, skip) -> {
                     val open = state?.openShop?.takeIf { it.blockId == graph.nodes.getValue(id).blockId }
-                    val feasibleShelves = shelvesAt(id).feasibleShelves
+                    val feasibleShelves = shelvesAt(id).ceilingShelves(config.ceilingQuantile)
                     var fresh = at
                     val leave = mutableListOf<Position>()
                     for (used in remainingRounds(id, open?.refreshesUsed ?: 0)) {
@@ -656,8 +656,15 @@ private class OfficialRouteSolver(
                     val unit = settings.unitPts.toLong()
                     val relic = settings.relicPts.toLong()
                     when (n.blockType) {
-                        Node.LINK, Node.RELIC -> listOf(reward(pos, settings.nodeDropBase(n.blockType)))
-                        Node.EVENT -> unknownEvents.ceilingOutcomes(n.area, 40009 in pos.assets.relics, pos.gold, pos.assets.roles).map {
+                        Node.LINK, Node.RELIC -> listOf(reward(pos, settings.nodeDropBase(n.blockType), anonymous = true))
+                        Node.EVENT -> unknownEvents.ceilingOutcomes(
+                            n.area,
+                            40009 in pos.assets.relics,
+                            pos.gold,
+                            pos.assets.roles,
+                            ceilingQuantile = config.ceilingQuantile,
+                            battleRemainingSec = if (config.ceilingQuantile >= 1.0) 90.0 else config.fallbackCeilingRemainingSec,
+                        ).map {
                             eventReward(pos, it)
                         }
                         Node.NORMAL_BATTLE, Node.EX_BATTLE, Node.BOSS -> {
@@ -667,14 +674,23 @@ private class OfficialRouteSolver(
                                 Node.EX_BATTLE -> LabyrinthCombatKind.EX
                                 else -> LabyrinthCombatKind.NORMAL
                             }
-                            val coins = BattleIncomeRules.goldOnWin(kind, 1, 90.0, final,
-                                EnhancementEffects(enhancements, pos.assets.relics)) ?: 0
+                            val battleEstimate = if (config.ceilingQuantile < 1.0 && !final) {
+                                ceilingBattleEstimate(n, pos)
+                            } else null
+                            val coins = BattleIncomeRules.ceilingGoldOnWin(
+                                kind = kind,
+                                isFinalBoss = final,
+                                effects = EnhancementEffects(enhancements, pos.assets.relics),
+                                ceilingQuantile = config.ceilingQuantile,
+                                fallbackRemainingSec = config.fallbackCeilingRemainingSec,
+                                estimate = battleEstimate,
+                            )
                             val pts = when (kind) {
                                 LabyrinthCombatKind.NORMAL -> settings.normalPts + unit
                                 LabyrinthCombatKind.EX -> settings.exPts + relic + unit
                                 LabyrinthCombatKind.BOSS -> settings.bossPts + if (final) 0L else relic + 2 * unit
                             }
-                            listOf(reward(pos, pts, coins))
+                            listOf(reward(pos, pts, coins, anonymous = !final))
                         }
                         else -> listOf(pos)
                     }
@@ -1432,7 +1448,34 @@ private class OfficialRouteSolver(
     }
 
     private val events by lazy { officialEventTree(config.midRunNormalWinProb, config.midRunExWinProb, 40009 in currentRelics.orEmpty(), 41 in enhancements) }
-    private val ceilingEvents by lazy { officialEventTree(1.0, 1.0, 40009 in currentRelics.orEmpty(), 41 in enhancements, battleRemainingSec = 90.0) }
+    private val ceilingEvents by lazy {
+        val sec = if (config.ceilingQuantile >= 1.0) 90.0 else config.fallbackCeilingRemainingSec
+        officialEventTree(1.0, 1.0, 40009 in currentRelics.orEmpty(), 41 in enhancements, battleRemainingSec = sec)
+    }
+
+    private fun ceilingBattleEstimate(n: LabyrinthMapNode, pos: Position): PassEstimate? {
+        val est = estimator ?: return null
+        val exam = battleExam(n) ?: return null
+        if (!canEstimateBattle(exam, pos)) return null
+        val key = estimateKey(exam, pos)
+        if (key !in estimates) {
+            budget.reserveEstimate()
+            val battleState = requireNotNull(state).copy(
+                currentArea = n.area,
+                ownedCharacterIds = pos.assets.roles,
+                relicIds = pos.assets.relics,
+                alphaRupee = key.second.gold,
+                enhanceNodeIds = enhancements,
+                reviveAvailable = pos.revive,
+                reviveUsed = pos.reviveUsed,
+                markStacks = pos.assets.marks,
+                checkCancelled = checkCancelled,
+            )
+            estimates[key] = (est as? ModelBattlePassEstimator)?.estimateRouteState(battleState, exam)
+                ?: est.estimate(battleState, exam)
+        }
+        return estimates[key]?.also { usedModel = true }
+    }
     private fun event(id: Long, stage: Int, pos: Position, mode: Int): Eval {
         checkStep()
         var best: Eval? = null
@@ -1844,7 +1887,7 @@ fun evaluateOfficialScoreRoute(
     val hardGateOnly = !ceilingOnly && allowCeilingShortCircuit && targetScore > 0L &&
         !config.strictProbabilityScreening && !includeDistribution
     val policyTarget = if (hardGateOnly) 0L else targetScore
-    val estimator = passEstimator.takeUnless { ceilingOnly }
+    val estimator = passEstimator.takeUnless { ceilingOnly && config.ceilingQuantile >= 1.0 }
     val state = planningState
     val known = state?.enhanceNodeIds ?: enhanceNodeIds
     val alternatives = enhancementAlternatives(known, state)
@@ -1948,7 +1991,9 @@ fun evaluateOfficialScoreRoute(
                 if (Thread.currentThread().isInterrupted) throw CancellationException("路线规划已取消")
                 checkCancelled?.invoke()
                 val bound = bp.cached?.hardUpperBound ?: ceilingCache.getOrPut(bp.economics) {
-                    newSolver(bp.ids).ceiling(bp.pos, recordRoute = !config.strictProbabilityScreening && targetScore > 0L)
+                    val solver = newSolver(bp.ids)
+                    solver.ceiling(bp.pos, recordRoute = !ceilingOnly && !config.strictProbabilityScreening && targetScore > 0L)
+                        .also { if (solver.usedModel) model = true }
                 }.let {
                     bp.ceiling = it
                     it.score
@@ -1962,7 +2007,7 @@ fun evaluateOfficialScoreRoute(
                 RouteDpResult(emptyList(), emptyMap(), Double.NaN, 0.0, Double.NaN, 0.0,
                     bp.upperBound, 300, buckets, emptyMap())
             } }
-            return OfficialScoreRouteEval(bounds.maxBy { it.hardUpperBound }, false, confirmed, bounds)
+            return OfficialScoreRouteEval(bounds.maxBy { it.hardUpperBound }, model, confirmed, bounds)
         }
         if (maxBound < targetScore) {
             for (plan in plans) {

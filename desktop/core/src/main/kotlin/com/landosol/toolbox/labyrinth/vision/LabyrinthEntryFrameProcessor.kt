@@ -388,6 +388,7 @@ data class LabyrinthEntryFrameResult(
     val eventChoiceSelection: LabyrinthEventChoiceObservation? = null,
     val eventOcrDiagnostics: LabyrinthEventOcrDiagnostics? = null,
     val nodeRelicStackObservation: LabyrinthNodeRelicStackObservation? = null,
+    val mapHudObservation: LabyrinthMapHudObservation? = null,
     val relicDetailObservation: LabyrinthRelicDetailObservation? = null,
     val relicRewardObservation: LabyrinthRelicRewardObservation? = null,
     val shopObservation: LabyrinthShopObservation? = null,

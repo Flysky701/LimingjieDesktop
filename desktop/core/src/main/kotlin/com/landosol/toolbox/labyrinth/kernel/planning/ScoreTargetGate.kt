@@ -23,12 +23,18 @@ data class ScoreTargetGateConfig(
     val midRunBossWinProb: Double = 0.99,
     val strictProbabilityScreening: Boolean = false,
     val shopPolicy: ShopPlanningPolicy = ShopPlanningPolicy(),
+    /** Practical ceiling quantile (`0.90` = practical P90 ceiling; `1.0` = strict mathematical max). */
+    val ceilingQuantile: Double = 0.90,
+    /** Fallback battle remaining seconds for ceiling when no NN estimate is available. */
+    val fallbackCeilingRemainingSec: Double = BattleIncomeRules.DEFAULT_PRACTICAL_CEILING_REMAINING_SEC,
 ) {
     init {
         require(lambdaRate.isFinite() && lambdaRate >= 0.0)
         require(minOpeningReachProb in 0.0..1.0 && minMidRunReachProb in 0.0..1.0)
         require(openingNormalWinProb in 0.0..1.0 && openingExWinProb in 0.0..1.0 && openingBossWinProb in 0.0..1.0)
         require(midRunNormalWinProb in 0.0..1.0 && midRunExWinProb in 0.0..1.0 && midRunBossWinProb in 0.0..1.0)
+        require(ceilingQuantile.isFinite() && ceilingQuantile in 0.5..1.0)
+        require(fallbackCeilingRemainingSec.isFinite() && fallbackCeilingRemainingSec in 0.0..90.0)
     }
 }
 
@@ -76,23 +82,26 @@ fun applyScoreTargetGate(
         ScoreTargetStage.MID_RUN -> config.minMidRunReachProb
     }
     val pct = formatReachProbability(routeResult.probReachTarget)
-    val exp = routeResult.expectedScore.toLong()
+    val exp = routeResult.expectedScore.takeIf(Double::isFinite)?.toLong()
+    val expPart = exp?.let { "期望 $it，" }.orEmpty()
     if (!routeResult.probReachTarget.isFinite()) {
-        return EarlyStopDecision(
-            PlanningDecision.ACCEPT,
-            "刷分目标 $targetScore 概率筛选未穷尽候选路径，保守保留（期望 $exp，上界 $upper）",
-        )
+        val reason = if (exp == null) {
+            "分数上界 $upper 已达到目标 $targetScore，后台计算达标率中"
+        } else {
+            "刷分目标 $targetScore 概率筛选未穷尽候选路径，保守保留（${expPart}上界 $upper）"
+        }
+        return EarlyStopDecision(PlanningDecision.ACCEPT, reason)
     }
     if (routeResult.probReachTarget < minProb) {
         val minPct = formatReachProbability(minProb)
         return EarlyStopDecision(
             PlanningDecision.RETIRE,
-            "刷分目标 $targetScore 达标概率 $pct 低于门禁 $minPct（期望 $exp，上界 $upper）",
+            "刷分目标 $targetScore 达标概率 $pct 低于门禁 $minPct（${expPart}上界 $upper）",
         )
     }
     return EarlyStopDecision(
         PlanningDecision.ACCEPT,
-        "刷分目标 $targetScore 可达（达标率 $pct，期望 $exp，上界 $upper）",
+        "刷分目标 $targetScore 可达（达标率 $pct，${expPart}上界 $upper）",
     )
 }
 
@@ -124,6 +133,8 @@ fun evaluateMidRunScoreTarget(
     config: ScoreTargetGateConfig = ScoreTargetGateConfig(),
     shelfModel: ShopShelfModel? = null,
     maxStates: Int = DEFAULT_MAX_DP_STATES,
+    ceilingOnly: Boolean = false,
+    checkCancelled: (() -> Unit)? = null,
 ): ScoreTargetEvaluation {
     val (confirmedPts, scoreRemainder) = confirmedPointsAndRemainder(confirmedCounts, settings, difficulty)
 
@@ -161,7 +172,8 @@ fun evaluateMidRunScoreTarget(
             planningState = planningState.copy(confirmedAreaIds = confirmedCounts.areaIds(settings)),
             passEstimator = passEstimator, config = config, confirmedPts = confirmedPts, scoreRemainder = scoreRemainder,
             shelfModel = shelfModel, targetScore = targetScore, maxStates = maxStates,
-            allowCeilingShortCircuit = targetScore > 0L, includeDistribution = false, ceilingOnly = false)
+            checkCancelled = checkCancelled,
+            allowCeilingShortCircuit = targetScore > 0L, includeDistribution = false, ceilingOnly = ceilingOnly)
             .targetEvaluation(ScoreTargetStage.MID_RUN, targetScore, config)
     } catch (e: OfficialRouteSolverBudgetExceededException) {
         e.keepCurrentRun(targetScore, confirmedPts, "固定路线")
@@ -187,6 +199,8 @@ fun evaluateMidRunScoreTargetOnDag(
     config: ScoreTargetGateConfig = ScoreTargetGateConfig(),
     shelfModel: ShopShelfModel? = null,
     maxStates: Int = DEFAULT_MAX_DP_STATES,
+    ceilingOnly: Boolean = false,
+    checkCancelled: (() -> Unit)? = null,
 ): ScoreTargetEvaluation? {
     val graph = buildForwardReachableGraph(allMapNodes, currentNodeId, area3BossIds, area5BossIds, planningState.remainingPolicy) ?: return null
     val (confirmedPts, scoreRemainder) = confirmedPointsAndRemainder(confirmedCounts, settings, difficulty)
@@ -194,8 +208,8 @@ fun evaluateMidRunScoreTargetOnDag(
         evaluateOfficialScoreRoute(graph, difficulty, settings, planningState = planningState.copy(confirmedAreaIds = confirmedCounts.areaIds(settings)),
             passEstimator = passEstimator, config = config, confirmedPts = confirmedPts, scoreRemainder = scoreRemainder,
             zeroRewardNodeIds = setOf(currentNodeId), shelfModel = shelfModel, targetScore = targetScore,
-            maxStates = maxStates, allowCeilingShortCircuit = targetScore > 0L, includeDistribution = false,
-            ceilingOnly = false)
+            maxStates = maxStates, checkCancelled = checkCancelled, allowCeilingShortCircuit = targetScore > 0L,
+            includeDistribution = false, ceilingOnly = ceilingOnly)
             .targetEvaluation(ScoreTargetStage.MID_RUN, targetScore, config)
     } catch (e: OfficialRouteSolverBudgetExceededException) {
         e.keepCurrentRun(targetScore, confirmedPts, "全图")

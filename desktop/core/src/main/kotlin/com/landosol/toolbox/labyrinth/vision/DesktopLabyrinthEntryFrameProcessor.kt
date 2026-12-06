@@ -241,6 +241,7 @@ class DesktopLabyrinthEntryFrameProcessor private constructor(
     private val roleRewardNameResolver: LabyrinthRoleRewardNameResolver,
     private val relicStackResolver: LabyrinthRelicStackResolver,
     private val nodeRelicStackResolver: LabyrinthNodeRelicStackResolver,
+    private val mapHudResolver: LabyrinthMapHudResolver,
     private val relicDetailResolver: LabyrinthRelicDetailResolver,
     private val relicRewardResolver: LabyrinthRelicRewardResolver,
     private val skipJoinedCharacters: () -> Boolean,
@@ -302,7 +303,13 @@ class DesktopLabyrinthEntryFrameProcessor private constructor(
         val nodeResolved = nodeRelicStackResolver.resolve(frame.bitmap, relicResolved, frame.timestampMillis, evidenceVersion, relicVerificationMarks())
         val detailStarted = System.nanoTime()
         val detailResolved = relicDetailResolver.resolve(frame.bitmap, nodeResolved, frame.timestampMillis, evidenceVersion)
-        val resolved = if (readResultScore) resultScoreResolver.resolve(frame.bitmap, detailResolved) else detailResolved
+        val hudResolved = if (detailResolved.relicDetailObservation == null) {
+            mapHudResolver.resolve(frame.bitmap, detailResolved, frame.timestampMillis)
+        } else {
+            mapHudResolver.clear()
+            detailResolved
+        }
+        val resolved = if (readResultScore) resultScoreResolver.resolve(frame.bitmap, hudResolved) else hudResolved
         val finished = System.nanoTime()
         return resolved.copy(
             // A scroll/purchase/refresh invalidated this frame while recognition was in flight.
@@ -411,6 +418,7 @@ class DesktopLabyrinthEntryFrameProcessor private constructor(
                 ),
                 relicStackResolver = LabyrinthRelicStackResolver(),
                 nodeRelicStackResolver = LabyrinthNodeRelicStackResolver(),
+                mapHudResolver = LabyrinthMapHudResolver(),
                 relicDetailResolver = LabyrinthRelicDetailResolver(),
                 relicRewardResolver = LabyrinthRelicRewardResolver(LabyrinthRelicRewardRecognizer(relicTemplates)),
                 skipJoinedCharacters = skipJoinedCharacters,

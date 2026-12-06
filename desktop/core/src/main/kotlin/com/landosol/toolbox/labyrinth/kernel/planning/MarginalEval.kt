@@ -88,6 +88,7 @@ data class PassEstimate(
     val source: BattleValueSource? = null,
     val firstTeamKillProb: Double = teamWinProbs.firstOrNull() ?: pPass,
     val predictedWinRemRatio: Double? = null,
+    val predictedWinRemRatioStd: Double? = null,
     val outcomes: List<BattleOutcome> = emptyList(),
     val expectedGold: Double = 0.0,
     val expectedRealTimeSec: Double = 0.0,

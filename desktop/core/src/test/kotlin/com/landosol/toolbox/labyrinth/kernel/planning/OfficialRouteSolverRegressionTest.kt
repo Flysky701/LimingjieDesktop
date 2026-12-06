@@ -150,7 +150,10 @@ class OfficialRouteSolverRegressionTest {
         assertEquals(2, ceilingItems.count { it.kind == ShopItemKind.ROLE_IMPRINT })
         assertEquals(1, ceilingItems.count { it.kind == ShopItemKind.ROLE_CHOICE_IMPRINT })
         val unseen = evaluateOfficialScoreRoute(graph, 1, enhanceNodeIds = emptySet(), initialGold = 20_000).dp
-        assertEquals(2100L, unseen.hardUpperBound)
+        assertEquals(1600L, unseen.hardUpperBound)
+        val unseenStrict = evaluateOfficialScoreRoute(graph, 1, enhanceNodeIds = emptySet(), initialGold = 20_000,
+            config = ScoreTargetGateConfig(ceilingQuantile = 1.0, fallbackCeilingRemainingSec = 90.0)).dp
+        assertEquals(2100L, unseenStrict.hardUpperBound)
         assertEquals(mapOf(1600L to 1.0), unseen.scoreDistribution)
         assertEquals(1600.0, unseen.expectedScore, 1e-8)
         assertEquals(22.0, unseen.expectedTimeSec, 1e-8)
