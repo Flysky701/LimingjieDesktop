@@ -5,7 +5,7 @@ plugins {
     alias(libs.plugins.compose) apply false
     alias(libs.plugins.ksp) apply false
 }
-allprojects { group = "com.landosol.toolbox.desktop"; version = "2.1.1-beta.8" }
+allprojects { group = "com.landosol.toolbox.desktop"; version = "2.1.1" }
 
 subprojects {
     tasks.withType<Test>().configureEach {
