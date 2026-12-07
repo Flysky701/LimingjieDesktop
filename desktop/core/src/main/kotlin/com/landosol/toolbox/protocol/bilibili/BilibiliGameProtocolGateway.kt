@@ -1,5 +1,6 @@
 package com.landosol.toolbox.protocol.bilibili
 
+import com.landosol.toolbox.core.logging.AppLogger
 import java.io.IOException
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -9,17 +10,22 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 
 class BilibiliGameProtocolGateway(
@@ -50,8 +56,8 @@ class BilibiliGameProtocolGateway(
                 fields = linkedMapOf(
                     "uid" to sdkSession.uid,
                     "access_key" to sdkSession.accessKey,
-                    "platform" to "2",
-                    "channel_id" to "1",
+                    "platform" to (state.headers["PLATFORM-ID"] ?: "2"),
+                    "channel_id" to (state.headers["CHANNEL-ID"] ?: "1"),
                     "challenge" to captcha?.challenge,
                     "validate" to captcha?.validate,
                     "seccode" to captcha?.seccode,
@@ -135,53 +141,93 @@ class BilibiliGameProtocolGateway(
         }
     }
 
-    private fun plainRequest(state: ClientState, path: String, stage: Stage): JsonEnvelope {
-        val requestJson = buildJsonObject { put("viewer_id", state.viewerId.toString()) }
-        val body = json.encodeToString(JsonObject.serializer(), requestJson)
-            .toRequestBody(JSON_MEDIA_TYPE)
-        val responseBytes = execute(state, path, body)
-        val root = json.parseToJsonElement(responseBytes.toString(Charsets.UTF_8)).jsonObject
-        val headers = root["data_headers"]?.jsonObject ?: error("响应头缺失")
-        updateState(state, headers.string("sid"), headers.string("request_id"), headers.string("viewer_id"))
-        val data = root["data"]?.jsonObject ?: error("响应数据缺失")
-        data["server_error"]?.takeUnless { it.toString() == "null" }?.jsonObject?.let { serverError ->
-            throw GameApiFailure(stage, serverError.string("message").orEmpty())
+    private fun plainRequest(state: ClientState, path: String, stage: Stage): JsonEnvelope =
+        withRequestDiagnostics(path, stage) { diagnostic ->
+            val requestJson = buildJsonObject { put("viewer_id", state.viewerId.toString()) }
+            val body = json.encodeToString(JsonObject.serializer(), requestJson)
+                .toRequestBody(JSON_MEDIA_TYPE)
+            val responseBytes = execute(state, path, body, diagnostic)
+            val root = json.parseToJsonElement(responseBytes.toString(Charsets.UTF_8)).jsonObject
+            val headers = root["data_headers"]?.jsonObject ?: error("响应头缺失")
+            diagnostic.resultCode = (headers["result_code"] as? JsonPrimitive)?.longOrNull
+            val sid = headers.string("sid")
+            diagnostic.sidReceived = diagnostic.sidReceived || !sid.isNullOrBlank()
+            updateState(state, sid, headers.string("request_id"), headers.string("viewer_id"))
+            val data = root["data"]?.jsonObject ?: error("响应数据缺失")
+            data["server_error"]?.takeUnless { it is JsonNull }?.jsonObject?.let { serverError ->
+                diagnostic.serverErrorStatus = (serverError["status"] as? JsonPrimitive)?.longOrNull
+                throw GameApiFailure(stage, serverError.string("message").orEmpty())
+            }
+            JsonEnvelope(headers, data)
         }
-        return JsonEnvelope(headers, data)
-    }
 
     private fun encryptedRequest(
         state: ClientState,
         path: String,
         stage: Stage,
         fields: LinkedHashMap<String, Any?>,
-    ): Map<Any?, Any?> {
+    ): Map<Any?, Any?> = withRequestDiagnostics(path, stage) { diagnostic ->
         val key = crypto.createKey()
         val requestMap = LinkedHashMap<String, Any?>(fields.size + 1).apply {
             putAll(fields)
             put("viewer_id", crypto.encryptViewerId(state.viewerId, key))
         }
         val encrypted = crypto.encryptRequest(codec.encode(requestMap), key).toRequestBody(BINARY_MEDIA_TYPE)
-        val responseBytes = execute(state, path, encrypted)
+        val responseBytes = execute(state, path, encrypted, diagnostic)
         val root = codec.decode(crypto.decryptResponse(responseBytes)).asMap()
         val headers = root.map("data_headers") ?: error("响应头缺失")
-        updateState(state, headers.string("sid"), headers.string("request_id"), headers.string("viewer_id"))
+        diagnostic.resultCode = headers.string("result_code")?.toLongOrNull()
+        val sid = headers.string("sid")
+        diagnostic.sidReceived = diagnostic.sidReceived || !sid.isNullOrBlank()
+        updateState(state, sid, headers.string("request_id"), headers.string("viewer_id"))
         val data = root.map("data") ?: error("响应数据缺失")
         data.map("server_error")?.let { serverError ->
+            diagnostic.serverErrorStatus = serverError.string("status")?.toLongOrNull()
             throw GameApiFailure(stage, serverError.string("message").orEmpty())
         }
-        return data
+        data
     }
 
-    private fun execute(state: ClientState, path: String, body: okhttp3.RequestBody): ByteArray {
+    private fun execute(
+        state: ClientState,
+        path: String,
+        body: RequestBody,
+        diagnostic: RequestDiagnostic,
+    ): ByteArray {
         val url = state.server.resolve(path) ?: error("无效的游戏服务器地址")
         val builder = Request.Builder().url(url).post(body)
         state.headers.forEach { (name, value) ->
             if (!name.equals("Accept-Encoding", ignoreCase = true)) builder.header(name, value)
         }
-        client.newCall(builder.build()).execute().use { response ->
+        val request = builder.build()
+        diagnostic.sidSent = request.header("SID") != null
+        client.newCall(request).execute().use { response ->
+            diagnostic.httpStatus = response.code
+            diagnostic.sidReceived = response.header("SID") != null
             if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
             return response.body?.bytes() ?: throw IOException("Empty response")
+        }
+    }
+
+    private inline fun <T> withRequestDiagnostics(
+        path: String,
+        stage: Stage,
+        request: (RequestDiagnostic) -> T,
+    ): T {
+        val diagnostic = RequestDiagnostic()
+        try {
+            return request(diagnostic)
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            val endpoint = path.substringBefore('?').takeIf { it in LOGGED_ENDPOINTS } ?: "<unknown>"
+            AppLogger.w("BilibiliGameProtocol", buildString {
+                append("endpoint=$endpoint stage=$stage")
+                diagnostic.httpStatus?.let { append(" http_status=$it") }
+                diagnostic.resultCode?.let { append(" result_code=$it") }
+                diagnostic.serverErrorStatus?.let { append(" server_error_status=$it") }
+                append(" sid_sent=${diagnostic.sidSent} sid_received=${diagnostic.sidReceived}")
+            })
+            throw failure
         }
     }
 
@@ -241,6 +287,14 @@ class BilibiliGameProtocolGateway(
         val data: JsonObject,
     )
 
+    private class RequestDiagnostic {
+        var httpStatus: Int? = null
+        var resultCode: Long? = null
+        var serverErrorStatus: Long? = null
+        var sidSent = false
+        var sidReceived = false
+    }
+
     private class GameApiFailure(
         val stage: Stage,
         message: String,
@@ -256,6 +310,17 @@ class BilibiliGameProtocolGateway(
     }
 
     private companion object {
+        val LOGGED_ENDPOINTS = setOf(
+            "source_ini/index",
+            "source_ini/get_maintenance_status",
+            "tool/sdk_login",
+            "check/game_start",
+            "load/index",
+            "labyrinth/top",
+            "labyrinth/enter",
+            "labyrinth/resume",
+            "labyrinth/retire",
+        )
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         val BINARY_MEDIA_TYPE = "application/octet-stream".toMediaType()
         const val MAX_MESSAGE_LENGTH = 200
@@ -287,4 +352,4 @@ private fun Map<Any?, Any?>.boolean(key: String): Boolean? = when (val value = t
     else -> null
 }
 
-private fun JsonObject.string(key: String): String? = this[key]?.jsonPrimitive?.content
+private fun JsonObject.string(key: String): String? = this[key]?.jsonPrimitive?.contentOrNull

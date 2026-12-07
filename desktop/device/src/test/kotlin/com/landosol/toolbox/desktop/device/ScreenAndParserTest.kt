@@ -109,6 +109,31 @@ class ScreenAndParserTest {
         }
     }
 
+    @Test fun foregroundIgnoresAndroid12AnrDisplaySnapshotBeforeLiveFocus() {
+        val live = """
+            WINDOW MANAGER POLICY STATE (dumpsys window policy)
+            WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)
+              Display: mDisplayId=0 rootTasks=5
+              mCurrentFocus=Window{live u0 com.bilibili.priconne/.Main}
+              mFocusedApp=ActivityRecord{live u0 com.bilibili.priconne/.Main t1}
+            WINDOW MANAGER WINDOWS (dumpsys window windows)
+              mTopFocusedDisplayId=0
+        """.trimIndent()
+        for (oldWindow in listOf("null", "Window{old u0 com.android.launcher/.Home}")) {
+            val historical = """
+                WINDOW MANAGER LAST ANR (dumpsys window lastanr)
+                  mTopFocusedDisplayId=0
+                Last ANR continued
+                WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)
+                  Display: mDisplayId=0 rootTasks=4
+                  mCurrentFocus=$oldWindow
+                  mFocusedApp=ActivityRecord{old u0 com.android.launcher/.Home t2}
+            """.trimIndent()
+            assertEquals("com.bilibili.priconne", DeviceParsers.foreground("$historical\n$live"))
+            assertNull(DeviceParsers.foreground(historical))
+        }
+    }
+
     @Test fun foregroundFallbackStaysOnTheSelectedDisplayAndRejectsUnknownWindows() {
         val focusedApp = "mFocusedApp = ActivityRecord{abc u0 com.bilibili.priconne/.Main t1}"
         val other = "Display #1\n$focusedApp"

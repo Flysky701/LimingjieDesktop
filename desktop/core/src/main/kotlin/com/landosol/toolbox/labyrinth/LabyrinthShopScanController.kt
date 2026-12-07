@@ -1,11 +1,13 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.labyrinth.kernel.KernelActionPermit
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemStatus
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemKind
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemVisibility
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopCategoryState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemMatch
+import com.landosol.toolbox.labyrinth.vision.LabyrinthShopViewport
 import com.landosol.toolbox.labyrinth.vision.stockIdentity
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -22,12 +24,14 @@ internal class LabyrinthShopScanController {
         data class Stop(val reason: String) : Step
     }
     private data class ViewKey(val fingerprint: Long, val position: Int?)
-    private data class Pending(val id: Long, val up: Boolean, val alignment: Boolean,
-        val requestedAt: Long, val before: ViewKey, var completedAt: Long? = null)
+    private data class RecoveryPosition(val viewport: LabyrinthShopViewport?, val rowTops: List<Int>)
+    private data class Pending(val id: Long, val permit: KernelActionPermit.Token, val up: Boolean, val alignment: Boolean,
+        val requestedAt: Long, val before: ViewKey, val recoveryBefore: RecoveryPosition?, var completedAt: Long? = null)
     @Volatile var phase = Phase.BROWSE
         private set
     val complete: Boolean get() = phase == Phase.COMPLETE
     private var generation = 0L
+    private val swipePermit = KernelActionPermit<Long>(maxAgeMillis = ACTION_TIMEOUT)
     private var pending: Pending? = null
     private var requiredAfter = Long.MIN_VALUE
     private var lastCapturedAt = Long.MIN_VALUE
@@ -66,7 +70,8 @@ internal class LabyrinthShopScanController {
     private var lastSwipeUp = true
     private var lastAlignmentUp: Boolean? = null
     private var wholeShelf = false
-    private var recoveringSkippedRow = false
+    private data class SkippedRowRecovery(val missingRow: Int, var moves: Int = 0, var noMotion: Int = 0)
+    private var skippedRowRecovery: SkippedRowRecovery? = null
     private enum class MergeResult { MERGED, SKIPPED_ROW, FAILED }
 
     @Synchronized fun reset(capturedAfter: Long = Long.MIN_VALUE) {
@@ -87,7 +92,7 @@ internal class LabyrinthShopScanController {
         alignmentAttempts = 0
         seekTargetKey = null
         lastAlignmentUp = null
-        recoveringSkippedRow = false
+        skippedRowRecovery = null
     }
 
     @Synchronized fun observe(
@@ -164,7 +169,17 @@ internal class LabyrinthShopScanController {
         }
         stabilityStartedAt = now
         if (action != null) {
-            if (action.before != key) {
+            val recovery = skippedRowRecovery
+            val before = action.recoveryBefore
+            val moved = if (recovery != null && before != null) {
+                val displaced = before.movedTo(shop.recoveryPosition(), action.up)
+                if (displaced) {
+                    recovery.moves++
+                    recovery.noMotion = 0
+                } else recovery.noMotion++
+                displaced
+            } else action.before != key
+            if (moved) {
                 noMotionUp = 0
                 noMotionDown = 0
             } else if (!action.alignment && key.fingerprint != 0L) {
@@ -207,22 +222,22 @@ internal class LabyrinthShopScanController {
             // This is recovery navigation only: it does not mark the unread view as covered.
             val partialOnly = shop.items.none { it.visibility == LabyrinthShopItemVisibility.FULL } &&
                 shop.items.any { it.visibility == LabyrinthShopItemVisibility.PARTIAL }
-            val aligningDown = recoveringSkippedRow || lastAlignmentUp == false
-            if (recoveringSkippedRow && partialOnly && !atTop(shop) && alignmentAttempts < MAX_ALIGNMENT_ATTEMPTS &&
-                key.fingerprint != 0L)
-                return Step.Reposition(up = false, ratio = SKIPPED_ROW_REPOSITION_RATIO)
-            if (!aligningDown && currentArea == 4 && phase == Phase.BROWSE && topCovered &&
+            val recovery = skippedRowRecovery
+            if (recovery != null && partialOnly && key.fingerprint != 0L)
+                return recoverSkippedRow(recovery, up = recoveryDirection(shop), now = now)
+            if (recovery == null && lastAlignmentUp != false && currentArea == 4 && phase == Phase.BROWSE && topCovered &&
                 completedViews.isNotEmpty() && shop.viewport?.atBottom == false && !atBottom(shop) &&
                 partialOnly && key.fingerprint != 0L)
                 return swipe(true)
             val needsAlignment = !shop.layoutReady || shop.items.none { it.visibility == LabyrinthShopItemVisibility.FULL } ||
                 shop.items.any { it.visibility == LabyrinthShopItemVisibility.FULL && it.status == LabyrinthShopItemStatus.UNKNOWN }
-            if (needsAlignment && now - viewStartedAt >= ALIGN_WAIT && alignmentAttempts < MAX_ALIGNMENT_ATTEMPTS)
-                return Step.Reposition(
-                    up = if (aligningDown) false
+            if (needsAlignment && now - viewStartedAt >= ALIGN_WAIT) {
+                if (recovery != null) return recoverSkippedRow(recovery, up = recoveryDirection(shop), now = now)
+                if (alignmentAttempts < MAX_ALIGNMENT_ATTEMPTS) return Step.Reposition(
+                    up = if (lastAlignmentUp == false) false
                         else if (currentArea == 4) !atBottom(shop) else shop.viewport?.atBottom != true,
-                    ratio = if (recoveringSkippedRow) SKIPPED_ROW_REPOSITION_RATIO else DEFAULT_REPOSITION_RATIO,
                 )
+            }
             if (readTimedOut(now)) return fail("商店可见商品未完成识别：" + missing.joinToString("、"))
             return Step.Wait("等待本页可见商品识别完成：" + missing.joinToString("、"))
         }
@@ -230,26 +245,23 @@ internal class LabyrinthShopScanController {
         if (wholeShelf) {
             when (merge(shop, allowNew = phase == Phase.BROWSE)) {
                 MergeResult.MERGED -> {
-                    recoveringSkippedRow = false
+                    val recovery = skippedRowRecovery
+                    if (recovery != null && shelf.keys.none { it.row == recovery.missingRow })
+                        return recoverSkippedRow(recovery, up = true, now = now)
+                    skippedRowRecovery = null
                     lastAlignmentUp = null
                 }
-                MergeResult.SKIPPED_ROW -> {
-                    recoveringSkippedRow = true
-                    if (readTimedOut(now)) return fail("商店货架位置或商品无法复核")
-                    if (alignmentAttempts < MAX_ALIGNMENT_ATTEMPTS)
-                        return Step.Reposition(up = false, ratio = SKIPPED_ROW_REPOSITION_RATIO)
-                    return Step.Wait("等待可定位的整行商品")
-                }
+                MergeResult.SKIPPED_ROW -> return recoverSkippedRow(requireNotNull(skippedRowRecovery), up = false, now = now)
                 MergeResult.FAILED -> {
+                    skippedRowRecovery?.let { return recoverSkippedRow(it, up = recoveryDirection(shop), now = now) }
                     if (readTimedOut(now)) return fail("商店货架位置或商品无法复核")
                     if (alignmentAttempts < MAX_ALIGNMENT_ATTEMPTS) return Step.Reposition(
                         up = when {
-                            recoveringSkippedRow || lastAlignmentUp == false -> false
+                            lastAlignmentUp == false -> false
                             atTop(shop) && shop.hasEdgePartial(top = true) -> false
                             shop.viewport == null -> !lastSwipeUp
                             else -> !atBottom(shop)
                         },
-                        ratio = if (recoveringSkippedRow) SKIPPED_ROW_REPOSITION_RATIO else DEFAULT_REPOSITION_RATIO,
                     )
                     return Step.Wait("等待可定位的整行商品")
                 }
@@ -288,6 +300,7 @@ internal class LabyrinthShopScanController {
     /** No Buy is insufficient: the exact current visible read must have finished as well. */
     @Synchronized fun advance(shop: LabyrinthShopObservation, now: Long): Step {
         failure?.let { return Step.Stop(it) }
+        if (skippedRowRecovery != null) return Step.Wait("商店仍有缺失的商品行，等待补扫")
         if (unreadSlots(shop).isNotEmpty()) {
             if (readTimedOut(now)) return fail("本页商品识别超时，未完成覆盖，不回顶、不刷新")
             return Step.Wait("本页识别尚未完成，不回顶、不刷新")
@@ -317,33 +330,45 @@ internal class LabyrinthShopScanController {
         }
     }
 
-    @Synchronized fun submitSwipe(up: Boolean, shop: LabyrinthShopObservation, now: Long, alignment: Boolean = false): Long {
+    @Synchronized fun submitSwipe(
+        up: Boolean, shop: LabyrinthShopObservation, now: Long, alignment: Boolean = false,
+    ): KernelActionPermit.Token {
         val id = ++generation
-        pending = Pending(id, up, alignment, now, ViewKey(shop.visualFingerprint, shop.viewport?.position))
-        return id
+        val permit = swipePermit.issue(id, now)
+        val recoveryBefore = if (alignment && skippedRowRecovery != null) shop.recoveryPosition() else null
+        pending = Pending(id, permit, up, alignment, now, ViewKey(shop.visualFingerprint, shop.viewport?.position), recoveryBefore)
+        return permit
     }
-    @Synchronized fun swipeExecuted(id: Long, completedAt: Long): Boolean {
-        val action = pending?.takeIf { it.id == id && it.completedAt == null } ?: return false
+    @Synchronized fun swipeExecuted(permit: KernelActionPermit.Token, completedAt: Long): Boolean {
+        val action = pending?.takeIf { it.permit === permit && it.completedAt == null } ?: return false
+        swipePermit.revoke("swipe_executed")
         action.completedAt = completedAt
         if (action.alignment) {
-            alignmentAttempts++
+            if (action.recoveryBefore == null) alignmentAttempts++
             lastAlignmentUp = action.up
         } else {
             directionalSteps++
             lastSwipeUp = action.up
             lastAlignmentUp = null
-            recoveringSkippedRow = false
         }
         currentOffers = emptyMap()
         requiredAfter = completedAt + effectiveSettleMillis
         clearStability()
         return true
     }
-    @Synchronized fun swipeNotExecuted(id: Long, reason: String? = null) {
-        if (pending?.id != id) return
+    @Synchronized fun swipeNotExecuted(permit: KernelActionPermit.Token, reason: String? = null) {
+        if (pending?.permit !== permit) return
+        swipePermit.revoke("swipe_cancelled")
         pending = null
         if (reason != null) failure = "商店手势被拒绝：" + reason
         clearStability()
+    }
+
+    @Synchronized fun onNonShopFrame(capturedAt: Long) {
+        if (capturedAt < lastCapturedAt) return
+        // A slower SHOP detail from before this page change cannot authorize another swipe.
+        requiredAfter = maxOf(requiredAfter, capturedAt)
+        pending?.let { swipeNotExecuted(it.permit) }
     }
 
     /** A successful purchase removes stock; it never forces a return swipe. */
@@ -399,6 +424,36 @@ internal class LabyrinthShopScanController {
 
     private fun seekRepositionRatio(delta: Int): Float =
         (delta / 1000f * 1.45f + 0.08f).coerceIn(MIN_SEEK_REPOSITION_RATIO, MAX_SEEK_REPOSITION_RATIO)
+
+    private fun recoveryDirection(shop: LabyrinthShopObservation): Boolean = when {
+        atTop(shop) -> true
+        atBottom(shop) -> false
+        else -> lastAlignmentUp == true
+    }
+
+    private fun recoverSkippedRow(recovery: SkippedRowRecovery, up: Boolean, now: Long): Step {
+        if (readTimedOut(now) || recovery.moves >= MAX_SKIPPED_ROW_MOVES || recovery.noMotion >= MAX_SKIPPED_ROW_NO_MOTION)
+            return fail("商店未能补齐第 ${recovery.missingRow + 1} 行商品，保留诊断")
+        val ratio = if (up) DEFAULT_REPOSITION_RATIO else SKIPPED_ROW_REPOSITION_RATIO
+        return Step.Reposition(up, ratio + recovery.noMotion * SKIPPED_ROW_RETRY_RATIO_STEP)
+    }
+
+    private fun LabyrinthShopObservation.recoveryPosition() =
+        RecoveryPosition(viewport, items.map { it.buyButtonRect.top }.distinct().sorted())
+
+    private fun RecoveryPosition.movedTo(after: RecoveryPosition, up: Boolean): Boolean {
+        val beforeOffset = viewport?.scrollOffsetPixels
+        val afterOffset = after.viewport?.scrollOffsetPixels
+        if (beforeOffset != null && afterOffset != null && abs(afterOffset - beforeOffset) > RECOVERY_PIXEL_TOLERANCE)
+            return true
+        if (viewport != null && after.viewport != null && abs(after.viewport.position - viewport.position) > COMPLETE_POSITION_TOLERANCE)
+            return true
+        // Button rows can still translate when the thumb is absent or stays within a boundary tolerance.
+        return rowTops.isNotEmpty() && rowTops.size == after.rowTops.size && rowTops.indices.all { index ->
+            val shift = after.rowTops[index] - rowTops[index]
+            if (up) shift < -RECOVERY_PIXEL_TOLERANCE else shift > RECOVERY_PIXEL_TOLERANCE
+        }
+    }
 
     private fun hasContinuousRows(shop: LabyrinthShopObservation): Boolean {
         val rows = shelf.keys.groupBy(Slot::row)
@@ -470,8 +525,13 @@ internal class LabyrinthShopScanController {
         }) ?: return MergeResult.FAILED
         val mapped = candidate(first)
         // Geometric evidence may establish an adjacent row but cannot certify a skipped row.
-        if (allowNew && mapped.minOf { it.first.row } > (shelf.keys.maxOfOrNull(Slot::row) ?: -1) + 1)
-            return MergeResult.SKIPPED_ROW
+        if (allowNew) {
+            val missingRow = (0 until first).firstOrNull { row -> shelf.keys.none { it.row == row } }
+            if (missingRow != null) {
+                if (skippedRowRecovery == null) skippedRowRecovery = SkippedRowRecovery(missingRow)
+                return MergeResult.SKIPPED_ROW
+            }
+        }
         currentOffers = mapped.associate { (slot, item) ->
             val key = "$revision:${slot.row}:${slot.column}"
             val identified = item.copy(offerKey = key)
@@ -525,6 +585,7 @@ internal class LabyrinthShopScanController {
         "topRead" to topCovered.toString(), "bottomRead" to bottomCovered.toString(),
         "coveredViews" to completedViews.size.toString(), "unread" to pendingSlots.joinToString("、"),
         "alignmentAttempts" to alignmentAttempts.toString(), "pendingAction" to (pending?.id?.toString() ?: "none"),
+        "missingRow" to (skippedRowRecovery?.missingRow?.toString() ?: "none"),
         "escalationTier" to instabilityEscalation.toString(),
         "effectiveSettleMillis" to effectiveSettleMillis.toString(),
         "lastReacquireReason" to lastReacquireReason)
@@ -564,15 +625,16 @@ internal class LabyrinthShopScanController {
     }
 
     private fun invalidateView(capturedAfter: Long) {
+        swipePermit.revoke("scan_invalidated")
         generation++; phase = Phase.BROWSE; pending = null; requiredAfter = capturedAfter
         lastCapturedAt = Long.MIN_VALUE; lastFreshAt = Long.MIN_VALUE
         lastReadView = null; lastReadSemantic = null; lastWasTop = false; lastWasBottom = false
-        noMotionUp = 0; noMotionDown = 0; directionalSteps = 0; alignmentAttempts = 0; seekTargetKey = null; lastAlignmentUp = null; recoveringSkippedRow = false; failure = null
+        noMotionUp = 0; noMotionDown = 0; directionalSteps = 0; alignmentAttempts = 0; seekTargetKey = null; lastAlignmentUp = null; skippedRowRecovery = null; failure = null
         clearStability()
     }
     private fun clearCoverage() {
         topCovered = false; bottomCovered = false; completedViews.clear()
-        revision++; shelf.clear(); currentOffers = emptyMap(); topY = null; locatedView = null; seekTargetKey = null; lastAlignmentUp = null; recoveringSkippedRow = false
+        revision++; shelf.clear(); currentOffers = emptyMap(); topY = null; locatedView = null; seekTargetKey = null; lastAlignmentUp = null
     }
     @Synchronized fun atTop(shop: LabyrinthShopObservation) = shop.viewport?.atTop == true || noMotionDown >= 2
     @Synchronized fun atBottom(shop: LabyrinthShopObservation): Boolean {
@@ -623,6 +685,10 @@ internal class LabyrinthShopScanController {
         private const val SEEK_REPOSITION_MAX_DELTA = 350
         const val DEFAULT_REPOSITION_RATIO = 0.15f
         const val SKIPPED_ROW_REPOSITION_RATIO = 0.45f
+        private const val SKIPPED_ROW_RETRY_RATIO_STEP = 0.15f
+        private const val MAX_SKIPPED_ROW_MOVES = 4
+        private const val MAX_SKIPPED_ROW_NO_MOTION = 3
+        private const val RECOVERY_PIXEL_TOLERANCE = 2
         private const val MIN_SEEK_REPOSITION_RATIO = 0.20f
         private const val MAX_SEEK_REPOSITION_RATIO = 0.60f
     }

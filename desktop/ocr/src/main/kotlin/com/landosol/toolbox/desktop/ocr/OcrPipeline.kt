@@ -44,6 +44,9 @@ internal data class TensorImage(val width: Int, val height: Int, val values: Flo
 internal data class RecognizedText(val box: TextBox, val text: String, val confidence: Float)
 
 internal object OcrPreprocessing {
+    private const val MAX_REUSABLE_FLOATS = 3 * 512 * 512
+    private val scratchFloats = ThreadLocal<FloatArray?>()
+
     private fun channelValues(mean: Float, std: Float) = FloatArray(256) { (it / 255f - mean) / std }
     private val detectionChannels = arrayOf(channelValues(.485f, .229f), channelValues(.456f, .224f), channelValues(.406f, .225f))
     private val recognitionChannels = channelValues(.5f, .5f).let { arrayOf(it, it, it) }
@@ -70,26 +73,66 @@ internal object OcrPreprocessing {
     private fun normalized(image: OcrImage, channels: Array<FloatArray>,
         width: Int = image.width, height: Int = image.height): TensorImage {
         val size = width * height
-        val values = FloatArray(size * 3)
+        val required = size * 3
+        val values = if (required <= MAX_REUSABLE_FLOATS) {
+            val existing = scratchFloats.get()
+            if (existing != null && existing.size == required) {
+                if (width != image.width || height != image.height) java.util.Arrays.fill(existing, 0f)
+                existing
+            } else {
+                FloatArray(required).also { scratchFloats.set(it) }
+            }
+        } else {
+            FloatArray(required)
+        }
         val (blue, green, red) = channels
+        val pixels = image.pixels
+        val srcWidth = image.width
+        val srcHeight = image.height
+        val size2 = size * 2
         // Write directly into the padded planes; untouched right/bottom padding stays zero.
-        repeat(image.height) { y -> repeat(image.width) { x ->
-            val pixel = image.pixels[y * image.width + x]
-            val at = y * width + x
-            values[at] = blue[pixel and 255]
-            values[size + at] = green[(pixel ushr 8) and 255]
-            values[2 * size + at] = red[(pixel ushr 16) and 255]
-        } }
+        for (y in 0 until srcHeight) {
+            val srcRow = y * srcWidth
+            val dstRow = y * width
+            for (x in 0 until srcWidth) {
+                val pixel = pixels[srcRow + x]
+                val at = dstRow + x
+                values[at] = blue[pixel and 255]
+                values[size + at] = green[(pixel ushr 8) and 255]
+                values[size2 + at] = red[(pixel ushr 16) and 255]
+            }
+        }
         return TensorImage(width, height, values)
     }
 }
 
 /** DB component boxes use the SPEC-20 axis-aligned approximation; no recognition policy is changed. */
 internal object OcrPostprocessing {
+    private const val MAX_REUSABLE_CELLS = 512 * 512
+    private val scratchVisited = ThreadLocal<BooleanArray?>()
+    private val scratchQueue = ThreadLocal<IntArray?>()
+
     fun boxes(probabilities: FloatArray, width: Int, height: Int, originalWidth: Int, originalHeight: Int): List<TextBox> {
-        require(probabilities.size == width * height)
-        val visited = BooleanArray(probabilities.size)
-        val queue = IntArray(probabilities.size)
+        val total = probabilities.size
+        require(total == width * height)
+        val visited = if (total <= MAX_REUSABLE_CELLS) {
+            val existing = scratchVisited.get()
+            if (existing != null && existing.size >= total) {
+                java.util.Arrays.fill(existing, 0, total, false)
+                existing
+            } else {
+                BooleanArray(total).also { scratchVisited.set(it) }
+            }
+        } else {
+            BooleanArray(total)
+        }
+        val queue = if (total <= MAX_REUSABLE_CELLS) {
+            val existing = scratchQueue.get()
+            if (existing != null && existing.size >= total) existing
+            else IntArray(total).also { scratchQueue.set(it) }
+        } else {
+            IntArray(total)
+        }
         val result = mutableListOf<TextBox>()
         for (start in probabilities.indices) {
             if (visited[start] || probabilities[start] <= .3f) continue

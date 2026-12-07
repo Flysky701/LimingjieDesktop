@@ -5,8 +5,10 @@ import com.landosol.toolbox.labyrinth.LabyrinthRelicChoicePolicy
 import com.landosol.toolbox.labyrinth.LabyrinthRelicMark
 import com.landosol.toolbox.labyrinth.LabyrinthRelicStackLedger
 import com.landosol.toolbox.labyrinth.LabyrinthRoleRewardRound
+import com.landosol.toolbox.labyrinth.SELECTION_COMMIT_RETRY_MILLIS
 import com.landosol.toolbox.labyrinth.isSpecialLabyrinthRelic
 import com.landosol.toolbox.labyrinth.labyrinthEventFreeRoleReconcileSelection
+import com.landosol.toolbox.labyrinth.labyrinthSelectionCommitExpired
 import com.landosol.toolbox.labyrinth.kernel.FrameObservedPayload
 import com.landosol.toolbox.labyrinth.kernel.KernelDecision
 import com.landosol.toolbox.labyrinth.kernel.KernelDomain
@@ -24,6 +26,12 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthRelicMatch
 enum class RewardActionKind {
     SELECT_RELIC, SELECT_LINK_IMPRINT, SELECT_ROLE_REWARD, CLOSE_CHARACTER_JOINED, CLOSE_ITEM_REWARD,
     ADVANCE_CHARACTER_ACQUISITION, EVENT_FREE_ROLE_SELECT, EVENT_FREE_ROLE_CONFIRM
+}
+
+internal sealed interface RoleRewardCommitRetryOutcome {
+    data object None : RoleRewardCommitRetryOutcome
+    data class Rearmed(val selectedId: String, val attempts: Int, val elapsedMillis: Long) : RoleRewardCommitRetryOutcome
+    data class Exhausted(val selectedId: String, val totalClicks: Int, val elapsedMillis: Long) : RoleRewardCommitRetryOutcome
 }
 
 class RewardTailModule(private val runtime: KernelRuntime) : KernelDomainModule {
@@ -82,6 +90,54 @@ class RewardTailModule(private val runtime: KernelRuntime) : KernelDomainModule 
         rememberedIds: Collection<String>, visibleSelectedIds: List<String>, visibleIds: List<String>,
     ): List<String> = synchronized(runtime) {
         labyrinthEventFreeRoleReconcileSelection(rememberedIds, visibleSelectedIds, visibleIds)
+    }
+
+    /**
+     * Re-arms a committed role-reward tap that the game ignored.
+     *
+     * A real selection leaves the page or replaces the chosen role with a new round within a
+     * second or two. When the exact chosen role is still action-safe on a fresh frame after
+     * [retryAfterMillis], the tap never landed; switching the round back to RETRY_READY retries
+     * the same locked target without replanning or re-booking acquisition.
+     */
+    internal fun evaluateExpiredRoleSelectionCommit(
+        isRewardPage: Boolean,
+        trustedSlots: Map<String, String>,
+        capturedAt: Long,
+        completedRetries: Int,
+        maxRetries: Int,
+        retryAfterMillis: Long = SELECTION_COMMIT_RETRY_MILLIS,
+    ): RoleRewardCommitRetryOutcome = synchronized(roleRewardRound) {
+        if (!isRewardPage) return RoleRewardCommitRetryOutcome.None
+        val snapshot = roleRewardRound.snapshot()
+        if (snapshot.phase != "INPUT_FINISHED" || snapshot.newRoundEvidenceFrames > 0) {
+            return RoleRewardCommitRetryOutcome.None
+        }
+        val token = snapshot.token ?: return RoleRewardCommitRetryOutcome.None
+        val selectedId = snapshot.selectedId ?: return RoleRewardCommitRetryOutcome.None
+        val committedAt = snapshot.feedbackAfterMillis ?: return RoleRewardCommitRetryOutcome.None
+        if (!labyrinthSelectionCommitExpired(committedAt, capturedAt, retryAfterMillis)) {
+            return RoleRewardCommitRetryOutcome.None
+        }
+        if (selectedId !in trustedSlots.values) {
+            return RoleRewardCommitRetryOutcome.None
+        }
+        val elapsedMillis = (capturedAt - committedAt).coerceAtLeast(0L)
+        if (completedRetries >= maxRetries) {
+            return RoleRewardCommitRetryOutcome.Exhausted(
+                selectedId = selectedId,
+                totalClicks = completedRetries + 1,
+                elapsedMillis = elapsedMillis,
+            )
+        }
+        if (!roleRewardRound.notExecuted(token, capturedAt)) {
+            return RoleRewardCommitRetryOutcome.None
+        }
+        RoleRewardCommitRetryOutcome.Rearmed(
+            selectedId = selectedId,
+            attempts = completedRetries + 1,
+            elapsedMillis = elapsedMillis,
+        )
     }
 
 }

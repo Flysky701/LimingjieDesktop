@@ -3,11 +3,16 @@
 -Dsun.stdout.encoding=UTF-8
 -Dsun.stderr.encoding=UTF-8
 -Djava.net.useSystemProxies=true
--Xms64m
+-Xms16m
 -Xmx1536m
-# Give G1 more time for collection before it expands the heap during screenshot bursts.
+# Smaller G1 regions and tighter free ratios return unused heap to Windows much faster
+# while deduplicating repeated UI/log/strategy strings across Supervisor and Workers.
+-XX:G1HeapRegionSize=1m
 -XX:GCTimeRatio=6
-# Return unused heap after image-heavy work; keep the existing growth ceiling.
--XX:MinHeapFreeRatio=10
--XX:MaxHeapFreeRatio=30
--XX:G1PeriodicGCInterval=30000
+-XX:MinHeapFreeRatio=5
+-XX:MaxHeapFreeRatio=20
+-XX:G1PeriodicGCInterval=15000
+-XX:+UseStringDeduplication
+-XX:SoftRefLRUPolicyMSPerMB=25
+-XX:MinMetaspaceFreeRatio=10
+-XX:MaxMetaspaceFreeRatio=30

@@ -302,13 +302,29 @@ class ShopDomainModule internal constructor(
         scrollStage = null
     }
 
-    internal fun onPurchaseCompacted(at: Long) = synchronized(runtime) {
-        if (purchaseCompacted) return@synchronized
+    private fun recordStockCompaction(): Boolean {
+        if (purchaseCompacted) return false
         purchaseCompacted = true
-        revoke("shop_stock_compacted")
         shopRefreshTransaction.stockCompacted()
+        return true
+    }
+
+    internal fun onPurchaseCompacted(at: Long) = synchronized(runtime) {
+        if (!recordStockCompaction()) return@synchronized
+        revoke("shop_stock_compacted")
         refreshButtonEnabled = null
         shopScan.purchased(at)
+    }
+
+    /** Returns the settling interval shared by capture admission and the new shelf scan. */
+    internal fun onImprintRewardClosed(kind: LabyrinthPostEntryActionKind, at: Long): Long? = synchronized(runtime) {
+        if (kind != CLOSE_CHARACTER_JOINED && kind != EVENT_FREE_ROLE_CONFIRM && kind != SELECT_ROLE_REWARD)
+            return@synchronized null
+        recordStockCompaction()
+        // The shelf can flash between purchase completion and the joined popup or role picker.
+        val settleMillis = shopScan.effectiveSettleMillis
+        resetShopScrollState(at + settleMillis)
+        settleMillis
     }
 
     private fun resetLegacyScanPasses() {

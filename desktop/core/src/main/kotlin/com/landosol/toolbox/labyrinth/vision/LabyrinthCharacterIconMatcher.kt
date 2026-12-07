@@ -456,17 +456,23 @@ class LabyrinthCharacterIconMatcher internal constructor(
 
     /** Pearson correlation over the cells retained by the mask, in row-major order. */
     private fun correlation(observed: CenteredChannel, pack: ShortArray, mask: GridMask): Double {
+        val count = mask.count
+        val indices = mask.indices
+        val deltas = observed.deltas
         var sum = 0
-        for (i in 0 until mask.count) sum += pack[mask.indices[i]]
-        // At most 240 integral values <= 510: summing in Int gives exactly the previous Double sum.
-        val mean = sum.toDouble() / mask.count
+        var sumSq = 0L
         var numerator = 0.0
-        var square = 0.0
-        for (i in 0 until mask.count) {
-            val delta = pack[mask.indices[i]] - mean
-            numerator += observed.deltas[i] * delta
-            square += delta * delta
+        var i = 0
+        while (i < count) {
+            val v = pack[indices[i]].toInt()
+            sum += v
+            sumSq += v * v
+            numerator += deltas[i] * v
+            i++
         }
+        // observed.deltas is already zero-mean, so sum(deltas[i] * (v - mean)) == sum(deltas[i] * v).
+        val square = sumSq.toDouble() - (sum.toDouble() * sum) / count
+        if (square <= 0.0) return 0.0
         val denominator = sqrt(observed.square * square)
         return if (denominator <= 1e-9) 0.0 else numerator / denominator
     }

@@ -7,16 +7,27 @@ import com.landosol.toolbox.vision.NativeBitmapCodec
 import com.landosol.toolbox.automation.capture.CapturedFrame
 import com.landosol.toolbox.vision.PixelImage
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTemplateLoader
+import java.lang.ref.SoftReference
+import java.util.WeakHashMap
 
 class LabyrinthEntryTemplateLoader(
     private val context: AppContext,
 ) {
     fun load(): LabyrinthEntryTemplateSet {
+        val key = context.assets.cacheKey
+        synchronized(CACHE) {
+            CACHE[key]?.get()?.let { return it }
+        }
         val required = TEMPLATE_PATHS.mapValues { (_, path) -> loadImage(path) }
         val optional = OPTIONAL_TEMPLATE_PATHS.mapNotNull { (id, path) ->
             runCatching { id to loadImage(path) }.getOrNull()
         }.toMap()
-        return LabyrinthEntryTemplateSet(required + optional)
+        val loaded = LabyrinthEntryTemplateSet(required + optional)
+        synchronized(CACHE) {
+            CACHE[key]?.get()?.let { return it }
+            CACHE[key] = SoftReference(loaded)
+        }
+        return loaded
     }
 
     private fun loadImage(path: String): PixelImage {
@@ -27,6 +38,7 @@ class LabyrinthEntryTemplateLoader(
     }
 
     internal companion object {
+        private val CACHE = WeakHashMap<ClassLoader, SoftReference<LabyrinthEntryTemplateSet>>()
         const val ROOT = "resource-packs/cn-bilibili/vision"
         val TEMPLATE_PATHS = mapOf(
             EntryAnchorId.TITLE_LOGO to "$ROOT/entry_title_logo.bmp",

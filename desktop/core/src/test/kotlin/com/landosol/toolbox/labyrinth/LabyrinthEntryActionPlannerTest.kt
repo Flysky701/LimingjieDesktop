@@ -949,6 +949,80 @@ class LabyrinthEntryActionPlannerTest {
         assertTrue(afterAnnouncement is LabyrinthEntryActionDecision.Wait)
     }
 
+    @Test
+    fun `battle failed requires stable frames before handoff and is ignored during pre labyrinth entry`() {
+        val midRunPlanner = LabyrinthEntryActionPlanner(
+            LabyrinthEntryActionPlannerConfig(stableFrames = 2),
+        )
+        assertTrue(decide(midRunPlanner, LabyrinthEntryPageState.BATTLE_FAILED, 0L) is LabyrinthEntryActionDecision.Wait)
+        val handoff = decide(midRunPlanner, LabyrinthEntryPageState.BATTLE_FAILED, 250L)
+        assertTrue(handoff is LabyrinthEntryActionDecision.Complete)
+        assertEquals(
+            LabyrinthEntryPageState.BATTLE_FAILED,
+            (handoff as LabyrinthEntryActionDecision.Complete).state,
+        )
+
+        val loginPlanner = LabyrinthEntryActionPlanner(
+            LabyrinthEntryActionPlannerConfig(stableFrames = 1, pageActionIntervalMillis = 1L),
+        )
+        assertTrue(decide(loginPlanner, LabyrinthEntryPageState.TITLE_WAITING_TAP, 0L) is LabyrinthEntryActionDecision.Execute)
+        assertTrue(decide(loginPlanner, LabyrinthEntryPageState.HOME, 10L) is LabyrinthEntryActionDecision.Execute)
+        assertTrue(decide(loginPlanner, LabyrinthEntryPageState.BATTLE_FAILED, 20L) is LabyrinthEntryActionDecision.Wait)
+        assertTrue(decide(loginPlanner, LabyrinthEntryPageState.BATTLE_FAILED, 30L) is LabyrinthEntryActionDecision.Wait)
+
+        val resumedPlanner = LabyrinthEntryActionPlanner(
+            LabyrinthEntryActionPlannerConfig(stableFrames = 2, dawnRealmActionIntervalMillis = 1L),
+        )
+        assertTrue(decide(resumedPlanner, LabyrinthEntryPageState.DAWN_REALM_HOME_ACTIVE, 0L) is LabyrinthEntryActionDecision.Wait)
+        assertTrue(decide(resumedPlanner, LabyrinthEntryPageState.DAWN_REALM_HOME_ACTIVE, 10L) is LabyrinthEntryActionDecision.Execute)
+        assertTrue(decide(resumedPlanner, LabyrinthEntryPageState.BATTLE_FAILED, 20L) is LabyrinthEntryActionDecision.Wait)
+        assertTrue(decide(resumedPlanner, LabyrinthEntryPageState.BATTLE_FAILED, 30L) is LabyrinthEntryActionDecision.Complete)
+    }
+
+    @Test
+    fun `unstable home flash does not disarm pre announcement clicks and single unknown flicker spends no click`() {
+        val defaultConfig = LabyrinthEntryActionPlannerConfig()
+        assertTrue(
+            "default pre-announcement click budget should cover full preAnnouncementTimeoutMillis",
+            defaultConfig.maxPreAnnouncementClicks.toLong() * defaultConfig.preAnnouncementClickIntervalMillis >=
+                defaultConfig.preAnnouncementTimeoutMillis,
+        )
+
+        val planner = LabyrinthEntryActionPlanner(
+            LabyrinthEntryActionPlannerConfig(
+                stableFrames = 2,
+                pageActionIntervalMillis = 1L,
+                preAnnouncementClickIntervalMillis = 1L,
+                maxPreAnnouncementClicks = 2,
+            ),
+        )
+        planner.start(0L)
+
+        assertTrue(decide(planner, LabyrinthEntryPageState.TITLE_WAITING_TAP, 0L) is LabyrinthEntryActionDecision.Wait)
+        assertTrue(decide(planner, LabyrinthEntryPageState.TITLE_WAITING_TAP, 10L) is LabyrinthEntryActionDecision.Execute)
+
+        // Single-frame HOME flash before a login overlay must not clear preAnnouncementArmed.
+        assertTrue(decide(planner, LabyrinthEntryPageState.HOME, 20L) is LabyrinthEntryActionDecision.Wait)
+        // Single-frame UNKNOWN dips interleaved with loading must not burn clicks.
+        assertTrue(decide(planner, LabyrinthEntryPageState.UNKNOWN, 30L) is LabyrinthEntryActionDecision.Wait)
+        assertTrue(decide(planner, LabyrinthEntryPageState.GAME_LOADING_PROGRESS, 40L) is LabyrinthEntryActionDecision.Wait)
+        assertTrue(decide(planner, LabyrinthEntryPageState.UNKNOWN, 50L) is LabyrinthEntryActionDecision.Wait)
+
+        // Two consecutive UNKNOWN frames consume the first pre-announcement click.
+        val firstPreClick = decide(planner, LabyrinthEntryPageState.UNKNOWN, 60L)
+        assertTrue(firstPreClick is LabyrinthEntryActionDecision.Execute)
+        assertEquals(
+            LabyrinthEntryActionKind.PRE_ANNOUNCEMENT_CONTINUE,
+            (firstPreClick as LabyrinthEntryActionDecision.Execute).kind,
+        )
+
+        // Stable HOME_ANNOUNCEMENT disarms pre-announcement clicks again.
+        assertTrue(decide(planner, LabyrinthEntryPageState.HOME_ANNOUNCEMENT, 70L) is LabyrinthEntryActionDecision.Wait)
+        assertTrue(decide(planner, LabyrinthEntryPageState.HOME_ANNOUNCEMENT, 80L) is LabyrinthEntryActionDecision.Execute)
+        assertTrue(decide(planner, LabyrinthEntryPageState.UNKNOWN, 90L) is LabyrinthEntryActionDecision.Wait)
+        assertTrue(decide(planner, LabyrinthEntryPageState.UNKNOWN, 100L) is LabyrinthEntryActionDecision.Wait)
+    }
+
     private fun decide(
         planner: LabyrinthEntryActionPlanner,
         state: LabyrinthEntryPageState,

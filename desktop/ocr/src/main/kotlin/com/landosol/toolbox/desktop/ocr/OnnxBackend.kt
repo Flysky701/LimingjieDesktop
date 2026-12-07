@@ -45,6 +45,7 @@ internal class OnnxBackend(
                 options.setMemoryPatternOptimization(false)
                 options.addConfigEntry("session.intra_op.allow_spinning", "0")
                 options.addConfigEntry("session.inter_op.allow_spinning", "0")
+                options.addConfigEntry("session.set_denormal_as_zero", "1")
                 detection = environment.createSession(resource("ch_PP-OCRv5_det_mobile.onnx"), options).also { opened.add(it) }
                 recognition = environment.createSession(resource("ch_PP-OCRv5_rec_mobile_ctc.onnx"), options).also { opened.add(it) }
             }

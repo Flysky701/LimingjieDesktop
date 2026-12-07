@@ -4,6 +4,8 @@ import com.landosol.toolbox.labyrinth.LabyrinthObservedRelic
 import com.landosol.toolbox.labyrinth.LabyrinthRelicChoicePolicy
 import com.landosol.toolbox.labyrinth.LabyrinthRelicMark
 import com.landosol.toolbox.labyrinth.LabyrinthRelicStackLedger
+import com.landosol.toolbox.labyrinth.SELECTION_COMMIT_RETRY_MILLIS
+import com.landosol.toolbox.labyrinth.kernel.reward.RoleRewardCommitRetryOutcome
 import com.landosol.toolbox.labyrinth.vision.EntryPixelRect
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthRelicMatch
@@ -37,5 +39,59 @@ class RewardTailDomainTest {
         runtime.resetSession("next")
         assertFalse(authorization.permit.isCurrent(10))
         assertFalse(reward.roleRewardRound.isCurrent(round))
+    }
+
+    @Test fun expiredRoleSelectionCommitRearmsOnlyWhenTargetStaysVisibleAndRespectsRetryBudget() {
+        val reward = LabyrinthKernelBundle(KernelRuntime()).reward
+        val slots = mapOf("role_reward_left" to "1001", "role_reward_center" to "1002")
+        val token = requireNotNull(reward.roleRewardRound.submit("1001", slots, 1_000L))
+        assertTrue(reward.roleRewardRound.inputFinished(token, 1_100L))
+
+        // Before the commit retry window elapses, keep waiting without unlocking dispatch.
+        assertEquals(
+            RoleRewardCommitRetryOutcome.None,
+            reward.evaluateExpiredRoleSelectionCommit(true, slots, 1_100L + SELECTION_COMMIT_RETRY_MILLIS - 1L, 0, 3),
+        )
+        assertTrue(reward.roleRewardRound.blocksDispatch())
+
+        // If the chosen role is no longer safely visible, never re-arm blindly (a new round may be loading).
+        assertEquals(
+            RoleRewardCommitRetryOutcome.None,
+            reward.evaluateExpiredRoleSelectionCommit(
+                true,
+                mapOf("role_reward_center" to "1002"),
+                1_100L + SELECTION_COMMIT_RETRY_MILLIS,
+                0,
+                3,
+            ),
+        )
+        assertTrue(reward.roleRewardRound.blocksDispatch())
+
+        // Once expired with the chosen role still visible, re-arm the exact same locked target.
+        val rearmed = reward.evaluateExpiredRoleSelectionCommit(
+            true,
+            slots,
+            1_100L + SELECTION_COMMIT_RETRY_MILLIS,
+            0,
+            3,
+        )
+        assertEquals(RoleRewardCommitRetryOutcome.Rearmed("1001", 1, SELECTION_COMMIT_RETRY_MILLIS), rearmed)
+        assertTrue(reward.roleRewardRound.retryReady())
+        assertTrue(reward.roleRewardRound.blocksPlanning())
+        assertFalse(reward.roleRewardRound.blocksDispatch())
+        assertEquals("1001", reward.roleRewardRound.selectedId())
+
+        // Once the retry budget is spent, stop rather than unlocking another tap.
+        val retryToken = requireNotNull(reward.roleRewardRound.submit("1001", slots, 8_000L))
+        assertTrue(reward.roleRewardRound.inputFinished(retryToken, 8_100L))
+        val exhausted = reward.evaluateExpiredRoleSelectionCommit(
+            true,
+            slots,
+            8_100L + SELECTION_COMMIT_RETRY_MILLIS,
+            completedRetries = 3,
+            maxRetries = 3,
+        )
+        assertEquals(RoleRewardCommitRetryOutcome.Exhausted("1001", 4, SELECTION_COMMIT_RETRY_MILLIS), exhausted)
+        assertTrue(reward.roleRewardRound.blocksDispatch())
     }
 }

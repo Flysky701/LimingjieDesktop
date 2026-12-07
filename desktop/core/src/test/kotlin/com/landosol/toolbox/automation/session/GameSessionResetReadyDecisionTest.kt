@@ -85,4 +85,55 @@ class GameSessionResetReadyDecisionTest {
             gameSessionResetReadyDecision(GameSessionResetStage.NAVIGATING_HOME, LabyrinthEntryPageState.ADVENTURE),
         )
     }
+
+    @Test
+    fun `cold start and battle failed planner completions never mark reset ready`() {
+        assertEquals(
+            false,
+            gameSessionResetAcceptsPlannerCompletion(
+                stage = GameSessionResetStage.WAITING_LOGIN,
+                completedState = LabyrinthEntryPageState.BATTLE_FAILED,
+                coldStart = false,
+            ),
+        )
+        assertEquals(
+            false,
+            gameSessionResetAcceptsPlannerCompletion(
+                stage = GameSessionResetStage.WAITING_LOGIN,
+                completedState = LabyrinthEntryPageState.BATTLE_FAILED,
+                coldStart = true,
+            ),
+        )
+        for (midRunPage in listOf(
+            LabyrinthEntryPageState.EVENT_CHOICE,
+            LabyrinthEntryPageState.BATTLE_RESULT,
+            LabyrinthEntryPageState.RUN_CLEAR_RESULT,
+        )) {
+            assertEquals(
+                midRunPage.name,
+                false,
+                gameSessionResetAcceptsPlannerCompletion(
+                    stage = GameSessionResetStage.WAITING_LOGIN,
+                    completedState = midRunPage,
+                    coldStart = true,
+                ),
+            )
+        }
+        assertEquals(
+            true,
+            gameSessionResetAcceptsPlannerCompletion(
+                stage = GameSessionResetStage.WAITING_LOGIN,
+                completedState = LabyrinthEntryPageState.RUN_CLEAR_RESULT,
+                coldStart = false,
+            ),
+        )
+        assertEquals(
+            true,
+            gameSessionResetAcceptsPlannerCompletion(
+                stage = GameSessionResetStage.WAITING_LOGIN,
+                completedState = LabyrinthEntryPageState.DAWN_REALM_HOME_ACTIVE,
+                coldStart = true,
+            ),
+        )
+    }
 }

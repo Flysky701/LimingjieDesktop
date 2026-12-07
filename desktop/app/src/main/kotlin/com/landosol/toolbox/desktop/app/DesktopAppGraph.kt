@@ -604,7 +604,7 @@ class DesktopAppGraph(
                 ?: error((data as? LabyrinthRoleDecisionDataResult.Unavailable)?.reason ?: "角色资料不可用")
             val icons = try {
                 assets.open("resource-packs/cn-bilibili/icons.json").bufferedReader().use {
-                    kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+                    ROLE_RATING_JSON
                         .decodeFromString<com.landosol.toolbox.gamedata.GameIconPackDocument>(it.readText())
                 }
             } catch (_: Exception) { null }
@@ -1533,6 +1533,7 @@ class DesktopAppGraph(
     }
 
     private companion object {
+        val ROLE_RATING_JSON = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
         val ACTIVE_BATCH_STAGES = setOf(
             com.landosol.toolbox.labyrinth.batch.LabyrinthBatchStage.REROLLING,
             com.landosol.toolbox.labyrinth.batch.LabyrinthBatchStage.INVALIDATING_OLD_CLIENT_SESSION,

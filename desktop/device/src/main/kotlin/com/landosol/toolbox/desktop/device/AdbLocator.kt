@@ -2,14 +2,11 @@ package com.landosol.toolbox.desktop.device
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
 import java.net.URI
-import java.net.http.HttpClient
-import java.net.http.HttpRequest
-import java.net.http.HttpResponse
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
-import java.time.Duration
 import java.util.zip.ZipInputStream
 
 object AdbLocator {
@@ -165,23 +162,32 @@ object AdbLocator {
     suspend fun downloadPlatformTools(dataDirectory: Path): AdbLocation = withContext(Dispatchers.IO) {
         val target = dataDirectory.resolve("tools/platform-tools")
         Files.createDirectories(target)
-        val request = HttpRequest.newBuilder(URI("https://dl.google.com/android/repository/platform-tools-latest-windows.zip"))
-            .timeout(Duration.ofMinutes(3)).GET().build()
-        val response = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL).connectTimeout(Duration.ofSeconds(20)).build()
-            .send(request, HttpResponse.BodyHandlers.ofInputStream())
-        if (response.statusCode() != 200) { response.body().close(); throw DeviceOperationException("platform-tools 下载失败（HTTP ${response.statusCode()}）") }
+        val connection = (URI("https://dl.google.com/android/repository/platform-tools-latest-windows.zip").toURL().openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            instanceFollowRedirects = true
+            connectTimeout = 20_000
+            readTimeout = 180_000
+        }
         val required = setOf("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll")
         val extracted = mutableSetOf<String>()
-        ZipInputStream(response.body()).use { zip ->
-            while (true) {
-                val entry = zip.nextEntry ?: break
-                val name = entry.name.removePrefix("platform-tools/")
-                if (!entry.isDirectory && entry.name == "platform-tools/$name" && name in required) {
-                    Files.newOutputStream(target.resolve(name)).use { zip.copyTo(it) }
-                    extracted += name
-                }
-                zip.closeEntry()
+        try {
+            val statusCode = connection.responseCode
+            if (statusCode != HttpURLConnection.HTTP_OK) {
+                throw DeviceOperationException("platform-tools 下载失败（HTTP $statusCode）")
             }
+            ZipInputStream(connection.inputStream.buffered()).use { zip ->
+                while (true) {
+                    val entry = zip.nextEntry ?: break
+                    val name = entry.name.removePrefix("platform-tools/")
+                    if (!entry.isDirectory && entry.name == "platform-tools/$name" && name in required) {
+                        Files.newOutputStream(target.resolve(name)).use { zip.copyTo(it) }
+                        extracted += name
+                    }
+                    zip.closeEntry()
+                }
+            }
+        } finally {
+            connection.disconnect()
         }
         if (extracted != required) throw DeviceOperationException("platform-tools 压缩包缺少所需文件")
         val path = target.resolve("adb.exe")

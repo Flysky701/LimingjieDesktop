@@ -231,6 +231,15 @@ class NodePositionMapper {
         val topologyProtectedRects = actionableTopology.filter {
             it.topologyConfidence >= SEMANTIC_REPAIR_RECT_OWNER_MIN_CONFIDENCE
         } + currentColumnProtectedRects
+        // At a fork one isolated crop supplies neither a column anchor nor a sibling for row
+        // order. Both type-led paths would otherwise use the same crop to prove their own offset.
+        val loneCropAtRouteFork = preferredFutureNodeId != null && preferredFutureNodeId in reachableNodeIds &&
+            reachableNodeIds.size > 1 && topologyResult.observedColumns.singleOrNull()?.nodeCount == 1
+        val candidateClassifications = if (loneCropAtRouteFork) {
+            emptyList()
+        } else {
+            classifications.filter(NodeClassification::isClickable)
+        }
         val preferredTargetSemanticRepair = preferredFutureNodeId?.let { targetId ->
             val target = areaNodes.firstOrNull { it.blockId == targetId }
                 ?.takeIf { targetId in reachableNodeIds }
@@ -239,10 +248,8 @@ class NodePositionMapper {
                 node.blockId in reachableNodeIds && node.blockType == target.blockType
             }
             if (sameTypeReachableNodes.singleOrNull()?.blockId != targetId) return@let null
-            val uniqueVisual = classifications.filter { classification ->
-                classification.isClickable &&
-                    classification.blockType == target.blockType &&
-                    classification.screenRect != null
+            val uniqueVisual = candidateClassifications.filter { classification ->
+                classification.blockType == target.blockType && classification.screenRect != null
             }.singleOrNull() ?: return@let null
             // Uniqueness is not visual evidence: a lone 0.404 background crop must not acquire
             // a route identity just because it has the expected type. Keep activation owned by
@@ -374,7 +381,6 @@ class NodePositionMapper {
                 )
             }
         }
-        val rawClickableClassifications = classifications.filter(NodeClassification::isClickable)
         // The saved route is the action source of truth. A resumed/partially populated map can
         // have an empty or incomplete nextBlockIds list, which must not make the explicit route
         // target disappear from the visual candidates (for example 20303 after 20203). Always
@@ -401,7 +407,6 @@ class NodePositionMapper {
         // clicking an offset/inactive template that happens to match the route type. The route
         // target is still retained in candidateNodeIds, so it will be selected as soon as the
         // real active crop is visible.
-        val candidateClassifications = rawClickableClassifications
         // Transition frames can leave a stale active icon from another node type on the
         // previous visual column. It must not determine the camera offset for the current
         // route branch. Prefer classifications whose type is actually reachable from the

@@ -15,9 +15,11 @@ import com.landosol.toolbox.automation.overlay.AutomationOverlayPresentation
 import com.landosol.toolbox.automation.overlay.AutomationOverlaySessionHandler
 import com.landosol.toolbox.labyrinth.LABYRINTH_ADB_FRAME_INTERVAL_MILLIS
 import com.landosol.toolbox.labyrinth.LabyrinthEntryActionDecision
+import com.landosol.toolbox.labyrinth.LabyrinthEntryActionKind
 import com.landosol.toolbox.labyrinth.LabyrinthEntryActionPlanner
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryFrameResult
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -36,6 +38,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import com.landosol.toolbox.core.logging.AppLogger
+import com.landosol.toolbox.core.logging.LogRedactor
 import com.landosol.toolbox.vision.NativeBitmap
 
 enum class GameSessionResetStatus { IDLE, RUNNING, STOPPED, ERROR }
@@ -128,6 +131,27 @@ internal fun gameSessionResetReadyDecision(
 }
 
 /**
+ * Whether an entry-planner [LabyrinthEntryActionDecision.Complete] may finish the reset workflow.
+ *
+ * A cold-started client after hard-close + reroll must reach Dawn Realm home or the map; mid-run
+ * screens (and color-heuristic [LabyrinthEntryPageState.BATTLE_FAILED] false positives during
+ * login/navigation) must never prematurely mark the reset ready.
+ */
+internal fun gameSessionResetAcceptsPlannerCompletion(
+    stage: GameSessionResetStage,
+    completedState: LabyrinthEntryPageState,
+    coldStart: Boolean,
+): Boolean {
+    if (gameSessionResetReadyDecision(stage, completedState) == GameSessionResetReadyDecision.READY) {
+        return true
+    }
+    if (coldStart || completedState == LabyrinthEntryPageState.BATTLE_FAILED) {
+        return false
+    }
+    return true
+}
+
+/**
  * 会话重置编排：保存本局结果 → 关闭客户端 → 重启 → 等登录 → 主页 → 冒险 →
  * 黎明界 → 就绪下一轮。复用共享自动化会话仲裁、截图帧总线与悬浮窗。
  */
@@ -160,6 +184,16 @@ class GameSessionResetWorkflow(
     // Reset flow operations and the cancellable frame observation share a single slot.
     private val inFlight = AtomicReference<Any?>(null)
     private var foregroundWaitLoggedAt: Long? = null
+    private var lastLoggedPage: LabyrinthEntryPageState? = null
+    private var preAnnouncementActionCount: Int = 0
+    private var lastWaitDiagOcr: String? = null
+    private var lastWaitDiagLoggedAt: Long = Long.MIN_VALUE
+    @Volatile
+    private var lastWaitDiagReason: String? = null
+    @Volatile
+    private var lastObservedOcr: String? = null
+    @Volatile
+    private var lastFrameSummary: String? = null
     private val lastFrameLock = Any()
     private data class RetainedResetFrame(
         val sessionId: AutomationSessionId,
@@ -309,6 +343,13 @@ class GameSessionResetWorkflow(
         pausedDurationMillis = 0L
         inFlight.set(null)
         foregroundWaitLoggedAt = null
+        lastLoggedPage = null
+        preAnnouncementActionCount = 0
+        lastWaitDiagReason = null
+        lastWaitDiagOcr = null
+        lastWaitDiagLoggedAt = Long.MIN_VALUE
+        lastObservedOcr = null
+        lastFrameSummary = null
         stage = GameSessionResetStage.PENDING
         navigationPageSince = null
         reconnectPromptSince = null
@@ -485,6 +526,8 @@ class GameSessionResetWorkflow(
 
             // 4-7. 入口规划器根据识别帧实际点击：标题 → 公告 → 主页 → 冒险 → 黎明界。
             awaitUnpaused(sessionId, activeDeadline)
+            preAnnouncementActionCount = 0
+            entryPlanner.start(activeClock())
             transitionTo(sessionId, GameSessionResetStage.WAITING_LOGIN, "等待登录完成")
             awaitStageReached(sessionId, GameSessionResetStage.READY_FOR_NEXT_ROUND, activeDeadline, entryPlanner)
             awaitUnpaused(sessionId, activeDeadline)
@@ -513,6 +556,12 @@ class GameSessionResetWorkflow(
             throw cancelled
         } catch (error: Exception) {
             val detail = error.message?.takeIf(String::isNotBlank) ?: "未知错误"
+            if (stage != GameSessionResetStage.FAILED && stage != GameSessionResetStage.SESSION_BLOCKED) {
+                debugLog(
+                    "failed stage=$stage page=$lastObservedPage block=${_state.value.lastBlock} " +
+                        "actions=${_state.value.actionCount} reason=$detail${lastDiagnosticSuffix()}",
+                )
+            }
             finishFlow(
                 sessionId = sessionId,
                 status = GameSessionResetStatus.ERROR,
@@ -648,6 +697,7 @@ class GameSessionResetWorkflow(
             if (reconnectRecoveryRequested) {
                 terminateClient(sessionId, activeDeadline)
                 awaitUnpaused(sessionId, activeDeadline)
+                preAnnouncementActionCount = 0
                 entryPlanner.start(activeClock())
                 transitionTo(sessionId, GameSessionResetStage.WAITING_LOGIN, "已从失效弹窗返回标题，等待重新登录")
                 continue
@@ -795,10 +845,15 @@ class GameSessionResetWorkflow(
                     (stage == GameSessionResetStage.PENDING && expiryReconnect)
             if (block != SessionBlockKind.NONE && !expectedExpiryPopup) {
                 if (!observationIsCurrent(sessionId, epoch)) return@launch
+                recordFrameSummary(result)
                 stage = GameSessionResetStage.SESSION_BLOCKED
                 // A session prompt before the title of a hard-closed client most likely means
                 // the old process is still there and just met 6002.
                 val beforeColdStartTitle = coldStartGate?.titleSeen == false
+                debugLog(
+                    "blocked stage=$stage page=${result.observation.state} block=$block " +
+                        "beforeColdStartTitle=$beforeColdStartTitle${lastDiagnosticSuffix()}",
+                )
                 _state.update {
                     it.copy(
                         stage = GameSessionResetStage.SESSION_BLOCKED,
@@ -840,18 +895,31 @@ class GameSessionResetWorkflow(
             if (lastObservedPage != pageState) navigationPageSince = null
             lastObservedPage = pageState
             clientObserved = true
+            recordFrameSummary(result)
             if (stage == GameSessionResetStage.PENDING) {
                 // The flow is still deciding whether termination is needed; look, never act.
                 _state.update { it.copy(message = "识别客户端当前页面：${pageState.name}") }
                 return@launch
             }
+            if (lastLoggedPage != pageState) {
+                lastLoggedPage = pageState
+                debugLog(
+                    "page=${pageState.name} stage=$stage conf=${formatScore(result.observation.confidence)} " +
+                        "top=${formatTopStateScores(result)}",
+                )
+            }
             coldStartGate?.let { gate ->
+                val wasConfirmed = gate.titleSeen
                 when (gate.observe(pageState)) {
-                    ColdStartVerdict.CONFIRMED -> Unit
-                    ColdStartVerdict.PENDING -> if (pageState != LabyrinthEntryPageState.UNKNOWN &&
-                        pageState != LabyrinthEntryPageState.GAME_LOADING_PROGRESS
-                    ) {
-                        _state.update { it.copy(message = "确认冷启动：等待标题页（当前 ${pageState.name}）") }
+                    ColdStartVerdict.CONFIRMED -> if (!wasConfirmed) {
+                        preAnnouncementActionCount = 0
+                        entryPlanner.start(activeClock())
+                        debugLog("cold-start confirmed page=${pageState.name}")
+                    }
+                    ColdStartVerdict.PENDING -> {
+                        val reason = "确认冷启动：等待标题页（当前 ${pageState.name}）"
+                        _state.update { it.copy(message = reason) }
+                        logWaitDiagnostic(stage, pageState, result, reason, observedAt)
                         return@launch
                     }
                     ColdStartVerdict.CLIENT_SURVIVED -> {
@@ -921,6 +989,7 @@ class GameSessionResetWorkflow(
                                     message = decision.label,
                                 )
                             }
+                            logExecutedAction(decision.kind, pageState, _state.value.actionCount)
                             overlayCoordinator.update(sessionId, buildOverlayPresentation(sessionId))
                         }
                         is AutomationActionResult.Rejected ->
@@ -933,11 +1002,19 @@ class GameSessionResetWorkflow(
                 }
                 is LabyrinthEntryActionDecision.Wait -> {
                     _state.update { it.copy(message = decision.reason) }
+                    logWaitDiagnostic(stage, pageState, result, decision.reason, observedAt)
                 }
                 is LabyrinthEntryActionDecision.Complete ->
                     if (observationIsCurrent(sessionId, epoch)) {
-                        if (pageStable) markReady(sessionId, decision.reason)
-                        else setMessage("等待当前页面稳定")
+                        if (!gameSessionResetAcceptsPlannerCompletion(stage, decision.state, coldStartGate != null)) {
+                            val reason = "会话重置忽略非目标完成页：${decision.state.name}"
+                            setMessage(reason)
+                            logWaitDiagnostic(stage, pageState, result, reason, observedAt)
+                        } else if (pageStable) {
+                            markReady(sessionId, decision.reason)
+                        } else {
+                            setMessage("等待当前页面稳定")
+                        }
                     }
                 is LabyrinthEntryActionDecision.Stop ->
                     if (observationIsCurrent(sessionId, epoch)) {
@@ -970,6 +1047,7 @@ class GameSessionResetWorkflow(
 
     private fun markReady(sessionId: AutomationSessionId, message: String) {
         stage = GameSessionResetStage.READY_FOR_NEXT_ROUND
+        debugLog("ready stage=$stage page=$lastObservedPage actions=${_state.value.actionCount} reason=$message")
         _state.update {
             it.copy(
                 stage = GameSessionResetStage.READY_FOR_NEXT_ROUND,
@@ -980,7 +1058,12 @@ class GameSessionResetWorkflow(
     }
 
     private fun markFailed(sessionId: AutomationSessionId, message: String) {
+        val currentStage = stage
         stage = GameSessionResetStage.FAILED
+        debugLog(
+            "failed stage=$currentStage page=$lastObservedPage block=${_state.value.lastBlock} " +
+                "actions=${_state.value.actionCount} reason=$message${lastDiagnosticSuffix()}",
+        )
         _state.update {
             it.copy(
                 stage = GameSessionResetStage.FAILED,
@@ -989,6 +1072,93 @@ class GameSessionResetWorkflow(
         }
         overlayCoordinator.update(sessionId, buildOverlayPresentation(sessionId))
     }
+
+    private fun logExecutedAction(
+        kind: LabyrinthEntryActionKind,
+        pageState: LabyrinthEntryPageState,
+        totalActions: Int,
+    ) {
+        if (kind == LabyrinthEntryActionKind.PRE_ANNOUNCEMENT_CONTINUE) {
+            preAnnouncementActionCount++
+            if (preAnnouncementActionCount == 1 || preAnnouncementActionCount % PRE_ANNOUNCEMENT_ACTION_LOG_STEP == 0) {
+                debugLog("action=${kind.name} page=${pageState.name} preClicks=$preAnnouncementActionCount total=$totalActions")
+            }
+        } else {
+            debugLog("action=${kind.name} page=${pageState.name} total=$totalActions")
+        }
+    }
+
+    private fun recordFrameSummary(result: LabyrinthEntryFrameResult) {
+        val ocr = extractDiagnosticOcrSnippet(result)
+        if (ocr != null) lastObservedOcr = ocr
+        val effectiveOcr = ocr ?: lastObservedOcr
+        val ocrStatus = result.eventOcrDiagnostics?.status
+        val dialogError = result.shopRefreshDialog?.isErrorPrompt == true
+        lastFrameSummary = buildString {
+            append("conf=").append(formatScore(result.observation.confidence))
+            append(" top=").append(formatTopStateScores(result))
+            if (dialogError) append(" dialogError=true")
+            if (ocrStatus != null && ocr != null) append(" ocrStatus=").append(ocrStatus)
+            if (effectiveOcr != null) append(" ocr=\"").append(effectiveOcr).append('"')
+        }
+    }
+
+    private fun logWaitDiagnostic(
+        currentStage: GameSessionResetStage,
+        pageState: LabyrinthEntryPageState,
+        result: LabyrinthEntryFrameResult,
+        reason: String,
+        nowMillis: Long,
+    ) {
+        val ocr = extractDiagnosticOcrSnippet(result)
+        val reasonChanged = reason != lastWaitDiagReason
+        val newOcr = ocr != null && ocr != lastWaitDiagOcr
+        val intervalElapsed = lastWaitDiagLoggedAt == Long.MIN_VALUE ||
+            nowMillis - lastWaitDiagLoggedAt >= STALL_DIAG_LOG_MILLIS
+        if (!reasonChanged && !newOcr && !intervalElapsed) return
+        lastWaitDiagReason = reason
+        if (ocr != null) lastWaitDiagOcr = ocr
+        lastWaitDiagLoggedAt = nowMillis
+        val ocrStatus = result.eventOcrDiagnostics?.status
+        debugLog(
+            buildString {
+                append("wait stage=").append(currentStage)
+                append(" page=").append(pageState.name)
+                append(" reason=").append(reason)
+                append(" top=").append(formatTopStateScores(result))
+                if (result.shopRefreshDialog?.isErrorPrompt == true) append(" dialogError=true")
+                if (ocrStatus != null && ocr != null) append(" ocrStatus=").append(ocrStatus)
+                if (ocr != null) append(" ocr=\"").append(ocr).append('"')
+            },
+        )
+    }
+
+    private fun lastDiagnosticSuffix(): String = buildString {
+        lastWaitDiagReason?.let { append(" lastWait=").append(it) }
+        lastFrameSummary?.let { append(' ').append(it) }
+    }
+
+    private fun extractDiagnosticOcrSnippet(result: LabyrinthEntryFrameResult): String? {
+        val raw = result.shopRefreshDialog?.text?.takeIf(String::isNotBlank)
+            ?: result.eventOcrDiagnostics?.rawText?.takeIf(String::isNotBlank)
+            ?: return null
+        val collapsed = raw.replace(WHITESPACE_REGEX, " ").trim()
+        if (collapsed.isEmpty()) return null
+        return LogRedactor.redact(collapsed).take(MAX_LOG_OCR_CHARS)
+    }
+
+    private fun formatTopStateScores(result: LabyrinthEntryFrameResult): String {
+        val top = result.observation.stateScores.entries
+            .asSequence()
+            .filter { it.value > 0.0 }
+            .sortedByDescending { it.value }
+            .take(TOP_SCORE_LOG_LIMIT)
+            .toList()
+        if (top.isEmpty()) return "none"
+        return top.joinToString(",") { (state, score) -> "${state.name}:${formatScore(score)}" }
+    }
+
+    private fun formatScore(score: Double): String = String.format(Locale.US, "%.2f", score)
 
     private suspend fun transitionTo(
         sessionId: AutomationSessionId,
@@ -1125,6 +1295,11 @@ class GameSessionResetWorkflow(
         const val OWNER = "game-session-reset"
         const val FRAME_POLL_MILLIS = 250L
         const val FOREGROUND_WAIT_LOG_MILLIS = 5_000L
+        const val STALL_DIAG_LOG_MILLIS = 15_000L
+        const val PRE_ANNOUNCEMENT_ACTION_LOG_STEP = 5
+        const val MAX_LOG_OCR_CHARS = 120
+        const val TOP_SCORE_LOG_LIMIT = 3
+        val WHITESPACE_REGEX = Regex("\\s+")
         const val CHANNEL_PROMPT_POLL_MILLIS = 500L
         /** How long one sighting keeps frame actions away from the dialog; > one poll interval. */
         const val CHANNEL_PROMPT_HOLD_MILLIS = 1_500L

@@ -18,11 +18,13 @@ object DeviceParsers {
     }.toList()
 
     internal enum class FocusReason { MissingFields, MissingDisplay, WrongDisplay, ConflictingDisplays, ConflictingWindows, UnrecognizedWindow, NoFocus }
+    internal enum class FocusConflict { CurrentFocusNullAndWindow, CurrentFocusPackages, FocusedAppCandidates }
 
     internal data class ForegroundDetail(
         val packageName: String? = null,
         val displayId: Int? = null,
         val reason: FocusReason? = null,
+        val conflict: FocusConflict? = null,
     )
 
     private class DisplayFocus {
@@ -31,7 +33,7 @@ object DeviceParsers {
 
         fun resolve(displayId: Int?, allowAppFallback: Boolean = true): ForegroundDetail {
             if (windows.isNotEmpty() && windows.any { it != "null" }) {
-                if ("null" in windows) return ForegroundDetail(displayId = displayId, reason = FocusReason.ConflictingWindows)
+                if ("null" in windows) return conflict(displayId, FocusConflict.CurrentFocusNullAndWindow)
                 val packages = windows.map {
                     component.matchEntire(it)?.let { match -> return@map match.groupValues[1] }
                     val window = currentWindow.matchEntire(it) ?: return@map null
@@ -40,17 +42,20 @@ object DeviceParsers {
                 }.distinct()
                 return when {
                     null in packages -> ForegroundDetail(displayId = displayId, reason = FocusReason.UnrecognizedWindow)
-                    packages.size != 1 -> ForegroundDetail(displayId = displayId, reason = FocusReason.ConflictingWindows)
+                    packages.size != 1 -> conflict(displayId, FocusConflict.CurrentFocusPackages)
                     else -> ForegroundDetail(packages.single(), displayId)
                 }
             }
             val packages = if (allowAppFallback) {
                 apps.map { (focusedActivity.find(it) ?: component.matchEntire(it))?.groupValues?.get(1) }.distinct()
             } else emptyList()
-            if (packages.size > 1) return ForegroundDetail(displayId = displayId, reason = FocusReason.ConflictingWindows)
+            if (packages.size > 1) return conflict(displayId, FocusConflict.FocusedAppCandidates)
             val packageName = packages.singleOrNull()
             return ForegroundDetail(packageName, displayId, FocusReason.NoFocus.takeIf { packageName == null })
         }
+
+        private fun conflict(displayId: Int?, source: FocusConflict) =
+            ForegroundDetail(displayId = displayId, reason = FocusReason.ConflictingWindows, conflict = source)
     }
 
     internal const val DEFAULT_DISPLAY_ID = 0
@@ -73,11 +78,18 @@ object DeviceParsers {
         val focus = mutableMapOf<Int?, DisplayFocus>()
         var display: Int? = null
         var inHistoricalSection = false
+        var expectAnrDisplayHeader = false
         for (line in text.lineSequence()) {
             val trimmed = line.trimStart()
             if (historicalSection.containsMatchIn(trimmed)) {
                 inHistoricalSection = true
+                expectAnrDisplayHeader = trimmed.trimEnd().equals("Last ANR continued", ignoreCase = true)
             } else if (trimmed.startsWith("WINDOW MANAGER", ignoreCase = true)) {
+                // Android 12 embeds a normal display header inside its saved ANR snapshot.
+                val nestedAnrDisplay = expectAnrDisplayHeader &&
+                    trimmed.startsWith("WINDOW MANAGER DISPLAY CONTENTS", ignoreCase = true)
+                expectAnrDisplayHeader = false
+                if (nestedAnrDisplay) continue
                 inHistoricalSection = false
                 display = null
             }

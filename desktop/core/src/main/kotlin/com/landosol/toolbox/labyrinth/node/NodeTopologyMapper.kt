@@ -4,7 +4,6 @@ import com.landosol.toolbox.labyrinth.vision.EntryPixelRect
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
 import kotlinx.serialization.Serializable
 import kotlin.math.abs
-import kotlin.math.min
 
 @Serializable
 enum class NodeTopologyBindingKind {
@@ -287,6 +286,10 @@ class NodeTopologyMapper {
                     } else {
                         -abs(clickableCount - reachableCount) * REACHABLE_COUNT_MISMATCH_PENALTY
                     }
+                } else if (reachableNodeIds.isNotEmpty() && logicalColumn <= currentColumn && clickableCount > 1) {
+                    // A visited node can still glow. Several active siblings are evidence for
+                    // the reachable column, even if the previous column has the same slot count.
+                    score -= (clickableCount - 1) * REACHABLE_COUNT_MISMATCH_PENALTY
                 }
                 if (logicalColumn == preferredColumn) {
                     score += PREFERRED_COLUMN_SCORE
@@ -330,12 +333,11 @@ class NodeTopologyMapper {
                 } else if (spacingPerLogicalColumnInNodeWidths <= MAX_COLUMN_SPACING_NODE_WIDTH_RATIO) {
                     score += COLUMN_SPACING_MATCH_SCORE
                 } else {
-                    val distanceFromValidRange =
-                        spacingPerLogicalColumnInNodeWidths - MAX_COLUMN_SPACING_NODE_WIDTH_RATIO
-                    score -= min(
-                        COLUMN_SPACING_MAX_PENALTY,
-                        distanceFromValidRange * COLUMN_SPACING_PENALTY_PER_NODE_WIDTH,
-                    )
+                    // Subtract the excess from the in-range score. Dropping the entire bonus
+                    // at the boundary lets one wide gap outweigh a complete reachable column.
+                    val excess = spacingPerLogicalColumnInNodeWidths - MAX_COLUMN_SPACING_NODE_WIDTH_RATIO
+                    score += (COLUMN_SPACING_MATCH_SCORE - excess * COLUMN_SPACING_PENALTY_PER_NODE_WIDTH)
+                        .coerceAtLeast(-COLUMN_SPACING_MAX_PENALTY)
                 }
             }
             matchedLogicalColumns.firstOrNull()?.let { first ->

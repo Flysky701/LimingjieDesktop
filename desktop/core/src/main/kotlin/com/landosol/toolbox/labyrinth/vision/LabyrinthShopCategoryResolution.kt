@@ -1,5 +1,7 @@
 package com.landosol.toolbox.labyrinth.vision
 
+import com.landosol.toolbox.core.AppAssets
+
 /**
  * Per visible title, at most three crop variants. Reads advance on completion, with backstops
  * for a silent engine and for repeated fingerprint changes that invalidate the reads.
@@ -118,14 +120,19 @@ internal class LabyrinthShopCategoryResolution {
     fun resolve(item: LabyrinthShopItemMatch, text: String?, evidenceId: Long?, attempt: Int): LabyrinthShopItemMatch {
         val imprint = LabyrinthShopItemText.looksLikeRoleImprint(text)
         val label = LabyrinthShopItemText.roleImprintLabel(text)
-        val ready = imprint || (!text.isNullOrBlank() && item.relicMatch?.recognized == true)
+        val relicMatch = when {
+            imprint -> null
+            text.isNullOrBlank() -> item.relicMatch
+            else -> resolveRelic(item, text)
+        }
+        val ready = imprint || (!text.isNullOrBlank() && relicMatch?.recognized == true)
         return item.copy(
             kind = when {
                 imprint -> LabyrinthShopItemKind.ROLE_IMPRINT
                 ready -> LabyrinthShopItemKind.RELIC
                 else -> LabyrinthShopItemKind.UNKNOWN
             },
-            relicMatch = if (imprint) null else item.relicMatch,
+            relicMatch = relicMatch,
             roleImprintLabel = label,
             imprintLabelPending = false,
             choiceRoleImprint = imprint && LabyrinthShopItemText.isChoiceRoleImprint(text),
@@ -140,10 +147,39 @@ internal class LabyrinthShopCategoryResolution {
         )
     }
 
+    private fun resolveRelic(item: LabyrinthShopItemMatch, text: String): LabyrinthRelicMatch? {
+        val match = item.relicMatch ?: return null
+        if (match.recognized) return match
+        val candidateId = match.suspectedRelicId?.takeIf { match.confidence >= item.minRelicConfidence } ?: return match
+        val relic = relicsByTitle[LabyrinthShopItemText.withoutWhitespace(text)]?.singleOrNull()
+            ?.takeIf { it.id == candidateId } ?: return match
+        return match.copy(
+            relicId = relic.id,
+            displayName = relic.name,
+            attribute = relic.templateAttribute(),
+            attributeBonus = relic.markBonus,
+            effect = relic.effect,
+            rarity = relic.rarity.toIntOrNull() ?: 0,
+        )
+    }
+
     companion object {
         const val MAX_ATTEMPTS = 3
         private const val MAX_FINGERPRINT_TRANSITIONS = 3
         private const val SLOT_JITTER_BUDGET_MILLIS = 10_000L
+
+        private val relicsByTitle by lazy {
+            // The workbook carries the Japanese name. Include the exact title seen in the CN shop.
+            val cnTitles = mapOf("21001" to "流烈耳饰")
+            LabyrinthRelicTemplateLoader(AppAssets()).loadRelics().flatMap { relic ->
+                listOfNotNull(relic.name, cnTitles[relic.id])
+                    .map(LabyrinthShopItemText::withoutWhitespace)
+                    .filter(String::isNotEmpty)
+                    .distinct()
+                    .map { title -> title to relic }
+            }.groupBy({ it.first }, { it.second })
+        }
+
         /**
          * How long the whole OCR engine may produce nothing before a waiting title gives up its
          * current crop. Roughly three times the slowest single read observed on the reporting

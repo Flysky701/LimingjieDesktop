@@ -149,24 +149,31 @@ class AdbDeviceServiceTest {
         val dispatcher = StandardTestDispatcher()
         val calls = CopyOnWriteArrayList<String>()
         val events = CopyOnWriteArrayList<String>()
-        var filtered: AdbResult = FakeAdb.success("")
-        var combinedWindow = "Display #0"
+        val windowOk = "__LIMINGJIE_WINDOW_OK__"
+        val warning = "warning: private title"
+        fun completedWindow(window: String) = "$window\n$windowOk\n"
+        var filtered: AdbResult = FakeAdb.success("$windowOk\n")
+        var combinedWindow = "$windowOk\n"
+        var combinedBoot = boot
+        var combinedExitCode = 0
+        var elapsedNanos = 0L
         val adb = ProcessAdbExecutor("fixture", AdbProcessFactory { command ->
             val args = command.drop(if (command.getOrNull(1) == "-s") 3 else 1)
             val shell = args.firstOrNull() == "shell"
             val remote = args.getOrNull(1).orEmpty()
             val result = when {
-                shell && AdbDeviceService.COMBINED_GUARD_MARKER in remote -> {
+                args == listOf("shell", AdbDeviceService.COMBINED_ACTION_GUARD_COMMAND) -> {
                     calls += "combined"
-                    FakeAdb.success("$boot\n${AdbDeviceService.COMBINED_GUARD_MARKER}\n$combinedWindow")
+                    val output = "$combinedBoot\n${AdbDeviceService.COMBINED_GUARD_MARKER}\n$combinedWindow"
+                    AdbResult.Success(combinedExitCode, output.replace("\n", "\r\n").toByteArray(), warning)
                 }
-                shell && "grep -E" in remote -> {
+                args == listOf("shell", AdbDeviceService.FOREGROUND_FILTER_COMMAND) -> {
                     calls += "filtered"
                     filtered
                 }
                 shell && remote == "'dumpsys' 'window'" -> {
                     calls += "full"
-                    FakeAdb.success(fixture.window)
+                    FakeAdb.success(fixture.window).copy(stderr = warning)
                 }
                 shell && remote.startsWith("'input'") -> {
                     calls += "input"
@@ -179,9 +186,12 @@ class AdbDeviceServiceTest {
             }
             object : Process() {
                 override fun getInputStream() = ((result as? AdbResult.Success)?.stdout ?: byteArrayOf()).inputStream()
-                override fun getErrorStream() = ((result as? AdbResult.Failure)?.detail.orEmpty()).byteInputStream()
+                override fun getErrorStream() = when (result) {
+                    is AdbResult.Failure -> result.detail
+                    is AdbResult.Success -> result.stderr
+                }.byteInputStream()
                 override fun getOutputStream(): OutputStream = OutputStream.nullOutputStream()
-                override fun exitValue() = if (result is AdbResult.Success) 0 else 1
+                override fun exitValue() = (result as? AdbResult.Success)?.exitCode ?: 1
                 override fun waitFor() = exitValue()
                 override fun destroy() = Unit
             }
@@ -191,13 +201,14 @@ class AdbDeviceServiceTest {
             adb, root, emptySet(), events::add, {}, TouchConnectionFactory { _, _, _ -> RecordingTouch() },
             UserResourceLeases(root.resolve("user-runtime")), expectedBootId = null,
             verifiedPackageCache = root.resolve("verified-packages"), backgroundDispatcher = dispatcher,
-            clockNanos = System::nanoTime,
+            clockNanos = { System.nanoTime() + elapsedNanos },
         ).use { device ->
             try {
                 device.connect("fixture", TouchMode.Compatibility)
                 assertTrue(device.state.value is DeviceConnectionState.Ready)
                 assertEquals(FakeAdb.GAME, device.queryForeground())
                 assertEquals(listOf("filtered", "full"), calls.toList())
+                assertTrue(events.last().contains("filtered=MissingFields"))
                 calls.clear()
                 filtered = AdbResult.Failure(AdbFailureKind.NonZeroExit, "private title")
                 assertEquals(FakeAdb.GAME, device.queryForeground())
@@ -211,20 +222,99 @@ class AdbDeviceServiceTest {
                 assertEquals(TouchResult.Rejected("游戏不在前台"), device.tap(1f, 2f, FakeAdb.GAME))
                 assertEquals(listOf("combined", "full"), calls.toList())
                 calls.clear()
-                combinedWindow = "mCurrentFocus=Window{abc u0 StatusBar}"
+                combinedWindow = completedWindow("mCurrentFocus=Window{abc u0 StatusBar}")
                 fixture.window = "mCurrentFocus=Window{abc u0 ${FakeAdb.GAME}/.Main}"
                 assertEquals(TouchResult.Rejected("游戏不在前台"), device.tap(1f, 2f, FakeAdb.GAME))
                 assertEquals(listOf("combined"), calls.toList())
                 calls.clear()
-                combinedWindow = """
+
+                val windowDumpPrefix = """
+                    WINDOW MANAGER LAST ANR (dumpsys window lastanr)
+                    Last ANR continued
+                    WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)
+                      Display: mDisplayId=0 rootTasks=4
+                      mCurrentFocus=null
+                      mFocusedApp=ActivityRecord{old u0 com.android.launcher/.Home t1}
+                    WINDOW MANAGER POLICY STATE (dumpsys window policy)
+                    WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)
+                      Display: mDisplayId=0 rootTasks=5
+                """.trimIndent()
+                val gameFocus = "mCurrentFocus=Window{live u0 ${FakeAdb.GAME}/.Main}"
+                val gameApp = "mFocusedApp=ActivityRecord{live u0 ${FakeAdb.GAME}/.Main t2}"
+                combinedWindow = completedWindow("$windowDumpPrefix\n$gameFocus\n$gameApp")
+                filtered = FakeAdb.success(combinedWindow.replace("\n", "\r\n") + "\r\n").copy(stderr = warning)
+                assertEquals(FakeAdb.GAME, device.queryForeground())
+                assertEquals(listOf("filtered"), calls.toList())
+                calls.clear()
+                assertEquals(TouchResult.Completed, device.tap(1f, 2f, FakeAdb.GAME))
+                assertEquals(listOf("combined", "input"), calls.toList())
+                calls.clear()
+
+                val foreignWindows = listOf(
+                    "mCurrentFocus=Window{live u0 com.android.settings/.Settings}\n" +
+                        "mFocusedApp=ActivityRecord{live u0 com.android.settings/.Settings t3}",
+                    "mCurrentFocus=Window{live u0 com.example.overlay/.Dialog}\n$gameApp",
+                    "mCurrentFocus=Window{live u0 com.android.inputmethod.latin/.LatinIME}\n$gameApp",
+                    "$gameFocus\nmCurrentFocus=Window{other u0 com.example.overlay/.Dialog}\n$gameApp",
+                )
+                for (liveFocus in foreignWindows) {
+                    combinedWindow = completedWindow("$windowDumpPrefix\n$liveFocus")
+                    assertEquals(TouchResult.Rejected("游戏不在前台"), device.tap(1f, 2f, FakeAdb.GAME))
+                    assertEquals(listOf("combined"), calls.toList())
+                    calls.clear()
+                }
+
+                combinedWindow = completedWindow("""
                     mFocusedDisplayId=1
                     Display #0
                       mCurrentFocus=Window{abc u0 ${FakeAdb.GAME}/.Main}
                     Display #1
                       mCurrentFocus=Window{def u0 com.android.launcher/.Home}
-                """.trimIndent()
+                """.trimIndent())
                 assertEquals(TouchResult.Rejected("游戏不在前台"), device.tap(1f, 2f, "com.android.launcher"))
                 assertEquals(listOf("combined"), calls.toList())
+                calls.clear()
+
+                fixture.window = "mCurrentFocus=null\nmFocusedApp=null"
+                for (partialWindow in listOf(gameFocus, "$gameFocus $windowOk", "$gameFocus\n$windowOk\n$gameApp")) {
+                    filtered = FakeAdb.success(partialWindow)
+                    elapsedNanos += 5_000_000_000L
+                    assertNull(device.queryForeground())
+                    assertEquals(listOf("filtered", "full"), calls.toList())
+                    assertTrue(events.last().contains("reason=NoFocus filtered=NonZeroExit"))
+                    calls.clear()
+                }
+
+                combinedWindow = gameFocus
+                elapsedNanos += 5_000_000_000L
+                assertEquals(TouchResult.Rejected("游戏不在前台"), device.tap(1f, 2f, FakeAdb.GAME))
+                assertEquals(listOf("combined", "full"), calls.toList())
+                assertTrue(events.last().contains("reason=NoFocus combined=NonZeroExit"))
+                calls.clear()
+
+                val timeoutMarker = "*** SERVICE 'window' DUMP TIMEOUT (10000ms) EXPIRED ***"
+                filtered = FakeAdb.success(completedWindow("$gameFocus\n  $timeoutMarker"))
+                fixture.window = "$gameFocus\n$timeoutMarker"
+                elapsedNanos += 5_000_000_000L
+                assertNull(device.queryForeground())
+                assertEquals(listOf("filtered", "full"), calls.toList())
+                assertTrue(events.last().contains("reason=Timeout filtered=Timeout"))
+                calls.clear()
+
+                combinedWindow = completedWindow(gameFocus)
+                combinedExitCode = 7
+                elapsedNanos += 5_000_000_000L
+                assertEquals(TouchResult.Rejected("游戏不在前台"), device.tap(1f, 2f, FakeAdb.GAME))
+                assertEquals(listOf("combined", "full"), calls.toList())
+                assertTrue(events.last().contains("reason=Timeout combined=NonZeroExit"))
+                calls.clear()
+
+                combinedExitCode = 0
+                combinedBoot = "99999999-2222-3333-4444-555555555555"
+                elapsedNanos += 5_000_000_000L
+                assertEquals(TouchResult.Rejected("游戏不在前台"), device.tap(1f, 2f, FakeAdb.GAME))
+                assertEquals(listOf("combined", "filtered", "full"), calls.toList())
+                assertTrue(events.last().contains("reason=Timeout filtered=Timeout"))
                 assertTrue(events.none { "private title" in it || "StatusBar" in it })
             } finally {
                 // The monitor is kept off this test's dispatcher until its queued start is cancelled.

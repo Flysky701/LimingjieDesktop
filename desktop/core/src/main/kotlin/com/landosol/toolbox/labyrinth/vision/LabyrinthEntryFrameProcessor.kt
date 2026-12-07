@@ -710,8 +710,9 @@ class LabyrinthEntryFrameProcessor(
                         // reuse its old viewport evidence either.
                         nodeClassifier.resetTracking()
                         nodeSearchMode = "final-boss-platform"
+                        ensurePreparedFrame()
                         bossPlatformNanos = measureNanoTime {
-                            finalBossPlatforms = finalBossPlatformLocator.locate(frame)
+                            finalBossPlatforms = finalBossPlatformLocator.locate(frame, sharedFrameFeatures = matcher)
                             finalBossPlatformCandidates = finalBossPlatformLocator.lastCandidates
                         }
                         nodeEvidenceSource = com.landosol.toolbox.labyrinth.node.NodeFrameEvidenceSource.FINAL_BOSS_PLATFORM
@@ -1303,30 +1304,70 @@ class GradientTemplateMatcher(
         var luminanceProduct = 0.0
         val count = points.size
         var index = 0
-        while (index < count) {
-            val at = rectBase + if (offsets != null) offsets[index] else {
-                val point = points[index]
-                rows[point and 0xffff] + xs[point ushr 16]
-            }
-            val gradient: Double
-            val light: Double
-            if (features != null) {
-                gradient = features.gradients[at].toDouble()
-                light = (features.lights[at].toInt() and 255).toDouble()
+        if (features != null) {
+            val featureGradients = features.gradients
+            val featureLights = features.lights
+            if (offsets != null) {
+                while (index < count) {
+                    val at = rectBase + offsets[index]
+                    val gradient = featureGradients[at].toDouble()
+                    val light = (featureLights[at].toInt() and 255).toDouble()
+                    observedSum += gradient
+                    observedSquares += gradient * gradient
+                    gradientProduct += gradient * centeredGradients[index]
+                    luminanceSum += light
+                    luminanceSquares += light * light
+                    luminanceProduct += light * centeredLuminances[index]
+                    index++
+                }
             } else {
-                val pixels = frame.pixels
-                // map() keeps every point at least one pixel inside the window.
-                gradient = (abs(luminance(pixels[at + 1]) - luminance(pixels[at - 1])) +
-                    abs(luminance(pixels[at + frame.width]) - luminance(pixels[at - frame.width]))).toDouble()
-                light = luminance(pixels[at]).toDouble()
+                while (index < count) {
+                    val point = points[index]
+                    val at = rectBase + rows[point and 0xffff] + xs[point ushr 16]
+                    val gradient = featureGradients[at].toDouble()
+                    val light = (featureLights[at].toInt() and 255).toDouble()
+                    observedSum += gradient
+                    observedSquares += gradient * gradient
+                    gradientProduct += gradient * centeredGradients[index]
+                    luminanceSum += light
+                    luminanceSquares += light * light
+                    luminanceProduct += light * centeredLuminances[index]
+                    index++
+                }
             }
-            observedSum += gradient
-            observedSquares += gradient * gradient
-            gradientProduct += gradient * centeredGradients[index]
-            luminanceSum += light
-            luminanceSquares += light * light
-            luminanceProduct += light * centeredLuminances[index]
-            index++
+        } else {
+            val pixels = frame.pixels
+            val frameWidth = frame.width
+            if (offsets != null) {
+                while (index < count) {
+                    val at = rectBase + offsets[index]
+                    val gradient = (abs(luminance(pixels[at + 1]) - luminance(pixels[at - 1])) +
+                        abs(luminance(pixels[at + frameWidth]) - luminance(pixels[at - frameWidth]))).toDouble()
+                    val light = luminance(pixels[at]).toDouble()
+                    observedSum += gradient
+                    observedSquares += gradient * gradient
+                    gradientProduct += gradient * centeredGradients[index]
+                    luminanceSum += light
+                    luminanceSquares += light * light
+                    luminanceProduct += light * centeredLuminances[index]
+                    index++
+                }
+            } else {
+                while (index < count) {
+                    val point = points[index]
+                    val at = rectBase + rows[point and 0xffff] + xs[point ushr 16]
+                    val gradient = (abs(luminance(pixels[at + 1]) - luminance(pixels[at - 1])) +
+                        abs(luminance(pixels[at + frameWidth]) - luminance(pixels[at - frameWidth]))).toDouble()
+                    val light = luminance(pixels[at]).toDouble()
+                    observedSum += gradient
+                    observedSquares += gradient * gradient
+                    gradientProduct += gradient * centeredGradients[index]
+                    luminanceSum += light
+                    luminanceSquares += light * light
+                    luminanceProduct += light * centeredLuminances[index]
+                    index++
+                }
+            }
         }
         fun normalized(product: Double, sum: Double, squares: Double, denominator: Double): Double {
             val variance = squares - sum * sum / count

@@ -599,16 +599,20 @@ class AdbDeviceService internal constructor(
         return queryLiveForeground(value, filtered = adb is ProcessAdbExecutor)
     }
 
-    /** Returns null when boot could not be verified, so the caller runs the normal transport guard. */
-    private suspend fun queryCombinedActionGuard(value: Session): Pair<Boolean, String?>? {
+    private data class CombinedForeground(val foreground: String? = null, val failure: AdbFailureKind? = null)
+
+    /** Falls back to the normal transport guard if the command fails or cannot verify boot. */
+    private suspend fun queryCombinedActionGuard(value: Session): CombinedForeground? {
         if (adb !is ProcessAdbExecutor || !value.lease.isValid || value.capturePaused) return null
         if (value.touchMode == TouchMode.MaaTouch && value.touch?.alive != true) return null
         val probe = value.foregroundProbes.incrementAndGet()
         val started = clockNanos()
-        val result = adb.shell(value.serial, listOf("sh", "-c", COMBINED_ACTION_GUARD_COMMAND), 3000)
-        val text = (result as? AdbResult.Success)?.text() ?: return null
+        val result = adb.execute(listOf("shell", COMBINED_ACTION_GUARD_COMMAND), value.serial, 3000)
+            .windowDump(requireCompletion = true)
+        result.failure?.let { return CombinedForeground(failure = it) }
+        val text = result.text ?: return null
         val window = combinedGuardWindow(text, value.bootId) ?: return null
-        return true to queryLiveForeground(value, filtered = true, combinedWindow = window, probe = probe, started = started)
+        return CombinedForeground(queryLiveForeground(value, filtered = true, combinedWindow = window, probe = probe, started = started))
     }
 
     private suspend fun queryLiveForeground(
@@ -617,27 +621,31 @@ class AdbDeviceService internal constructor(
         combinedWindow: String? = null,
         probe: Long = value.foregroundProbes.incrementAndGet(),
         started: Long = clockNanos(),
+        combinedFailure: AdbFailureKind? = null,
     ): String? {
         if (session !== value) return null
         var filteredFailure: String? = null
         var failure: AdbFailureKind? = null
         var detail: DeviceParsers.ForegroundDetail? = null
         if (filtered) {
-            val result = if (combinedWindow == null) adb.shell(value.serial, listOf("sh", "-c", FOREGROUND_FILTER_COMMAND), 3000) else null
-            val window = combinedWindow ?: (result as? AdbResult.Success)?.text()
+            val result = if (combinedWindow == null) {
+                adb.execute(listOf("shell", FOREGROUND_FILTER_COMMAND), value.serial, 3000)
+                    .windowDump(requireCompletion = true)
+            } else null
+            val window = combinedWindow ?: result?.text
             detail = window?.let { DeviceParsers.parseForegroundDetail(it, DeviceParsers.DEFAULT_DISPLAY_ID) }
             if (detail == null || detail.reason == DeviceParsers.FocusReason.MissingFields) {
-                filteredFailure = (result as? AdbResult.Failure)?.kind?.name ?: DeviceParsers.FocusReason.MissingFields.name
+                filteredFailure = result?.failure?.name ?: DeviceParsers.FocusReason.MissingFields.name
             }
         }
         // Retry a missing or failed filter once. An observed overlay or conflicting display is authoritative.
         if (!filtered || filteredFailure != null) {
             if (session !== value) return null
-            val result = adb.shell(value.serial, listOf("dumpsys", "window"), 3000)
-            detail = (result as? AdbResult.Success)?.text()?.let {
+            val result = adb.shell(value.serial, listOf("dumpsys", "window"), 3000).windowDump()
+            detail = result.text?.let {
                 DeviceParsers.parseForegroundDetail(it, DeviceParsers.DEFAULT_DISPLAY_ID)
             }
-            failure = (result as? AdbResult.Failure)?.kind
+            failure = result.failure
         }
         val observed = detail?.packageName
         val diagnostic = synchronized(value) {
@@ -652,16 +660,36 @@ class AdbDeviceService internal constructor(
             }
             val now = clockNanos()
             val last = value.lastForegroundDiagnostic
-            if ((observed == null || filteredFailure != null) &&
+            if ((observed == null || filteredFailure != null || combinedFailure != null) &&
                 (last == null || now - last >= FOREGROUND_DIAGNOSTIC_INTERVAL_NANOS)
             ) {
                 value.lastForegroundDiagnostic = now
                 "前台核验 package=$observed display=${detail?.displayId} reason=${failure?.name ?: detail?.reason?.name ?: "Resolved"}" +
+                    (detail?.conflict?.let { " conflict=${it.name}" } ?: "") +
+                    (combinedFailure?.let { " combined=${it.name}" } ?: "") +
                     (filteredFailure?.let { " filtered=$it" } ?: "")
             } else null
         }
         diagnostic?.let(::emit)
         return observed.takeIf { session === value }
+    }
+
+    private data class WindowDump(val text: String? = null, val failure: AdbFailureKind? = null)
+
+    private fun AdbResult.windowDump(requireCompletion: Boolean = false): WindowDump = when (this) {
+        is AdbResult.Failure -> WindowDump(failure = kind)
+        is AdbResult.Success -> {
+            val output = text()
+            when {
+                output.lineSequence().any { WINDOW_DUMP_TIMEOUT in it.substringAfter("*** SERVICE '", "") } ->
+                    WindowDump(failure = AdbFailureKind.Timeout)
+                exitCode != 0 -> WindowDump(failure = AdbFailureKind.NonZeroExit)
+                else -> {
+                    val window = if (requireCompletion) windowBeforeCompletion(output) else output
+                    window?.let { WindowDump(text = it) } ?: WindowDump(failure = AdbFailureKind.NonZeroExit)
+                }
+            }
+        }
     }
 
     private suspend fun action(expectedPackage: String, commands: String, durationMillis: Long, compatibility: List<String>): TouchResult = lifecycle.withLock {
@@ -671,14 +699,18 @@ class AdbDeviceService internal constructor(
         val combined = current?.let { queryCombinedActionGuard(it) }
         val value: Session
         val foreground: String?
-        if (current != null && combined != null && session === current && !current.capturePaused && current.lease.isValid) {
+        if (current != null && combined != null && combined.failure == null &&
+            session === current && !current.capturePaused && current.lease.isValid
+        ) {
             value = current
-            foreground = combined.second
+            foreground = combined.foreground
         } else {
             value = controlSession() ?: return@withLock TouchResult.Rejected("触控服务未连接")
             if (value.touchMode == TouchMode.MaaTouch && value.touch?.alive != true) recoverTouchLocked(value)
             if (session !== value) return@withLock TouchResult.Rejected("触控服务未连接")
-            foreground = queryLiveForeground(value, filtered = adb is ProcessAdbExecutor)
+            foreground = queryLiveForeground(
+                value, filtered = adb is ProcessAdbExecutor && combined?.failure == null, combinedFailure = combined?.failure,
+            )
         }
         if (session !== value) return@withLock TouchResult.Rejected("触控服务未连接")
         if (foreground != expectedPackage) return@withLock TouchResult.Rejected("游戏不在前台")
@@ -965,21 +997,37 @@ class AdbDeviceService internal constructor(
         private const val FOREGROUND_DIAGNOSTIC_INTERVAL_NANOS = 5_000_000_000L
         const val INITIAL_BOOT_TRANSIENT_RETRIES = 3
         const val COMBINED_GUARD_MARKER = "__LIMINGJIE_GUARD__"
+        private const val WINDOW_DUMP_TIMEOUT = " DUMP TIMEOUT ("
+        private const val WINDOW_DUMP_OK = "__LIMINGJIE_WINDOW_OK__"
+        // The marker records dumpsys success independently of grep's exit status.
         const val FOREGROUND_FILTER_COMMAND =
-            "set -o pipefail && dumpsys window | grep -Ei '^[[:space:]]*(WINDOW MANAGER|Last ANR|mLastAnr|DisplayContent|Display:|Display[[:space:]]+#|(m?displayId|m(Top)?FocusedDisplayId|mCurrentFocus|mFocusedApp)[[:space:]]*=)'"
+            "(dumpsys window && printf '\\n$WINDOW_DUMP_OK\\n') | " +
+                "grep -aFi -e 'WINDOW MANAGER' -e 'Last ANR' -e mLastAnr -e Display " +
+                "-e mCurrentFocus -e mFocusedApp -e '$WINDOW_DUMP_TIMEOUT' -e $WINDOW_DUMP_OK"
+        // The pipeline is the final operand of &&, leaving the boot ID and guard marker outside grep.
         const val COMBINED_ACTION_GUARD_COMMAND =
-            "cat /proc/sys/kernel/random/boot_id && printf '\\n__LIMINGJIE_GUARD__\\n' && " + FOREGROUND_FILTER_COMMAND
+            "cat /proc/sys/kernel/random/boot_id && printf '\\n$COMBINED_GUARD_MARKER\\n' && " + FOREGROUND_FILTER_COMMAND
         val transientTransportFailures = setOf(AdbFailureKind.Timeout, AdbFailureKind.DeviceOffline,
             AdbFailureKind.DeviceNotFound, AdbFailureKind.ConnectionRefused)
 
-        /** Parses [COMBINED_ACTION_GUARD_COMMAND] stdout; returns non-null pair when boot_id matches [expectedBootId]. */
+        /**
+         * Parses boot ID and focus from a combined payload, with an optional completion marker.
+         * Live queries verify command success and completion in [windowDump] before parsing.
+         */
         internal fun parseCombinedActionGuard(output: String, expectedBootId: String): Pair<Boolean, String?>? =
-            combinedGuardWindow(output, expectedBootId)?.let { true to DeviceParsers.foreground(it) }
+            combinedGuardWindow(windowBeforeCompletion(output) ?: output, expectedBootId)?.let { true to DeviceParsers.foreground(it) }
+
+        private fun windowBeforeCompletion(output: String): String? {
+            if (output.lineSequence().lastOrNull { it.isNotBlank() } != WINDOW_DUMP_OK) return null
+            return output.substring(0, output.lastIndexOf(WINDOW_DUMP_OK))
+        }
 
         private fun combinedGuardWindow(output: String, expectedBootId: String): String? {
-            val markerIndex = output.indexOf(COMBINED_GUARD_MARKER)
+            val normalized = output.replace("\r\n", "\n")
+            val separator = "\n$COMBINED_GUARD_MARKER\n"
+            val markerIndex = normalized.indexOf(separator)
             if (markerIndex < 0) return null
-            val bootRaw = output.substring(0, markerIndex).trim()
+            val bootRaw = normalized.substring(0, markerIndex).trim()
             if (bootRaw.isEmpty()) return null
             val bootId = try {
                 UserResourceLeases.canonicalBootId(bootRaw)
@@ -987,7 +1035,7 @@ class AdbDeviceService internal constructor(
                 return null
             }
             if (bootId != expectedBootId) return null
-            return output.substring(markerIndex + COMBINED_GUARD_MARKER.length)
+            return normalized.substring(markerIndex + separator.length)
         }
     }
     override fun close() {

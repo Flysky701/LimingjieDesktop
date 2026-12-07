@@ -1,19 +1,22 @@
 package com.landosol.toolbox.labyrinth.vision
 
+import com.landosol.toolbox.core.AppAssets
 import com.landosol.toolbox.core.AppContext
-import com.landosol.toolbox.vision.NativeBitmapCodec
 import com.landosol.toolbox.gamedata.GameIconPackDocument
 import com.landosol.toolbox.gamedata.RelicResource
+import com.landosol.toolbox.vision.NativeBitmapCodec
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 
 /** Loads the catalog relic icons and their attribute metadata from the active bundled pack. */
-class LabyrinthRelicTemplateLoader(
-    private val context: AppContext,
-    private val json: Json = Json { ignoreUnknownKeys = true },
+class LabyrinthRelicTemplateLoader internal constructor(
+    private val assets: AppAssets,
+    private val json: Json = DEFAULT_JSON,
 ) {
+    constructor(context: AppContext, json: Json = DEFAULT_JSON) : this(context.assets, json)
+
     fun load(): List<LabyrinthRelicTemplate> {
         val relics = loadRelics().associateBy(RelicResource::id)
         val icons = load<GameIconPackDocument>(ICONS_FILE)
@@ -22,9 +25,7 @@ class LabyrinthRelicTemplateLoader(
             LabyrinthRelicTemplate(
                 relicId = relic.id,
                 displayName = relic.name.ifBlank { relic.id },
-                attribute = relic.mark
-                    .ifBlank { relic.tags.firstOrNull().orEmpty() }
-                    .ifBlank { SPECIAL_ATTRIBUTE },
+                attribute = relic.templateAttribute(),
                 attributeBonus = relic.markBonus,
                 effect = relic.effect,
                 rarity = relic.rarity.toIntOrNull() ?: 0,
@@ -41,19 +42,23 @@ class LabyrinthRelicTemplateLoader(
 
     private inline fun <reified T> load(file: String): T = json.decodeFromString(readAsset(file))
 
-    private fun readAsset(path: String): String = context.assets.open("$PACK_ROOT/$path").use { input ->
+    private fun readAsset(path: String): String = assets.open("$PACK_ROOT/$path").use { input ->
         input.bufferedReader(Charsets.UTF_8).use { it.readText() }
     }
 
-    private fun loadImage(path: String) = context.assets.open(path).use { input ->
+    private fun loadImage(path: String) = assets.open(path).use { input ->
         val bitmap = requireNotNull(NativeBitmapCodec.decodeStream(input)) { "Cannot decode relic icon: $path" }
         bitmap.copyToPixelImage().also { bitmap.recycle() }
     }
 
     private companion object {
+        val DEFAULT_JSON = Json { ignoreUnknownKeys = true }
         const val PACK_ROOT = "resource-packs/cn-bilibili"
         const val RELICS_FILE = "relics.laby-workbook.json"
         const val ICONS_FILE = "icons.json"
-        const val SPECIAL_ATTRIBUTE = "特殊"
     }
 }
+
+internal fun RelicResource.templateAttribute(): String = mark
+    .ifBlank { tags.firstOrNull().orEmpty() }
+    .ifBlank { "特殊" }

@@ -66,7 +66,10 @@ class FinalBossPlatformLocator(platform: PixelImage?) {
     }
 
     /** Fresh pixels on every map frame, independently of the whole-node tracking cache. */
-    fun locate(frame: PixelImage): List<FinalBossPlatformMatch> {
+    fun locate(
+        frame: PixelImage,
+        sharedFrameFeatures: GradientTemplateMatcher? = null,
+    ): List<FinalBossPlatformMatch> {
         lastCandidates = emptyList()
         val scale = frame.height / 1080.0
         val width = (122 * scale).roundToInt().coerceAtLeast(3)
@@ -79,38 +82,50 @@ class FinalBossPlatformLocator(platform: PixelImage?) {
         val top = (frame.height * 0.46).roundToInt()
         val bottom = (frame.height * 0.69).roundToInt() - height
         if (right < left || bottom < top) return emptyList()
-        val proposals = ArrayList<FinalBossPlatformMatch>()
-        for (y in top..bottom step step) for (x in left..right step step) {
-            val rect = EntryPixelRect(x, y, width, height)
-            proposals += FinalBossPlatformMatch(rect, coarse.score(frame, rect, template))
+        if (sharedFrameFeatures != null) {
+            coarse.sharePreparedFrame(sharedFrameFeatures)
+            precise.sharePreparedFrame(sharedFrameFeatures)
+        } else {
+            coarse.prepareFrame(frame)
+            precise.sharePreparedFrame(coarse)
         }
-        val seeds = ArrayList<FinalBossPlatformMatch>()
-        for (candidate in proposals.sortedByDescending { it.confidence }) {
-            if (seeds.none { near(it.labelRect, candidate.labelRect) }) seeds += candidate
-            if (seeds.size == 8) break
-        }
-        val candidates = seeds.map { seed ->
-            var best = seed.copy(confidence = 0.0)
-            fun examine(cx: Int, cy: Int, radius: Int, stride: Int) {
-                for (dy in -radius..radius step stride) for (dx in -radius..radius step stride) {
-                    val x = cx + dx
-                    val y = cy + dy
-                    if (x !in left..right || y !in top..bottom) continue
-                    val rect = EntryPixelRect(x, y, width, height)
-                    val score = precise.score(frame, rect, template, minimumChannelScore = 0.35)
-                    if (score > best.confidence) best = FinalBossPlatformMatch(rect, score)
-                }
+        return try {
+            val proposals = ArrayList<FinalBossPlatformMatch>()
+            for (y in top..bottom step step) for (x in left..right step step) {
+                val rect = EntryPixelRect(x, y, width, height)
+                proposals += FinalBossPlatformMatch(rect, coarse.score(frame, rect, template))
             }
-            examine(seed.labelRect.left, seed.labelRect.top, step, maxOf(1, step / 3))
-            examine(best.labelRect.left, best.labelRect.top, 2, 1)
-            best.copy(colorScore = colorScore(frame, best.labelRect, template),
-                purpleActivationScore = purpleActivationScore(frame, best.labelRect))
-        }.sortedByDescending { it.confidence }
-        lastCandidates = candidates
-        val matches = candidates.filter { it.reliable }
-        val distinct = ArrayList<FinalBossPlatformMatch>()
-        matches.forEach { match -> if (distinct.none { near(it.labelRect, match.labelRect) }) distinct += match }
-        return distinct
+            val seeds = ArrayList<FinalBossPlatformMatch>()
+            for (candidate in proposals.sortedByDescending { it.confidence }) {
+                if (seeds.none { near(it.labelRect, candidate.labelRect) }) seeds += candidate
+                if (seeds.size == 8) break
+            }
+            val candidates = seeds.map { seed ->
+                var best = seed.copy(confidence = 0.0)
+                fun examine(cx: Int, cy: Int, radius: Int, stride: Int) {
+                    for (dy in -radius..radius step stride) for (dx in -radius..radius step stride) {
+                        val x = cx + dx
+                        val y = cy + dy
+                        if (x !in left..right || y !in top..bottom) continue
+                        val rect = EntryPixelRect(x, y, width, height)
+                        val score = precise.score(frame, rect, template, minimumChannelScore = 0.35)
+                        if (score > best.confidence) best = FinalBossPlatformMatch(rect, score)
+                    }
+                }
+                examine(seed.labelRect.left, seed.labelRect.top, step, maxOf(1, step / 3))
+                examine(best.labelRect.left, best.labelRect.top, 2, 1)
+                best.copy(colorScore = colorScore(frame, best.labelRect, template),
+                    purpleActivationScore = purpleActivationScore(frame, best.labelRect))
+            }.sortedByDescending { it.confidence }
+            lastCandidates = candidates
+            val matches = candidates.filter { it.reliable }
+            val distinct = ArrayList<FinalBossPlatformMatch>()
+            matches.forEach { match -> if (distinct.none { near(it.labelRect, match.labelRect) }) distinct += match }
+            distinct
+        } finally {
+            precise.clearPreparedFrame()
+            coarse.clearPreparedFrame()
+        }
     }
 
     private fun near(a: EntryPixelRect, b: EntryPixelRect): Boolean =

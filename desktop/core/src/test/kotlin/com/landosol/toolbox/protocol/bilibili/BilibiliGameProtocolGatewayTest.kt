@@ -1,5 +1,6 @@
 package com.landosol.toolbox.protocol.bilibili
 
+import com.landosol.toolbox.core.logging.AppLogger
 import java.security.SecureRandom
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
@@ -10,6 +11,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -32,7 +34,7 @@ class BilibiliGameProtocolGatewayTest {
     }
 
     @Test
-    fun `loads a real shaped account profile without retrying requests`() = runTest {
+    fun `loads a real shaped Bilibili account when maintenance message is null`() = runTest {
         server.dispatcher = protocolDispatcher(risk = false)
         val gateway = gateway()
 
@@ -52,10 +54,31 @@ class BilibiliGameProtocolGatewayTest {
         val loginPayload = codec.decode(crypto.decryptRequestForTest(loginRequest.body.readByteArray())) as Map<*, *>
         assertEquals("sdk-uid", loginPayload["uid"])
         assertEquals("sdk-access", loginPayload["access_key"])
+        assertEquals("2", loginPayload["platform"])
+        assertEquals("1", loginPayload["channel_id"])
         server.takeRequest()
         val loadRequest = server.takeRequest()
         assertEquals("request-2", loadRequest.getHeader("REQUEST-ID"))
-        assertEquals("202607141753", loadRequest.getHeader("MANIFEST-VER"))
+        assertEquals("209901010000", loadRequest.getHeader("MANIFEST-VER"))
+    }
+
+    @Test
+    fun `Tencent sdk login uses the UO platform and configured channel id`() = runTest {
+        server.dispatcher = protocolDispatcher(risk = true)
+
+        for (channelId in listOf("1", "9")) {
+            val result = gateway(GameServer.CN_TENCENT, channelId)
+                .loginAndLoadProfile(SdkSession("sdk-uid", "sdk-access"), "login-id")
+
+            assertEquals(GameLoginResult.RiskRequired, result)
+            server.takeRequest()
+            server.takeRequest()
+            val loginRequest = server.takeRequest()
+            assertEquals("/tool/sdk_login", loginRequest.path)
+            val loginPayload = codec.decode(crypto.decryptRequestForTest(loginRequest.body.readByteArray())) as Map<*, *>
+            assertEquals("4", loginPayload["platform"])
+            assertEquals(channelId, loginPayload["channel_id"])
+        }
     }
 
     @Test
@@ -107,25 +130,117 @@ class BilibiliGameProtocolGatewayTest {
         assertTrue("Expected CancellationException to rethrow, got $caught", caught is CancellationException)
     }
 
-    private fun gateway() = BilibiliGameProtocolGateway(
-        client = okhttp3.OkHttpClient.Builder().retryOnConnectionFailure(false).build(),
-        bootstrapEndpoint = server.url("/"),
-        profile = GameProtocolProfile(
-            appVersion = "11.4.0",
-            headers = mapOf("APP-VER" to "11.4.0", "RES-VER" to "10002200"),
-        ),
-        codec = codec,
-        crypto = crypto,
-    )
+    @Test
+    fun `logs only allowlisted diagnostics for an encrypted sdk rejection`() = runTest {
+        val session = SdkSession("fixture-diagnostic-uid", "fixture-diagnostic-access")
+        val bootstrapSid = "fixture-bootstrap-sid"
+        val responseSid = "fixture-sdk-response-sid"
+        val message = "Rejected values ${session.uid} ${session.accessKey} $bootstrapSid $responseSid"
+        server.enqueue(serverIndexResponse(sid = bootstrapSid))
+        server.enqueue(maintenanceResponse())
+        server.enqueue(
+            encryptedResponse(
+                data = mapOf("server_error" to mapOf("status" to 403L, "message" to message)),
+                requestId = "fixture-sdk-request-id",
+                viewerId = "987654321",
+                sid = responseSid,
+                resultCode = -27L,
+            ),
+        )
+
+        val result = gateway().loginAndLoadProfile(session, "login-id")
+
+        assertTrue(result is GameLoginResult.SessionRejected)
+        assertEquals(3, server.requestCount)
+        server.takeRequest()
+        server.takeRequest()
+        val loginRequest = server.takeRequest()
+        val sentSid = checkNotNull(loginRequest.getHeader("SID"))
+        assertEquals(
+            "endpoint=tool/sdk_login stage=SDK_LOGIN http_status=200 result_code=-27 " +
+                "server_error_status=403 sid_sent=true sid_received=true",
+            lastGatewayDiagnostic(),
+        )
+        val log = AppLogger.snapshot().decodeToString()
+        for (value in listOf(session.uid, session.accessKey, sentSid, bootstrapSid, responseSid)) {
+            assertFalse(log.contains(value))
+        }
+    }
+
+    @Test
+    fun `logs allowlisted diagnostics for a plain server rejection`() = runTest {
+        server.enqueue(
+            jsonResponse(
+                """{"data_headers":{"result_code":-5,"sid":null},"data":{"server_error":{"status":409,"message":"retry later"}}}""",
+            ),
+        )
+
+        val result = gateway().loginAndLoadProfile(SdkSession("sdk-uid", "sdk-access"), "login-id")
+
+        assertEquals(GameLoginResult.Rejected("retry later"), result)
+        assertEquals(
+            "endpoint=source_ini/index stage=SERVER_DISCOVERY http_status=200 result_code=-5 " +
+                "server_error_status=409 sid_sent=false sid_received=false",
+            lastGatewayDiagnostic(),
+        )
+    }
+
+    @Test
+    fun `logs allowlisted transport diagnostics for an HTTP failure`() = runTest {
+        server.enqueue(serverIndexResponse())
+        server.enqueue(
+            MockResponse().setResponseCode(503)
+                .setHeader("SID", "fixture-http-response-sid")
+                .setBody("fixture-http-error-body"),
+        )
+
+        val result = gateway().loginAndLoadProfile(SdkSession("sdk-uid", "sdk-access"), "login-id")
+
+        assertTrue(result is GameLoginResult.NetworkFailure)
+        assertEquals(
+            "endpoint=source_ini/get_maintenance_status stage=MAINTENANCE http_status=503 " +
+                "sid_sent=false sid_received=true",
+            lastGatewayDiagnostic(),
+        )
+        val log = AppLogger.snapshot().decodeToString()
+        assertFalse(log.contains("fixture-http-response-sid"))
+        assertFalse(log.contains("fixture-http-error-body"))
+    }
+
+    private fun gateway(
+        gameServer: GameServer = GameServer.CN_BILIBILI,
+        channelId: String = "1",
+    ): BilibiliGameProtocolGateway {
+        val endpoint = if (gameServer.isChannelServer) {
+            BilibiliGameGatewayFactory.ChannelEndpoint.CHANNEL_UO
+        } else {
+            BilibiliGameGatewayFactory.ChannelEndpoint.BILIBILI
+        }
+        return BilibiliGameProtocolGateway(
+            client = okhttp3.OkHttpClient.Builder().retryOnConnectionFailure(false).build(),
+            bootstrapEndpoint = server.url("/"),
+            profile = GameProtocolProfile(
+                appVersion = "11.4.0",
+                headers = mapOf(
+                    "APP-VER" to "11.4.0",
+                    "RES-VER" to "10002200",
+                    "PLATFORM-ID" to endpoint.platformId,
+                    "CHANNEL-ID" to channelId,
+                ),
+            ),
+            codec = codec,
+            crypto = crypto,
+        )
+    }
+
+    private fun lastGatewayDiagnostic(): String = AppLogger.snapshot().decodeToString().lineSequence()
+        .last { " BilibiliGameProtocol: " in it }
+        .substringAfter(" BilibiliGameProtocol: ")
 
     private fun protocolDispatcher(risk: Boolean) = object : Dispatcher() {
         override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
-            "/source_ini/index?format=json" -> jsonResponse(
-                """{"data_headers":{"result_code":1},"data":{"server":["${server.url("/")}"],"server_error":null}}""",
-            )
-            "/source_ini/get_maintenance_status?format=json" -> jsonResponse(
-                """{"data_headers":{"result_code":1},"data":{"required_manifest_ver":"202607141753","res_ver":"10002200","server_error":null}}""",
-            )
+            "/source_ini/index?format=json" -> serverIndexResponse()
+            "/source_ini/get_maintenance_status?format=json" -> maintenanceResponse()
             "/tool/sdk_login" -> encryptedResponse(
                 data = mapOf("server_error" to null, "is_risk" to risk),
                 requestId = "request-1",
@@ -153,6 +268,17 @@ class BilibiliGameProtocolGatewayTest {
         }
     }
 
+    private fun serverIndexResponse(sid: String? = null): MockResponse {
+        val sidField = if (sid == null) "" else ",\"sid\":\"$sid\""
+        return jsonResponse(
+            """{"data_headers":{"result_code":1$sidField},"data":{"server":["${server.url("/")}"],"server_error":null}}""",
+        )
+    }
+
+    private fun maintenanceResponse() = jsonResponse(
+        checkNotNull(javaClass.getResource("/bilibili/game_maintenance.json")).readText(),
+    )
+
     private fun jsonResponse(body: String) = MockResponse()
         .setHeader("Content-Type", "application/json")
         .setBody(body)
@@ -162,9 +288,10 @@ class BilibiliGameProtocolGatewayTest {
         requestId: String,
         viewerId: String,
         sid: String? = null,
+        resultCode: Long = 1L,
     ): MockResponse {
         val headers = linkedMapOf<String, Any?>(
-            "result_code" to 1L,
+            "result_code" to resultCode,
             "request_id" to requestId,
             "viewer_id" to viewerId,
             "servertime" to 1_700_000_000L,

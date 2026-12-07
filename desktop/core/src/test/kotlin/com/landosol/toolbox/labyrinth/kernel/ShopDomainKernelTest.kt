@@ -1,6 +1,7 @@
 package com.landosol.toolbox.labyrinth.kernel
 
 import com.landosol.toolbox.automation.AutomationAction
+import com.landosol.toolbox.automation.AutomationActionBackend
 import com.landosol.toolbox.automation.AutomationBackendResult
 import com.landosol.toolbox.automation.AutomationSessionManager
 import com.landosol.toolbox.automation.GAME_NOT_FOREGROUND_REASON
@@ -77,6 +78,7 @@ import javax.imageio.ImageIO
 import kotlin.math.roundToInt
 import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
@@ -1220,20 +1222,31 @@ class ShopDomainKernelTest {
         val manager = AutomationSessionManager()
         var now = 1_000L
         var rejectedOnce = false
+        val releaseSwipe = CompletableDeferred<Unit>()
+        var firstSwipePermit: (() -> Boolean)? = null
         val inputs = mutableListOf<AutomationAction>()
         val session = LabyrinthEntryRecognitionSession(manager, captureActive = { true },
             processorFactory = { { error("replay supplies shop observations") } }, actionScope = this, clock = { now },
             routeLoader = { route }, routeExecutionGate = { LabyrinthExecutionGateResult.Allowed(route, "offline") },
             nodeTemplateLoader = { NodeTemplateSet(emptyMap()) },
-            actionExecutor = SessionBoundActionExecutor(manager) { action ->
-                if (!rejectedOnce) {
-                    rejectedOnce = true
-                    AutomationBackendResult.Rejected(GAME_NOT_FOREGROUND_REASON)
-                } else {
-                    inputs += action
-                    AutomationBackendResult.Completed
+            actionExecutor = SessionBoundActionExecutor(manager, object : AutomationActionBackend {
+                override suspend fun executeGuarded(action: AutomationAction, permit: () -> Boolean): AutomationBackendResult {
+                    if (action is AutomationAction.Swipe && firstSwipePermit == null) {
+                        firstSwipePermit = permit
+                        releaseSwipe.await()
+                    }
+                    return super.executeGuarded(action, permit)
                 }
-            })
+
+                override suspend fun execute(action: AutomationAction): AutomationBackendResult {
+                    if (!rejectedOnce) {
+                        rejectedOnce = true
+                        return AutomationBackendResult.Rejected(GAME_NOT_FOREGROUND_REASON)
+                    }
+                    inputs += action
+                    return AutomationBackendResult.Completed
+                }
+            }))
         val process = session.javaClass.declaredMethods.single {
             it.name.startsWith("processFrameResult-") && it.parameterCount == 6
         }.apply { isAccessible = true }
@@ -1257,8 +1270,18 @@ class ShopDomainKernelTest {
             session.javaClass.getDeclaredField("entryPhaseComplete").apply { isAccessible = true }.setBoolean(session, true)
             runCurrent()
 
-            // First swipe is transiently rejected because the game lost foreground.
             repeat(3) { feed(top) }
+            val permit = requireNotNull(firstSwipePermit)
+            assertTrue(permit())
+            feed(frame(CHARACTER_JOINED), advance = 100L)
+            assertFalse(permit())
+            releaseSwipe.complete(Unit)
+            runCurrent()
+            assertFalse(rejectedOnce)
+            assertEquals(0, session.state.value.actionCount)
+
+            // The next swipe reaches the foreground guard, which rejects it once.
+            repeat(4) { if (!rejectedOnce) feed(top) }
             assertTrue(rejectedOnce)
             assertTrue(inputs.isEmpty())
             assertEquals(LabyrinthEntryRecognitionStatus.RUNNING, session.state.value.status)
@@ -1276,6 +1299,7 @@ class ShopDomainKernelTest {
             assertEquals(SHOP_REFRESH.name,
                 (runtime.log.filter(KernelDomain.SHOP, K.ACTION_RECEIPT_OBSERVED).last().payload as ActionReceiptPayload).choiceId)
         } finally {
+            releaseSwipe.complete(Unit)
             session.stop()
         }
     }
@@ -1375,8 +1399,10 @@ class ShopDomainKernelTest {
         f.perform(f.plan(frame(SHOP_PURCHASE_COMPLETE), 1_200L).expectAction(SHOP_CLOSE_PURCHASE_COMPLETE), 1_200L)
         assertEquals(initialGen + 1, f.module.shopRefreshTransaction.stockVersion.generation)
 
-        // Duplicate follow-up compaction (e.g. CLOSE_CHARACTER_JOINED after choice imprint) must be a no-op.
-        f.module.onPurchaseCompacted(1_500L)
+        // Both a picker returning directly to SHOP and a subsequent joined receipt share one stock version.
+        assertNull(f.module.onImprintRewardClosed(EVENT_FREE_ROLE_SELECT, 1_400L))
+        assertNotNull(f.module.onImprintRewardClosed(EVENT_FREE_ROLE_CONFIRM, 1_500L))
+        assertNotNull(f.module.onImprintRewardClosed(CLOSE_CHARACTER_JOINED, 1_600L))
         assertEquals(initialGen + 1, f.module.shopRefreshTransaction.stockVersion.generation)
 
         // Next purchase resets compaction guard and compacts once again.
@@ -1384,6 +1410,64 @@ class ShopDomainKernelTest {
         f.perform(f.plan(confirmation(null), 2_100L).expectAction(SHOP_CONFIRM_IMPRINT), 2_100L)
         f.perform(f.plan(frame(SHOP_PURCHASE_COMPLETE), 2_200L).expectAction(SHOP_CLOSE_PURCHASE_COMPLETE), 2_200L)
         assertEquals(initialGen + 2, f.module.shopRefreshTransaction.stockVersion.generation)
+    }
+
+    @Test fun joinedReceiptDiscardsFlashedTopRowAndRescansCompactedStockFromFreshFrames() {
+        val f = Fixture()
+        val imprint = imprintItem().copy(roleImprintLabel = "破防型职能印记", choiceRoleImprint = false)
+        f.perform(f.plan(shop(imprint), 1_000L).expectAction(SHOP_BUY_IMPRINT), 1_000L)
+        f.perform(f.plan(confirmation(null), 1_100L).expectAction(SHOP_CONFIRM_IMPRINT), 1_100L)
+        f.perform(f.plan(frame(SHOP_PURCHASE_COMPLETE), 1_200L).expectAction(SHOP_CLOSE_PURCHASE_COMPLETE), 1_200L)
+        val version = f.module.shopRefreshTransaction.stockVersion
+        val scan = f.module.shopScan
+        val row = listOf(
+            relicItem(relic("32001")), imprintItem().copy(roleImprintLabel = "坦克型职能印记"), imprint,
+        ).mapIndexed { col, item ->
+            val rect = BUTTON.copy(left = 200 + col * 200)
+            item.copy(slotId = "slot-$col", screenRect = rect, buyButtonRect = rect)
+        }
+        val oldTop = requireNotNull(shelf(*row.toTypedArray()).shopObservation).copy(
+            viewport = LabyrinthShopViewport(true, false, 0, 0.0), rowPitchPixels = 200)
+        fun observe(view: LabyrinthShopObservation, at: Long) = scan.observe(view, at, at, currentArea = 5, aggregate = true)
+        observe(oldTop, 2_000L)
+        assertTrue(observe(oldTop, 2_100L) is LabyrinthShopScanController.Step.Evaluate)
+        assertEquals(LabyrinthShopScanController.Step.Swipe(true), scan.advance(oldTop, 2_100L))
+        assertEquals("true", scan.diagnostics()["topRead"])
+        val stale = scan.submitSwipe(true, oldTop, 2_100L)
+
+        scan.onNonShopFrame(2_200L)
+        assertFalse(stale.isCurrent(2_200L))
+        assertFalse(scan.swipeExecuted(stale, 2_201L))
+        assertTrue(observe(oldTop, 2_199L) is LabyrinthShopScanController.Step.Wait)
+        assertEquals("2100", scan.diagnostics()["capturedAt"])
+        val settleMillis = requireNotNull(f.module.onImprintRewardClosed(CLOSE_CHARACTER_JOINED, 3_000L))
+        assertEquals("0", scan.diagnostics()["coveredViews"])
+        assertEquals("none", scan.diagnostics()["pendingAction"])
+        assertEquals(version, f.module.shopRefreshTransaction.stockVersion)
+        assertEquals(0, f.module.refreshesUsedInVisit)
+        assertEquals(0, f.module.relicPurchasesThisCycle)
+
+        val top = oldTop.copy(items = row.take(2) + row.last().copy(status = LabyrinthShopItemStatus.DISABLED),
+            visualFingerprint = 72L)
+        val barrier = 3_000L + settleMillis
+        assertTrue(observe(oldTop, barrier) is LabyrinthShopScanController.Step.Wait)
+        assertEquals("0", scan.diagnostics()["stableFrames"])
+        assertTrue(observe(top, barrier + 1) is LabyrinthShopScanController.Step.Wait)
+        assertTrue(observe(top, barrier + 100) is LabyrinthShopScanController.Step.Evaluate)
+        assertEquals(LabyrinthShopScanController.Step.Swipe(true), scan.advance(top, barrier + 100))
+        val fresh = scan.submitSwipe(true, top, barrier + 100)
+        assertFalse(scan.swipeExecuted(stale, barrier + 101))
+        assertTrue(scan.swipeExecuted(fresh, barrier + 102))
+
+        val bottom = top.copy(items = row.map { it.copy(status = LabyrinthShopItemStatus.DISABLED) },
+            visualFingerprint = 73L, viewport = LabyrinthShopViewport(false, true, 1000, 200.0))
+        observe(bottom, 5_000L)
+        assertTrue(observe(bottom, 5_100L) is LabyrinthShopScanController.Step.Evaluate)
+        scan.advance(bottom, 5_100L)
+        assertTrue(scan.complete)
+        val shelf = scan.wholeShelfItems()
+        assertEquals(6, shelf.size)
+        assertEquals(2, shelf.count { it.purchasable })
     }
 
     private class Fixture(

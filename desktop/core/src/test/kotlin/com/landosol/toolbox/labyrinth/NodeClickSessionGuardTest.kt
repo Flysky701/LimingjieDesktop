@@ -44,6 +44,7 @@ class NodeClickSessionGuardTest {
         var lastAcceptedAt = 0L
             private set
         val savedCursors = java.util.concurrent.CopyOnWriteArrayList<Long>()
+        val savedRoutes = java.util.concurrent.CopyOnWriteArrayList<List<Long>>()
         val nodes = LabyrinthNodeSession()
         val backend = object : AutomationActionBackend {
             override suspend fun execute(action: AutomationAction): AutomationBackendResult {
@@ -71,7 +72,10 @@ class NodeClickSessionGuardTest {
             clock = { clock.get() },
             routeLoader = { route },
             routeProgressSaver = { _, _, cursor -> savedCursors.add(cursor) },
-            routeReplanSaver = { _, _, _, cursor -> savedCursors.add(cursor) },
+            routeReplanSaver = { _, _, nodes, cursor ->
+                savedRoutes.add(nodes.map(LabyrinthNodeJson::blockId))
+                savedCursors.add(cursor)
+            },
             routeExecutionGate = { LabyrinthExecutionGateResult.Allowed(route, "synthetic route admitted") },
             nodeTemplateLoader = { NodeTemplateSet(emptyMap()) },
             nodeSessionFactory = { nodes },
@@ -233,6 +237,111 @@ class NodeClickSessionGuardTest {
                 node(40502, LabyrinthNodeTypes.LINK)), currentBlockId = cursor)
     }
 
+    private fun eventForkRoute(vararg reachable: Long): LabyrinthRouteJson {
+        fun node(id: Long, type: Int, vararg next: Long) = LabyrinthNodeJson(
+            3, (id / 100 % 100).toInt(), (id % 100).toInt(), id, type, null, next.toList(), false,
+        )
+        val source = node(30303, LabyrinthNodeTypes.EVENT, *reachable)
+        val target = node(30402, LabyrinthNodeTypes.LINK, 30502)
+        val planned = listOf(source, target, node(30502, LabyrinthNodeTypes.NORMAL_BATTLE, 30601),
+            node(30601, LabyrinthNodeTypes.SHOP))
+        val others = listOf(node(30301, LabyrinthNodeTypes.EVENT), node(30302, LabyrinthNodeTypes.RELIC),
+            node(30401, LabyrinthNodeTypes.EVENT, 30501), node(30403, LabyrinthNodeTypes.EVENT, 30503),
+            node(30501, LabyrinthNodeTypes.NORMAL_BATTLE, 30601), node(30503, LabyrinthNodeTypes.EX_BATTLE, 30601))
+        return LabyrinthRouteJson(1, 1, 5, 1, false, false, "fixture", emptyList(), emptyList(),
+            planned, planned + others, currentBlockId = source.blockId)
+    }
+
+    private suspend fun Fixture.confirmForkMove() {
+        val upper = NodeClassification(2, 1, LabyrinthNodeTypes.EVENT, 0.85, true, rect.copy(top = 58))
+        val middle = upper.copy(row = 2, blockType = LabyrinthNodeTypes.LINK, screenRect = rect.copy(top = 237))
+        val lower = upper.copy(row = 3, isClickable = false, screenRect = rect.copy(top = 420))
+        val map = frame().copy(nodeClassifications = listOf(upper, middle, lower))
+        repeat(3) { feedFull(map, clock.get() + 200L) }
+        awaitActions()
+        assertEquals(30402L, (get("pendingNodeTransition") as PendingNodeTransition).blockId)
+        val dialog = map.copy(nodeMoveConfirmation = LabyrinthNodeMoveConfirmationObservation(1.0, rect, rect.copy(left = 200)))
+        repeat(2) { feedFull(dialog, clock.get() + 1_500L) }
+        awaitActions()
+        assertNotNull((get("pendingNodeTransition") as PendingNodeTransition).confirmationDispatchedAtMillis)
+    }
+
+    @Test fun confirmedEventDetourRejoinsTheRouteAndTargetsTheReachableExOnMapReturn() = runBlocking {
+        val f = Fixture(balanced = false, route = eventForkRoute(30402, 30403))
+        try {
+            f.start()
+            f.confirmForkMove()
+            val event = f.frame(page = LabyrinthEntryPageState.EVENT_CHOICE)
+            f.feedFull(event, f.clock.get() + 200L)
+            assertEquals(30303L, f.nodes.currentNode()?.blockId)
+            f.feedFull(f.frame(page = LabyrinthEntryPageState.UNKNOWN), f.clock.get() + 100L)
+            // Page-local proposals may be lost during the transition. The fresh move receipt survives.
+            f.set("pendingNodeTransition", null)
+            repeat(2) { f.feedFull(event, f.clock.get() + 250L) }
+            assertEquals(30303L, f.nodes.currentNode()?.blockId)
+            f.feedFull(event, f.clock.get() + 250L)
+            val corrected = listOf(30303L, 30403L, 30503L, 30601L)
+            assertEquals(listOf(30303L, 30403L), f.nodes.getState().visitedNodes)
+            assertEquals(corrected, f.nodes.plannedRoute.map { it.blockId })
+            withTimeout(2_000L) { while (f.savedCursors.isEmpty()) yield() }
+            assertEquals(listOf(30403L), f.savedCursors)
+            assertEquals(corrected, f.savedRoutes.single())
+            val ledger = f.get("alphaRupeeLedger") as LabyrinthAlphaRupeeLedger
+            assertEquals(30303L, ledger.entries.single { it.txKey == "enter:30403" }.fromBlockId)
+            assertFalse(ledger.entries.any { it.blockId == 30402L })
+
+            // Incident 135 saw the active EX and the inactive bottom battle, missing the middle row.
+            val ex = NodeClassification(2, 1, LabyrinthNodeTypes.EX_BATTLE, 0.725, true, f.rect.copy(left = 451, top = 58))
+            val normal = NodeClassification(2, 2, LabyrinthNodeTypes.NORMAL_BATTLE, 0.651, false, f.rect.copy(left = 451, top = 420))
+            val map = f.frame().copy(nodeClassifications = listOf(ex, normal))
+            f.feedFull(map, f.clock.get() + 100L)
+            f.feedFull(map, f.clock.get() + 3_000L)
+            repeat(2) { f.feedFull(map, f.clock.get() + 250L) }
+            f.awaitActions()
+            assertEquals(30503L, (f.get("pendingNodeTransition") as PendingNodeTransition).blockId)
+        } finally { f.close() }
+    }
+
+    @Test fun ambiguousEventOrMapWithoutADestinationStopsTheConfirmedMove() = runBlocking {
+        for (page in listOf(LabyrinthEntryPageState.EVENT_CHOICE, LabyrinthEntryPageState.NODE_SELECTION)) {
+            val f = Fixture(balanced = false, route = eventForkRoute(30401, 30402, 30403))
+            try {
+                f.start()
+                f.confirmForkMove()
+                val frame = f.frame(page = page)
+                if (page == LabyrinthEntryPageState.NODE_SELECTION) f.set("pendingNodeTransition", null)
+                f.feedFull(frame, f.clock.get() + 250L)
+                if (page == LabyrinthEntryPageState.EVENT_CHOICE) f.feedFull(frame, f.clock.get() + 250L)
+                val wait = if (page == LabyrinthEntryPageState.EVENT_CHOICE) 250L else 6_000L
+                f.feedFull(frame, f.clock.get() + wait)
+                withTimeout(2_000L) { while (f.session.state.value.status != LabyrinthEntryRecognitionStatus.STOPPED) yield() }
+                assertEquals(2, f.calls.get())
+                assertTrue(f.savedCursors.isEmpty())
+                assertEquals(30303L, f.nodes.currentNode()?.blockId)
+            } finally { f.close() }
+        }
+    }
+
+    @Test fun tapsWithoutAMoveDialogStopAfterOneRelocationAndRetry() = runBlocking {
+        val f = Fixture(balanced = false)
+        try {
+            f.start()
+            val map = f.frame()
+            repeat(6) { attempt ->
+                repeat(3) { f.feedFull(map, f.clock.get() + 1_000L) }
+                f.awaitActions()
+                assertEquals(10201L, (f.get("pendingNodeTransition") as PendingNodeTransition).blockId)
+                f.feedFull(map, f.clock.get() + 100L)
+                f.feedFull(map, f.clock.get() + 6_000L)
+                f.awaitActions()
+                if (attempt == 2) assertTrue(f.lastAction.get() is AutomationAction.Swipe)
+            }
+            withTimeout(2_000L) { while (f.session.state.value.status != LabyrinthEntryRecognitionStatus.STOPPED) yield() }
+            assertEquals(7, f.calls.get())
+            assertTrue(f.savedCursors.isEmpty())
+        } finally { f.close() }
+    }
+
     @Test fun delayedExRewardDiscardsTheUnconfirmedEventTapBeforeSavingAndAllowsRetry() = runBlocking {
         val f = Fixture(type = LabyrinthNodeTypes.EVENT, balanced = false, route = areaFourRoute(40302))
         try {
@@ -308,6 +417,49 @@ class NodeClickSessionGuardTest {
             assertTrue(logs.contains("node-target-offscreen"))
             assertTrue(logs.contains("node-scroll-request"))
             assertFalse(logs.contains("node-target-invalid"))
+        } finally { f.close() }
+    }
+
+    @Test fun siblingConflictFlickerKeepsTheVisibleTargetWaitUntilTheCameraNudges() = runBlocking {
+        fun node(id: Long, type: Int, vararg next: Long) = LabyrinthNodeJson(
+            2, (id / 100 % 100).toInt(), (id % 100).toInt(), id, type, null, next.toList(), false,
+        )
+        val current = node(20502, LabyrinthNodeTypes.EX_BATTLE, 20601, 20602, 20603)
+        val target = node(20602, LabyrinthNodeTypes.LINK)
+        val route = LabyrinthRouteJson(1, 1, 5, 1, false, false, "fixture", emptyList(), emptyList(),
+            listOf(current, target), listOf(current, target, node(20601, LabyrinthNodeTypes.EVENT),
+                node(20603, LabyrinthNodeTypes.EVENT)), currentBlockId = current.blockId)
+        val f = Fixture(balanced = false, route = route)
+        try {
+            f.start()
+            val upper = NodeClassification(2, 1, LabyrinthNodeTypes.EVENT, 0.70, true, EntryPixelRect(535, 48, 186, 233))
+            val lower = upper.copy(row = 2, screenRect = EntryPixelRect(535, 410, 186, 234))
+            val changed = upper.copy(blockType = LabyrinthNodeTypes.SHOP, screenRect = EntryPixelRect(547, 48, 186, 233))
+            var at = f.clock.get()
+            for (direction in listOf(LabyrinthMapScanDirection.BACKWARD, LabyrinthMapScanDirection.FORWARD)) {
+                for (frame in 1..13) {
+                    val top = if (frame % 2 == 0) changed else upper
+                    at += 500L
+                    f.feedFull(f.frame().copy(nodeClassifications = listOf(top, lower)), at)
+                    if (frame <= 12) {
+                        assertEquals(frame, f.get("pendingNodeScrollStableFrames"))
+                        assertEquals(frame % 2 == 0, f.nodes.getLastMatchResult()!!.conflicts.any { it.blockId == 20603L })
+                    }
+                }
+                f.awaitActions()
+                assertEquals(labyrinthMapNudge(1280, 720, direction, listOf(upper.screenRect!!, lower.screenRect!!)), f.lastAction.get())
+                assertEquals(0, f.get("pendingNodeScrollStableFrames"))
+            }
+            assertEquals(2, f.calls.get())
+            val missing = f.frame().copy(nodeClassifications = listOf(upper, lower))
+            f.feedFull(missing, at + 500L)
+            assertEquals(1, f.get("pendingNodeScrollStableFrames"))
+            val middle = upper.copy(row = 2, blockType = target.blockType, screenRect = EntryPixelRect(535, 233, 186, 234))
+            val found = missing.copy(nodeClassifications = listOf(upper, middle, lower.copy(row = 3)))
+            repeat(3) { f.feedFull(found, at + (it + 1) * 1000L) }
+            f.awaitActions()
+            assertTrue(f.lastAction.get() is AutomationAction.Tap)
+            assertEquals(0, f.get("pendingNodeScrollStableFrames"))
         } finally { f.close() }
     }
 

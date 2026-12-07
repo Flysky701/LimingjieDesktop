@@ -101,6 +101,15 @@ internal class BattleOnnxBundle private constructor(
     val towerAOutputs: Set<String> get() = towerA.outputNames
     private var lastContextShrinkAt: Long? = null
     private var lastScoreShrinkAt: Long? = null
+    private val batchScratchLock = Any()
+    private var batchRosterCtx: FloatArray = FloatArray(0)
+    private var batchSummary: FloatArray = FloatArray(0)
+    private var batchEnvTokens: FloatArray = FloatArray(0)
+    private var batchEnvMask: ByteArray = ByteArray(0)
+    private var batchTeamRosterPos: LongArray = LongArray(0)
+    private var batchTeamSlotMask: ByteArray = ByteArray(0)
+    private var batchTeamPosMatrix: FloatArray = FloatArray(0)
+    private var batchTeamSynergy: FloatArray = FloatArray(0)
 
     companion object {
         private val environment get() = DesktopOrtEnvironment.instance
@@ -244,6 +253,7 @@ internal class BattleOnnxBundle private constructor(
                 options.setInterOpNumThreads(1)
                 options.addConfigEntry("session.intra_op.allow_spinning", "0")
                 options.addConfigEntry("session.inter_op.allow_spinning", "0")
+                options.addConfigEntry("session.set_denormal_as_zero", "1")
                 val a = openTower("tower_a", options, aInputs, aOutputs)
                 val opened = mutableListOf<AutoCloseable>(a)
                 try {
@@ -372,13 +382,20 @@ internal class BattleOnnxBundle private constructor(
         return batches.flatMapIndexed { batchIndex, teams ->
             // Shrink at the tail of the scoring call and rate-limit across calls.
             val shrink = batchIndex == batches.lastIndex && canShrink(lastScoreShrinkAt)
-            val rows = teams.map { features.teamRow(encoded.contextFeatures, it) }
-            val fastRows = rows.filterNotNull()
-            val scores = if (fastRows.isEmpty()) emptyList() else scoreBatch(encoded, fastRows, shrink)
-            val fastScores = scores.iterator()
+            val isFast = BooleanArray(teams.size)
+            val fastTeams = ArrayList<List<Int>>(teams.size)
+            for (i in teams.indices) {
+                val team = teams[i]
+                if (features.canScoreFast(encoded.contextFeatures, team)) {
+                    isFast[i] = true
+                    fastTeams += team
+                }
+            }
+            val scores = if (fastTeams.isEmpty()) emptyList() else scoreBatchFast(encoded, fastTeams, shrink)
+            var fastIndex = 0
             teams.mapIndexed { index, team ->
-                val raw = if (rows[index] != null) fastScores.next() else {
-                    val shrinkFallback = shrink && fastRows.isEmpty() && index == teams.lastIndex
+                val raw = if (isFast[index]) scores[fastIndex++] else {
+                    val shrinkFallback = shrink && fastTeams.isEmpty() && index == teams.lastIndex
                     predict(listOf(features.row(context, team)), shrinkAfter = shrinkFallback).single()
                 }
                 calibrate(raw, context.questId)
@@ -389,22 +406,99 @@ internal class BattleOnnxBundle private constructor(
     private fun canShrink(lastAt: Long?): Boolean =
         lastAt == null || System.nanoTime() - lastAt >= shrinkIntervalNanos
 
-    private fun scoreBatch(
+    private fun scoreBatchFast(
         encoded: EncodedBattleContext,
-        rows: List<Map<String, BattleFeature>>,
+        teams: List<List<Int>>,
         shrinkAfter: Boolean,
-    ): List<BattleValue> =
+    ): List<BattleValue> = synchronized(batchScratchLock) {
+        val count = teams.size
+        val rosterLen = encoded.rosterCtx.size
+        val rosterNeeded = Math.multiplyExact(count, rosterLen)
+        if (batchRosterCtx.size < rosterNeeded) batchRosterCtx = FloatArray(rosterNeeded)
+        for (i in 0 until count) System.arraycopy(encoded.rosterCtx, 0, batchRosterCtx, i * rosterLen, rosterLen)
+
+        val summaryLen = encoded.contextSummary.size
+        val summaryNeeded = Math.multiplyExact(count, summaryLen)
+        if (batchSummary.size < summaryNeeded) batchSummary = FloatArray(summaryNeeded)
+        for (i in 0 until count) System.arraycopy(encoded.contextSummary, 0, batchSummary, i * summaryLen, summaryLen)
+
+        val needPosMatrix = "team_pos_matrix" in towerB.inputNames
+        val needSynergy = "team_synergy" in towerB.inputNames
+        val needEnvTokens = "env_tokens" in towerB.inputNames
+        val needEnvMask = "env_mask" in towerB.inputNames
+
+        if (batchTeamRosterPos.size < count * 5) batchTeamRosterPos = LongArray(count * 5)
+        if (batchTeamSlotMask.size < count * 5) batchTeamSlotMask = ByteArray(count * 5)
+        val posMatrixArr = if (needPosMatrix) {
+            if (batchTeamPosMatrix.size < count * 75) batchTeamPosMatrix = FloatArray(count * 75)
+            batchTeamPosMatrix
+        } else null
+        val synergyArr = if (needSynergy) {
+            if (batchTeamSynergy.size < count * 17) batchTeamSynergy = FloatArray(count * 17)
+            batchTeamSynergy
+        } else null
+
+        for (i in 0 until count) {
+            features.writeTeamRowInto(
+                encoded.contextFeatures, teams[i], i,
+                batchTeamRosterPos, batchTeamSlotMask, posMatrixArr, synergyArr,
+            )
+        }
+
+        if (needEnvTokens) {
+            val envSrc = requireNotNull(encoded.envTokens)
+            val envNeeded = Math.multiplyExact(count, envSrc.size)
+            if (batchEnvTokens.size < envNeeded) batchEnvTokens = FloatArray(envNeeded)
+            for (i in 0 until count) System.arraycopy(envSrc, 0, batchEnvTokens, i * envSrc.size, envSrc.size)
+        }
+        if (needEnvMask) {
+            val maskSrc = requireNotNull(encoded.envMask)
+            val maskNeeded = Math.multiplyExact(count, maskSrc.size)
+            if (batchEnvMask.size < maskNeeded) batchEnvMask = ByteArray(maskNeeded)
+            for (i in 0 until count) System.arraycopy(maskSrc, 0, batchEnvMask, i * maskSrc.size, maskSrc.size)
+        }
+
+        val bLong = count.toLong()
         withInputs(towerB.inputNames, { name ->
             when (name) {
-                "roster_ctx" -> repeatTensor(encoded.rosterCtx, rows.size, features.rosterLength, encoded.dTeam)
-                "context_summary" -> repeatTensor(encoded.contextSummary, rows.size, encoded.dTeam)
-                "env_tokens" -> repeatTensor(requireNotNull(encoded.envTokens), rows.size, encoded.envSlots, encoded.dTeam)
-                "env_mask" -> repeatBoolTensor(requireNotNull(encoded.envMask), rows.size, encoded.envSlots)
-                else -> tensor(rows.map { it.getValue(name) })
+                "roster_ctx" -> OnnxTensor.createTensor(
+                    environment, FloatBuffer.wrap(batchRosterCtx, 0, rosterNeeded),
+                    longArrayOf(bLong, features.rosterLength.toLong(), encoded.dTeam.toLong()),
+                )
+                "context_summary" -> OnnxTensor.createTensor(
+                    environment, FloatBuffer.wrap(batchSummary, 0, summaryNeeded),
+                    longArrayOf(bLong, encoded.dTeam.toLong()),
+                )
+                "env_tokens" -> OnnxTensor.createTensor(
+                    environment, FloatBuffer.wrap(batchEnvTokens, 0, count * requireNotNull(encoded.envTokens).size),
+                    longArrayOf(bLong, encoded.envSlots.toLong(), encoded.dTeam.toLong()),
+                )
+                "env_mask" -> OnnxTensor.createTensor(
+                    environment, ByteBuffer.wrap(batchEnvMask, 0, count * requireNotNull(encoded.envMask).size),
+                    longArrayOf(bLong, encoded.envSlots.toLong()), OnnxJavaType.BOOL,
+                )
+                "team_roster_pos" -> OnnxTensor.createTensor(
+                    environment, LongBuffer.wrap(batchTeamRosterPos, 0, count * 5),
+                    longArrayOf(bLong, 5L),
+                )
+                "team_slot_mask" -> OnnxTensor.createTensor(
+                    environment, ByteBuffer.wrap(batchTeamSlotMask, 0, count * 5),
+                    longArrayOf(bLong, 5L), OnnxJavaType.BOOL,
+                )
+                "team_pos_matrix" -> OnnxTensor.createTensor(
+                    environment, FloatBuffer.wrap(requireNotNull(posMatrixArr), 0, count * 75),
+                    longArrayOf(bLong, 5L, 5L, 3L),
+                )
+                "team_synergy" -> OnnxTensor.createTensor(
+                    environment, FloatBuffer.wrap(requireNotNull(synergyArr), 0, count * 17),
+                    longArrayOf(bLong, BattleFeatureCatalog.SYNERGY_FEATURES.toLong()),
+                )
+                else -> error("Unexpected tower_b input: $name")
             }
         }) { inputs ->
-            towerB.run(inputs, if (shrinkAfter) shrinkOptions else noShrinkOptions).use { readPredictions(it, rows.size) }
+            towerB.run(inputs, if (shrinkAfter) shrinkOptions else noShrinkOptions).use { readPredictions(it, count) }
         }
+    }
 
     private inline fun <T> withInputs(
         names: Iterable<String>,
@@ -418,20 +512,6 @@ internal class BattleOnnxBundle private constructor(
         } finally {
             inputs.values.forEach(OnnxTensor::close)
         }
-    }
-
-    private fun repeatTensor(values: FloatArray, batchSize: Int, vararg rowShape: Int): OnnxTensor {
-        val buffer = FloatBuffer.allocate(Math.multiplyExact(batchSize, values.size))
-        repeat(batchSize) { buffer.put(values) }
-        val shape = (listOf(batchSize) + rowShape.toList()).map(Int::toLong).toLongArray()
-        return OnnxTensor.createTensor(environment, buffer.flip(), shape)
-    }
-
-    private fun repeatBoolTensor(values: ByteArray, batchSize: Int, vararg rowShape: Int): OnnxTensor {
-        val buffer = ByteBuffer.allocate(Math.multiplyExact(batchSize, values.size))
-        repeat(batchSize) { buffer.put(values) }
-        val shape = (listOf(batchSize) + rowShape.toList()).map(Int::toLong).toLongArray()
-        return OnnxTensor.createTensor(environment, buffer.flip(), shape, OnnxJavaType.BOOL)
     }
 
     private fun tensor(rows: List<BattleFeature>): OnnxTensor {
@@ -514,6 +594,16 @@ internal class BattleOnnxBundle private constructor(
     fun questCatalogMeta(questId: Int): BattleQuestCatalogMeta? = features.catalog.questMeta[questId]
 
     override fun close() {
+        synchronized(batchScratchLock) {
+            batchRosterCtx = FloatArray(0)
+            batchSummary = FloatArray(0)
+            batchEnvTokens = FloatArray(0)
+            batchEnvMask = ByteArray(0)
+            batchTeamRosterPos = LongArray(0)
+            batchTeamSlotMask = ByteArray(0)
+            batchTeamPosMatrix = FloatArray(0)
+            batchTeamSynergy = FloatArray(0)
+        }
         try { shrinkOptions.close() } finally {
             try { noShrinkOptions.close() } finally {
                 try { towerB.close() } finally { towerA.close() }

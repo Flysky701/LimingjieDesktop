@@ -385,6 +385,102 @@ class Batch2RoleRewardRoundTest {
         } finally { f.awaitActions(); f.close() }
     }
 
+    @Test fun `swallowed role reward tap retries locked target without replanning or duplicate booking`() = runBlocking {
+        val f = Batch2SessionFixture()
+        try {
+            f.start()
+            val probe = installPlanner(f)
+            val initialFrame = f.roleFrame(listOf("r1", "r2", null))
+            f.choose(initialFrame, "r1", 1_000L)
+            f.awaitActions()
+            val ledger = f.get("alphaRupeeLedger") as LabyrinthAlphaRupeeLedger
+            assertEquals(1, f.calls.get())
+            assertEquals(1, ledger.confirmedCounts().units)
+            assertEquals(1, f.get("skippedRoleRewardJoinedRemaining"))
+            assertEquals(listOf("r1"), f.session.state.value.joinedCharacters.map { it.characterId })
+
+            // Before the commit timeout elapses, keep waiting with the committed status (never "等待人工选择角色并确认").
+            f.feed(initialFrame, 4_000L)
+            f.feed(initialFrame, 4_300L)
+            f.awaitActions()
+            assertEquals(1, f.calls.get())
+            assertEquals(0, probe.lookups)
+            assertEquals("本轮角色选择已派发，等待确认；不重新评分", f.session.state.value.message)
+            assertNotEquals("等待人工选择角色并确认", f.session.state.value.message)
+
+            // At timeout, if the selected target is not safely visible on screen, do not tap blindly.
+            f.feed(f.roleFrame(listOf(null, "r2", null)), 1_000L + SELECTION_COMMIT_RETRY_MILLIS)
+            f.awaitActions()
+            assertEquals(1, f.calls.get())
+            assertEquals(0, probe.lookups)
+
+            // When the same selected role is still safely visible after timeout, retry that locked target once.
+            val movedFrame = f.roleFrame(listOf("r2", "r1", null))
+            f.feed(movedFrame, 1_000L + SELECTION_COMMIT_RETRY_MILLIS + 100L)
+            f.awaitActions()
+            assertEquals(2, f.calls.get())
+            assertEquals(0, probe.lookups)
+            assertEquals("r1", selected(f).characterId)
+            assertEquals(
+                LabyrinthRoleRewardChoicePlanner.selectionButtonRect("role_reward_center", 1920, 1080),
+                selected(f).buttonRect,
+            )
+            assertEquals(1, f.get("roleRewardCommitAttempts"))
+            assertEquals(listOf("r1"), f.session.state.value.joinedCharacters.map { it.characterId })
+            assertEquals(1, ledger.confirmedCounts().units)
+            assertEquals(1, f.get("skippedRoleRewardJoinedRemaining"))
+
+            // Once a genuine new round appears after the retry, reset retry tracking and book the second round cleanly.
+            val nextFrame = f.roleFrame(listOf("r3", "r4", null))
+            val retryLandedAt = 1_000L + SELECTION_COMMIT_RETRY_MILLIS + 100L
+            f.feed(nextFrame, retryLandedAt + 500L)
+            f.awaitActions()
+            f.feed(nextFrame, retryLandedAt + 800L)
+            f.awaitActions()
+            assertEquals(0, f.get("roleRewardCommitAttempts"))
+            assertEquals(false, f.get("roleRewardRoundAcquisitionBooked"))
+            f.feed(nextFrame, retryLandedAt + 1_600L)
+            f.awaitActions()
+            assertEquals(3, f.calls.get())
+            assertEquals(2, f.session.state.value.joinedCharacters.size)
+            assertEquals(2, ledger.confirmedCounts().units)
+            assertEquals(2, f.get("skippedRoleRewardJoinedRemaining"))
+        } finally { f.awaitActions(); f.close() }
+    }
+
+    @Test fun `repeatedly ignored role reward taps stop cleanly after retry budget`() = runBlocking {
+        val f = Batch2SessionFixture()
+        try {
+            f.start()
+            val probe = installPlanner(f)
+            val stuckFrame = f.roleFrame(listOf("r1", "r2", null))
+            var now = 1_000L
+            f.choose(stuckFrame, "r1", now)
+            f.awaitActions()
+            assertEquals(1, f.calls.get())
+
+            repeat(3) { retryIndex ->
+                now += SELECTION_COMMIT_RETRY_MILLIS
+                f.feed(stuckFrame, now)
+                f.awaitActions()
+                assertEquals(retryIndex + 2, f.calls.get())
+                assertEquals(retryIndex + 1, f.get("roleRewardCommitAttempts"))
+                assertTrue(f.session.state.value.running)
+            }
+
+            // After 1 initial tap + 3 retries still leave the same target visible, stop instead of hanging for 120s.
+            now += SELECTION_COMMIT_RETRY_MILLIS
+            f.feed(stuckFrame, now)
+            f.awaitActions()
+            kotlinx.coroutines.withTimeout(2_000L) {
+                while (f.session.state.value.running) kotlinx.coroutines.delay(5L)
+            }
+            assertEquals(4, f.calls.get())
+            assertEquals(0, probe.lookups)
+            assertTrue(f.session.state.value.message.orEmpty().contains("角色选择已点击4次仍停留在选角页"))
+        } finally { f.awaitActions(); f.close() }
+    }
+
     private fun selected(f: Batch2SessionFixture) =
         f.session.state.value.roleRewardChoiceDecision as LabyrinthRoleRewardChoiceDecision.Select
 

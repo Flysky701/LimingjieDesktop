@@ -4,6 +4,8 @@ import java.io.FileNotFoundException
 import java.io.InputStream
 
 class AppAssets(private val loader: ClassLoader = AppAssets::class.java.classLoader) {
+    internal val cacheKey: ClassLoader get() = loader
+
     fun open(path: String): InputStream =
         loader.getResourceAsStream("assets/$path") ?: throw FileNotFoundException(path)
 

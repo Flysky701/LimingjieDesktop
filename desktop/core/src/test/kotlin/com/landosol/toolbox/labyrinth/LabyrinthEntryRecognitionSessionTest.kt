@@ -1,12 +1,21 @@
 package com.landosol.toolbox.labyrinth
 
 import com.landosol.toolbox.automation.AutomationSessionManager
+import com.landosol.toolbox.automation.AutomationSessionId
 import com.landosol.toolbox.automation.AutomationMode
 import com.landosol.toolbox.automation.AutomationBackendResult
 import com.landosol.toolbox.automation.SessionBoundActionExecutor
 import com.landosol.toolbox.automation.TaskConfigurationGate
 import com.landosol.toolbox.automation.capture.CaptureFrameBus
 import com.landosol.toolbox.labyrinth.batch.LabyrinthRunTerminalEvent
+import com.landosol.toolbox.labyrinth.kernel.planning.ModelBattlePassEstimator
+import com.landosol.toolbox.labyrinth.kernel.planning.OfficialRouteSolverBudgetExceededException
+import com.landosol.toolbox.labyrinth.kernel.planning.ScoreTargetEvaluation
+import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValue
+import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValueContext
+import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValueEstimate
+import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValueSource
+import com.landosol.toolbox.labyrinth.kernel.strategy.ContextualBattleValueEstimator
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeSession
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes as Node
 import com.landosol.toolbox.labyrinth.node.NodeTemplateSet
@@ -17,6 +26,8 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEventChoiceObservation
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
+import com.landosol.toolbox.protocol.labyrinth.LabyrinthOpeningRelicState
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -33,7 +44,12 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.lang.reflect.InvocationTargetException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Future
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
 import kotlin.coroutines.resume
@@ -843,51 +859,179 @@ class LabyrinthEntryRecognitionSessionTest {
 
     @Test
     fun `evaluateMidRunScoreTargetIfNeeded publishes scoreTargetStatus when targetScore is zero`() = runTest {
-        fun node(id: Long, column: Int, type: Int, vararg next: Long) =
-            LabyrinthMapNode(1, column, 1, id, type, null, next.toList(), next.isEmpty())
-        val routeNodes = listOf(
-            node(1, 1, Node.START, 2),
-            node(2, 2, Node.NORMAL_BATTLE, 3),
-            node(3, 3, Node.BOSS),
-        )
-        val nodeSession = LabyrinthNodeSession().apply { initialize(routeNodes, routeNodes, NodeTemplateSet(emptyMap())) }
-        val host = LabyrinthEntryRecognitionSession(
-            sessionManager = AutomationSessionManager(),
-            actionScope = this,
-            captureActive = { true },
-            captureStop = {},
-            processorFactory = { { error("offline fixture") } },
-        )
-        fun field(name: String) = host.javaClass.getDeclaredField(name).apply { isAccessible = true }
-        val evaluate = host.javaClass.declaredMethods.single { it.name.substringBefore('-') == "evaluateMidRunScoreTargetIfNeeded" }
-            .apply { isAccessible = true }
-        val route = LabyrinthRouteJson(1, 1, 1, 1, false, false, LabyrinthThirdBlockChoice.EITHER.name,
-            emptyList(), emptyList(), routeNodes.map { it.toLabyrinthNodeJson() }, routeNodes.map { it.toLabyrinthNodeJson() },
-            routeEvaluationMode = LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP.name, targetScore = 0L)
+        val fixture = ScoreTargetFixture(this, targetScore = 0L)
         try {
-            field("validatedRoute").set(host, route)
-            field("nodeSession").set(host, nodeSession)
-            field("activeRunTargetScore").setLong(host, 0L)
-            field("openingRelicBaselineKnown").setBoolean(host, true)
-            val roster = (1001..1005).map(Int::toString)
-            @Suppress("UNCHECKED_CAST")
-            (field("pendingAcquiredCharacterIds").get(host) as MutableSet<String>).addAll(roster)
-            (field("alphaRupeeLedger").get(host) as LabyrinthAlphaRupeeLedger)
-                .onAssetsConfirmed(roster, emptyList(), 0L, blockId = null)
-
-            val retired = evaluate.invoke(host, 1L, nodeSession.getState()) as Boolean
-            assertFalse(retired)
-            val status = host.state.value.scoreTargetStatus
-            assertNotNull("scoreTargetStatus must be published even when targetScore == 0", status)
-            assertEquals(0L, status!!.targetScore)
+            repeat(3) {
+                fixture.scheduleMapFrame()
+                assertFalse(fixture.evaluateGate())
+            }
+            assertEquals(0L, fixture.executor.taskCount)
+            val status = fixture.status
+            assertEquals(0L, status.targetScore)
             assertTrue(status.confirmedPts > 0L)
             assertEquals(0L, status.hardUpperBound)
             assertNull(status.expectedScore)
             assertNull(status.probReachTarget)
             assertFalse(status.willRetire)
         } finally {
-            host.stop()
+            fixture.stop()
         }
+    }
+
+    @Test fun `background timeout and budget exhaustion each submit only once until the wallet changes`() = runTest {
+        for (timeout in listOf(false, true)) {
+            val fixture = ScoreTargetFixture(this) { call ->
+                if (timeout && call == 1) Thread.sleep(3_100)
+                else throw OfficialRouteSolverBudgetExceededException(states = 2, budget = 1)
+            }
+            try {
+                fixture.scheduleMapFrame()
+                fixture.awaitBackground()
+                val exhausted = fixture.status
+                assertTrue(exhausted.reason, exhausted.reason.contains(if (timeout) "超时" else "超出状态预算"))
+                assertNull(exhausted.expectedScore)
+                assertNull(exhausted.probReachTarget)
+                assertTrue(exhausted.hardUpperBound >= exhausted.targetScore)
+                assertFalse(exhausted.willRetire)
+
+                repeat(4) {
+                    fixture.scheduleMapFrame()
+                    assertFalse(fixture.evaluateGate())
+                }
+                assertEquals(exhausted, fixture.status)
+                assertEquals(1L, fixture.executor.taskCount)
+
+                fixture.observeCoins(100)
+                fixture.scheduleMapFrame()
+                fixture.awaitBackground()
+                assertEquals(2L, fixture.executor.taskCount)
+                assertEquals(2, fixture.modelCalls.get())
+            } finally {
+                fixture.stop()
+            }
+        }
+    }
+
+    @Test fun `strict ceiling is shared across foreground and background without model inference`() = runTest {
+        val fixture = ScoreTargetFixture(this, targetScore = 100_000L)
+        try {
+            fixture.scheduleMapFrame()
+            fixture.awaitBackground()
+            val first = fixture.ceiling
+            assertTrue(first.second.hardUpperBound < fixture.status.targetScore)
+            repeat(4) {
+                assertFalse(fixture.evaluateGate())
+                fixture.scheduleMapFrame()
+            }
+            assertSame(first, fixture.ceiling)
+            assertEquals(1L, fixture.executor.taskCount)
+
+            fixture.observeCoins(100)
+            assertFalse(fixture.evaluateGate())
+            val second = fixture.ceiling
+            assertNotEquals(first.first, second.first)
+            fixture.scheduleMapFrame()
+            assertSame(second, fixture.ceiling)
+            assertEquals(1L, fixture.executor.taskCount)
+            assertFalse(fixture.status.usedModel)
+            assertEquals(0, fixture.modelCalls.get())
+        } finally {
+            fixture.stop()
+        }
+    }
+
+    @Test fun `background scoring replaces its queued snapshot while a full evaluation is running`() = runTest {
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val fixture = ScoreTargetFixture(this) { call ->
+            if (call == 1) {
+                started.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+            }
+        }
+        try {
+            fixture.scheduleMapFrame()
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            fixture.observeCoins(100)
+            fixture.scheduleMapFrame()
+            val replaced = fixture.future
+            fixture.observeCoins(200)
+            fixture.scheduleMapFrame()
+            assertTrue(replaced.isCancelled)
+            assertEquals(listOf(fixture.future), fixture.executor.queue.toList())
+
+            release.countDown()
+            fixture.awaitBackground()
+            assertEquals(2, fixture.modelCalls.get())
+            assertTrue(fixture.status.usedModel)
+            assertNotNull(fixture.status.expectedScore)
+        } finally {
+            release.countDown()
+            fixture.stop()
+        }
+    }
+
+    private class ScoreTargetFixture(
+        scope: CoroutineScope,
+        targetScore: Long = 600L,
+        beforeModelEstimate: (Int) -> Unit = {},
+    ) {
+        private val nodes = listOf(
+            LabyrinthMapNode(1, 1, 1, 1, Node.START, null, listOf(2), false),
+            LabyrinthMapNode(1, 2, 1, 2, Node.NORMAL_BATTLE, 10001, listOf(3), false),
+            LabyrinthMapNode(1, 3, 1, 3, Node.BOSS, null, emptyList(), true),
+        )
+        private val nodeSession = LabyrinthNodeSession().apply { initialize(nodes, nodes, NodeTemplateSet(emptyMap())) }
+        private val route = LabyrinthRouteJson(1, 1, 1, 1, false, false, LabyrinthThirdBlockChoice.EITHER.name,
+            emptyList(), emptyList(), nodes.map { it.toLabyrinthNodeJson() }, nodes.map { it.toLabyrinthNodeJson() },
+            routeEvaluationMode = LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP.name,
+            openingRelics = LabyrinthOpeningRelicState(1, emptySet()), targetScore = targetScore)
+        private val host = LabyrinthEntryRecognitionSession(sessionManager = AutomationSessionManager(),
+            actionScope = scope, captureActive = { true }, processorFactory = { { error("offline fixture") } })
+        private val ledger = field("alphaRupeeLedger").get(host) as LabyrinthAlphaRupeeLedger
+        val modelCalls = AtomicInteger()
+
+        init {
+            val roster = (1001..1005).associate { it.toString() to LabyrinthRoleProfile(it.toString(), it.toString()) }
+            val model = object : ContextualBattleValueEstimator {
+                override fun estimateWithSource(context: BattleValueContext, candidates: List<List<Int>>): BattleValueEstimate {
+                    beforeModelEstimate(modelCalls.incrementAndGet())
+                    return BattleValueEstimate(candidates.map { BattleValue(.95, .02, .03, 0.0, 0.0, .5) }, BattleValueSource.MODEL)
+                }
+            }
+            field("activeSessionId").set(host, AutomationSessionId(1L))
+            field("validatedRoute").set(host, route)
+            field("nodeSession").set(host, nodeSession)
+            field("activeRunTargetScore").setLong(host, targetScore)
+            field("openingRelicBaselineKnown").setBoolean(host, true)
+            field("strictProbabilityScreening").setBoolean(host, true)
+            field("planningEstimator").set(host, ModelBattlePassEstimator(model, roster, requireLeadVanguard = false))
+            @Suppress("UNCHECKED_CAST")
+            (field("pendingAcquiredCharacterIds").get(host) as MutableSet<String>).addAll(roster.keys)
+            ledger.onAssetsConfirmed(roster.keys, emptyList(), 0L, blockId = null)
+            observeCoins(0)
+        }
+
+        val status get() = requireNotNull(host.state.value.scoreTargetStatus)
+        val future get() = field("scoreBackgroundFuture").get(host) as Future<*>
+        val executor get() = call("getScoreBackgroundExecutor") as ThreadPoolExecutor
+        @Suppress("UNCHECKED_CAST")
+        val ceiling get() = field("lastCeilingEvaluation").get(host) as Pair<String, ScoreTargetEvaluation>
+
+        fun scheduleMapFrame() {
+            call("scheduleBackgroundScoreEvaluationIfReady", AutomationSessionId(1L), route, nodeSession.getState(), false)
+        }
+        fun evaluateGate() = call("evaluateMidRunScoreTargetIfNeeded", 1L, nodeSession.getState()) as Boolean
+        fun observeCoins(coins: Int) = ledger.onMapCoinsObserved(coins, 1L + coins, 1L, emptySet(), emptySet())
+        fun awaitBackground() { future.get(6, TimeUnit.SECONDS) }
+        suspend fun stop() {
+            host.stop()
+            executor.shutdownNow()
+        }
+        private fun field(name: String) = host.javaClass.getDeclaredField(name).apply { isAccessible = true }
+        private fun call(name: String, vararg args: Any) = host.javaClass.declaredMethods.single {
+            it.name.substringBefore('-') == name && it.parameterCount == args.size
+        }.apply { isAccessible = true }.invoke(host, *args)
     }
 
     /**
@@ -898,6 +1042,28 @@ class LabyrinthEntryRecognitionSessionTest {
         withContext(Dispatchers.Default) {
             withTimeout(5_000L) { while (events.isEmpty()) delay(10L) }
         }
+
+    @Test fun `battle failed hands off to route execution instead of stopping entry without incident`() = runTest {
+        val session = LabyrinthEntryRecognitionSession(
+            sessionManager = AutomationSessionManager(),
+            actionScope = this,
+            captureActive = { true },
+            captureStop = {},
+            processorFactory = { { error("offline fixture") } },
+            routeLoader = { null },
+            nodeTemplateLoader = { NodeTemplateSet(emptyMap()) },
+        )
+        val shouldHandOff = session.javaClass.getDeclaredMethod(
+            "shouldHandOffToRouteExecution",
+            LabyrinthEntryPageState::class.java,
+        ).apply { isAccessible = true }
+
+        assertTrue(shouldHandOff.invoke(session, LabyrinthEntryPageState.BATTLE_FAILED) as Boolean)
+        assertTrue(shouldHandOff.invoke(session, LabyrinthEntryPageState.BATTLE_IN_PROGRESS) as Boolean)
+        assertTrue(shouldHandOff.invoke(session, LabyrinthEntryPageState.BATTLE_RESULT) as Boolean)
+        assertFalse(shouldHandOff.invoke(session, LabyrinthEntryPageState.UNKNOWN) as Boolean)
+        assertFalse(shouldHandOff.invoke(session, LabyrinthEntryPageState.TITLE_WAITING_TAP) as Boolean)
+    }
 
     private suspend fun settle() = withContext(Dispatchers.Default) { delay(200L) }
 }

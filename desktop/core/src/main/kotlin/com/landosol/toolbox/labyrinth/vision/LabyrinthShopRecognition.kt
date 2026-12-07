@@ -7,6 +7,8 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
+private const val SHOP_RELIC_MIN_CONFIDENCE = 0.50
+
 @Serializable
 enum class LabyrinthShopDialogState {
     NONE,
@@ -68,6 +70,7 @@ data class LabyrinthShopItemMatch(
     /** Set only on an aggregated offer or a current frame matched to that offer. */
     val offerKey: String? = null,
     val observedPrice: Int? = null,
+    @kotlinx.serialization.Transient internal val minRelicConfidence: Double = SHOP_RELIC_MIN_CONFIDENCE,
 ) {
     val purchasable: Boolean get() = visibility == LabyrinthShopItemVisibility.FULL &&
         status == LabyrinthShopItemStatus.AVAILABLE
@@ -109,9 +112,11 @@ internal fun LabyrinthShopItemMatch.skipOcrIfButtonUnknown(): LabyrinthShopItemM
 /** Pure helper so noisy shop-title OCR can be tested without Android/ML Kit. */
 object LabyrinthShopItemText {
     private val roleLabels = listOf("坦克", "治疗", "强化", "增益", "减益", "干扰", "攻击", "破防")
+    private val whitespace = Regex("\\s+")
 
-    private fun normalized(text: String?): String = text.orEmpty()
-        .replace(Regex("\\s+"), "")
+    internal fun withoutWhitespace(text: String): String = text.replace(whitespace, "")
+
+    private fun normalized(text: String?): String = withoutWhitespace(text.orEmpty())
         .replace('職', '职')
         .replace('隨', '随')
         .replace("選擇", "选择")
@@ -214,7 +219,7 @@ class LabyrinthShopRecognizer(
     private val relicTemplates: List<LabyrinthRelicTemplate> = emptyList(),
     private val matcher: GradientTemplateMatcher = GradientTemplateMatcher(maxSamples = 1_200),
     private val minButtonConfidence: Double = 0.55,
-    private val minRelicConfidence: Double = 0.50,
+    private val minRelicConfidence: Double = SHOP_RELIC_MIN_CONFIDENCE,
     private val minRelicMargin: Double = 0.05,
 ) {
     private val relicMatcher = AlignedRgbRelicMatcher()
@@ -263,6 +268,7 @@ class LabyrinthShopRecognizer(
                 categoryState = LabyrinthShopCategoryState.READING,
                 visibility = slot.visibility,
                 titleRect = slot.titleRect.takeIf { full },
+                minRelicConfidence = minRelicConfidence,
             )
         }
         val purchaseCandidate = if (dialogState == LabyrinthShopDialogState.PURCHASE_CONFIRMATION) {
@@ -518,11 +524,43 @@ internal class AlignedRgbRelicMatcher(
     private val maxSamples: Int = 600,
     private val refinementCandidates: Int = 8,
 ) {
+    private class SampledRelic(
+        val width: Int,
+        val height: Int,
+        val xs: IntArray,
+        val ys: IntArray,
+        val reds: IntArray,
+        val greens: IntArray,
+        val blues: IntArray,
+    ) {
+        private var cachedRectWidth = -1
+        private var cachedRectHeight = -1
+        val mappedX = IntArray(xs.size)
+        val mappedY = IntArray(ys.size)
+
+        fun ensureMapped(rectWidth: Int, rectHeight: Int) {
+            if (cachedRectWidth == rectWidth && cachedRectHeight == rectHeight) return
+            val wDen = width - 1
+            val hDen = height - 1
+            val rw = (rectWidth - 1).toLong()
+            val rh = (rectHeight - 1).toLong()
+            for (i in xs.indices) {
+                mappedX[i] = (xs[i].toLong() * rw / wDen).toInt()
+                mappedY[i] = (ys[i].toLong() * rh / hDen).toInt()
+            }
+            cachedRectWidth = rectWidth
+            cachedRectHeight = rectHeight
+        }
+    }
+
+    private val cache = java.util.IdentityHashMap<PixelImage, SampledRelic>()
+
     init {
         require(maxSamples > 0)
         require(refinementCandidates > 0)
     }
 
+    @Synchronized
     fun rank(
         frame: PixelImage,
         rect: EntryPixelRect,
@@ -559,6 +597,46 @@ internal class AlignedRgbRelicMatcher(
         }.sortedByDescending { it.second }
     }
 
+    private fun sampled(template: PixelImage): SampledRelic = cache[template] ?: run {
+        val step = max(
+            1,
+            ceil(sqrt(template.width.toDouble() * template.height / maxSamples)).toInt(),
+        )
+        val capacity = (1 + (template.width - 3) / step) * (1 + (template.height - 3) / step)
+        val xs = IntArray(capacity)
+        val ys = IntArray(capacity)
+        val reds = IntArray(capacity)
+        val greens = IntArray(capacity)
+        val blues = IntArray(capacity)
+        var count = 0
+        var templateY = 1
+        while (templateY < template.height - 1) {
+            var templateX = 1
+            while (templateX < template.width - 1) {
+                val pixel = template[templateX, templateY]
+                if ((pixel ushr 24 and 0xff) >= MIN_TEMPLATE_ALPHA) {
+                    xs[count] = templateX
+                    ys[count] = templateY
+                    reds[count] = pixel ushr 16 and 0xff
+                    greens[count] = pixel ushr 8 and 0xff
+                    blues[count] = pixel and 0xff
+                    count++
+                }
+                templateX += step
+            }
+            templateY += step
+        }
+        SampledRelic(
+            width = template.width,
+            height = template.height,
+            xs = if (count == capacity) xs else xs.copyOf(count),
+            ys = if (count == capacity) ys else ys.copyOf(count),
+            reds = if (count == capacity) reds else reds.copyOf(count),
+            greens = if (count == capacity) greens else greens.copyOf(count),
+            blues = if (count == capacity) blues else blues.copyOf(count),
+        ).also { cache[template] = it }
+    }
+
     private fun score(
         frame: PixelImage,
         rect: EntryPixelRect,
@@ -567,42 +645,53 @@ internal class AlignedRgbRelicMatcher(
         offsetY: Int,
     ): Double {
         if (template.width < 3 || template.height < 3) return 0.0
-        val step = max(
-            1,
-            ceil(sqrt(template.width.toDouble() * template.height / maxSamples)).toInt(),
-        )
-        var squaredError = 0.0
+        val sampled = sampled(template)
+        val count = sampled.xs.size
+        if (count == 0) return 0.0
+        sampled.ensureMapped(rect.width, rect.height)
+        val mappedX = sampled.mappedX
+        val mappedY = sampled.mappedY
+        val reds = sampled.reds
+        val greens = sampled.greens
+        val blues = sampled.blues
+        val baseX = rect.left + offsetX
+        val baseY = rect.top + offsetY
+        val frameWidth = frame.width
+        val frameHeight = frame.height
+        val pixels = frame.pixels
+        var squaredError = 0L
         var samples = 0
-        var templateY = 1
-        while (templateY < template.height - 1) {
-            var templateX = 1
-            while (templateX < template.width - 1) {
-                val templatePixel = template[templateX, templateY]
-                if ((templatePixel ushr 24 and 0xff) >= MIN_TEMPLATE_ALPHA) {
-                    val frameX = rect.left + offsetX +
-                        mapCoordinate(templateX, template.width, rect.width)
-                    val frameY = rect.top + offsetY +
-                        mapCoordinate(templateY, template.height, rect.height)
-                    if (frameX in 0 until frame.width && frameY in 0 until frame.height) {
-                        val framePixel = frame[frameX, frameY]
-                        val red = (framePixel ushr 16 and 0xff) - (templatePixel ushr 16 and 0xff)
-                        val green = (framePixel ushr 8 and 0xff) - (templatePixel ushr 8 and 0xff)
-                        val blue = (framePixel and 0xff) - (templatePixel and 0xff)
-                        squaredError += (red * red + green * green + blue * blue).toDouble()
-                        samples++
-                    }
-                }
-                templateX += step
+        if (baseX >= 0 && baseY >= 0 && baseX + rect.width <= frameWidth && baseY + rect.height <= frameHeight) {
+            var i = 0
+            while (i < count) {
+                val framePixel = pixels[(baseY + mappedY[i]) * frameWidth + (baseX + mappedX[i])]
+                val red = (framePixel ushr 16 and 0xff) - reds[i]
+                val green = (framePixel ushr 8 and 0xff) - greens[i]
+                val blue = (framePixel and 0xff) - blues[i]
+                squaredError += (red * red + green * green + blue * blue).toLong()
+                i++
             }
-            templateY += step
+            samples = count
+        } else {
+            var i = 0
+            while (i < count) {
+                val frameX = baseX + mappedX[i]
+                val frameY = baseY + mappedY[i]
+                if (frameX in 0 until frameWidth && frameY in 0 until frameHeight) {
+                    val framePixel = pixels[frameY * frameWidth + frameX]
+                    val red = (framePixel ushr 16 and 0xff) - reds[i]
+                    val green = (framePixel ushr 8 and 0xff) - greens[i]
+                    val blue = (framePixel and 0xff) - blues[i]
+                    squaredError += (red * red + green * green + blue * blue).toLong()
+                    samples++
+                }
+                i++
+            }
         }
         if (samples == 0) return 0.0
-        val rmse = sqrt(squaredError / (samples * 3.0))
+        val rmse = sqrt(squaredError.toDouble() / (samples * 3.0))
         return (1.0 - rmse / 255.0).coerceIn(0.0, 1.0)
     }
-
-    private fun mapCoordinate(value: Int, sourceSize: Int, targetSize: Int): Int =
-        (value.toLong() * (targetSize - 1) / (sourceSize - 1)).toInt()
 
     private companion object {
         const val MIN_TEMPLATE_ALPHA = 128

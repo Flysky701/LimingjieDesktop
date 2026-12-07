@@ -16,6 +16,7 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthAnchorScores
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryFrameResult
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
+import com.landosol.toolbox.labyrinth.vision.LabyrinthEventOcrDiagnostics
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
@@ -701,6 +702,167 @@ class GameSessionResetWorkflowTest {
             assertEquals(0, backend.relaunchCalls)
         } finally {
             releaseSave.complete(Unit)
+            session.stop()
+        }
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun `cold start holds pre title loading without arming clicks and rejects non ready completion pages`() = runTest {
+        val logs = mutableListOf<String>()
+        val planner = LabyrinthEntryActionPlanner(
+            LabyrinthEntryActionPlannerConfig(
+                stableFrames = 1,
+                pageActionIntervalMillis = 100L,
+                preAnnouncementClickIntervalMillis = 100L,
+                maxPreAnnouncementClicks = 2,
+            ),
+        )
+        val session = expiryWorkflow(
+            backend = FakeBackend(kind = ClientTerminationKind.FORCE_STOP),
+            planner = planner,
+            debugLog = logs::add,
+        )
+        try {
+            val started = session.start(clientHardClosed = true) as GameSessionResetStartResult.Started
+            testScheduler.runCurrent()
+            assertEquals(GameSessionResetStage.WAITING_LOGIN, session.state.value.stage)
+
+            // Pre-title GAME_LOADING_PROGRESS must not arm pre-announcement clicks or drive the planner.
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.GAME_LOADING_PROGRESS), planner)
+            testScheduler.runCurrent()
+            testScheduler.advanceTimeBy(200L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.UNKNOWN), planner)
+            testScheduler.runCurrent()
+            testScheduler.advanceTimeBy(200L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.UNKNOWN), planner)
+            testScheduler.runCurrent()
+            assertEquals(0, session.state.value.actionCount)
+
+            // Title confirms cold start and executes TITLE_CONTINUE.
+            testScheduler.advanceTimeBy(200L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.TITLE_WAITING_TAP), planner)
+            testScheduler.runCurrent()
+            assertEquals(1, session.state.value.actionCount)
+            assertTrue(logs.any { it.contains("cold-start confirmed") })
+
+            // BATTLE_FAILED and mid-run Complete pages must never prematurely complete a cold-start reset.
+            testScheduler.advanceTimeBy(200L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.BATTLE_FAILED), planner)
+            testScheduler.runCurrent()
+            testScheduler.advanceTimeBy(300L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.BATTLE_FAILED), planner)
+            testScheduler.runCurrent()
+            assertTrue(session.state.value.running)
+            assertFalse(session.state.value.stage == GameSessionResetStage.READY_FOR_NEXT_ROUND)
+
+            testScheduler.advanceTimeBy(200L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.EVENT_CHOICE), planner)
+            testScheduler.runCurrent()
+            testScheduler.advanceTimeBy(300L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.EVENT_CHOICE), planner)
+            testScheduler.runCurrent()
+            assertTrue(session.state.value.running)
+            assertFalse(session.state.value.stage == GameSessionResetStage.READY_FOR_NEXT_ROUND)
+            assertTrue(session.state.value.message.orEmpty().contains("会话重置忽略非目标完成页：EVENT_CHOICE"))
+
+            // Reaching Dawn Realm home still completes the reset normally.
+            testScheduler.advanceTimeBy(200L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.DAWN_REALM_HOME_ACTIVE), planner)
+            testScheduler.runCurrent()
+            testScheduler.advanceTimeBy(300L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.DAWN_REALM_HOME_ACTIVE), planner)
+            testScheduler.advanceUntilIdle()
+            assertEquals(GameSessionResetStage.READY_FOR_NEXT_ROUND, session.state.value.stage)
+            assertEquals(GameSessionResetStatus.STOPPED, session.state.value.status)
+        } finally {
+            session.stop()
+        }
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun `cold start resets planner timeout on title arrival and logs redacted ocr diagnostics on failure`() = runTest {
+        val logs = mutableListOf<String>()
+        val planner = LabyrinthEntryActionPlanner(
+            LabyrinthEntryActionPlannerConfig(
+                stableFrames = 1,
+                pageActionIntervalMillis = 100L,
+                titleTapIntervalMillis = 100L,
+                preAnnouncementTimeoutMillis = 500L,
+                preAnnouncementLoadingTimeoutMillis = 500L,
+                characterAcquisitionTimeoutMillis = 500L,
+                totalTimeoutMillis = 1_000L,
+            ),
+        )
+        val session = expiryWorkflow(
+            backend = FakeBackend(kind = ClientTerminationKind.FORCE_STOP),
+            planner = planner,
+            debugLog = logs::add,
+        )
+        try {
+            val started = session.start(clientHardClosed = true) as GameSessionResetStartResult.Started
+            testScheduler.runCurrent()
+
+            // Slow cold boot far past planner.totalTimeoutMillis (1_000ms) must not fail once title appears.
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.UNKNOWN), planner)
+            testScheduler.runCurrent()
+            testScheduler.advanceTimeBy(25_000L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.TITLE_WAITING_TAP), planner)
+            testScheduler.runCurrent()
+            assertTrue(session.state.value.running)
+            assertEquals(1, session.state.value.actionCount)
+
+            // Disarm pre-announcement clicks via stable announcement close.
+            testScheduler.advanceTimeBy(100L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.HOME_ANNOUNCEMENT), planner)
+            testScheduler.runCurrent()
+            assertEquals(2, session.state.value.actionCount)
+
+            // Unrecognized popup carries OCR text with a secret token; timeout frame has null OCR.
+            testScheduler.advanceTimeBy(100L)
+            val unknownWithOcr = frame(LabyrinthEntryPageState.UNKNOWN).copy(
+                observation = LabyrinthEntryPageObservation(
+                    state = LabyrinthEntryPageState.UNKNOWN,
+                    confidence = 0.0,
+                    stateScores = mapOf(LabyrinthEntryPageState.HOME_ANNOUNCEMENT to 0.32),
+                    anchorScores = LabyrinthAnchorScores(EntryAnchorId.required.associateWith { 0.0 }),
+                    reason = "entry-page-untrusted",
+                ),
+                eventOcrDiagnostics = LabyrinthEventOcrDiagnostics(
+                    status = "NO_CATALOG_MATCH",
+                    rawText = "每日登录弹窗\ntoken=secret123 确认关闭",
+                ),
+            )
+            invokeObservation(session, started.sessionId, unknownWithOcr, planner)
+            testScheduler.runCurrent()
+
+            testScheduler.advanceTimeBy(900L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.UNKNOWN), planner)
+            testScheduler.advanceUntilIdle()
+
+            assertEquals(GameSessionResetStatus.ERROR, session.state.value.status)
+            assertEquals(GameSessionResetStage.FAILED, session.state.value.stage)
+            assertTrue(session.state.value.message.orEmpty().contains("入口流程超过总超时"))
+            assertTrue(
+                "wait log missing redacted OCR: $logs",
+                logs.any {
+                    it.startsWith("wait ") &&
+                        it.contains("HOME_ANNOUNCEMENT:0.32") &&
+                        it.contains("ocrStatus=NO_CATALOG_MATCH") &&
+                        it.contains("每日登录弹窗 token=<redacted> 确认关闭")
+                },
+            )
+            assertTrue(
+                "failed log should retain last redacted OCR: $logs",
+                logs.any {
+                    it.startsWith("failed ") &&
+                        it.contains("入口流程超过总超时") &&
+                        it.contains("每日登录弹窗 token=<redacted> 确认关闭")
+                },
+            )
+            assertFalse("secret token leaked in reset logs: $logs", logs.any { it.contains("secret123") })
+        } finally {
             session.stop()
         }
     }

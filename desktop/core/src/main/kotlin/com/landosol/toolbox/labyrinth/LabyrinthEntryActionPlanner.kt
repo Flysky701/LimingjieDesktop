@@ -26,7 +26,11 @@ data class LabyrinthEntryActionPlannerConfig(
     val dawnRealmActionIntervalMillis: Long = 8_000L,
     val preAnnouncementClickIntervalMillis: Long = 900L,
     val maxPageActionAttempts: Int = 3,
-    val maxPreAnnouncementClicks: Int = 30,
+    /**
+     * Aligned with [preAnnouncementTimeoutMillis] / [preAnnouncementClickIntervalMillis] so slow
+     * pre-home loading does not exhaust click count at ~27s before the 45s timeout budget.
+     */
+    val maxPreAnnouncementClicks: Int = 50,
     val preAnnouncementTimeoutMillis: Long = 45_000L,
     val characterSelectionClickIntervalMillis: Long = 2_000L,
     val openingSelectionFeedbackTimeoutMillis: Long = 3_000L,
@@ -130,6 +134,7 @@ class LabyrinthEntryActionPlanner(
     private var openingRosterStarted = false
     private var openingRosterCompleted = false
     private var resumedExistingRun = false
+    private var preLabyrinthObserved = false
     private var openingRosterPolicy: LabyrinthOpeningRosterPolicy? = null
     private val selectedOpeningCharacterIds = linkedSetOf<String>()
     private var pendingOpeningCharacterId: String? = null
@@ -151,7 +156,9 @@ class LabyrinthEntryActionPlanner(
         preAnnouncementStartedAt = Long.MIN_VALUE
         preAnnouncementLoadingSince = Long.MIN_VALUE
         lastState = null
+        lastNonUnknownState = null
         stableFrameCount = 0
+        stableStateSinceMillis = Long.MIN_VALUE
         attemptsForState = 0
         preAnnouncementClicks = 0
         lastActionAt = Long.MIN_VALUE
@@ -164,6 +171,7 @@ class LabyrinthEntryActionPlanner(
         openingRosterStarted = false
         openingRosterCompleted = false
         resumedExistingRun = false
+        preLabyrinthObserved = false
         selectedOpeningCharacterIds.clear()
         pendingOpeningCharacterId = null
         pendingOpeningCharacterName = null
@@ -222,6 +230,9 @@ class LabyrinthEntryActionPlanner(
             // the map and must not be held behind the fresh-run roster gate.
             resumedExistingRun = true
         }
+        if (state in PRE_LABYRINTH_STATES) {
+            preLabyrinthObserved = true
+        }
         if (state == LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION) {
             openingRosterStarted = true
         }
@@ -245,7 +256,9 @@ class LabyrinthEntryActionPlanner(
         if (characterAcquisitionActive) {
             return planCharacterAcquisition(state, nowMillis, frameWidth, frameHeight)
         }
-        if (state in POST_PRE_ANNOUNCEMENT_STATES) {
+        // Require stability before disarming pre-announcement clicks so a single-frame HOME or
+        // announcement flash before a daily/login overlay cannot strand the flow in permanent Wait.
+        if (state in POST_PRE_ANNOUNCEMENT_STATES && stableFrameCount >= config.stableFrames) {
             clearPreAnnouncementTracking()
         }
         return when (state) {
@@ -426,10 +439,17 @@ class LabyrinthEntryActionPlanner(
                 "已识别战斗中画面，交由路线执行阶段等待战斗结束",
             )
 
-            LabyrinthEntryPageState.BATTLE_FAILED -> LabyrinthEntryActionDecision.Complete(
-                state,
-                "已识别战斗失败页，交由路线执行阶段处理有限重试",
-            )
+            LabyrinthEntryPageState.BATTLE_FAILED ->
+                if (preLabyrinthObserved && !resumedExistingRun) {
+                    LabyrinthEntryActionDecision.Wait("入口导航阶段忽略异常的战斗失败页识别")
+                } else if (stableFrameCount < config.stableFrames) {
+                    LabyrinthEntryActionDecision.Wait("等待战斗失败页面稳定")
+                } else {
+                    LabyrinthEntryActionDecision.Complete(
+                        state,
+                        "已识别战斗失败页，交由路线执行阶段处理有限重试",
+                    )
+                }
 
             LabyrinthEntryPageState.BATTLE_RESULT -> LabyrinthEntryActionDecision.Complete(
                 state,
@@ -860,6 +880,9 @@ class LabyrinthEntryActionPlanner(
         if (!preAnnouncementArmed) {
             return LabyrinthEntryActionDecision.Wait("未知页面禁止启动点击")
         }
+        if (stableFrameCount < config.stableFrames) {
+            return LabyrinthEntryActionDecision.Wait("等待公告前画面稳定")
+        }
         if (preAnnouncementStartedAt == Long.MIN_VALUE) {
             preAnnouncementStartedAt = nowMillis
         }
@@ -932,6 +955,15 @@ class LabyrinthEntryActionPlanner(
             ScreenPoint(850f, 430f),
             ScreenPoint(1065f, 430f),
             ScreenPoint(1275f, 430f),
+        )
+        val PRE_LABYRINTH_STATES = setOf(
+            LabyrinthEntryPageState.TITLE_WAITING_TAP,
+            LabyrinthEntryPageState.GAME_LOADING_PROGRESS,
+            LabyrinthEntryPageState.PRE_HOME_DATA_LOADING,
+            LabyrinthEntryPageState.HOME_ANNOUNCEMENT,
+            LabyrinthEntryPageState.HOME,
+            LabyrinthEntryPageState.ADVENTURE,
+            LabyrinthEntryPageState.DAWN_REALM_HOME_IDLE,
         )
         val POST_PRE_ANNOUNCEMENT_STATES = setOf(
             LabyrinthEntryPageState.HOME_ANNOUNCEMENT,

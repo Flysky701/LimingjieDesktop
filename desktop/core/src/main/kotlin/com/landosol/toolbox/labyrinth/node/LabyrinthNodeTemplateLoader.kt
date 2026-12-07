@@ -3,14 +3,27 @@ package com.landosol.toolbox.labyrinth.node
 import com.landosol.toolbox.core.AppContext
 import com.landosol.toolbox.vision.NativeBitmapCodec
 import com.landosol.toolbox.vision.PixelImage
+import java.lang.ref.SoftReference
+import java.util.WeakHashMap
 
 /** Loads node templates from the selected resource pack. */
 class LabyrinthNodeTemplateLoader(
     private val context: AppContext,
 ) {
-    fun load(): NodeTemplateSet = NodeTemplateSet(
-        TEMPLATE_PATHS.mapValues { (_, path) -> loadImage(path) },
-    )
+    fun load(): NodeTemplateSet {
+        val key = context.assets.cacheKey
+        synchronized(CACHE) {
+            CACHE[key]?.get()?.let { return it }
+        }
+        val loaded = NodeTemplateSet(
+            TEMPLATE_PATHS.mapValues { (_, path) -> loadImage(path) },
+        )
+        synchronized(CACHE) {
+            CACHE[key]?.get()?.let { return it }
+            CACHE[key] = SoftReference(loaded)
+        }
+        return loaded
+    }
 
     private fun loadImage(path: String): PixelImage {
         val bitmap = context.assets.open(path).use { input ->
@@ -20,6 +33,7 @@ class LabyrinthNodeTemplateLoader(
     }
 
     internal companion object {
+        private val CACHE = WeakHashMap<ClassLoader, SoftReference<NodeTemplateSet>>()
         const val ROOT = "resource-packs/cn-bilibili/vision"
         val TEMPLATE_PATHS = mapOf(
             "node.normal_battle.active" to "$ROOT/node_normal_battle_active.png",

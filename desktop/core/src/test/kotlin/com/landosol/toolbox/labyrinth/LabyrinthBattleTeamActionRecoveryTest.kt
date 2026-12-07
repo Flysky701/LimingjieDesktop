@@ -6,6 +6,7 @@ import com.landosol.toolbox.automation.AutomationSessionManager
 import com.landosol.toolbox.automation.SessionBoundActionExecutor
 import com.landosol.toolbox.automation.GAME_NOT_FOREGROUND_REASON
 import com.landosol.toolbox.automation.capture.CapturedFrame
+import com.landosol.toolbox.labyrinth.batch.LabyrinthRunTerminalEvent
 import com.landosol.toolbox.labyrinth.node.NodeTemplateSet
 import com.landosol.toolbox.labyrinth.vision.EntryAnchorId
 import com.landosol.toolbox.labyrinth.vision.EntryAnchorMatch
@@ -33,8 +34,10 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -414,6 +417,118 @@ class LabyrinthBattleTeamActionRecoveryTest {
     }
 
     @Test
+    fun `unknown between start and the three role editor keeps a batch run alive until retry`() = runBlocking {
+        val taps = AtomicInteger()
+        val failedMaxRetry = AtomicBoolean()
+        val rerollRequested = AtomicBoolean()
+        val runId = "three-role-start-retry"
+        withSession(
+            specialEquipment = false,
+            roleCount = 3,
+            runId = runId,
+            rerollRequester = {
+                rerollRequested.set(true)
+                true
+            },
+            runTerminalListener = { if (it is LabyrinthRunTerminalEvent.FailedMaxRetry) failedMaxRetry.set(true) },
+            backend = {
+                taps.incrementAndGet()
+                AutomationBackendResult.Completed
+            },
+        ) { session, _ ->
+            val openingIds = roleIds.take(3)
+            val frame = teamFrame(selectedIds = openingIds)
+            val signature = labyrinthBattleTeamSignature(openingIds)
+            assertEquals(runId, session.state.value.runId)
+
+            assertNull(feedRecognizedFrame(session, frame, 600L))
+            assertEquals("编组完成，开始战斗", feedRecognizedFrame(session, frame, 1_000L))
+            awaitActions(session)
+            val pending = requireNotNull(pendingBattleTeamAction(session))
+            assertEquals(openingIds.toSet(), committedIds(session))
+            assertEquals(1, taps.get())
+
+            assertNull(feedRecognizedFrame(session, nonEditorFrame(LabyrinthEntryPageState.UNKNOWN), 1_100L))
+            assertSame(pending, pendingBattleTeamAction(session))
+            for (now in listOf(1_200L, 1_600L, 4_300L, 4_999L)) {
+                assertNull("unexpected action at $now", feedRecognizedFrame(session, frame, now))
+                assertSame(pending, pendingBattleTeamAction(session))
+                assertEquals(openingIds.toSet(), committedIds(session))
+                assertNull(session.state.value.battleTeamRecommendationUnavailableReason)
+            }
+            assertEquals(1, taps.get())
+            assertEquals(1_000L, requireNotNull(battleWaitStarted(session)))
+
+            assertNull(feedRecognizedFrame(session, frame, 5_000L))
+            assertNull(pendingBattleTeamAction(session))
+            assertEquals(1, unconfirmedAttempts(session))
+            assertTrue(committedIds(session).isEmpty())
+            assertTrue(currentSignatures(session).isEmpty())
+            assertNull(battleWaitStarted(session))
+
+            assertNull(feedRecognizedFrame(session, frame, 5_300L))
+            assertEquals("编组完成，开始战斗", feedRecognizedFrame(session, frame, 5_700L))
+            awaitActions(session)
+            assertEquals(openingIds.toSet(), committedIds(session))
+            assertEquals(setOf(signature), currentSignatures(session))
+            assertEquals(2, taps.get())
+            assertTrue(session.state.value.running)
+            assertEquals(runId, session.state.value.runId)
+            assertFalse("batch must not receive a failed-run event", failedMaxRetry.get())
+            assertFalse("batch must not request a reroll", rerollRequested.get())
+        }
+    }
+
+    @Test
+    fun `battle progress after unknown acknowledges a three role start through the result page`() = runBlocking {
+        val taps = AtomicInteger()
+        withSession(
+            specialEquipment = false,
+            roleCount = 3,
+            runId = "three-role-start-confirmed",
+            backend = {
+                taps.incrementAndGet()
+                AutomationBackendResult.Completed
+            },
+        ) { session, _ ->
+            val openingIds = roleIds.take(3)
+            val frame = teamFrame(selectedIds = openingIds)
+            assertNull(feedRecognizedFrame(session, frame, 600L))
+            assertEquals("编组完成，开始战斗", feedRecognizedFrame(session, frame, 1_000L))
+            awaitActions(session)
+            val pending = requireNotNull(pendingBattleTeamAction(session))
+            assertEquals(openingIds.toSet(), committedIds(session))
+            // Simulate the unconfirmed-attempt count carried over from an earlier swallowed start.
+            set(session, "battleTeamActionUnconfirmedAttempts", 1)
+
+            assertNull(feedRecognizedFrame(session, nonEditorFrame(LabyrinthEntryPageState.UNKNOWN), 1_100L))
+            assertSame(pending, pendingBattleTeamAction(session))
+            assertEquals(1, unconfirmedAttempts(session))
+
+            assertNull(feedRecognizedFrame(session, nonEditorFrame(LabyrinthEntryPageState.BATTLE_IN_PROGRESS), 1_200L))
+            assertNull(pendingBattleTeamAction(session))
+            assertEquals(0, unconfirmedAttempts(session))
+            assertEquals(1_000L, requireNotNull(battleWaitStarted(session)))
+            assertEquals(openingIds.toSet(), committedIds(session))
+
+            val result = nonEditorFrame(
+                LabyrinthEntryPageState.BATTLE_RESULT,
+                mapOf(
+                    EntryAnchorId.BATTLE_RESULT_NEXT_BUTTON to EntryAnchorMatch(0.92, EntryPixelRect(1452, 946, 388, 92)),
+                ),
+            )
+            assertNull(feedRecognizedFrame(session, result, 5_100L))
+            awaitActions(session)
+            assertNull(pendingBattleTeamAction(session))
+            assertNull(battleWaitStarted(session))
+            assertEquals(0, unconfirmedAttempts(session))
+            assertEquals(openingIds.toSet(), committedIds(session))
+            assertEquals(setOf(labyrinthBattleTeamSignature(openingIds)), currentSignatures(session))
+            assertEquals(1, taps.get())
+        }
+    }
+
+    @Test
     fun `swallowed start with surplus roster keeps the first team throughout the ack window`() =
         runBlocking {
             withSession(
@@ -485,6 +600,9 @@ class LabyrinthBattleTeamActionRecoveryTest {
         roleCount: Int = 5,
         vanguardIndices: Set<Int> = setOf(1),
         foreground: AtomicBoolean? = null,
+        runId: String? = null,
+        rerollRequester: (suspend (Long) -> Boolean)? = null,
+        runTerminalListener: (suspend (LabyrinthRunTerminalEvent) -> Unit)? = null,
         backend: suspend () -> AutomationBackendResult = { AutomationBackendResult.Completed },
         body: suspend (LabyrinthEntryRecognitionSession, AutomationSessionManager) -> Unit,
     ) {
@@ -500,13 +618,13 @@ class LabyrinthBattleTeamActionRecoveryTest {
             )
         }
         val fakeClock = AtomicLong()
-        val route = foreground?.let {
+        val route = if (foreground != null || runId != null) {
             LabyrinthRouteJson(
                 enterId = 1L, guildId = 8, difficulty = 2, attempt = 1, rerollUntilFound = false,
                 perfectStart = false, thirdBlockChoice = "ANY", area3BossIds = emptyList(),
                 area5BossIds = emptyList(), nodes = emptyList(),
             )
-        }
+        } else null
         val session = LabyrinthEntryRecognitionSession(
             sessionManager = manager,
             captureActive = { true },
@@ -518,13 +636,15 @@ class LabyrinthBattleTeamActionRecoveryTest {
             routeExecutionGate = route?.let { testRoute -> { LabyrinthExecutionGateResult.Allowed(testRoute, "离线路线测试") } },
             nodeTemplateLoader = route?.let { { NodeTemplateSet(emptyMap()) } },
             clock = fakeClock::get,
+            rerollRequester = rerollRequester,
+            runTerminalListener = runTerminalListener,
             battleTeamRecommendationPlanner = recommendationPlanner(profiles),
             battleTeamSelectionPlanner = LabyrinthBattleTeamSelectionPlanner(
                 profiles,
                 minimumCharacterConfidence = 0.0,
             ),
         )
-        val started = session.startAutomation(accountId = 1L)
+        val started = session.startAutomation(accountId = 1L, runId = runId)
         assertTrue(started.toString(), started is LabyrinthEntryRecognitionStartResult.Started)
         try {
             val sessionId = requireNotNull(manager.current()).id
@@ -566,6 +686,21 @@ class LabyrinthBattleTeamActionRecoveryTest {
     private var frameClock: (Long) -> Unit = {}
     private var sessionIdHolder: AutomationSessionId = SESSION_ID
 
+    private suspend fun feedRecognizedFrame(
+        session: LabyrinthEntryRecognitionSession,
+        result: LabyrinthEntryFrameResult,
+        now: Long,
+    ): String? {
+        frameClock(now)
+        suspendCoroutineUninterceptedOrReturn<Unit> { continuation ->
+            invoke(
+                session, "processFrameResult", sessionIdHolder, result,
+                result.frameWidth, result.frameHeight, now, continuation,
+            )
+        }
+        return session.state.value.frameTrace.actionLabel
+    }
+
     /**
      * 喂一帧，按 `processFrameResult` 的顺序驱动同一串处理器，返回**这一帧**派发的动作标签。
      *
@@ -604,6 +739,7 @@ class LabyrinthBattleTeamActionRecoveryTest {
     private fun teamFrame(
         pageState: LabyrinthEntryPageState = LabyrinthEntryPageState.BATTLE_TEAM_SELECTION,
         specialEquipment: LabyrinthSpecialEquipmentObservation? = null,
+        selectedIds: List<String> = roleIds,
     ): LabyrinthEntryFrameResult = LabyrinthEntryFrameResult(
         observation = LabyrinthEntryPageObservation(pageState, 1.0, emptyMap(), LabyrinthAnchorScores(emptyMap())),
         matchedFeatures = emptyList(),
@@ -615,7 +751,7 @@ class LabyrinthBattleTeamActionRecoveryTest {
             currentFilter = LabyrinthBattleElementFilter.ALL,
             filters = emptyList(),
             visibleCharacters = emptyList(),
-            selectedCharacters = roleIds.mapIndexed { index, id ->
+            selectedCharacters = selectedIds.mapIndexed { index, id ->
                 LabyrinthBattleCharacterMatch(
                     slotId = "selected_$index",
                     characterId = id,
@@ -637,6 +773,24 @@ class LabyrinthBattleTeamActionRecoveryTest {
             viewportRevision = 0L,
         ),
         specialEquipment = specialEquipment,
+        frameWidth = 1920,
+        frameHeight = 1080,
+    )
+
+    private fun nonEditorFrame(
+        pageState: LabyrinthEntryPageState,
+        anchorMatches: Map<String, EntryAnchorMatch> = emptyMap(),
+    ): LabyrinthEntryFrameResult = LabyrinthEntryFrameResult(
+        observation = LabyrinthEntryPageObservation(
+            pageState,
+            if (pageState == LabyrinthEntryPageState.UNKNOWN) 0.0 else 1.0,
+            emptyMap(),
+            LabyrinthAnchorScores(anchorMatches.mapValues { it.value.score }),
+            reason = "entry-page-untrusted".takeIf { pageState == LabyrinthEntryPageState.UNKNOWN },
+        ),
+        matchedFeatures = emptyList(),
+        elapsedMillis = 0,
+        anchorMatches = anchorMatches,
         frameWidth = 1920,
         frameHeight = 1080,
     )

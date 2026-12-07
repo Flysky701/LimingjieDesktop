@@ -20,7 +20,8 @@ import java.util.zip.GZIPOutputStream
 /** The generator and application use the same decoder, sampling grids and on-disk format. */
 internal object DesktopCharacterIconPack {
     const val RESOURCE = "desktop/character-icon-samples.bin.gz"
-    private const val SIGNATURE = 0x49434f31 // ICO1
+    private const val SIGNATURE_V1 = 0x49434f31 // ICO1
+    private const val SIGNATURE_V2 = 0x49434f32 // ICO2
     private const val MAX_ALIASES = 256
 
     fun compile(context: AppContext, output: OutputStream) =
@@ -28,7 +29,7 @@ internal object DesktopCharacterIconPack {
 
     fun write(matcher: LabyrinthCharacterIconMatcher, output: OutputStream) {
         DataOutputStream(GZIPOutputStream(output).buffered()).use { data ->
-            data.writeInt(SIGNATURE)
+            data.writeInt(SIGNATURE_V2)
             data.writeInt(matcher.pack.size)
             for (template in matcher.pack) {
                 data.writeUTF(template.character.characterId)
@@ -39,8 +40,8 @@ internal object DesktopCharacterIconPack {
                 data.writeUTF(template.iconVariant)
                 data.writeInt(template.width)
                 data.writeInt(template.height)
-                writeGrid(data, template.coarse)
-                writeGrid(data, template.fine)
+                writeGridV2(data, template.coarse)
+                writeGridV2(data, template.fine)
             }
         }
     }
@@ -52,7 +53,12 @@ internal object DesktopCharacterIconPack {
 
     fun read(stream: InputStream, attributes: Map<String, LabyrinthCharacterAttribute?>): LabyrinthCharacterIconMatcher =
         DataInputStream(GZIPInputStream(stream).buffered()).use { data ->
-            check(data.readInt() == SIGNATURE) { "Unsupported compiled character icon format" }
+            val signature = data.readInt()
+            val v2 = when (signature) {
+                SIGNATURE_V1 -> false
+                SIGNATURE_V2 -> true
+                else -> error("Unsupported compiled character icon format")
+            }
             val count = data.readInt()
             check(count >= 0) { "Invalid character icon count" }
             val samples = (0 until count).asSequence().map {
@@ -66,9 +72,11 @@ internal object DesktopCharacterIconPack {
                 val height = data.readInt()
                 check(width > 0 && height > 0) { "Invalid character icon dimensions" }
                 val hasSamples = height >= IconSampleShape.MIN_SOURCE_HEIGHT
+                val coarse = if (v2) readGridV2(data, IconSampleShape.COARSE, hasSamples) else readGridV1(data, IconSampleShape.COARSE, hasSamples)
+                val fine = if (v2) readGridV2(data, IconSampleShape.FINE, hasSamples) else readGridV1(data, IconSampleShape.FINE, hasSamples)
                 LabyrinthCharacterIconMatcher.SampledTemplate(
                     LabyrinthCharacterNameCandidate(id, name, aliases), variant, attributes[id], width, height,
-                    readGrid(data, IconSampleShape.COARSE, hasSamples), readGrid(data, IconSampleShape.FINE, hasSamples),
+                    coarse, fine,
                 )
             }
             val matcher = LabyrinthCharacterIconMatcher(
@@ -78,17 +86,64 @@ internal object DesktopCharacterIconPack {
             matcher
         }
 
-    private fun writeGrid(output: DataOutputStream, grid: IconSampleGrid) {
+    private fun writeGridV2(output: DataOutputStream, grid: IconSampleGrid) {
         val cells = grid.firstOrNull()?.size ?: 0
         output.writeByte(grid.size)
         output.writeShort(cells)
-        val bytes = ByteBuffer.allocate(grid.size * cells * Short.SIZE_BYTES)
-        val shorts = bytes.asShortBuffer()
-        for (plane in grid) shorts.put(plane)
-        output.write(bytes.array())
+        for (plane in grid) {
+            var fitsByte = true
+            for (v in plane) {
+                if (v.toInt() !in 0..255) { fitsByte = false; break }
+            }
+            if (fitsByte) {
+                output.writeByte(1)
+                val bytes = ByteArray(cells)
+                for (i in 0 until cells) bytes[i] = plane[i].toByte()
+                output.write(bytes)
+            } else {
+                output.writeByte(2)
+                for (i in 0 until cells) {
+                    val v = plane[i].toInt()
+                    if (v in 0..254) {
+                        output.writeByte(v)
+                    } else {
+                        check(v in 255..510) { "Icon sample out of range: $v" }
+                        output.writeByte(255)
+                        output.writeByte(v - 255)
+                    }
+                }
+            }
+        }
     }
 
-    private fun readGrid(input: DataInputStream, shape: IconSampleShape, hasSamples: Boolean): IconSampleGrid {
+    private fun readGridV2(input: DataInputStream, shape: IconSampleShape, hasSamples: Boolean): IconSampleGrid {
+        val planes = input.readUnsignedByte()
+        val cells = input.readUnsignedShort()
+        val expectedPlanes = if (hasSamples) shape.planes else 0
+        val expectedCells = if (hasSamples) shape.cells else 0
+        check(planes == expectedPlanes && cells == expectedCells) { "Invalid $shape grid: $planes x $cells" }
+        return Array(planes) {
+            val mode = input.readUnsignedByte()
+            val out = ShortArray(cells)
+            when (mode) {
+                1 -> {
+                    val bytes = ByteArray(cells)
+                    input.readFully(bytes)
+                    for (i in 0 until cells) out[i] = (bytes[i].toInt() and 0xff).toShort()
+                }
+                2 -> {
+                    for (i in 0 until cells) {
+                        val b = input.readUnsignedByte()
+                        out[i] = (if (b == 255) 255 + input.readUnsignedByte() else b).toShort()
+                    }
+                }
+                else -> error("Unsupported ICO2 plane encoding: $mode")
+            }
+            out
+        }
+    }
+
+    private fun readGridV1(input: DataInputStream, shape: IconSampleShape, hasSamples: Boolean): IconSampleGrid {
         val planes = input.readUnsignedByte()
         val cells = input.readUnsignedShort()
         val expectedPlanes = if (hasSamples) shape.planes else 0

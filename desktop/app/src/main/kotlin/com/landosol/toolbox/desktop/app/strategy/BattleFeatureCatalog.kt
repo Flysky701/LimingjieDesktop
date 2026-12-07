@@ -1,8 +1,13 @@
 package com.landosol.toolbox.desktop.app.strategy
 
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleQuestCatalogMeta
+import java.io.BufferedOutputStream
+import java.io.OutputStream
+import java.io.OutputStreamWriter
+import java.io.Writer
 import java.nio.file.Files
 import java.nio.file.Path
+import java.security.DigestOutputStream
 import java.security.MessageDigest
 import kotlinx.serialization.json.*
 import kotlin.math.ln1p
@@ -20,28 +25,41 @@ private fun JsonObject.flag(key: String) = get(key)?.jsonPrimitive?.boolean ?: f
 internal fun Boolean.numeric() = if (this) 1.0 else 0.0
 
 // FeatureCatalog.save writes Python's numeric literals. Preserve them, including 1.0 and -0.0.
-private fun StringBuilder.appendCanonical(value: JsonElement) {
+private fun Writer.appendCanonical(value: JsonElement) {
     when (value) {
         is JsonObject -> {
-            append('{')
+            write('{'.code)
             value.keys.sortedWith { a, b -> java.util.Arrays.compare(a.codePoints().toArray(), b.codePoints().toArray()) }
                 .forEachIndexed { index, key ->
-                    if (index > 0) append(',')
-                    append(JsonPrimitive(key)).append(':')
+                    if (index > 0) write(','.code)
+                    write(JsonPrimitive(key).toString())
+                    write(':'.code)
                     appendCanonical(value.getValue(key))
                 }
-            append('}')
+            write('}'.code)
         }
         is JsonArray -> {
-            append('[')
+            write('['.code)
             value.forEachIndexed { index, element ->
-                if (index > 0) append(',')
+                if (index > 0) write(','.code)
                 appendCanonical(element)
             }
-            append(']')
+            write(']'.code)
         }
-        is JsonPrimitive -> append(value)
+        is JsonPrimitive -> write(value.toString())
     }
+}
+
+private fun sha256Canonical(value: JsonElement): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    val sink = object : OutputStream() {
+        override fun write(b: Int) {}
+        override fun write(b: ByteArray, off: Int, len: Int) {}
+    }
+    OutputStreamWriter(BufferedOutputStream(DigestOutputStream(sink, digest), 8192), Charsets.UTF_8).use { writer ->
+        writer.appendCanonical(value)
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
 }
 
 internal data class CatalogUnit(val width: Int, val attackType: Int, val talent: Int, val role: Int,
@@ -72,8 +90,7 @@ internal data class BattleFeatureCatalog(
 
         fun load(path: Path, expectedHash: String): BattleFeatureCatalog {
             val root = path.readObject()
-            val canonical = buildString { appendCanonical(JsonObject(root + ("catalog_sha256" to JsonPrimitive("")))) }
-            require(sha256(canonical.toByteArray(Charsets.UTF_8)) == expectedHash &&
+            require(sha256Canonical(JsonObject(root + ("catalog_sha256" to JsonPrimitive("")))) == expectedHash &&
                 root.string("catalog_sha256") == expectedHash) { "catalog SHA-256 mismatch" }
             val schemaVersion = root.int("schema_version")
             require(schemaVersion in 1..2) { "Unsupported catalog schema_version $schemaVersion" }

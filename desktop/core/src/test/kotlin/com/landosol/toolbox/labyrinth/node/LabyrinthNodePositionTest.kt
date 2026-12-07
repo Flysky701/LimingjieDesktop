@@ -715,6 +715,33 @@ class LabyrinthNodePositionTest {
     }
 
     @Test
+    fun `lone link crop cannot locate the middle of a route fork`() {
+        val current = node(30303, LabyrinthNodeTypes.EVENT, next = listOf(30402, 30403))
+        val target = node(30402, LabyrinthNodeTypes.LINK)
+        val area = listOf(
+            node(30301, LabyrinthNodeTypes.EVENT), node(30302, LabyrinthNodeTypes.RELIC), current,
+            node(30401, LabyrinthNodeTypes.EVENT), target, node(30403, LabyrinthNodeTypes.EVENT),
+        )
+        val matcher = LabyrinthNodeMatcher()
+        fun match(vararg crops: NodeClassification) =
+            matcher.matchClassified(crops.toList(), area, listOf(current, target), 3, current.blockId)
+        val lone = NodeClassification(3, 1, LabyrinthNodeTypes.LINK, 0.580, true,
+            EntryPixelRect(1430, 356, 280, 350), "node.link.active.map")
+        val upperRect = EntryPixelRect(1430, 87, 280, 350)
+        for (crop in listOf(lone, lone.copy(confidence = 0.549, typeConfidence = 0.549), lone.copy(screenRect = upperRect))) {
+            val result = match(crop)
+            assertEquals(3, result.topologyObservedColumns.single().mappedLogicalColumn)
+            assertTrue(result.visibleNodes.none { it.blockId == target.blockId })
+            val action = LabyrinthNodeActionPlanner().planAction(result) as NodeAction.ClickNode
+            assertEquals(null, action.screenRect)
+        }
+        val upper = lone.copy(blockType = LabyrinthNodeTypes.EVENT, screenRect = upperRect)
+        val located = LabyrinthNodeActionPlanner().planAction(match(upper, lone.copy(row = 2))) as NodeAction.ClickNode
+        assertEquals(target.blockId, located.blockId)
+        assertEquals(lone.screenRect, located.screenRect)
+    }
+
+    @Test
     fun `semantic repair leaves a crop topology already bound to another node`() {
         // 2026-09-20 bundle 020234. Route wanted link#30402. Topology read the column's rows and
         // bound the crop at (820,220) to event#30403 and the crop at (810,650) to event#30401,
@@ -1107,6 +1134,40 @@ class LabyrinthNodePositionTest {
         assertEquals(relicRect, relic.screenRect)
         assertEquals(NodeTopologyBindingKind.FULL_COLUMN, relic.bindingKind)
         assertTrue("topology=$topology relic=$relic", relic.topologyConfidence >= 0.90)
+    }
+
+    @Test
+    fun `occluded current node leaves the full clickable column on the next route step`() {
+        val current = node(20502, LabyrinthNodeTypes.EX_BATTLE, next = listOf(20601, 20602, 20603))
+        val target = node(20601, LabyrinthNodeTypes.LINK)
+        val area = listOf(
+            node(20401, LabyrinthNodeTypes.RELIC), node(20402, LabyrinthNodeTypes.SHOP),
+            node(20501, LabyrinthNodeTypes.NORMAL_BATTLE), current, node(20503, LabyrinthNodeTypes.NORMAL_BATTLE),
+            target, node(20602, LabyrinthNodeTypes.EVENT), node(20603, LabyrinthNodeTypes.EVENT),
+            node(20701, LabyrinthNodeTypes.RELIC),
+        )
+        val targetRect = EntryPixelRect(535, 410, 186, 234)
+        val event = NodeClassification(2, 2, LabyrinthNodeTypes.EVENT, 0.53, true, EntryPixelRect(534, 223, 186, 234))
+        val otherDetections = listOf(
+            NodeClassification(1, 1, LabyrinthNodeTypes.NORMAL_BATTLE, 0.78, false, EntryPixelRect(207, 84, 187, 233)),
+            NodeClassification(1, 2, LabyrinthNodeTypes.NORMAL_BATTLE, 0.62, false, EntryPixelRect(207, 433, 187, 234)),
+            NodeClassification(2, 1, LabyrinthNodeTypes.EVENT, 0.70, true, EntryPixelRect(535, 48, 186, 233)),
+            NodeClassification(2, 3, LabyrinthNodeTypes.LINK, 0.59, true, targetRect),
+            NodeClassification(4, 1, LabyrinthNodeTypes.NORMAL_BATTLE, 0.41, true, EntryPixelRect(1084, 282, 186, 234)),
+        )
+        val shop = NodeClassification(2, 2, LabyrinthNodeTypes.SHOP, 0.42, true, EntryPixelRect(547, 233, 186, 234))
+        for (middle in listOf(event, shop)) {
+            val match = LabyrinthNodeMatcher().matchClassified(otherDetections + middle, area, listOf(current, target), 2, current.blockId)
+
+            assertEquals(listOf(5, 6, 7), match.topologyObservedColumns.map { it.mappedLogicalColumn })
+            val currentBindings = match.topologyMappings.filter { it.logicalColumn == 5 }
+            assertEquals(listOf(20503L, 20501L), currentBindings.map { it.blockId })
+            assertTrue(currentBindings.all { it.bindingKind == NodeTopologyBindingKind.PARTIAL_COLUMN })
+            assertEquals(if (middle == shop) listOf(20602L) else emptyList(), match.conflicts.map { it.blockId })
+            val action = LabyrinthNodeActionPlanner().planAction(match) as NodeAction.ClickNode
+            assertEquals(target.blockId, action.blockId)
+            assertEquals(targetRect, action.screenRect)
+        }
     }
 
     @Test

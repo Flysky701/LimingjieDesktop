@@ -15,10 +15,12 @@ plugins {
 // jpackage requires a numeric base version; display labels and ZIPs keep the desktop suffix.
 val desktopPackageVersion = project.version.toString().substringBefore('+').substringBefore('-')
 kotlin { jvmToolchain(21) }
+val packagingTools by configurations.creating
 dependencies {
     implementation(project(":core")); implementation(project(":device")); implementation(project(":ocr")); implementation(project(":platform"))
     implementation(compose.desktop.currentOs); implementation(compose.material3)
     implementation(libs.onnx)
+    packagingTools("org.ow2.asm:asm:9.8")
     testImplementation(libs.junit); testImplementation(libs.coroutines.test)
     testImplementation(compose.desktop.uiTestJUnit4)
 }
@@ -96,6 +98,33 @@ val syncBundledBattleModel by tasks.registering {
     }
 }
 
+val optimizedAppImageDir = layout.buildDirectory.dir("compose/binaries/main-release/portable/LimingjieAssistant")
+
+val optimizeReleaseAppImage by tasks.registering(JavaExec::class) {
+    group = "distribution"
+    description = "Produces the size-, memory-, and startup-optimized Windows x64 portable app image."
+    dependsOn(syncBundledBattleModel)
+    val sourceImageDir = layout.buildDirectory.dir("compose/binaries/main-release/app/LimingjieAssistant")
+    val optimizerSource = layout.projectDirectory.file("src/packaging/ReleasePackageOptimizer.java")
+    val jdk21Home = javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(21)) }
+        .map { it.metadata.installationPath.asFile.absolutePath }
+    inputs.file(optimizerSource)
+    inputs.dir(sourceImageDir)
+    outputs.dir(optimizedAppImageDir)
+    classpath(configurations.runtimeClasspath, packagingTools)
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(21)) })
+    jvmArgs("-Xverify:all")
+    mainClass.set(optimizerSource.asFile.absolutePath)
+    doFirst {
+        val src = sourceImageDir.get().asFile
+        val dst = optimizedAppImageDir.get().asFile
+        if (dst.exists()) dst.deleteRecursively()
+        src.copyRecursively(dst, overwrite = true)
+        systemProperty("skiko.library.path", dst.resolve("app").absolutePath)
+        args = listOf(dst.absolutePath, bundledBattleModelName, jdk21Home.get())
+    }
+}
+
 val packagedRuntimeTest by tasks.registering(Test::class) {
     group = "verification"
     description = "Check packaged worker isolation; reuse -PpackagedWorkerExecutable when supplied."
@@ -103,10 +132,9 @@ val packagedRuntimeTest by tasks.registering(Test::class) {
     classpath = sourceSets["test"].runtimeClasspath
     include("**/*PackagedRuntimeTest*")
     val executable = providers.gradleProperty("packagedWorkerExecutable")
-    if (!executable.isPresent) dependsOn(syncBundledBattleModel)
+    if (!executable.isPresent) dependsOn(optimizeReleaseAppImage)
     systemProperty("limingjie.test.packagedWorker", executable
-        .orElse(layout.buildDirectory.file("compose/binaries/main-release/app/LimingjieAssistant/LimingjieAssistant.exe")
-            .map { it.asFile.absolutePath }).get())
+        .orElse(optimizedAppImageDir.map { it.file("LimingjieAssistant.exe").asFile.absolutePath }).get())
     shouldRunAfter(tasks.test)
 }
 tasks.check {
@@ -132,11 +160,28 @@ compose.desktop {
         mainClass = "com.landosol.toolbox.desktop.app.MainKt"
         jvmArgs += project.file("src/main/resources/desktop/jvm-options.txt").readLines()
             .map(String::trim).filter { it.isNotEmpty() && !it.startsWith('#') }
-        buildTypes.release.proguard.isEnabled = false
+        buildTypes.release.proguard {
+            // 7.6.1 emits invalid stack maps when a local reuses the second slot of a double/long.
+            // Feed compiler frames to the packager for every module and dependency.
+            isEnabled.set(false)
+            version.set("7.6.1")
+            obfuscate.set(false)
+            optimize.set(false)
+            configurationFiles.from(project.file("proguard-rules.pro"))
+        }
         nativeDistributions {
             packageName = "LimingjieAssistant"
             packageVersion = desktopPackageVersion
-            includeAllModules = true
+            includeAllModules = false
+            modules(
+                "java.desktop",
+                "java.logging",
+                "jdk.httpserver",
+                "jdk.unsupported",
+                "jdk.crypto.ec",
+                "jdk.crypto.mscapi",
+                "jdk.charsets",
+            )
             windows { iconFile.set(project.file("src/main/resources/desktop/app.ico")) }
         }
     }
@@ -144,57 +189,15 @@ compose.desktop {
 
 fun runtimeEntry(source: ZipEntry) = ZipEntry(source.name).also { it.time = source.time }
 
-/** Keep the original Java API, notices and Windows x64 native code in multi-platform JARs. */
-fun windowsRuntimeJar(source: File, destination: File): Int = ZipFile(source).use { jar ->
-    val entries = jar.entries().asSequence().toList()
-    val nativeExtensions = listOf(".dll", ".so", ".dylib", ".jnilib")
-    val otherJnaRoots = entries.map { it.name }.filter { name ->
-        name.startsWith("com/sun/jna/") && nativeExtensions.any(name::endsWith) &&
-            !name.startsWith("com/sun/jna/win32-x86-64/")
-    }.map { it.substringBeforeLast('/') + "/" }.toSet()
-    val removed = entries.filter { entry ->
-        val name = entry.name
-        name.endsWith(".pdb", ignoreCase = true) ||
-            (name.startsWith("ai/onnxruntime/native/") && name != "ai/onnxruntime/native/" &&
-                !name.startsWith("ai/onnxruntime/native/win-x64/")) ||
-            (name.startsWith("natives/") && name != "natives/" &&
-                !name.startsWith("natives/windows_x64/")) ||
-            otherJnaRoots.any(name::startsWith)
-    }.map { it.name }.toSet()
-    if (removed.isEmpty()) return@use 0
-    check(entries.none { entry -> listOf(".SF", ".RSA", ".DSA", ".EC").any { entry.name.uppercase().endsWith(it) } }) {
-        "Cannot filter a signed runtime JAR: ${source.name}"
-    }
-    ZipOutputStream(destination.outputStream().buffered()).use { output ->
-        output.setLevel(Deflater.BEST_COMPRESSION)
-        entries.filterNot { it.name in removed }.forEach { entry ->
-            output.putNextEntry(runtimeEntry(entry))
-            if (!entry.isDirectory) jar.getInputStream(entry).use { it.copyTo(output) }
-            output.closeEntry()
-        }
-    }
-    removed.size
-}
-
-fun windowsPortableArchive(archive: File, temporary: File) {
+fun recompressZipBest(archive: File, temporary: File) {
     val rebuilt = temporary.resolve("windows-portable.zip")
-    val originalJar = temporary.resolve("native-source.jar")
-    val filteredJar = temporary.resolve("native-windows.jar")
     try {
         ZipFile(archive).use { source ->
             ZipOutputStream(rebuilt.outputStream().buffered()).use { output ->
                 output.setLevel(Deflater.BEST_COMPRESSION)
                 source.entries().asSequence().forEach { entry ->
                     output.putNextEntry(runtimeEntry(entry))
-                    val name = entry.name.substringAfterLast('/')
-                    val runtime = listOf("onnxruntime-", "sqlite-bundled-jvm-", "jna-").any(name::startsWith)
-                    if (!entry.isDirectory && entry.name.contains("/app/") && name.endsWith(".jar") && runtime) {
-                        source.getInputStream(entry).use { input -> originalJar.outputStream().use { input.copyTo(it) } }
-                        val removed = windowsRuntimeJar(originalJar, filteredJar)
-                        val selected = if (removed > 0) filteredJar else originalJar
-                        selected.inputStream().use { it.copyTo(output) }
-                        if (removed > 0) println("Windows runtime: $name, ${originalJar.length()} -> ${selected.length()} bytes ($removed unused entries removed)")
-                    } else if (!entry.isDirectory) {
+                    if (!entry.isDirectory) {
                         source.getInputStream(entry).use { it.copyTo(output) }
                     }
                     output.closeEntry()
@@ -203,8 +206,6 @@ fun windowsPortableArchive(archive: File, temporary: File) {
         }
         Files.move(rebuilt.toPath(), archive.toPath(), REPLACE_EXISTING)
     } finally {
-        Files.deleteIfExists(originalJar.toPath())
-        Files.deleteIfExists(filteredJar.toPath())
         Files.deleteIfExists(rebuilt.toPath())
     }
 }
@@ -213,14 +214,14 @@ val portableName = "LimingjieAssistant-desktop-${project.version}-win-x64.zip"
 val portableChecksum = layout.buildDirectory.file("dist/$portableName.sha256")
 tasks.register<Zip>("packagePortableZip") {
     group = "distribution"
-    description = "Builds the Windows app image and portable ZIP with runtime, notices, and checksum."
-    dependsOn("syncBundledBattleModel")
+    description = "Builds the optimized Windows app image and portable ZIP with runtime, notices, and checksum."
+    dependsOn(optimizeReleaseAppImage)
     archiveFileName.set(portableName)
     destinationDirectory.set(layout.buildDirectory.dir("dist"))
     isPreserveFileTimestamps = false
     isReproducibleFileOrder = true
     isZip64 = true
-    from(layout.buildDirectory.dir("compose/binaries/main-release/app/LimingjieAssistant")) { into("LimingjieAssistant") }
+    from(optimizedAppImageDir) { into("LimingjieAssistant") }
     from(listOf(rootProject.file("../docs/USER-GUIDE.md"), rootProject.file("../LICENSE"), rootProject.file("../THIRD_PARTY_NOTICES.md"))) { into("LimingjieAssistant") }
     from(rootProject.file("licenses")) { into("LimingjieAssistant/licenses") }
     from(rootProject.file("device/licenses")) { into("LimingjieAssistant/licenses/MaaTouch") }
@@ -230,8 +231,8 @@ tasks.register<Zip>("packagePortableZip") {
     outputs.file(portableChecksum)
     doFirst {
         check(System.getProperty("os.name").startsWith("Windows")) { "Portable Windows ZIP must be built on Windows" }
-        check(layout.buildDirectory.file("compose/binaries/main-release/app/LimingjieAssistant/LimingjieAssistant.exe").get().asFile.isFile) { "jpackage app-image is missing" }
-        check(layout.buildDirectory.file("compose/binaries/main-release/app/LimingjieAssistant/models/$bundledBattleModelName/manifest.json").get().asFile.isFile) {
+        check(optimizedAppImageDir.get().file("LimingjieAssistant.exe").asFile.isFile) { "jpackage app-image is missing" }
+        check(optimizedAppImageDir.get().file("models/$bundledBattleModelName/manifest.json").asFile.isFile) {
             "Bundled battle model $bundledBattleModelName is missing from app image"
         }
         listOf("../docs/USER-GUIDE.md", "../LICENSE", "../THIRD_PARTY_NOTICES.md", "licenses/DEPENDENCIES.md", "ocr/MODELS.md").forEach {
@@ -248,7 +249,7 @@ tasks.register<Zip>("packagePortableZip") {
         }
     }
     doLast {
-        windowsPortableArchive(archiveFile.get().asFile, temporaryDir)
+        recompressZipBest(archiveFile.get().asFile, temporaryDir)
         val digest = MessageDigest.getInstance("SHA-256")
         archiveFile.get().asFile.inputStream().buffered().use { input ->
             val buffer = ByteArray(1024 * 1024)

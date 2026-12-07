@@ -25,6 +25,7 @@ import com.landosol.toolbox.labyrinth.kernel.map.MapRouteStability
 import com.landosol.toolbox.labyrinth.kernel.map.PendingNodeTransition as KernelNodeTransition
 import com.landosol.toolbox.labyrinth.kernel.recovery.RecoveryEvaluation
 import com.landosol.toolbox.labyrinth.kernel.reward.RewardActionKind
+import com.landosol.toolbox.labyrinth.kernel.reward.RoleRewardCommitRetryOutcome
 import com.landosol.toolbox.labyrinth.kernel.settlement.SettlementPlan
 import com.landosol.toolbox.labyrinth.kernel.shop.ShopPlanOutcome
 import com.landosol.toolbox.labyrinth.kernel.shop.ShopPurchaseTarget
@@ -43,6 +44,11 @@ import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.coroutineContext
 import com.landosol.toolbox.core.logging.AppLogger
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.FutureTask
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
 import com.landosol.toolbox.core.MonotonicClock
 import com.landosol.toolbox.automation.capture.FrameQueueMetrics
@@ -302,18 +308,20 @@ class LabyrinthEntryRecognitionSession(
     private val empiricalBattleRemainingCalibrator =
         com.landosol.toolbox.labyrinth.kernel.planning.EmpiricalBattleRemainingCalibrator()
     @Volatile private var lastCeilingEvaluation: Pair<String, ScoreTargetEvaluation>? = null
+    // The latest full attempt may contain only the ceiling after a timeout or budget limit.
     @Volatile private var lastFullEvaluation: Pair<String, ScoreTargetEvaluation>? = null
+    private val scoreCeilingLock = Any()
     private val scoreBackgroundLock = Any()
-    private var scoreBackgroundFuture: java.util.concurrent.Future<*>? = null
+    private var scoreBackgroundFuture: FutureTask<Unit>? = null
     private var activeBackgroundScoreKey: String? = null
     private var activeBackgroundCancelled: AtomicBoolean? = null
-    private val scoreBackgroundExecutor: java.util.concurrent.ThreadPoolExecutor by lazy {
-        java.util.concurrent.ThreadPoolExecutor(
+    private val scoreBackgroundExecutor: ThreadPoolExecutor by lazy {
+        ThreadPoolExecutor(
             1,
             1,
             15L,
-            java.util.concurrent.TimeUnit.SECONDS,
-            java.util.concurrent.LinkedBlockingQueue(),
+            TimeUnit.SECONDS,
+            ArrayBlockingQueue(1),
         ) { runnable ->
             Thread(runnable, "labyrinth-score-bg").apply {
                 isDaemon = true
@@ -733,6 +741,7 @@ class LabyrinthEntryRecognitionSession(
     private fun rewardProgress() = mapOf(
         "roleRound" to roleRewardRound.snapshot().phase,
         "roleRewardLocked" to lockedRoleRewardDecision?.characterId.orEmpty(),
+        "roleRewardCommitAttempts" to roleRewardCommitAttempts.toString(),
         "relicChoiceCommitted" to relicChoiceCommitted.toString(),
         "characterAcquisitionClicks" to characterAcquisitionClicks.toString(),
         "selectedFreeRoles" to eventFreeRoleSelectedCharacterIds.size.toString(),
@@ -1122,9 +1131,8 @@ class LabyrinthEntryRecognitionSession(
      * 「编组页动作已经派发、画面却还没有推进」这一件事的全部状态：START_BATTLE 与 NEXT_BOSS_TEAM
      * 共用同一处记账（不回滚在各处各打一块补丁）。
      *
-     * 只有「从派发那一刻起每一帧都还是同一个编组页签名」才算「画面没动」——游戏只要收下了这一下，
-     * 画面就会换页或换 Boss 页签。超过 [BATTLE_TEAM_ACTION_ACK_TIMEOUT_MILLIS] 即认定这一下没被接受，
-     * 回滚本次提交并重新规划；重复失败落在 [MAX_BATTLE_TEAM_ACTION_UNCONFIRMED] 次以内。
+     * 开战等待可信离页，Boss 切队等待目标页签稳定回显。超出确认时限后回收动作并重新规划。
+     * 连续未确认超过 [MAX_BATTLE_TEAM_ACTION_UNCONFIRMED] 次后停机。
      */
     private data class PendingBattleTeamAction(
         val kind: LabyrinthBattleTeamExecutionKind,
@@ -1487,6 +1495,7 @@ class LabyrinthEntryRecognitionSession(
     private var confirmedNodeEntryReceipt: ConfirmedNodeEntryReceipt? = null
     @Volatile
     private var nodeTapAttempts = 0
+    private var lastUnconfirmedTapGroupTarget: Long? = null
     private val moveConfirmation = LabyrinthSessionMoveConfirmation(
         publish = ::publishNodeMoveConfirmationMessage,
         finish = { id, reason -> finishFromPlanner(id, reason) },
@@ -1550,6 +1559,10 @@ class LabyrinthEntryRecognitionSession(
     private var waitingForManualRoleSelection = false
     @Volatile
     private var roleRewardChoiceCommitted = false
+    @Volatile
+    private var roleRewardCommitAttempts = 0
+    @Volatile
+    private var roleRewardRoundAcquisitionBooked = false
     @Volatile
     private var existingRunResumeHandoffArmed = false
     @Volatile
@@ -2369,6 +2382,7 @@ class LabyrinthEntryRecognitionSession(
         balancedFastCount++
         firstFrameWatchdog?.cancel(); firstFrameWatchdog = null
         val page = fast.observation.state
+        if (page != LabyrinthEntryPageState.SHOP) shopScan.onNonShopFrame(fast.timestampMillis)
         if (page != LabyrinthEntryPageState.NODE_SELECTION) resetNodeSelectionSteady()
         var positiveChanged = false
         if (resized) balancedPendingPositivePage = null
@@ -2621,6 +2635,7 @@ class LabyrinthEntryRecognitionSession(
         if (activeSessionId != sessionId || timestampMillis <= shopRequiredCapturedAfter ||
             (balancedMode && (_state.value.paused || manualPauseRequested.get() || stopRequested.get() ||
                 balancedDetailEpoch != balancedSceneEpoch))) return
+        if (result.observation.state != LabyrinthEntryPageState.SHOP) shopScan.onNonShopFrame(timestampMillis)
         val foregroundPausedAt = battleTeamForegroundPausedAt
         if (foregroundPausedAt != Long.MIN_VALUE) {
             if (timestampMillis <= foregroundPausedAt) return
@@ -2806,7 +2821,7 @@ class LabyrinthEntryRecognitionSession(
             // Destination recognition may confirm the just-dispatched node before its page-local
             // proposal is invalidated below.
             observeBattleSettlementFrame(result, timestampMillis)
-            confirmPendingNodeTransition(sessionId, pageState, timestampMillis)
+            if (confirmPendingNodeTransition(sessionId, pageState, timestampMillis)) return
             if (pageState != LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION && pageState != LabyrinthEntryPageState.UNKNOWN &&
                 pendingEventFreeRoleConfirmIds.isNotEmpty()) {
                 alphaRupeeLedger.onAssetsConfirmed(pendingEventFreeRoleConfirmIds, emptyList(), timestampMillis, currentLedgerNode()?.blockId)
@@ -3554,10 +3569,13 @@ class LabyrinthEntryRecognitionSession(
             else match.slotId to canonicalLabyrinthRoleId(id)
         }.toMap()
 
-    private fun observeRoleRewardRound(sessionId: AutomationSessionId, result: LabyrinthEntryFrameResult, capturedAt: Long): Boolean =
-        synchronized(roleDecisionPublishLock) {
+    private fun observeRoleRewardRound(sessionId: AutomationSessionId, result: LabyrinthEntryFrameResult, capturedAt: Long): Boolean {
+        var stopReason: String? = null
+        val allowed = synchronized(roleDecisionPublishLock) {
             if (activeSessionId != sessionId || _state.value.paused || stopRequested.get()) return@synchronized false
-            val newRound = roleRewardRound.observe(labyrinthIsRoleRewardPage(result), safeRoleRewardSlots(result), capturedAt)
+            val isRewardPage = labyrinthIsRoleRewardPage(result)
+            val safeSlots = safeRoleRewardSlots(result)
+            val newRound = roleRewardRound.observe(isRewardPage, safeSlots, capturedAt)
             val page = result.observation.state
             if (newRound || page == LabyrinthEntryPageState.CHARACTER_JOINED || page == LabyrinthEntryPageState.NODE_SELECTION) {
                 pendingLedgerUnit?.let { id ->
@@ -3567,16 +3585,48 @@ class LabyrinthEntryRecognitionSession(
             }
             if (newRound) {
                 roleRewardChoiceCommitted = false
+                roleRewardCommitAttempts = 0
+                roleRewardRoundAcquisitionBooked = false
                 committedRoleRewardSelectionSignature = null
                 roleRewardDecisionCacheKey = null
                 lockedRoleRewardDecision = null
                 postEntryStableFrames = 0; postEntryAttempts = 0
                 _state.value = _state.value.copy(roleRewardChoiceDecision = null)
                 nodeLog("role-choice-round confirmed-new generation=${roleRewardRound.epoch()}")
+            } else if (!_state.value.dryRun && !actionInFlight.get() && lockedRoleRewardDecision != null) {
+                when (val retry = rewardTail.evaluateExpiredRoleSelectionCommit(
+                    isRewardPage = isRewardPage,
+                    trustedSlots = safeSlots,
+                    capturedAt = capturedAt,
+                    completedRetries = roleRewardCommitAttempts,
+                    maxRetries = MAX_SELECTION_COMMIT_ATTEMPTS,
+                )) {
+                    RoleRewardCommitRetryOutcome.None -> Unit
+                    is RoleRewardCommitRetryOutcome.Rearmed -> {
+                        roleRewardCommitAttempts = retry.attempts
+                        roleRewardChoiceCommitted = false
+                        nodeLog(
+                            "role-choice-retry target=${retry.selectedId} attempts=${retry.attempts} " +
+                                "elapsedMillis=${retry.elapsedMillis}",
+                            warning = true,
+                        )
+                    }
+                    is RoleRewardCommitRetryOutcome.Exhausted -> {
+                        nodeLog(
+                            "role-choice-retry-exhausted target=${retry.selectedId} clicks=${retry.totalClicks} " +
+                                "elapsedMillis=${retry.elapsedMillis}",
+                            warning = true,
+                        )
+                        stopReason = "角色选择已点击${retry.totalClicks}次仍停留在选角页；停止以免反复空点"
+                    }
+                }
             }
-            if (labyrinthIsRoleRewardPage(result)) roleRewardChoiceCommitted = roleRewardRound.blocksDispatch()
-            true
+            if (isRewardPage) roleRewardChoiceCommitted = roleRewardRound.blocksDispatch()
+            stopReason == null
         }
+        stopReason?.let { finishFromPlanner(sessionId, it) }
+        return allowed
+    }
 
     private fun refreshRoleRewardChoiceDecision(
         sessionId: AutomationSessionId,
@@ -4692,11 +4742,14 @@ class LabyrinthEntryRecognitionSession(
         activeBackgroundCancelled?.set(true)
         activeBackgroundCancelled = null
         activeBackgroundScoreKey = null
-        scoreBackgroundFuture?.cancel(false)
+        scoreBackgroundFuture?.let {
+            it.cancel(false)
+            scoreBackgroundExecutor.remove(it)
+        }
         scoreBackgroundFuture = null
     }
 
-    private fun invalidateScoreTargetCache() {
+    private fun invalidateScoreTargetCache() = synchronized(scoreBackgroundLock) {
         cancelBackgroundScoreEvaluation()
         lastCeilingEvaluation = null
         lastFullEvaluation = null
@@ -6057,12 +6110,16 @@ class LabyrinthEntryRecognitionSession(
                 "gold=${snapshot.planningState.alphaRupee} elapsedMs=$elapsedMs switched=$switched " +
                 "model=${replan?.usedModel} ${replan?.reason ?: "未完成分叉比较"}",
         )
-        if (!switched) return
+        if (switched) persistReplannedRoute(route, session, currentNodeId)
+    }
 
+    private fun persistReplannedRoute(route: LabyrinthRouteJson, session: LabyrinthNodeSession, currentNodeId: Long) {
         val updatedNodes = session.plannedRoute
         val updatedNodeJsons = updatedNodes.map(LabyrinthMapNode::toLabyrinthNodeJson)
         validatedRoute = route.copy(nodes = updatedNodeJsons, currentBlockId = currentNodeId)
         routeNodeCount = updatedNodes.size
+        nodeTapAttempts = 0
+        lastUnconfirmedTapGroupTarget = null
         resetPendingNodeClickStability()
         resetStrongRouteTargetBinding()
         nodeConflictRecovery.reset()
@@ -6071,10 +6128,13 @@ class LabyrinthEntryRecognitionSession(
             val saver = routeReplanSaver
             if (accountId != null && saver != null) {
                 actionScope.launch {
-                    runCatching {
-                        persistenceMutex.withLock {
-                            saver(accountId, route.enterId, updatedNodeJsons, currentNodeId)
-                        }
+                    try {
+                        val saved = persistenceMutex.withLock { saver(accountId, route.enterId, updatedNodeJsons, currentNodeId) }
+                        if (!saved) nodeLog("route-replan-persist-rejected enterId=${route.enterId} current=$currentNodeId", warning = true)
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        nodeLog("route-replan-persist-failed enterId=${route.enterId} current=$currentNodeId error=${error.message}", warning = true)
                     }
                 }
             }
@@ -6092,11 +6152,11 @@ class LabyrinthEntryRecognitionSession(
         source: String,
         isFull: Boolean = evaluation.expectedScore.isFinite(),
     ) {
-        if (isFull) {
-            lastFullEvaluation = cacheKey to evaluation
-        }
-        if (evaluation.hardUpperBound != Long.MAX_VALUE || lastCeilingEvaluation?.first != cacheKey) {
-            lastCeilingEvaluation = cacheKey to evaluation
+        synchronized(scoreBackgroundLock) {
+            if (isFull) lastFullEvaluation = cacheKey to evaluation
+            if (lastCeilingEvaluation?.first != cacheKey || (!isFull && evaluation.hardUpperBound != Long.MAX_VALUE)) {
+                lastCeilingEvaluation = cacheKey to evaluation
+            }
         }
         val elapsedMs = (System.nanoTime() - started) / 1_000_000
         nodeLog(
@@ -6120,50 +6180,37 @@ class LabyrinthEntryRecognitionSession(
             expectedTimeSec = evaluation.expectedTimeSec,
         )
 
-    private fun publishLiveScoreTargetStatus(
-        sessionId: AutomationSessionId,
-        expectedEpoch: Long,
-        nextStatus: LabyrinthScoreTargetStatus,
-        expectedBgKey: String? = null,
-        cancelled: AtomicBoolean? = null,
-    ) {
+    private fun publishLiveScoreTargetStatus(nextStatus: LabyrinthScoreTargetStatus) {
         _state.update { current ->
-            if (expectedBgKey != null) {
-                if (activeSessionId != sessionId || lifecycleEpoch.get() != expectedEpoch) return@update current
-                if (cancelled?.get() == true) return@update current
-                if (synchronized(scoreBackgroundLock) { activeBackgroundScoreKey != expectedBgKey }) return@update current
-            }
             if (current.runSummary != null || current.scoreTargetStatus?.settledScore != null) return@update current
             if (current.scoreTargetStatus == nextStatus) current else current.copy(scoreTargetStatus = nextStatus)
         }
     }
 
     private fun runScoreTargetEvaluation(
-        useDag: Boolean,
-        allMapNodes: List<LabyrinthMapNode>,
+        route: LabyrinthRouteJson,
         currentNodeId: Long?,
         snapshot: MidRunPlanningSnapshot,
-        difficulty: Int,
-        targetScore: Long,
         gateConfig: ScoreTargetGateConfig,
         estimator: com.landosol.toolbox.labyrinth.kernel.planning.BattlePassEstimator?,
-        area3BossIds: Set<Int>,
-        area5BossIds: Set<Int>,
         ceilingOnly: Boolean,
         checkCancelled: (() -> Unit)? = null,
     ): ScoreTargetEvaluation {
-        val dagEval = if (useDag && currentNodeId != null) {
+        val targetScore = snapshot.planningState.targetScore
+        val dagEval = if (route.evaluationMode == LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP &&
+            route.allNodes.isNotEmpty() && currentNodeId != null
+        ) {
             com.landosol.toolbox.labyrinth.kernel.planning.evaluateMidRunScoreTargetOnDag(
-                allMapNodes = allMapNodes,
+                allMapNodes = route.toFullMap(),
                 currentNodeId = currentNodeId,
                 confirmedCounts = snapshot.confirmedCounts,
-                difficulty = difficulty,
+                difficulty = route.difficulty,
                 targetScore = targetScore,
                 planningState = snapshot.planningState,
                 config = gateConfig,
                 passEstimator = estimator,
-                area3BossIds = area3BossIds,
-                area5BossIds = area5BossIds,
+                area3BossIds = route.area3BossIds.toSet(),
+                area5BossIds = route.area5BossIds.toSet(),
                 ceilingOnly = ceilingOnly,
                 checkCancelled = checkCancelled,
             )
@@ -6171,7 +6218,7 @@ class LabyrinthEntryRecognitionSession(
         return dagEval ?: evaluateMidRunScoreTarget(
             remainingRouteNodes = snapshot.remainingRouteNodes,
             confirmedCounts = snapshot.confirmedCounts,
-            difficulty = difficulty,
+            difficulty = route.difficulty,
             targetScore = targetScore,
             planningState = snapshot.planningState,
             config = gateConfig,
@@ -6179,6 +6226,29 @@ class LabyrinthEntryRecognitionSession(
             ceilingOnly = ceilingOnly,
             checkCancelled = checkCancelled,
         )
+    }
+
+    private fun strictScoreTargetCeiling(
+        route: LabyrinthRouteJson,
+        currentNodeId: Long?,
+        snapshot: MidRunPlanningSnapshot,
+        gateConfig: ScoreTargetGateConfig,
+        source: String,
+        checkCancelled: (() -> Unit)? = null,
+    ): ScoreTargetEvaluation = synchronized(scoreCeilingLock) {
+        checkCancelled?.invoke()
+        val cacheKey = snapshot.cacheKey
+        lastCeilingEvaluation?.takeIf { it.first == cacheKey }?.let { return it.second }
+        val started = System.nanoTime()
+        val computed = runScoreTargetEvaluation(
+            route, currentNodeId, snapshot, gateConfig, estimator = null, ceilingOnly = true, checkCancelled = checkCancelled,
+        )
+        synchronized(scoreBackgroundLock) {
+            checkCancelled?.invoke()
+            lastCeilingEvaluation?.takeIf { it.first == cacheKey }?.second ?: computed.also {
+                rememberScoreTargetEvaluation(cacheKey, it, started, source, isFull = false)
+            }
+        }
     }
 
     private fun scheduleBackgroundScoreEvaluationIfReady(
@@ -6201,16 +6271,11 @@ class LabyrinthEntryRecognitionSession(
             cancelBackgroundScoreEvaluation()
             return
         }
-        if (lastFullEvaluation?.first == snapshot.cacheKey) return
-        val hasModelCeiling = lastCeilingEvaluation?.takeIf { it.first == snapshot.cacheKey }?.second?.let {
-            it.usedModel || planningEstimator == null
-        } == true
         scheduleBackgroundScoreEvaluation(
             sessionId = activeId,
             route = activeRoute,
             nodeState = activeNodeState,
             snapshot = snapshot,
-            needCeiling = !hasModelCeiling,
         )
     }
 
@@ -6219,116 +6284,76 @@ class LabyrinthEntryRecognitionSession(
         route: LabyrinthRouteJson,
         nodeState: NodeSessionState,
         snapshot: MidRunPlanningSnapshot,
-        needCeiling: Boolean,
-    ) {
+    ) = synchronized(scoreBackgroundLock) {
         val targetScore = snapshot.planningState.targetScore.coerceAtLeast(0L)
-        if (targetScore <= 0L) return
+        if (targetScore <= 0L || activeSessionId != sessionId || stopRequested.get()) return
         val cacheKey = snapshot.cacheKey
+        if (activeBackgroundScoreKey == cacheKey && scoreBackgroundFuture?.isDone == false) return
+        cancelBackgroundScoreEvaluation()
+        if (lastFullEvaluation?.first == cacheKey ||
+            lastCeilingEvaluation?.takeIf { it.first == cacheKey }?.second?.hardUpperBound?.let { it < targetScore } == true
+        ) return
         val epoch = lifecycleEpoch.get()
         val gateConfig = currentScoreTargetGateConfig(targetScore)
         val estimator = planningEstimator
-        val useDag = route.evaluationMode == LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP &&
-            route.allNodes.isNotEmpty() &&
-            nodeState.currentNodeId != null
-        val allMapNodes = if (useDag) route.toFullMap() else emptyList()
         val currentNodeId = nodeState.currentNodeId
-        val area3BossIds = route.area3BossIds.toSet()
-        val area5BossIds = route.area5BossIds.toSet()
-        val difficulty = route.difficulty
+        val cancelled = AtomicBoolean(false)
 
-        val cancelled = synchronized(scoreBackgroundLock) {
-            if (activeBackgroundScoreKey == cacheKey && scoreBackgroundFuture?.isDone == false) return
-            activeBackgroundCancelled?.set(true)
-            scoreBackgroundFuture?.cancel(false)
-            val flag = AtomicBoolean(false)
-            activeBackgroundCancelled = flag
-            activeBackgroundScoreKey = cacheKey
-            flag
-        }
-
-        fun checkBgCancelled(deadlineNanos: Long = Long.MAX_VALUE) {
-            if (cancelled.get() || activeSessionId != sessionId || lifecycleEpoch.get() != epoch || System.nanoTime() > deadlineNanos) {
-                throw kotlinx.coroutines.CancellationException("后台刷分计算已取消或超时")
+        fun checkBgCancelled() {
+            if (cancelled.get() || activeSessionId != sessionId || lifecycleEpoch.get() != epoch || stopRequested.get()) {
+                throw kotlinx.coroutines.CancellationException("后台刷分计算已取消")
             }
         }
 
-        val future = scoreBackgroundExecutor.submit {
+        val future = FutureTask<Unit> {
             try {
-                checkBgCancelled()
-                var ceilingEval = lastCeilingEvaluation?.takeIf { it.first == cacheKey }?.second
-                if (needCeiling || ceilingEval == null) {
-                    val started = System.nanoTime()
-                    val computed = runScoreTargetEvaluation(
-                        useDag = useDag,
-                        allMapNodes = allMapNodes,
-                        currentNodeId = currentNodeId,
-                        snapshot = snapshot,
-                        difficulty = difficulty,
-                        targetScore = targetScore,
-                        gateConfig = gateConfig,
-                        estimator = estimator,
-                        area3BossIds = area3BossIds,
-                        area5BossIds = area5BossIds,
-                        ceilingOnly = true,
-                        checkCancelled = { checkBgCancelled() },
-                    )
+                val ceiling = strictScoreTargetCeiling(route, currentNodeId, snapshot, gateConfig, "bg-ceiling", ::checkBgCancelled)
+                synchronized(scoreBackgroundLock) {
                     checkBgCancelled()
-                    ceilingEval = computed
-                    rememberScoreTargetEvaluation(cacheKey, computed, started, "bg-ceiling", isFull = false)
-                    publishLiveScoreTargetStatus(
-                        sessionId = sessionId,
-                        expectedEpoch = epoch,
-                        nextStatus = toScoreTargetStatus(targetScore, computed),
-                        expectedBgKey = cacheKey,
-                        cancelled = cancelled,
-                    )
+                    if (lastFullEvaluation?.first == cacheKey) return@FutureTask
+                    publishLiveScoreTargetStatus(toScoreTargetStatus(targetScore, ceiling))
                 }
-                if (ceilingEval.hardUpperBound < targetScore) return@submit
+                if (ceiling.hardUpperBound < targetScore) return@FutureTask
+
                 val fullStarted = System.nanoTime()
-                val deadlineNanos = fullStarted + BACKGROUND_EXPECTED_SCORE_TIMEOUT_MILLIS * 1_000_000L
-                val fullEval = runScoreTargetEvaluation(
-                    useDag = useDag,
-                    allMapNodes = allMapNodes,
-                    currentNodeId = currentNodeId,
-                    snapshot = snapshot,
-                    difficulty = difficulty,
-                    targetScore = targetScore,
-                    gateConfig = gateConfig,
-                    estimator = estimator,
-                    area3BossIds = area3BossIds,
-                    area5BossIds = area5BossIds,
-                    ceilingOnly = false,
-                    checkCancelled = { checkBgCancelled(deadlineNanos) },
-                )
-                checkBgCancelled()
-                if (fullEval.expectedScore.isFinite() || fullEval.probReachTarget != null) {
-                    rememberScoreTargetEvaluation(cacheKey, fullEval, fullStarted, "bg-full", isFull = true)
-                    publishLiveScoreTargetStatus(
-                        sessionId = sessionId,
-                        expectedEpoch = epoch,
-                        nextStatus = toScoreTargetStatus(targetScore, fullEval),
-                        expectedBgKey = cacheKey,
-                        cancelled = cancelled,
+                fun checkFullDeadline() {
+                    checkBgCancelled()
+                    if (System.nanoTime() - fullStarted >= TimeUnit.MILLISECONDS.toNanos(BACKGROUND_EXPECTED_SCORE_TIMEOUT_MILLIS)) {
+                        throw TimeoutException("后台刷分评估超时")
+                    }
+                }
+                val fullEval = try {
+                    val evaluated = runScoreTargetEvaluation(
+                        route, currentNodeId, snapshot, gateConfig, estimator, ceilingOnly = false,
+                        checkCancelled = ::checkFullDeadline,
                     )
+                    checkFullDeadline()
+                    if (evaluated.hardUpperBound == Long.MAX_VALUE) {
+                        evaluated.copy(hardUpperBound = ceiling.hardUpperBound)
+                    } else evaluated
+                } catch (_: TimeoutException) {
+                    ceiling.copy(gate = ceiling.gate.copy(reason = "后台刷分评估超时，保留当前局"))
+                }
+                synchronized(scoreBackgroundLock) {
+                    checkBgCancelled()
+                    if (lastFullEvaluation?.first == cacheKey) return@FutureTask
+                    rememberScoreTargetEvaluation(cacheKey, fullEval, fullStarted, "bg-full", isFull = true)
+                    publishLiveScoreTargetStatus(toScoreTargetStatus(targetScore, fullEval))
                 }
             } catch (_: kotlinx.coroutines.CancellationException) {
-                // Cooperative cancellation or 3s idle background timeout: keep ceiling badge, never retire.
+                // A superseded task must leave the replacement task's cache and status untouched.
             } catch (t: Throwable) {
                 if (t is Error) throw t
                 nodeLog("score-target-bg-error error=${t.javaClass.simpleName}:${t.message}", warning = true)
             }
         }
-        synchronized(scoreBackgroundLock) {
-            if (activeBackgroundCancelled === cancelled) {
-                scoreBackgroundFuture = future
-            } else {
-                future.cancel(false)
-            }
-        }
+        activeBackgroundScoreKey = cacheKey
+        activeBackgroundCancelled = cancelled
+        scoreBackgroundFuture = future
+        scoreBackgroundExecutor.execute(future)
     }
 
     private fun observeMapHud(
-        sessionId: AutomationSessionId,
         result: LabyrinthEntryFrameResult,
         nodeState: NodeSessionState,
         timestampMillis: Long,
@@ -6383,7 +6408,6 @@ class LabyrinthEntryRecognitionSession(
         }
         if (stateChanged) {
             invalidateScoreTargetCache()
-            scheduleBackgroundScoreEvaluationIfReady(sessionId = sessionId, nodeState = nodeState, forMapProjection = false)
         }
     }
 
@@ -6402,14 +6426,11 @@ class LabyrinthEntryRecognitionSession(
         if (!openingRelicBaselineKnown) return false
         val snapshot = buildMidRunPlanningSnapshot(route, nodeState, targetScore) ?: return false
         if (!canEvaluateMidRunScoreTarget(snapshot)) return false
-        val epoch = lifecycleEpoch.get()
         val confirmedPts = computeConfirmedScorePoints(route.difficulty, snapshot.confirmedCounts)
         if (targetScore <= 0L) {
             cancelBackgroundScoreEvaluation()
             if (confirmedPts != null) {
                 publishLiveScoreTargetStatus(
-                    sessionId = sessionId,
-                    expectedEpoch = epoch,
                     nextStatus = LabyrinthScoreTargetStatus(
                         targetScore = 0L,
                         confirmedPts = confirmedPts,
@@ -6428,8 +6449,6 @@ class LabyrinthEntryRecognitionSession(
         if (confirmedPts != null && confirmedPts >= targetScore) {
             cancelBackgroundScoreEvaluation()
             publishLiveScoreTargetStatus(
-                sessionId = sessionId,
-                expectedEpoch = epoch,
                 nextStatus = LabyrinthScoreTargetStatus(
                     targetScore = targetScore,
                     confirmedPts = confirmedPts,
@@ -6446,77 +6465,26 @@ class LabyrinthEntryRecognitionSession(
         }
 
         val currentState = _state.value
-        val fullHit = lastFullEvaluation?.takeIf { it.first == snapshot.cacheKey }?.second
-        if (fullHit != null) {
-            publishLiveScoreTargetStatus(sessionId, epoch, toScoreTargetStatus(targetScore, fullHit))
-            if (fullHit.retireLive(currentState.dryRun)) {
-                nodeLog("score-target-retire-trigger target=$targetScore reason=${fullHit.gate.reason}", warning = true)
-                finishFromScoreTargetRetire(sessionId, fullHit.gate.reason)
-                return true
-            }
-            return false
+        val cacheKey = snapshot.cacheKey
+        val evaluation = lastFullEvaluation?.takeIf { it.first == cacheKey }?.second ?: strictScoreTargetCeiling(
+            route, nodeState.currentNodeId, snapshot, currentScoreTargetGateConfig(targetScore), "gate-ceiling",
+        )
+        val retire = synchronized(scoreBackgroundLock) {
+            val full = lastFullEvaluation?.takeIf { it.first == cacheKey }?.second
+            val latest = full ?: evaluation
+            publishLiveScoreTargetStatus(toScoreTargetStatus(targetScore, latest))
+            latest.takeIf { (full != null || it.hardUpperBound < targetScore) && it.retireLive(currentState.dryRun) }
         }
-
-        val ceilingHit = lastCeilingEvaluation?.takeIf { it.first == snapshot.cacheKey }?.second
-        val evaluation = if (ceilingHit != null) {
-            ceilingHit
-        } else {
-            val started = System.nanoTime()
-            val gateConfig = currentScoreTargetGateConfig(targetScore)
-            val estimator = planningEstimator
-            val useDag = route.evaluationMode == LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP &&
-                route.allNodes.isNotEmpty() &&
-                nodeState.currentNodeId != null
-            val allMapNodes = if (useDag) route.toFullMap() else emptyList()
-            val area3BossIds = route.area3BossIds.toSet()
-            val area5BossIds = route.area5BossIds.toSet()
-            var computed = runScoreTargetEvaluation(
-                useDag = useDag,
-                allMapNodes = allMapNodes,
-                currentNodeId = nodeState.currentNodeId,
-                snapshot = snapshot,
-                difficulty = route.difficulty,
-                targetScore = targetScore,
-                gateConfig = gateConfig,
-                estimator = estimator?.cacheOnlyView(),
-                area3BossIds = area3BossIds,
-                area5BossIds = area5BossIds,
-                ceilingOnly = true,
-            )
-            // Before retiring on a cold-cache fallback, verify with the real ONNX estimator
-            // (still ceilingOnly) so a strong team is never falsely retired by the 75s prior.
-            if (computed.hardUpperBound < targetScore && estimator != null && !computed.usedModel) {
-                computed = runScoreTargetEvaluation(
-                    useDag = useDag,
-                    allMapNodes = allMapNodes,
-                    currentNodeId = nodeState.currentNodeId,
-                    snapshot = snapshot,
-                    difficulty = route.difficulty,
-                    targetScore = targetScore,
-                    gateConfig = gateConfig,
-                    estimator = estimator,
-                    area3BossIds = area3BossIds,
-                    area5BossIds = area5BossIds,
-                    ceilingOnly = true,
-                )
-            }
-            rememberScoreTargetEvaluation(snapshot.cacheKey, computed, started, "gate-ceiling", isFull = false)
-            computed
-        }
-
-        publishLiveScoreTargetStatus(sessionId, epoch, toScoreTargetStatus(targetScore, evaluation))
-        if (evaluation.hardUpperBound < targetScore && evaluation.retireLive(currentState.dryRun)) {
-            nodeLog("score-target-retire-trigger target=$targetScore reason=${evaluation.gate.reason}", warning = true)
-            finishFromScoreTargetRetire(sessionId, evaluation.gate.reason)
+        if (retire != null) {
+            nodeLog("score-target-retire-trigger target=$targetScore reason=${retire.gate.reason}", warning = true)
+            finishFromScoreTargetRetire(sessionId, retire.gate.reason)
             return true
         }
-        val needModelCeiling = planningEstimator != null && !evaluation.usedModel
         scheduleBackgroundScoreEvaluation(
             sessionId = sessionId,
             route = route,
             nodeState = nodeState,
             snapshot = snapshot,
-            needCeiling = needModelCeiling,
         )
         return false
     }
@@ -6538,6 +6506,7 @@ class LabyrinthEntryRecognitionSession(
         LabyrinthEntryPageState.BATTLE_CHALLENGE,
         LabyrinthEntryPageState.BATTLE_TEAM_SELECTION,
         LabyrinthEntryPageState.BATTLE_IN_PROGRESS,
+        LabyrinthEntryPageState.BATTLE_FAILED,
         LabyrinthEntryPageState.BATTLE_RESULT,
         LabyrinthEntryPageState.RUN_CLEAR_RESULT,
         LabyrinthEntryPageState.RUN_CLEAR_CONGRATULATIONS,
@@ -6631,16 +6600,16 @@ class LabyrinthEntryRecognitionSession(
         val ratio = (step as? LabyrinthShopScanController.Step.Reposition)?.ratio ?: 1f
         val swipe = shopSwipeAction(width, height, up, ratio = ratio) ?: return
         if (!beginGuardedAction()) return
-        val id = shopScan.submitSwipe(up, shop, clock(), alignment)
-        launchGuardedAction(onSuppressed = { shopScan.swipeNotExecuted(id) }) {
+        val permit = shopScan.submitSwipe(up, shop, clock(), alignment)
+        launchKernelInput(permit, onSuppressed = { shopScan.swipeNotExecuted(permit) }) {
             try {
                 val outcome = actionExecutor?.let { executeBalancedAction(it, sessionId, swipe) }
                     ?: AutomationActionResult.Rejected(swipe, "动作执行器不可用")
-                if (activeSessionId != sessionId) return@launchGuardedAction
+                if (activeSessionId != sessionId) return@launchKernelInput
                 when (outcome) {
                     is AutomationActionResult.Executed -> {
                         val landed = clock()
-                        if (!shopScan.swipeExecuted(id, landed)) return@launchGuardedAction
+                        if (!shopScan.swipeExecuted(permit, landed)) return@launchKernelInput
                         invalidateShopEvidence(settleMillis = shopScan.effectiveSettleMillis, preserveShopPlanning = true)
                         lastPostEntryActionAt = landed
                         lastPostEntryActionLandedAt = landed
@@ -6657,16 +6626,16 @@ class LabyrinthEntryRecognitionSession(
                     }
                     is AutomationActionResult.Rejected -> {
                         if (outcome.reason == GAME_NOT_FOREGROUND_REASON) {
-                            shopScan.swipeNotExecuted(id, reason = null)
+                            shopScan.swipeNotExecuted(permit, reason = null)
                             publishWaitingForGameForeground(sessionId)
                         } else {
-                            shopScan.swipeNotExecuted(id, outcome.reason)
+                            shopScan.swipeNotExecuted(permit, outcome.reason)
                         }
                     }
-                    else -> shopScan.swipeNotExecuted(id)
+                    else -> shopScan.swipeNotExecuted(permit)
                 }
             } catch (failure: Exception) {
-                shopScan.swipeNotExecuted(id, failure.message)
+                shopScan.swipeNotExecuted(permit, failure.message)
                 throw failure
             }
         }
@@ -6698,6 +6667,9 @@ class LabyrinthEntryRecognitionSession(
             bossSummaryNextButtonMatch = result.anchorMatches[EntryAnchorId.BATTLE_RESULT_BOSS_SUMMARY_NEXT_BUTTON],
         )
         if (bossSettlementNextRect != null) {
+            if (pendingBattleTeamAction?.kind == LabyrinthBattleTeamExecutionKind.START_BATTLE) {
+                acknowledgeBattleTeamActionProgress(result, bossSettlementConfirmed = true)
+            }
             recordBattleVictory(timestampMillis, LabyrinthCombatKind.BOSS, bossClear = true)
             if (combatContext?.kind != LabyrinthCombatKind.BOSS) {
                 activeNodeType = LabyrinthNodeTypes.BOSS
@@ -6723,8 +6695,7 @@ class LabyrinthEntryRecognitionSession(
         if (battleResultNextReady) {
             recordBattleVictory(timestampMillis, combatContext?.kind)
         }
-        // 「编组页动作派发后画面没动」的兜底必须先于战斗等待判定：编组页在战斗等待的 3 秒宽限内是
-        // WAIT，宽限一过又变成 NONE，两条路都会把这一帧继续交下去，而卡住的运行永远等不到结果。
+        // 先处理编组动作待办。开战仍未确认时，回返的编组帧由待办接管，保留战斗等待的计时。
         if (handleUnconfirmedBattleTeamActionFrame(sessionId, result, timestampMillis)) return true
         val plannedTeams = plannedBattleTeamsForWait(restartSafeBossContext)
         val (wait, event) = battleDomain.observeBattleWait(
@@ -6774,21 +6745,27 @@ class LabyrinthEntryRecognitionSession(
     }
 
     /**
-     * 画面已经离开编组页（或换了 Boss 页签）⇒ 上一次编组页动作被游戏收下了。
-     *
-     * 撤掉「没被收下」的记账并清零连续失败计数，让后面的动作重新从零开始。
-     *
-     * 「进度」的判据是**编组页签名变了**（页面类型 + Boss 队伍页签），不是「页面类型变了」：
-     * Boss 切队成功后页面类型仍然是编组页，只有页签变——只看页面类型会把一次成功的切队当成「点了
-     * 没反应」，pending 与连续失败计数就会带到下一队去。签名没变的编组页帧什么都不能清（那正是
-     * 「派发了但画面没动」的本体），没有 pending 时也不能清（刚被判未确认的那一次要留住计数）。
+     * 确认编组动作推进后清除待办与连续失败计数。开战需要可信的非编组页证据，
+     * 包括有独立锚点确认的 Boss 结算。Boss 切队收据由自己的页签确认流程处理。
      */
-    private fun acknowledgeBattleTeamActionProgress(result: LabyrinthEntryFrameResult) {
-        if (pendingBattleTeamAction?.switchReceipt != null ||
-            (pendingBattleTeamAction == null && bossSwitchRecoveryPending)) return
-        if (result.observation.state == LabyrinthEntryPageState.BATTLE_TEAM_SELECTION) {
-            val pending = pendingBattleTeamAction
-            if (pending == null || battleTeamEditorSignature(result) == pending.signature) return
+    private fun acknowledgeBattleTeamActionProgress(result: LabyrinthEntryFrameResult) =
+        acknowledgeBattleTeamActionProgress(result, bossSettlementConfirmed = false)
+
+    private fun acknowledgeBattleTeamActionProgress(
+        result: LabyrinthEntryFrameResult,
+        bossSettlementConfirmed: Boolean,
+    ) {
+        val pending = pendingBattleTeamAction
+        if (pending?.switchReceipt != null || (pending == null && bossSwitchRecoveryPending)) return
+        val pageState = result.observation.state
+        if (pending?.kind == LabyrinthBattleTeamExecutionKind.START_BATTLE) {
+            if (pageState == LabyrinthEntryPageState.BATTLE_TEAM_SELECTION ||
+                (pageState == LabyrinthEntryPageState.UNKNOWN && !bossSettlementConfirmed)
+            ) return
+        } else if (pageState == LabyrinthEntryPageState.BATTLE_TEAM_SELECTION &&
+            (pending == null || battleTeamEditorSignature(result) == pending.signature)
+        ) {
+            return
         }
         pendingBattleTeamAction = null
         battleTeamActionUnconfirmedAttempts = 0
@@ -6797,12 +6774,8 @@ class LabyrinthEntryRecognitionSession(
     /**
      * 「编组页动作派发之后画面原地不动」的统一兜底：START_BATTLE 与 NEXT_BOSS_TEAM 共用。
      *
-     * 判定条件刻意最窄——从派发那一刻起**每一帧都还是同一个编组页签名**：游戏只要收下了这一下，
-     * 画面必然换页（加载 / 战斗 / 结算 / 未知过渡）或换 Boss 页签。超过
-     * [BATTLE_TEAM_ACTION_ACK_TIMEOUT_MILLIS] 仍原地不动 ⇒ 认定这一下没被接受（实机上被弹窗关闭动画
-     * 吞掉），回滚本次提交并重置，让下一帧重建计划重试；重复失败落在
-     * [MAX_BATTLE_TEAM_ACTION_UNCONFIRMED] 次以内，超限停机并保留诊断，所以既不会静默无限等待，
-     * 也不会无限重发。
+     * UNKNOWN 帧交给战斗等待，开战待办继续计时。超过 [BATTLE_TEAM_ACTION_ACK_TIMEOUT_MILLIS]
+     * 时仍在编组页，就回滚本次提交并重建计划。超过 [MAX_BATTLE_TEAM_ACTION_UNCONFIRMED] 次后停机。
      */
     private fun handleUnconfirmedBattleTeamActionFrame(
         sessionId: AutomationSessionId,
@@ -6851,13 +6824,14 @@ class LabyrinthEntryRecognitionSession(
                 }
             }
         }
-        if (result.observation.state != LabyrinthEntryPageState.BATTLE_TEAM_SELECTION ||
-            battleTeamEditorSignature(result) != pending.signature
-        ) {
+        val awaitingBattleStart = pending.kind == LabyrinthBattleTeamExecutionKind.START_BATTLE
+        val stillInEditor = result.observation.state == LabyrinthEntryPageState.BATTLE_TEAM_SELECTION &&
+            (awaitingBattleStart || battleTeamEditorSignature(result) == pending.signature)
+        if (!stillInEditor) {
             acknowledgeBattleTeamActionProgress(result)
             return false
         }
-        if (timestampMillis - pending.dispatchedAt < BATTLE_TEAM_ACTION_ACK_TIMEOUT_MILLIS) return false
+        if (timestampMillis - pending.dispatchedAt < BATTLE_TEAM_ACTION_ACK_TIMEOUT_MILLIS) return awaitingBattleStart
         pendingBattleTeamAction = null
         battleTeamActionUnconfirmedAttempts++
         if (battleTeamActionUnconfirmedAttempts > MAX_BATTLE_TEAM_ACTION_UNCONFIRMED) {
@@ -7893,6 +7867,12 @@ class LabyrinthEntryRecognitionSession(
                 }
             }
         } else {
+            if (pageState == LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION &&
+                postEntryIsRoleRewardPage(result) &&
+                roleRewardChoiceCommitted
+            ) {
+                roleRewardWaitReason = "本轮角色选择已派发，等待确认；不重新评分"
+            }
             null
         }
         val manualInputMessage = if (
@@ -9958,6 +9938,14 @@ class LabyrinthEntryRecognitionSession(
                 }
             }
             if (activeSessionId != sessionId || activeRunStartedAt != selectedRewardStartedAt) return@launchKernelInput
+            if (actionResult is AutomationActionResult.Executed && activeNodeType == LabyrinthNodeTypes.SHOP && shopDispatch == null) {
+                val landedAt = clock()
+                shopDomain.onImprintRewardClosed(kind, landedAt)?.let { settleMillis ->
+                    invalidateShopEvidence(settleMillis = settleMillis)
+                    if (kind == LabyrinthPostEntryActionKind.CLOSE_CHARACTER_JOINED && ledgerPurchase?.choiceImprint != null)
+                        commitLedgerPurchase(landedAt)
+                }
+            }
             if (kind == LabyrinthPostEntryActionKind.SELECT_ROLE_REWARD &&
                 (roleDispatchToken == null || !roleRewardRound.isCurrent(roleDispatchToken))) return@launchKernelInput
             if (kind == LabyrinthPostEntryActionKind.SELECT_ROLE_REWARD && actionResult !is AutomationActionResult.Executed) {
@@ -9994,10 +9982,6 @@ class LabyrinthEntryRecognitionSession(
                             finishFromPlanner(sessionId, "刷新输入已执行但缺少可信基线，停止并核账", stopImmediately = true)
                             return@launchKernelInput
                         }
-                    } else if (kind == LabyrinthPostEntryActionKind.CLOSE_CHARACTER_JOINED && activeNodeType == LabyrinthNodeTypes.SHOP) {
-                        shopDomain.onPurchaseCompacted(lastPostEntryActionLandedAt)
-                        invalidateShopEvidence(settleMillis = shopScan.effectiveSettleMillis)
-                        if (ledgerPurchase?.choiceImprint != null) commitLedgerPurchase(lastPostEntryActionLandedAt)
                     }
                     if (kind == LabyrinthPostEntryActionKind.EVENT_FREE_ROLE_SELECT && eventFreeRoleCandidateId != null) {
                         eventFreeRoleSelectedCharacterIds += eventFreeRoleCandidateId
@@ -10033,61 +10017,68 @@ class LabyrinthEntryRecognitionSession(
                     }
                     if (kind == LabyrinthPostEntryActionKind.SELECT_ROLE_REWARD) {
                         val currentToken = roleDispatchToken ?: return@launchKernelInput
+                        var alreadyBooked = false
                         val currentRound = synchronized(roleDecisionPublishLock) {
                             if (!roleRewardRound.inputFinished(currentToken, clock())) false else {
                                 roleRewardChoiceCommitted = true
                                 committedRoleRewardSelectionSignature = roleRewardSelectionSignature
                                 roleRewardBatchActive = true
-                                roleRewardSelectedCharacterId?.let { selectedId ->
-                                    pendingLedgerUnit = selectedId
-                                    synchronized(pendingAcquiredCharacterIds) {
-                                        pendingAcquiredCharacterIds += selectedId
-                                        pendingAcquiredCharacterId = pendingAcquiredCharacterIds.firstOrNull()
+                                alreadyBooked = roleRewardRoundAcquisitionBooked
+                                if (!alreadyBooked) {
+                                    roleRewardSelectedCharacterId?.let { selectedId ->
+                                        pendingLedgerUnit = selectedId
+                                        synchronized(pendingAcquiredCharacterIds) {
+                                            pendingAcquiredCharacterIds += selectedId
+                                            pendingAcquiredCharacterId = pendingAcquiredCharacterIds.firstOrNull()
+                                        }
                                     }
                                 }
                                 true
                             }
                         }
                         if (!currentRound) return@launchKernelInput
-                        selectedReward?.let { selected ->
-                            val match = selectedRewardMatch ?: LabyrinthCharacterMatch(
-                                slotId = "role_reward_selected", characterId = selected.characterId,
-                                displayName = selected.displayName, confidence = ROLE_REWARD_STRONG_ICON_CONFIDENCE,
-                                screenRect = rect, trusted = true,
-                            )
-                            persistenceMutex.withLock {
-                                if (activeSessionId != sessionId || activeRunStartedAt != selectedRewardStartedAt ||
-                                    !roleRewardRound.isCurrent(currentToken)) return@withLock
-                                val persisted = runCatching {
-                                    runStateStore?.recordPage(
-                                        accountId = selectedRewardAccountId,
-                                        page = LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION.name,
-                                        characters = listOf(match), nowMillis = clock(),
-                                        expectedStartedAt = selectedRewardStartedAt,
-                                    )
-                                }.onFailure {
-                                    if (it is kotlinx.coroutines.CancellationException) throw it
-                                    runCatching { AppLogger.e("LabyrinthEntry", "Selected role persistence failed; retain joined recognition", it) }
-                                }
-                                synchronized(roleDecisionPublishLock) {
-                                    if (activeSessionId == sessionId && activeRunStartedAt == selectedRewardStartedAt &&
-                                        roleRewardRound.isCurrent(currentToken)) {
-                                        _state.value = _state.value.copy(
-                                            joinedCharacters = persisted.getOrNull()?.joinedCharacters ?: LabyrinthRosterMerger.merge(
-                                                _state.value.joinedCharacters, listOf(match), clock(),
-                                            ),
+                        if (!alreadyBooked) {
+                            selectedReward?.let { selected ->
+                                val match = selectedRewardMatch ?: LabyrinthCharacterMatch(
+                                    slotId = "role_reward_selected", characterId = selected.characterId,
+                                    displayName = selected.displayName, confidence = ROLE_REWARD_STRONG_ICON_CONFIDENCE,
+                                    screenRect = rect, trusted = true,
+                                )
+                                persistenceMutex.withLock {
+                                    if (activeSessionId != sessionId || activeRunStartedAt != selectedRewardStartedAt ||
+                                        !roleRewardRound.isCurrent(currentToken)) return@withLock
+                                    val persisted = runCatching {
+                                        runStateStore?.recordPage(
+                                            accountId = selectedRewardAccountId,
+                                            page = LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION.name,
+                                            characters = listOf(match), nowMillis = clock(),
+                                            expectedStartedAt = selectedRewardStartedAt,
                                         )
-                                        if (persisted.isSuccess) {
-                                            alphaRupeeLedger.onAssetsConfirmed(listOf(selected.characterId), emptyList(), clock(), currentLedgerNode()?.blockId)
-                                            if (pendingLedgerUnit == selected.characterId) pendingLedgerUnit = null
-                                            skippedRoleRewardJoinedRemaining++
-                                            skipRoleRewardJoinedRecognition = true
-                                        } else {
-                                            skipRoleRewardJoinedRecognition = skippedRoleRewardJoinedRemaining > 0
-                                        }
-                                        synchronized(pendingAcquiredCharacterIds) {
-                                            pendingAcquiredCharacterIds.remove(selected.characterId)
-                                            pendingAcquiredCharacterId = pendingAcquiredCharacterIds.firstOrNull()
+                                    }.onFailure {
+                                        if (it is kotlinx.coroutines.CancellationException) throw it
+                                        runCatching { AppLogger.e("LabyrinthEntry", "Selected role persistence failed; retain joined recognition", it) }
+                                    }
+                                    synchronized(roleDecisionPublishLock) {
+                                        if (activeSessionId == sessionId && activeRunStartedAt == selectedRewardStartedAt &&
+                                            roleRewardRound.isCurrent(currentToken)) {
+                                            _state.value = _state.value.copy(
+                                                joinedCharacters = persisted.getOrNull()?.joinedCharacters ?: LabyrinthRosterMerger.merge(
+                                                    _state.value.joinedCharacters, listOf(match), clock(),
+                                                ),
+                                            )
+                                            if (persisted.isSuccess) {
+                                                alphaRupeeLedger.onAssetsConfirmed(listOf(selected.characterId), emptyList(), clock(), currentLedgerNode()?.blockId)
+                                                if (pendingLedgerUnit == selected.characterId) pendingLedgerUnit = null
+                                                skippedRoleRewardJoinedRemaining++
+                                                skipRoleRewardJoinedRecognition = true
+                                                roleRewardRoundAcquisitionBooked = true
+                                            } else {
+                                                skipRoleRewardJoinedRecognition = skippedRoleRewardJoinedRemaining > 0
+                                            }
+                                            synchronized(pendingAcquiredCharacterIds) {
+                                                pendingAcquiredCharacterIds.remove(selected.characterId)
+                                                pendingAcquiredCharacterId = pendingAcquiredCharacterIds.firstOrNull()
+                                            }
                                         }
                                     }
                                 }
@@ -10472,6 +10463,8 @@ class LabyrinthEntryRecognitionSession(
         roleRewardDecisionCacheKey = null
         roleRewardBatchActive = false
         roleRewardChoiceCommitted = false
+        roleRewardCommitAttempts = 0
+        roleRewardRoundAcquisitionBooked = false
         committedRoleRewardSelectionSignature = null
         roleRewardJoinedSequenceStarted = false
         lastObservedRoleRewardSelectionSignature = null
@@ -10546,12 +10539,11 @@ class LabyrinthEntryRecognitionSession(
             if (recordLedgerClear(node, timestampMillis) && node.blockType == LabyrinthNodeTypes.EVENT) forkReviewDirty.set(true)
         }
         if (settled && result.nodeMoveConfirmation == null && postBossStage == LabyrinthPostBossStage.NONE) {
-            observeMapHud(sessionId, result, nodeState, timestampMillis)
+            observeMapHud(result, nodeState, timestampMillis)
             scheduleBackgroundScoreEvaluationIfReady(sessionId = sessionId, nodeState = nodeState, forMapProjection = false)
         }
-        // Two identities on purpose. The classification-bucketed signature is stable across the
-        // map's glow animation and gates "hold the camera N frames before scrolling"; the pixel
-        // hash keys the viewport tracker and stays available when no node can be classified.
+        // The segmented scan uses the classification signature. The viewport tracker can also
+        // use the pixel hash when no node can be classified.
         val viewportSignature = labyrinthNodeViewportSignature(result.nodeClassifications)
         val trackerSignature = result.nodeViewportSignature.ifBlank { viewportSignature }
         nodeLog(
@@ -10592,7 +10584,16 @@ class LabyrinthEntryRecognitionSession(
             pendingNodeTransition = null
             moveConfirmation.resetConfirmation()
             resetPendingNodeClickStability()
+            if (pending.confirmationDispatchedAtMillis != null) {
+                finishFromPlanner(sessionId, "已确认移动到${pending.label}，回到地图仍未核实落点，已停止重复移动", stopImmediately = true)
+                return
+            }
             if (nodeTapAttempts >= MAX_NODE_TAP_ATTEMPTS) {
+                if (lastUnconfirmedTapGroupTarget == pending.blockId) {
+                    finishFromPlanner(sessionId, "${pending.label}连续两轮点击都未出现移动确认，已停止并保留诊断状态", stopImmediately = true)
+                    return
+                }
+                lastUnconfirmedTapGroupTarget = pending.blockId
                 nodeTapAttempts = 0
                 requestNodeMapNudge(
                     sessionId = sessionId,
@@ -11162,22 +11163,25 @@ class LabyrinthEntryRecognitionSession(
         timestampMillis: Long,
         viewportSignature: String,
     ) {
+        val routeTarget = session.getLastMatchResult()?.nextNode
+        val targetLikelyVisible = routeTarget != null && nodeViewportScanner.targetLikelyVisible(routeTarget.column)
+        // A sibling's type or crop can flicker while the camera stays still. In the visible
+        // retry window count misses for this target until a gesture, page or target change.
+        val searchSignature = if (targetLikelyVisible) null else viewportSignature
         if (
             pendingNodeScrollBlockId == targetBlockId &&
-            pendingNodeScrollViewportSignature == viewportSignature
+            pendingNodeScrollViewportSignature == searchSignature
         ) {
             pendingNodeScrollStableFrames++
         } else {
             pendingNodeScrollBlockId = targetBlockId
-            pendingNodeScrollViewportSignature = viewportSignature
+            pendingNodeScrollViewportSignature = searchSignature
             pendingNodeScrollStableFrames = 1
             pendingNodeScrollStartedAt = timestampMillis
         }
 
-        val routeTarget = session.getLastMatchResult()?.nextNode
-        if (routeTarget != null && nodeViewportScanner.targetLikelyVisible(routeTarget.column)) {
-            val elapsed = if (pendingNodeScrollStartedAt == Long.MIN_VALUE) 0L
-                else timestampMillis - pendingNodeScrollStartedAt
+        val elapsed = if (pendingNodeScrollStartedAt == Long.MIN_VALUE) 0L else timestampMillis - pendingNodeScrollStartedAt
+        if (targetLikelyVisible) {
             if (
                 pendingNodeScrollStableFrames >= NODE_TARGET_VISIBLE_MAX_WAIT_FRAMES &&
                 elapsed >= NODE_TARGET_VISIBLE_MAX_WAIT_MILLIS
@@ -11196,14 +11200,12 @@ class LabyrinthEntryRecognitionSession(
             } else if (activeSessionId == sessionId) {
                 _state.value = _state.value.copy(
                     message = "${label}按地图几何应在当前画面，先保持镜头并复识别；持续失败将左右轻微移动制造新背景（" +
-                        "$pendingNodeScrollStableFrames/$NODE_TARGET_VISIBLE_MAX_WAIT_FRAMES）",
+                        "${pendingNodeScrollStableFrames.coerceAtMost(NODE_TARGET_VISIBLE_MAX_WAIT_FRAMES)}/$NODE_TARGET_VISIBLE_MAX_WAIT_FRAMES）",
                 )
             }
             return
         }
 
-        val elapsed = if (pendingNodeScrollStartedAt == Long.MIN_VALUE) 0L
-            else timestampMillis - pendingNodeScrollStartedAt
         if (
             pendingNodeScrollStableFrames < NODE_SCROLL_CURRENT_VIEW_STABLE_FRAMES ||
             elapsed < NODE_SCROLL_CURRENT_VIEW_MIN_WAIT_MILLIS
@@ -11539,32 +11541,49 @@ class LabyrinthEntryRecognitionSession(
         }
     }
 
+    /** Returns true when the destination handler must wait for identification or the run has stopped. */
     private fun confirmPendingNodeTransition(
         sessionId: AutomationSessionId,
         pageState: LabyrinthEntryPageState,
         timestampMillis: Long,
-    ) {
-        if (!labyrinthConfirmsNodeEntry(pageState)) return
-        val session = nodeSession ?: return
-        val recoveredReceipt = confirmedNodeEntryReceipt?.takeIf { receipt ->
-            labyrinthCanRecoverConfirmedNodeEntry(
+    ): Boolean {
+        if (nodeEntryMismatchPage != null && nodeEntryMismatchPage != pageState) {
+            nodeEntryMismatchFrames = 0
+            nodeEntryMismatchPage = null
+        }
+        val live = pendingNodeTransition
+        val receipt = confirmedNodeEntryReceipt
+        if (live == null && receipt == null) return false
+        val mapReturn = pageState == LabyrinthEntryPageState.NODE_SELECTION && live == null
+        if (!mapReturn && !labyrinthConfirmsNodeEntry(pageState)) return false
+        val session = nodeSession ?: return false
+        val source = session.currentNode()
+        val atFork = (mapReturn || pageState == LabyrinthEntryPageState.EVENT_CHOICE) && session.hasForwardForkAtCurrentNode()
+        val pending = live ?: run {
+            receipt ?: return false
+            val confirmedAt = receipt.transition.confirmationDispatchedAtMillis ?: return false
+            val forkReceipt = atFork && receipt.sourceId == source?.blockId &&
+                receipt.transition.blockId == session.currentRouteTarget()?.blockId && timestampMillis >= confirmedAt
+            val freshForkEvent = pageState == LabyrinthEntryPageState.EVENT_CHOICE &&
+                receipt.transition.blockType != LabyrinthNodeTypes.EVENT &&
+                timestampMillis - confirmedAt <= NODE_ENTRY_CONFIRMATION_TIMEOUT_MILLIS
+            val recover = labyrinthCanRecoverConfirmedNodeEntry(
                 receipt.transition.blockType,
                 pageState,
                 receipt.sourceId,
                 session.getState().currentNodeId,
                 session.uniqueReachableRouteTarget()?.blockId == receipt.transition.blockId,
-                receipt.transition.confirmationDispatchedAtMillis,
+                confirmedAt,
                 clock(),
-            )
+            ) || (forkReceipt && (mapReturn || freshForkEvent))
+            if (!recover) return false
+            pendingNodeTransition = receipt.transition
+            nodeLog("node-entry-recovered target=${receipt.transition.label} page=${pageState.name} source=${receipt.sourceId}")
+            receipt.transition
         }
-        val pending = pendingNodeTransition ?: recoveredReceipt?.transition ?: return
-        if (pendingNodeTransition == null) {
-            nodeLog(
-                "node-entry-recovered target=${pending.label} page=${pageState.name} " +
-                    "source=${recoveredReceipt?.sourceId}",
-            )
-        }
-        val confirmedSourceBlockType = pending.confirmedSourceBlockType ?: session.currentNode()?.blockType
+        // A restored receipt on the map only arms the existing wait for a destination.
+        if (mapReturn) return false
+        val confirmedSourceBlockType = pending.confirmedSourceBlockType ?: source?.blockType
         val confirmationInFlight = nodeMoveConfirmationInFlightBlockId == pending.blockId
         val delayedGenericReward = pending.confirmationDispatchedAtMillis == null && !confirmationInFlight &&
             labyrinthIsDelayedGenericRewardPage(pageState)
@@ -11596,9 +11615,14 @@ class LabyrinthEntryRecognitionSession(
                 if (delayedBattleReward) "node-entry-ignored-delayed-battle-reward" else "node-entry-ignored-delayed-reward",
                 restoreSource = delayedBattleReward,
             )
-            return
+            return false
         }
+        val route = validatedRoute
+        var enteredBlockId = pending.blockId
         if (!labyrinthNodeEntryMatchesExpectedType(pending.blockType, pageState)) {
+            val confirmedAt = pending.confirmationDispatchedAtMillis
+            if (atFork && (confirmationInFlight || (confirmedAt != null && timestampMillis < confirmedAt))) return true
+            val confirmedForkEvent = atFork && confirmedAt != null
             // Link and relic pages share their title and remaining-count anchors and differ by a
             // few glyphs in the instruction line; the first frame after entry can classify as the
             // wrong one of the pair (2026-09-15 23:55 bundle: link#20602 read as RELIC_CHOICE for
@@ -11627,11 +11651,11 @@ class LabyrinthEntryRecognitionSession(
                         message = "节点${pending.label}进入页面识别为${pageState.name}，等待后续帧确认",
                     )
                 }
-                return
+                return confirmedForkEvent
             }
             if (delayedBattleReward) {
                 cancelDelayedBattleReward("node-entry-ignored-delayed-battle-reward", restoreSource = true)
-                return
+                return false
             }
             val observedType = labyrinthObservedDestinationType(pageState, pending.blockType)
             if (observedType == null) {
@@ -11640,11 +11664,18 @@ class LabyrinthEntryRecognitionSession(
                 _state.value = _state.value.copy(
                     message = "节点${pending.label}与${pageState.name}不符；等待可确认的实际页面",
                 )
-                return
+                return false
             }
-            val currentNodeBlockType = session.currentNode()?.blockType
+            val currentNodeBlockType = source?.blockType
             forkReviewDirty.set(true)
-            if (!labyrinthShouldAdvanceCursorOnTypeMismatch(
+            if (confirmedForkEvent) {
+                val continuation = source?.let { route?.continuationThroughObservedSibling(it, pending.blockId, observedType) }
+                if (continuation == null || !session.replaceRemainingRoute(continuation)) {
+                    finishFromPlanner(sessionId, "确认移动${pending.label}后进入了事件，无法唯一核实落点和后续路线，已停止移动", stopImmediately = true)
+                    return true
+                }
+                enteredBlockId = continuation[1].blockId
+            } else if (atFork || !labyrinthShouldAdvanceCursorOnTypeMismatch(
                     pending.blockType, observedType, currentNodeBlockType,
                     confirmationAttempts = pending.confirmationAttempts, confirmedSourceBlockType = confirmedSourceBlockType,
                 )
@@ -11659,6 +11690,8 @@ class LabyrinthEntryRecognitionSession(
                 prepareNodeTransitionContext(observedType, activeNodeArea)
                 pendingNodeTransition = null
                 confirmedNodeEntryReceipt = null
+                mapDomain.discardRouteClick()
+                kernelNodeReceipt = null
                 nodeEntryMismatchFrames = 0
                 nodeEntryMismatchPage = null
                 resetPendingNodeClickStability()
@@ -11672,17 +11705,17 @@ class LabyrinthEntryRecognitionSession(
                     )
                     overlayCoordinator.update(sessionId, buildOverlayPresentation(sessionId))
                 }
-                return
+                return false
             }
             nodeLog(
                 "node-entry-reconciled target=${pending.label} expected=" +
                     "${LabyrinthNodeTypes.labelOf(pending.blockType)} actual=${pageState.name} " +
-                    "observedType=${LabyrinthNodeTypes.labelOf(observedType)}",
+                    "observedType=${LabyrinthNodeTypes.labelOf(observedType)} entered=#$enteredBlockId",
                 warning = true,
             )
             // The accepted tap proves progression, while the visible page owns the subsequent
             // shop/event/battle handler. Do not keep using the predicted type as runtime state.
-            prepareNodeTransitionContext(observedType, activeNodeArea, pending.blockId)
+            prepareNodeTransitionContext(observedType, activeNodeArea, enteredBlockId)
             _state.value = _state.value.copy(
                 combatContext = combatContext,
                 message = "路线预期${pending.label}，实际进入${pageState.name}；已记录差异并按实际页面继续",
@@ -11690,18 +11723,19 @@ class LabyrinthEntryRecognitionSession(
         }
         nodeEntryMismatchFrames = 0
         nodeEntryMismatchPage = null
+        val enteredType = labyrinthObservedDestinationType(pageState, pending.blockType) ?: pending.blockType
+        val enteredLabel = "${LabyrinthNodeTypes.labelOf(enteredType)}#$enteredBlockId"
         nodeLog(
-            "node-entry-confirmed target=${pending.label} page=${pageState.name} " +
+            "node-entry-confirmed target=${pending.label} entered=$enteredLabel page=${pageState.name} " +
                 "confirmationAttempts=${pending.confirmationAttempts} tapAttempts=$nodeTapAttempts",
         )
-        val enteredType = labyrinthObservedDestinationType(pageState, pending.blockType) ?: pending.blockType
         kernelRouteCause = mapDomain.recordRouteArrival(eventDomain.currentFrame, kernelNodeReceipt,
-            MapNodeTarget(pending.blockId, enteredType), pageState, clock())
+            MapNodeTarget(enteredBlockId, enteredType), pageState, clock())
         kernelNodeReceipt = null
-        if (session.currentRouteTarget()?.blockId != pending.blockId) forkReviewDirty.set(true)
-        val entered = validatedRoute?.let { route ->
-            (route.nodes.firstOrNull { it.blockId == pending.blockId }
-                ?: route.allNodes.firstOrNull { it.blockId == pending.blockId })?.toLabyrinthMapNode()
+        if (session.currentRouteTarget()?.blockId != enteredBlockId) forkReviewDirty.set(true)
+        val entered = route?.let {
+            (it.nodes.firstOrNull { node -> node.blockId == enteredBlockId }
+                ?: it.allNodes.firstOrNull { node -> node.blockId == enteredBlockId })?.toLabyrinthMapNode()
         }
         if (entered != null && !_state.value.dryRun) {
             currentLedgerNode()?.takeIf { it.blockId != entered.blockId }?.let { recordLedgerClear(it, clock()) }
@@ -11713,9 +11747,14 @@ class LabyrinthEntryRecognitionSession(
             alphaRupeeLedger.commit(LedgerEntry("enter:${entered.blockId}", LedgerKind.NODE_ENTERED, clock(),
                 entered.blockId, entered.area, enteredType, fromBlockId = session.getState().currentNodeId))
         }
-        session.afterClick(pending.blockId)
+        session.afterClick(enteredBlockId)
         confirmedNodeEntryReceipt = null
-        persistNodeRouteProgress(sessionId, session.getState())
+        if (enteredBlockId != pending.blockId && route != null) {
+            nodeViewportScanner.reset()
+            persistReplannedRoute(route, session, session.getState().currentNodeId ?: enteredBlockId)
+        } else {
+            persistNodeRouteProgress(sessionId, session.getState())
+        }
         if (!_state.value.dryRun && session.getState().isComplete &&
             activeNodeType in setOf(LabyrinthNodeTypes.BOSS, LabyrinthNodeTypes.EX_BATTLE) &&
             postBossStage == LabyrinthPostBossStage.NONE
@@ -11743,12 +11782,13 @@ class LabyrinthEntryRecognitionSession(
             }
             _state.value = _state.value.copy(
                 combatContext = combatContext,
-                message = "已确认进入节点：${pending.label}" +
+                message = "已确认进入节点：$enteredLabel" +
                     (combatMessage?.let { "（$it）" } ?: ""),
             )
             publishRouteProgress(sessionId, session, nextLabel = null, nextRect = null)
             overlayCoordinator.update(sessionId, buildOverlayPresentation(sessionId))
         }
+        return false
     }
 
     /**
@@ -11837,6 +11877,7 @@ class LabyrinthEntryRecognitionSession(
     }
 
     private fun resetNodeRecoveryNudgeTracking() {
+        lastUnconfirmedTapGroupTarget = null
         nodeRecoveryNudgeBlockId = Long.MIN_VALUE
         nodePendingSegmentedScanAfterRearm = false
         nodeRecoveryNudgeCount = 0

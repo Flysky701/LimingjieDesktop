@@ -69,6 +69,55 @@ class LabyrinthShopCategoryResolutionTest {
         assertTrue(decide(listOf(resolver.resolve(item(recognized = true), "候选遗物", 1, 0))) is LabyrinthShopDecision.BuyRelic)
     }
 
+    private fun earringsCandidate(topId: String = "21001", confidence: Double = 0.799650): LabyrinthShopItemMatch {
+        val slot = item("shop_item_2")
+        return slot.copy(relicMatch = LabyrinthRelicMatch(
+            slotId = slot.slotId, relicId = null, displayName = null, attribute = null, attributeBonus = null,
+            effect = null, confidence = confidence, screenRect = rect, iconRect = rect,
+            suspectedRelicId = topId, rivalConfidence = confidence - 0.047443, rivalMargin = 0.047443,
+        ))
+    }
+
+    @Test fun `exact CN title confirms the logged low-margin relic and restores catalog metadata`() {
+        val candidate = earringsCandidate()
+        assertFalse(requireNotNull(candidate.relicMatch).recognized)
+
+        val result = resolver.resolve(candidate, "流烈耳饰", 353L, 0)
+        assertEquals(LabyrinthShopItemKind.RELIC, result.kind)
+        assertEquals(LabyrinthShopCategoryState.READY, result.categoryState)
+        assertEquals(1, result.categoryAttempt)
+        val relic = requireNotNull(result.relicMatch)
+        assertEquals("21001", relic.relicId)
+        assertEquals("流烈の耳飾り", relic.displayName)
+        assertEquals("加速", relic.attribute)
+        assertEquals("2", relic.attributeBonus)
+        assertEquals("TP上升 +10", relic.effect)
+        assertEquals(2, relic.rarity)
+        assertTrue(decide(listOf(result), area = 5) is LabyrinthShopDecision.BuyRelic)
+    }
+
+    @Test fun `exact relic title cannot confirm a different top icon candidate`() {
+        val result = resolver.resolve(earringsCandidate(topId = "21002"), "流烈耳饰", 1L,
+            LabyrinthShopCategoryResolution.MAX_ATTEMPTS)
+        assertEquals(LabyrinthShopItemKind.UNKNOWN, result.kind)
+        assertEquals(LabyrinthShopCategoryState.EXHAUSTED, result.categoryState)
+        assertNull(requireNotNull(result.relicMatch).relicId)
+    }
+
+    @Test fun `exact relic title cannot confirm an icon below the absolute confidence floor`() {
+        val result = resolver.resolve(earringsCandidate(confidence = 0.499999), "流烈耳饰", 1L, 0)
+        assertEquals(LabyrinthShopItemKind.UNKNOWN, result.kind)
+        assertEquals(LabyrinthShopCategoryState.READING, result.categoryState)
+        assertNull(requireNotNull(result.relicMatch).relicId)
+    }
+
+    @Test fun `title containing the relic name is not an exact catalog match`() {
+        val result = resolver.resolve(earringsCandidate(), "流烈耳饰碎片", 1L, 0)
+        assertEquals(LabyrinthShopItemKind.UNKNOWN, result.kind)
+        assertEquals(LabyrinthShopCategoryState.READING, result.categoryState)
+        assertNull(requireNotNull(result.relicMatch).relicId)
+    }
+
     @Test fun `variant advances on completed OCR, not on elapsed time`() {
         // A pending read (completed = false) never advances the variant, however long it waits,
         // as long as the engine is answering other slots: this is the bundle-134750 bug, where a

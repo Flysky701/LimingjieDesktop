@@ -1,7 +1,6 @@
 package com.landosol.toolbox.labyrinth.debug
 import com.landosol.toolbox.core.AppContext
 import com.landosol.toolbox.AppVersion
-import java.lang.management.ManagementFactory
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.JsonArray
@@ -29,7 +28,7 @@ class LabyrinthRuntimeDiagnostics(context: AppContext) : AutoCloseable {
             put("pid", ProcessHandle.current().pid())
             put("javaHeapUsedBytes", runtime.totalMemory() - runtime.freeMemory())
             put("javaHeapMaxBytes", runtime.maxMemory())
-            put("threadCount", ManagementFactory.getThreadMXBean().threadCount)
+            put("threadCount", activeThreadCount())
             put("threadBudgetSelection", labyrinthThreadBudgetSelectionPayload().toDiagnosticJson())
             put("processCpuNanos", ProcessHandle.current().info().totalCpuDuration().map { it.toNanos() }.orElse(0L))
             put("desktop", desktopDetails())
@@ -48,6 +47,11 @@ class LabyrinthRuntimeDiagnostics(context: AppContext) : AutoCloseable {
     }.toString().encodeToByteArray()
 
     private fun desktopDetails(): JsonObject = runCatching { environmentDetails() }.getOrElse { JsonObject(emptyMap()) }
+    private fun activeThreadCount(): Int {
+        var group = Thread.currentThread().threadGroup
+        while (group?.parent != null) group = group.parent
+        return group?.activeCount() ?: Thread.activeCount()
+    }
     @Synchronized fun historyNdjson(): ByteArray = samples.joinToString("\n", postfix = "\n").toByteArray(Charsets.UTF_8)
     @Synchronized override fun close() { executor?.shutdownNow(); executor = null }
 }

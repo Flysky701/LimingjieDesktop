@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContext
 import com.landosol.toolbox.labyrinth.vision.EntryPixelRect
 import com.landosol.toolbox.labyrinth.vision.LabyrinthRelicMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemKind
@@ -492,8 +493,9 @@ class LabyrinthShopScanControllerTest {
         assertEquals("未能对齐目标商品", stopped.reason)
     }
 
-    @Test fun areaFourSkippedRowBacktrackContinuesDownThroughPartialDeadZoneAndClearsUnread() {
-        val (top, middle, bottom) = threeRowShelf()
+    @Test fun areaFourSkippedRowRecoversMiddleAfterForwardScanPassesPartialRows() {
+        val (top, middleRow, bottom) = threeRowShelf()
+        val middle = middleRow.copy(viewport = requireNotNull(middleRow.viewport).copy(position = 852))
         val deadZone = middle.copy(
             layoutReady = true,
             items = middle.items.map {
@@ -503,7 +505,7 @@ class LabyrinthShopScanControllerTest {
                     kind = LabyrinthShopItemKind.UNKNOWN,
                 )
             },
-            viewport = LabyrinthShopViewport(atTop = false, atBottom = false, position = 900, scrollOffsetPixels = 423.0),
+            viewport = LabyrinthShopViewport(atTop = false, atBottom = false, position = 879, scrollOffsetPixels = 423.0),
             visualFingerprint = 150L,
         )
         val readingBottom = bottom.copy(
@@ -525,18 +527,14 @@ class LabyrinthShopScanControllerTest {
         assertFalse(firstBacktrack.up)
         assertEquals(LabyrinthShopScanController.SKIPPED_ROW_REPOSITION_RATIO, firstBacktrack.ratio, 0.001f)
         assertEquals("", driver.controller.diagnostics()["unread"])
-
-        // Landing in the partial-only dead zone while backtracking must keep moving down instead of bouncing back up.
-        val secondBacktrack = driver.reposition(false, bottom, deadZone.copy(visualFingerprint = 151L), 4)
-            as LabyrinthShopScanController.Step.Reposition
-        assertFalse(secondBacktrack.up)
-        assertEquals(LabyrinthShopScanController.SKIPPED_ROW_REPOSITION_RATIO, secondBacktrack.ratio, 0.001f)
+        assertEquals("1", driver.controller.diagnostics()["missingRow"])
 
         // Reaching row 1 resolves it, resets alignmentAttempts, and allows forward search to finish on row 2.
-        val resolvedMiddle = driver.reposition(false, deadZone.copy(visualFingerprint = 151L), middle, 4)
+        val resolvedMiddle = driver.reposition(firstBacktrack.up, bottom, middle, 4)
             as LabyrinthShopScanController.Step.Evaluate
         assertFalse(resolvedMiddle.complete)
         assertEquals("0", driver.controller.diagnostics()["alignmentAttempts"])
+        assertEquals("none", driver.controller.diagnostics()["missingRow"])
         assertSwipe(driver.controller.advance(middle, driver.now), true)
         assertSwipe(driver.swipe(true, middle, deadZone.copy(visualFingerprint = 152L), 4), true)
         assertFalse((driver.swipe(true, deadZone.copy(visualFingerprint = 152L), bottom, 4)
@@ -563,6 +561,103 @@ class LabyrinthShopScanControllerTest {
         noThumbDriver.now += 1_600L
         val continueDown = noThumbDriver.next(noThumbDeadZone, 4) as LabyrinthShopScanController.Step.Reposition
         assertFalse("downward alignment landing in partial gap must stay downward", continueDown.up)
+    }
+
+    @Test fun skippedRowRecoveryNudgesForwardAfterReturningToRegisteredTop() {
+        val (top, middle, bottom) = threeRowShelf()
+        val driver = Driver(aggregate = true)
+        val scan = driver.controller
+        val backtrack = startSkippedRowRecovery(driver, top, bottom)
+        val nudge = driver.reposition(backtrack.up, bottom, top, 4) as LabyrinthShopScanController.Step.Reposition
+        assertTrue(nudge.up)
+        assertTrue(nudge.ratio < backtrack.ratio)
+        assertEquals("1", scan.diagnostics()["missingRow"])
+        assertTrue(scan.advance(top, driver.now) is LabyrinthShopScanController.Step.Wait)
+        assertFalse(scan.complete)
+        assertTrue(scan.wholeShelfItems().isEmpty())
+
+        assertEquals(LabyrinthShopScanController.Step.Evaluate(false), driver.reposition(nudge.up, top, middle, 4))
+        assertEquals("none", scan.diagnostics()["missingRow"])
+        assertSkippedRowScanCompletes(driver, middle, bottom)
+    }
+
+    @Test fun skippedRowRecoveryIncreasesSwipeRatioAfterTwoSwallowedSwipesAndStillCompletes() {
+        val (top, middle, bottom) = threeRowShelf()
+        val driver = Driver(aggregate = true)
+        val first = startSkippedRowRecovery(driver, top, bottom)
+        val shimmeringBottom = bottom.copy(visualFingerprint = 160L)
+        val second = driver.reposition(first.up, bottom, shimmeringBottom, 4) as LabyrinthShopScanController.Step.Reposition
+        assertFalse(second.up)
+        assertTrue(second.ratio > first.ratio)
+        val jitteringBottom = shimmeringBottom.copy(items = bottom.items.map {
+            it.copy(buyButtonRect = it.buyButtonRect.copy(top = it.buyButtonRect.top + 1))
+        })
+        val third = driver.reposition(second.up, shimmeringBottom, jitteringBottom, 4) as LabyrinthShopScanController.Step.Reposition
+        assertFalse(third.up)
+        assertTrue(third.ratio > second.ratio)
+
+        val clipped = middle.copy(
+            items = middle.items.map { it.copy(visibility = LabyrinthShopItemVisibility.PARTIAL) },
+            viewport = LabyrinthShopViewport(false, false, 879, 423.0),
+        )
+        assertEquals(first, driver.reposition(third.up, jitteringBottom, clipped, 4))
+        assertTrue(driver.controller.wholeShelfItems().isEmpty())
+        assertEquals(LabyrinthShopScanController.Step.Evaluate(false), driver.reposition(first.up, clipped, middle, 4))
+        assertSkippedRowScanCompletes(driver, middle, bottom)
+    }
+
+    @Test fun skippedRowRecoveryStopsAfterThreeSwipesWithoutMovementAndKeepsStockActionsBlocked() {
+        val (top, _, bottom) = threeRowShelf()
+        val driver = Driver(aggregate = true)
+        val scan = driver.controller
+        val planning = LabyrinthRunPlanningContext(
+            true, 5, 4, emptyList(), 1, false, false, emptySet(), emptyMap(), bottom.coinBalance,
+            passEstimator = null, cacheFingerprint = "missing-middle-row",
+        )
+        val policy = LabyrinthShopPolicy()
+        fun assertStockActionsBlocked() {
+            assertEquals(LabyrinthShopScanController.Phase.BROWSE, scan.phase)
+            val stock = scan.wholeShelfItems()
+            assertTrue(stock.isEmpty())
+            val decision = policy.decide(4, stock, emptyList(), refreshAvailable = true, coinBalance = bottom.coinBalance,
+                stockScanComplete = scan.complete, planningContext = planning)
+            assertEquals(LabyrinthShopWaitKind.SCAN, (decision as LabyrinthShopDecision.Wait).kind)
+        }
+
+        var step: LabyrinthShopScanController.Step = startSkippedRowRecovery(driver, top, bottom)
+        repeat(3) {
+            assertStockActionsBlocked()
+            val retry = step as LabyrinthShopScanController.Step.Reposition
+            assertFalse(retry.up)
+            step = driver.reposition(retry.up, bottom, bottom, 4)
+        }
+        assertTrue(step is LabyrinthShopScanController.Step.Stop)
+        assertEquals(step, scan.advance(bottom, driver.now))
+        assertEquals(step, driver.next(bottom, 4))
+        assertEquals("1", scan.diagnostics()["missingRow"])
+        assertStockActionsBlocked()
+    }
+
+    private fun startSkippedRowRecovery(
+        driver: Driver, top: LabyrinthShopObservation, bottom: LabyrinthShopObservation,
+    ): LabyrinthShopScanController.Step.Reposition {
+        assertEquals(LabyrinthShopScanController.Step.Evaluate(false), driver.stable(top, 4))
+        assertSwipe(driver.controller.advance(top, driver.now), true)
+        val backtrack = driver.swipe(true, top, bottom, 4) as LabyrinthShopScanController.Step.Reposition
+        assertFalse(backtrack.up)
+        return backtrack
+    }
+
+    private fun assertSkippedRowScanCompletes(
+        driver: Driver, middle: LabyrinthShopObservation, bottom: LabyrinthShopObservation,
+    ) {
+        val scan = driver.controller
+        assertTrue(scan.wholeShelfItems().isEmpty())
+        assertSwipe(scan.advance(middle, driver.now), true)
+        assertEquals(LabyrinthShopScanController.Step.Evaluate(false), driver.swipe(true, middle, bottom, 4))
+        assertTrue(scan.advance(bottom, driver.now) is LabyrinthShopScanController.Step.Wait)
+        assertEquals(LabyrinthShopScanController.Step.Evaluate(true), driver.next(bottom, 4))
+        assertEquals(9, scan.wholeShelfItems(bottom).size)
     }
 
     @Test fun partialEdgesAlignTowardTheirBoundaryAndStopAfterTwoFailedBottomNudges() {
