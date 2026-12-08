@@ -82,7 +82,7 @@ internal val OfficialRouteSolverBudgetExceededException.degradationReason: Strin
 internal fun OfficialRouteSolverBudgetExceededException.degradation(scope: String): String =
     degradationReason.also { com.landosol.toolbox.core.logging.AppLogger.w("PathB", "$scope：$it", this) }
 
-internal const val DEFAULT_MAX_DP_STATES = 600_000
+internal const val DEFAULT_MAX_DP_STATES = 2_000_000
 internal const val DEFAULT_MAX_CEILING_FRONTIER_SIZE = 50_000
 
 data class OfficialScoreRouteEval(

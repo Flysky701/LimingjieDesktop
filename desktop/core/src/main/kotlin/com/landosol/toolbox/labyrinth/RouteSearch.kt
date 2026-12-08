@@ -334,7 +334,8 @@ class LabyrinthOpeningRouteMatcher(
                 checkCancelled = checkCancelled,
             )
         } catch (_: OfficialRouteSolverBudgetExceededException) {
-            return RouteSearchResult.Rejected("刷分路线评估超出状态预算，保留当前开局", fatal = true)
+            // 同上：刷图时直接放弃当前地图，保留重试能力。
+            return RouteSearchResult.Rejected("刷分路线评估超出状态预算，本张地图不满足条件，继续筛图", fatal = false)
         }
         return if (evaluation.shouldRetire) {
             RouteSearchResult.Rejected(evaluation.gate.reason, fatal = false)
@@ -389,9 +390,10 @@ class LabyrinthOpeningRouteMatcher(
                 if (screenSix) 6 else 0, policy, checkCancelled, maxOfficialStates, enforceTarget,
             ) ?: return RouteSearchResult.NoRoute
         } catch (_: OfficialRouteSolverBudgetExceededException) {
+            // 刷图阶段遇到超预算地图应直接跳过继续筛下一张，而不是终止整批任务。
             return RouteSearchResult.Rejected(
-                "路线规划状态数超过安全上限，已中止评估并保留当前开局待人工确认",
-                fatal = true,
+                "路线规划状态数超过安全上限，本张地图不满足条件，继续筛图",
+                fatal = false,
             )
         }
         result.rejectedReason?.let { return RouteSearchResult.Rejected(it) }
