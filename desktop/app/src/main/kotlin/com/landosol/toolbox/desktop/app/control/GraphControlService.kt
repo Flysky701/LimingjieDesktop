@@ -128,6 +128,7 @@ class GraphControlService(
             put("ocr", cachedModel("ocr", graph.ocr.status.value))
             put("ocrTelemetry", cachedModel("ocrTelemetry", graph.ocr.telemetry()))
             put("battleModel", cachedModel("battleModel", graph.battleModelStatus.value))
+            put("appUpdate", cachedModel("appUpdate", graph.appUpdate.value))
             put("credentials", cachedModel("credentials", graph.ux.credentials.value))
             put("identity", cachedModel("identity", graph.identityStore.current()))
             put("gameClient", cachedModel("gameClient", graph.gameClientResolution))
@@ -381,6 +382,7 @@ class GraphControlService(
                 graph.ux.refreshDatabase()
                 return message(message)
             }
+            ControlOps.UPDATE_CHECK -> graph.requestAppUpdateCheck(manual = true)
             ControlOps.NETWORK_TEST -> return message(withContext(Dispatchers.IO) {
                 OkHttpClient.Builder().callTimeout(10, java.util.concurrent.TimeUnit.SECONDS).build()
                     .newCall(Request.Builder().url("https://line1-sdk-center-login-sh.biligame.net/").head().build())
@@ -746,7 +748,7 @@ class GraphControlService(
         val GLOBAL_EDITS = setOf(ControlOps.ACCOUNT_NEW, ControlOps.ACCOUNT_EDIT, ControlOps.ACCOUNT_SAVE,
             ControlOps.ACCOUNT_DELETE, ControlOps.STRATEGY_SAVE, ControlOps.GLOBAL_RULES_SAVE, ControlOps.STRATEGY_ADD, ControlOps.STRATEGY_EDIT,
             ControlOps.STRATEGY_ACTIVATE, ControlOps.STRATEGY_DELETE, ControlOps.STRATEGY_IMPORT, ControlOps.CONFIG_IMPORT, ControlOps.CONFIG_UNDO,
-            ControlOps.SETTINGS_PATCH, ControlOps.ADB_CONFIGURE, ControlOps.ADB_DOWNLOAD)
+            ControlOps.SETTINGS_PATCH, ControlOps.ADB_CONFIGURE, ControlOps.ADB_DOWNLOAD, ControlOps.UPDATE_CHECK)
         val DATA_ROLE_FORBIDDEN = setOf(ControlOps.START, ControlOps.STOP, ControlOps.PAUSE, ControlOps.PREVIEW,
             ControlOps.DEVICE_CONNECT, ControlOps.DEVICE_DISCONNECT, ControlOps.DEVICE_TEST, ControlOps.CAPTURE_STOP)
     }

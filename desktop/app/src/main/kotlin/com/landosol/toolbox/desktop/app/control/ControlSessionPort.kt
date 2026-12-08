@@ -55,6 +55,7 @@ object ControlOps {
     const val PREVIEW="preview.start"
     const val CAPTURE_STOP="capture.stop"
     const val DATABASE_UPDATE="database.update" // reply message:String
+    const val UPDATE_CHECK="app.update.check" // triggers async dual-source release check on main process
     const val NETWORK_TEST="network.test" // reply message:String
     const val ENCRYPTION_TEST="encryption.test" // reply message:String
     const val HISTORY_LOAD="history.load" // complete retained records, requested by the records page

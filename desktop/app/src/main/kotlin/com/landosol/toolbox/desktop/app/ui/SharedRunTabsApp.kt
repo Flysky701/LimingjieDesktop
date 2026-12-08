@@ -18,6 +18,7 @@ import com.landosol.toolbox.AppVersion
 import com.landosol.toolbox.desktop.app.adapters.storage.DesktopThemeMode
 import com.landosol.toolbox.desktop.app.control.*
 import com.landosol.toolbox.desktop.app.ui.theme.*
+import com.landosol.toolbox.desktop.app.update.AppUpdateStatus
 import kotlinx.serialization.json.JsonObject
 
 private data class PendingSessionAction(val title: String, val message: String, val label: String, val action: () -> Unit)
@@ -43,6 +44,13 @@ fun SharedRunTabsApp(
     val globalLocalError by global.error.collectAsState()
     val globalConnection by globalSession.connection.collectAsState()
     val globalNotices by global.notices.collectAsState()
+    val appUpdate by global.appUpdate.collectAsState()
+    var snoozedUpdateVersion by remember { mutableStateOf<String?>(null) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
+    val availableUpdate = appUpdate.release?.takeIf { appUpdate.status == AppUpdateStatus.UPDATE_AVAILABLE }
+    val topBarUpdate = availableUpdate?.takeIf {
+        settings.ignoredUpdateVersion != it.version && snoozedUpdateVersion != it.version
+    }
     var dismissedGlobalError by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(globalError) { if (globalError == null || globalError != dismissedGlobalError) dismissedGlobalError = null }
     val visibleGlobalError = globalError?.takeIf { it != dismissedGlobalError }
@@ -170,6 +178,9 @@ fun SharedRunTabsApp(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text("黎明界助手", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                        topBarUpdate?.let { release ->
+                            AppUpdateTopBarBadge(release) { showUpdateDialog = true }
+                        }
                         StatusBadge(
                             if (runningCount > 0) "$runningCount 台运行中" else "0 台运行中",
                             tone = if (runningCount > 0) StatusTone.OK else StatusTone.NEUTRAL,
@@ -316,6 +327,7 @@ fun SharedRunTabsApp(
                                                     openDevices = { page = Page.Devices },
                                                     shared = true,
                                                     captureTarget = selected?.id?.let { views[it]?.second },
+                                                    onOpenUpdateDetail = { showUpdateDialog = true },
                                                 )
                                                 Page.Run -> Unit
                                             }
@@ -337,6 +349,24 @@ fun SharedRunTabsApp(
                         }
                     }
                 }
+            }
+            if (showUpdateDialog && availableUpdate != null) {
+                AppUpdateDialog(
+                    currentVersion = appUpdate.currentVersion,
+                    release = availableUpdate,
+                    isIgnored = settings.ignoredUpdateVersion == availableUpdate.version,
+                    onDismiss = { showUpdateDialog = false },
+                    onSnooze = if (topBarUpdate != null) {
+                        {
+                            snoozedUpdateVersion = availableUpdate.version
+                            showUpdateDialog = false
+                        }
+                    } else null,
+                    onIgnore = {
+                        showUpdateDialog = false
+                        actions.run { global.settings.update { it.copy(ignoredUpdateVersion = availableUpdate.version) } }
+                    },
+                )
             }
             pending?.let { next ->
                 AlertDialog(

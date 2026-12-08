@@ -100,6 +100,15 @@ class SharedDataHost private constructor(
         }
         server.start()
         scope.launch {
+            graph.appUpdate.drop(1).collect {
+                if (!closed) {
+                    try { writes.withLock { publish() } }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { }
+                }
+            }
+        }
+        scope.launch {
             while (isActive) {
                 try { writes.withLock { publish() } }
                 catch (cancelled: CancellationException) { throw cancelled }

@@ -9,6 +9,7 @@ import com.landosol.toolbox.desktop.app.adapters.device.VisualResolutionGuard
 import com.landosol.toolbox.desktop.app.adapters.device.VisualResolutionStatus
 import com.landosol.toolbox.desktop.app.adapters.storage.*
 import com.landosol.toolbox.desktop.app.strategy.BattleModelStatus
+import com.landosol.toolbox.desktop.app.update.AppUpdateState
 import com.landosol.toolbox.desktop.device.*
 import com.landosol.toolbox.desktop.ocr.OcrEngineStatus
 import com.landosol.toolbox.desktop.ocr.OcrEngineTelemetry
@@ -146,6 +147,7 @@ class ControlSessionUi(val port:ControlSessionPort,previous:ControlSessionUi?=nu
     val log=LogView()
     val ocr=OcrView()
     val battleModel: StateFlow<BattleModelStatus> = field("battleModel") { it.model("battleModel", BattleModelStatus()) }
+    val appUpdate: StateFlow<AppUpdateState> = field("appUpdate") { it.model("appUpdate", AppUpdateState()) }
     val automationOverlayCoordinator=OverlayView()
     val taskStopping=consoleField{it.stopping}
     val preview:StateFlow<ImageBitmap?> = port.previewFrames(::decodeControlPreview).stateIn(scope,SharingStarted.Eagerly,null)
@@ -195,6 +197,7 @@ class ControlSessionUi(val port:ControlSessionPort,previous:ControlSessionUi?=nu
     }
     suspend fun stopCapture(){request(ControlOps.CAPTURE_STOP)}
     suspend fun dismissNotices(){request(ControlOps.NOTICES_DISMISS)}
+    suspend fun checkAppUpdate(){request(ControlOps.UPDATE_CHECK)}
     suspend fun replayStats(): Pair<Int, Int> {
         val reply = request(ControlOps.REPLAYS_STATS)
         return (reply["episodes"]?.jsonPrimitive?.intOrNull ?: 0) to (reply["battleSamples"]?.jsonPrimitive?.intOrNull ?: 0)

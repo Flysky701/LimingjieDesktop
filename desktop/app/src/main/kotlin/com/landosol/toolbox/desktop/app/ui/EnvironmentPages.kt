@@ -224,6 +224,7 @@ internal fun SettingsPage(
     openDevices: () -> Unit,
     shared: Boolean = false,
     captureTarget: ControlSessionUi? = if (shared) null else graph,
+    onOpenUpdateDetail: (() -> Unit)? = null,
 ) {
     val resolution by graph.resolutionGuard.status.collectAsState()
     val busy = LocalTaskBusy.current
@@ -418,13 +419,16 @@ internal fun SettingsPage(
                             Message(replayResult)
                         }
                     }
-                    SettingsGroup.ABOUT -> Panel("关于") {
-                        Text("黎明界助手 ${AppVersion.name} · Windows 桌面版")
-                        ProjectOriginsPanel()
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(shape = MaterialTheme.shapes.small, onClick = openWizard) { Text("重新打开使用向导") }
-                            TextButton(onClick = { BrowserLauncher.open("https://github.com/Flysky701/LimingjieDesktop/blob/main/LICENSE") }) { Text("许可证") }
-                            TextButton(onClick = { BrowserLauncher.open("https://github.com/Flysky701/LimingjieDesktop/blob/main/THIRD_PARTY_NOTICES.md") }) { Text("第三方声明") }
+                    SettingsGroup.ABOUT -> {
+                        AppUpdateSettingsPanel(graph, onOpenUpdateDetail = onOpenUpdateDetail)
+                        Panel("关于") {
+                            Text("黎明界助手 ${AppVersion.name} · Windows 桌面版")
+                            ProjectOriginsPanel()
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(shape = MaterialTheme.shapes.small, onClick = openWizard) { Text("重新打开使用向导") }
+                                TextButton(onClick = { BrowserLauncher.open("https://github.com/Flysky701/LimingjieDesktop/blob/main/LICENSE") }) { Text("许可证") }
+                                TextButton(onClick = { BrowserLauncher.open("https://github.com/Flysky701/LimingjieDesktop/blob/main/THIRD_PARTY_NOTICES.md") }) { Text("第三方声明") }
+                            }
                         }
                     }
                 }

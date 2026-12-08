@@ -20,6 +20,9 @@ import com.landosol.toolbox.desktop.app.control.*
 import com.landosol.toolbox.desktop.app.strategy.BattleModelStatus
 import com.landosol.toolbox.desktop.app.strategy.DesktopBattleModelLifecycle
 import com.landosol.toolbox.desktop.app.strategy.PathBDecisionLogObserver
+import com.landosol.toolbox.desktop.app.update.AppUpdateChecker
+import com.landosol.toolbox.desktop.app.update.AppUpdateState
+import com.landosol.toolbox.desktop.app.update.AppUpdateStatus
 import com.landosol.toolbox.desktop.app.adapters.storage.RunHistoryStore
 import com.landosol.toolbox.desktop.app.adapters.storage.DesktopRunRecord
 import com.landosol.toolbox.security.CredentialStore
@@ -418,6 +421,67 @@ class DesktopAppGraph(
 
     private val databaseUpdateScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + failures)
     private val accountServerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + failures)
+    private val appUpdateChecker by lazy { AppUpdateChecker() }
+    private val appUpdateState = MutableStateFlow(AppUpdateState())
+    val appUpdate: StateFlow<AppUpdateState> = appUpdateState.asStateFlow()
+    private val appUpdateLock = Mutex()
+    private val promoteUpdateCheckToManual = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    fun requestAppUpdateCheck(manual: Boolean = true) {
+        if (closed) return
+        if (!manual && !settings.state.value.autoCheckUpdates) return
+        if (manual) {
+            promoteUpdateCheckToManual.set(true)
+            val previous = appUpdateState.value
+            if (previous.status != AppUpdateStatus.CHECKING) {
+                appUpdateState.value = previous.copy(status = AppUpdateStatus.CHECKING, message = "正在检查更新…")
+            }
+        }
+        if (appUpdateLock.isLocked) return
+        databaseUpdateScope.launch {
+            performAppUpdateCheck(manual)
+        }
+    }
+
+    private suspend fun performAppUpdateCheck(manual: Boolean) = appUpdateLock.withLock {
+        if (closed) return@withLock
+        var isManual = manual || promoteUpdateCheckToManual.getAndSet(false)
+        val currentSettings = settings.state.value
+        if (!isManual && !currentSettings.autoCheckUpdates) return@withLock
+        val previous = appUpdateState.value
+        val fallbackState = if (previous.status == AppUpdateStatus.CHECKING) AppUpdateState() else previous
+        if (isManual && appUpdateState.value.status != AppUpdateStatus.CHECKING) {
+            appUpdateState.value = fallbackState.copy(status = AppUpdateStatus.CHECKING, message = "正在检查更新…")
+        }
+        val result = try {
+            appUpdateChecker.check(
+                source = currentSettings.updateSource,
+                includePrerelease = currentSettings.includePrereleaseUpdates,
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            AppUpdateState(
+                status = AppUpdateStatus.FAILED,
+                message = "更新检查失败：${failure.message ?: failure.javaClass.simpleName}",
+                checkedAtMillis = System.currentTimeMillis(),
+            )
+        }
+        isManual = isManual || promoteUpdateCheckToManual.getAndSet(false)
+        if (result.status == AppUpdateStatus.FAILED) {
+            AppLogger.w(APP_UPDATE_LOG_TAG, result.message ?: "更新检查失败")
+            appUpdateState.value = if (isManual) result else fallbackState
+        } else {
+            AppLogger.i(
+                APP_UPDATE_LOG_TAG,
+                buildString {
+                    append(result.message ?: result.status.name)
+                    result.fallbackDetail?.let { append("（回退详情：$it）") }
+                },
+            )
+            appUpdateState.value = result
+        }
+    }
 
     private fun start() {
         // First line of every process log, so a diagnostic bundle always names the build it came
@@ -466,6 +530,12 @@ class DesktopAppGraph(
                     AppLogger.w(DATABASE_UPDATE_LOG_TAG, result.reason)
             }
             ux.refreshDatabase()
+        }
+        if (startupUpdates && dataOnly && settings.state.value.autoCheckUpdates) {
+            databaseUpdateScope.launch {
+                delay(2_500)
+                performAppUpdateCheck(manual = false)
+            }
         }
         refreshBattleModelStatus()
         if (dataOnly) {
@@ -1543,6 +1613,7 @@ class DesktopAppGraph(
         const val APP_LOG_TAG = "LandosolToolbox"
         const val CLIENT_LOG_TAG = "LandosolClient"
         const val DATABASE_UPDATE_LOG_TAG = "LabyrinthCnDatabase"
+        const val APP_UPDATE_LOG_TAG = "AppUpdate"
 
             const val NO_GAME_CLIENT_SENTINEL = "com.landosol.toolbox.no-game-client"
             @Suppress("unused")

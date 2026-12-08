@@ -5,6 +5,11 @@ import kotlinx.serialization.Serializable
 @Serializable enum class NetworkMode { SYSTEM, DIRECT }
 @Serializable enum class CloseBehavior { ASK, MINIMIZE, STOP_AND_EXIT }
 @Serializable enum class PreferredTouchMode { MAATOUCH, COMPATIBILITY }
+@Serializable enum class UpdateSource(val label: String) {
+    AUTO("自动（优先 Gitee，回退 GitHub）"),
+    GITEE("仅 Gitee"),
+    GITHUB("仅 GitHub"),
+}
 @Serializable data class DesktopSettings(
     val adbPath: String = "",
     val lastDevice: String = "",
@@ -21,6 +26,10 @@ import kotlinx.serialization.Serializable
     val battleOnnxBundlePath: String = "",
     val pathBPlanningEnabled: Boolean = true,
     val battleModelStyle: String = "BALANCED",
+    val autoCheckUpdates: Boolean = true,
+    val includePrereleaseUpdates: Boolean = false,
+    val updateSource: UpdateSource = UpdateSource.AUTO,
+    val ignoredUpdateVersion: String = "",
 )
 
 @Serializable enum class DesktopThemeMode(val label: String) { SYSTEM("跟随系统"), LIGHT("Light Modern"), DARK("Dark Modern") }
