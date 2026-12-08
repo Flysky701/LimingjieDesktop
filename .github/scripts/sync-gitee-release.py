@@ -104,6 +104,18 @@ def download_asset(asset):
     return data
 
 
+def attachment_body(prefix, data, suffix):
+    yield prefix
+    chunk_size = 256 * 1024
+    progress_interval = 16 * 1024 * 1024
+    for offset in range(0, len(data), chunk_size):
+        end = min(offset + chunk_size, len(data))
+        yield data[offset:end]
+        if end % progress_interval == 0:
+            print(f"Sent {end} of {len(data)} attachment bytes", flush=True)
+    yield suffix
+
+
 def upload_asset(url, asset, data, token):
     boundary = uuid4().hex
     name = asset["name"]
@@ -114,11 +126,16 @@ def upload_asset(url, asset, data, token):
         f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
         'Content-Type: application/octet-stream\r\n\r\n'
     ).encode("utf-8")
+    suffix = f"\r\n--{boundary}--\r\n".encode()
+    print(f"Uploading {name} ({len(data)} bytes)", flush=True)
     try:
         json_request(
-            url, "POST", timeout=180,
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-            data=b"".join((prefix, data, f"\r\n--{boundary}--\r\n".encode())),
+            url, "POST", timeout=120,
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Content-Length": str(len(prefix) + len(data) + len(suffix)),
+            },
+            data=attachment_body(prefix, data, suffix),
         )
     except HTTPError as error:
         if error.code == 413:
@@ -133,7 +150,7 @@ def sync_assets(release_id, assets, token):
     attachments = {
         entry.get("name") or entry.get("file_name"): entry for entry in json_request(url)
     }
-    for asset in assets:
+    for asset in sorted(assets, key=lambda item: item["size"]):
         name, size = asset["name"], asset["size"]
         if size > MAX_ATTACHMENT_BYTES:
             print(f"Using the GitHub download link for {name} ({size} bytes)")
