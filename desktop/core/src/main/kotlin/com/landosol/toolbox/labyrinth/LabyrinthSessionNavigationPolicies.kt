@@ -629,6 +629,18 @@ internal fun labyrinthShouldRollbackCursorOnTypeConflict(
                 columnConflicts.any { it.sourceClickable && it.visualColumn == target.visualColumn }
         }
     }
+    if (reason == "target-geometry-visible-but-classification-missing") {
+        // 目标按几何应在画面内，却在该位置识别不出任何节点类型：常见于恢复对局后沿用的旧
+        // currentBlockId 比实际位置超前，整条拓扑映射右移一列。上一列仍有可点击节点时，
+        // 回退一格重新对齐，而不是原地扫描到停机。
+        val prevColStillClickable = lastMatch?.topologyMappings.orEmpty().any { mapping ->
+            mapping.bindingKind == NodeTopologyBindingKind.FULL_COLUMN &&
+                mapping.topologyConfidence >= 0.90 &&
+                mapping.isClickable &&
+                mapping.logicalColumn == currentNode.column
+        }
+        return prevColStillClickable
+    }
     if (reason != "persistent-type-conflict") return false
     val prevColStillClickable = lastMatch?.topologyMappings.orEmpty().any { mapping ->
         mapping.bindingKind == NodeTopologyBindingKind.FULL_COLUMN &&

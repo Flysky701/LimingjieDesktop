@@ -11962,7 +11962,8 @@ class LabyrinthEntryRecognitionSession(
             return
         }
         if (labyrinthNodeRecoveryNudgeExhausted(nodeRecoveryNudgeCount)) {
-            if (reason == "persistent-type-conflict" || reason == "route-target-visible-but-not-active") {
+            if (reason == "persistent-type-conflict" || reason == "route-target-visible-but-not-active" ||
+                reason == "target-geometry-visible-but-classification-missing") {
                 val activeNodeSession = nodeSession
                 val currentNode = activeNodeSession?.currentNode()
                 val nextNode = activeNodeSession?.currentRouteTarget()

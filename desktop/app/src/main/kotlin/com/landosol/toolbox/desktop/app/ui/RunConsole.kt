@@ -156,6 +156,9 @@ internal fun RunConsole(
                                 if (target == "Run") select(DesktopTask.RECOGNIZE) else navigate(Page.valueOf(target))
                             },
                             onExportDiagnostics = ::exportDiagnostics,
+                            resumeHint = if (s.batch?.stage == LabyrinthBatchStage.PAUSED) {
+                                "本局仍保留：点「开始 F5」将继续当前对局，不会重新开局"
+                            } else null,
                         )
                     }
 
@@ -755,6 +758,7 @@ internal fun StopReasonCard(
     info: StopExplanation,
     onNavigate: (String) -> Unit,
     onExportDiagnostics: (() -> Unit)? = null,
+    resumeHint: String? = null,
 ) {
     var details by remember(info) { mutableStateOf(false) }
     val tone = if (info.title.contains("手动停止")) StatusTone.NEUTRAL else StatusTone.ERROR
@@ -772,6 +776,9 @@ internal fun StopReasonCard(
             }
             Text(info.reason, style = MaterialTheme.typography.bodyMedium)
             Text(info.advice, color = Muted, style = MaterialTheme.typography.bodySmall)
+            resumeHint?.let {
+                Text(it, color = fg, style = MaterialTheme.typography.bodySmall)
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 TextButton(onClick = { onNavigate(info.destination) }) { Text(info.action) }
                 TextButton(onClick = { details = !details }) { Text(if (details) "收起详情" else "详情") }
