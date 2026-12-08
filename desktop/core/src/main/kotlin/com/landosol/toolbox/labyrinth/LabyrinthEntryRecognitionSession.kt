@@ -11962,6 +11962,43 @@ class LabyrinthEntryRecognitionSession(
             return
         }
         if (labyrinthNodeRecoveryNudgeExhausted(nodeRecoveryNudgeCount)) {
+            // 目标类型在画面里已有高置信匹配时直接点击该视觉节点：即使拓扑列映射偏移一列，
+            // 也能按画面上真实的 EX/战斗图标推进，而不是反复扫图直到停机。
+            val typeMatchSession = nodeSession
+            val expectedType = typeMatchSession?.currentRouteTarget()?.blockType
+            val typeMatch = if (expectedType != null) {
+                _state.value.lastResult?.nodeClassifications.orEmpty()
+                    .filter {
+                        it.blockType == expectedType && it.isClickable &&
+                            it.confidence >= 0.85 && it.screenRect != null
+                    }
+                    .maxByOrNull { it.confidence }
+            } else {
+                null
+            }
+            if (typeMatch != null && typeMatchSession != null) {
+                nodeLog(
+                    "node-type-match click #$targetBlockId type=$expectedType rect=${typeMatch.screenRect} " +
+                        "confidence=${"%.3f".format(typeMatch.confidence)}",
+                    warning = true,
+                )
+                nodeRecoveryNudgeCount = 0
+                resetPendingNodeClickStability()
+                onNodeClickPlanned(
+                    sessionId = sessionId,
+                    session = typeMatchSession,
+                    action = NodeAction.ClickNode(
+                        blockId = targetBlockId,
+                        blockType = requireNotNull(expectedType),
+                        screenRect = typeMatch.screenRect,
+                    ),
+                    frameWidth = frameWidth,
+                    frameHeight = frameHeight,
+                    timestampMillis = timestampMillis,
+                    viewportSignature = viewportSignature,
+                )
+                return
+            }
             if (reason == "persistent-type-conflict" || reason == "route-target-visible-but-not-active" ||
                 reason == "target-geometry-visible-but-classification-missing") {
                 val activeNodeSession = nodeSession
