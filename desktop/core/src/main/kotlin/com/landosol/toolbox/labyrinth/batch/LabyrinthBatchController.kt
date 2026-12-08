@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth.batch
 
+import com.landosol.toolbox.core.logging.AppLogger
 import kotlinx.serialization.Serializable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -37,6 +38,13 @@ sealed interface LabyrinthBatchReusableOpeningCheck {
     data class Failure(val message: String) : LabyrinthBatchReusableOpeningCheck
 }
 
+/** Result of attempting to protocol-verify and resume a paused mid-run checkpoint. */
+sealed interface LabyrinthBatchResumeRunResult {
+    data object Resumed : LabyrinthBatchResumeRunResult
+    data class Stale(val reason: String) : LabyrinthBatchResumeRunResult
+    data class Failed(val reason: String) : LabyrinthBatchResumeRunResult
+}
+
 /**
  * Ports the batch controller depends on. Each is a thin, suspendable boundary over an existing
  * component so the sequencing can be tested without capture, recognition or the network.
@@ -50,6 +58,15 @@ interface LabyrinthBatchPorts {
         accountId: Long,
         opening: LabyrinthBatchReusableOpening,
     ): LabyrinthBatchReusableOpeningCheck
+
+    /**
+     * Re-reads the server via protocol (top + resume) before resuming an interrupted mid-run
+     * checkpoint, verifying that the server still holds the exact same active run.
+     */
+    suspend fun verifyResumableRun(
+        accountId: Long,
+        opening: LabyrinthBatchReusableOpening,
+    ): LabyrinthBatchReusableOpeningCheck = verifyReusableOpening(accountId, opening)
 
     /**
      * Makes the client drop its stale local labyrinth state and navigate back to the labyrinth
@@ -98,6 +115,7 @@ class LabyrinthBatchController(
     },
 ) {
     private val mutex = Mutex()
+    private class RerollStoppedByBatch : CancellationException()
     @Volatile
     private var activeRerollJob: Job? = null
     private val _state = MutableStateFlow<LabyrinthBatchCheckpoint?>(null)
@@ -162,8 +180,29 @@ class LabyrinthBatchController(
         if (_state.value?.stage in ACTIVE_STAGES) return false
         _haltReason.value = null
         when (checkpoint.stage) {
+            LabyrinthBatchStage.PAUSED -> {
+                if (checkpoint.currentRunOutcome == LabyrinthRunOutcome.ABORTED_UNKNOWN &&
+                    checkpoint.currentEnterId != null &&
+                    checkpoint.currentGuildId != null
+                ) {
+                    when (resumePausedCheckpointLocked(checkpoint)) {
+                        LabyrinthBatchResumeRunResult.Resumed -> true
+                        is LabyrinthBatchResumeRunResult.Stale -> {
+                            val next = checkpoint.advanceGoal(clock())
+                            persist(next)
+                            if (next.stage != LabyrinthBatchStage.COMPLETED) runCycle(next)
+                            true
+                        }
+                        is LabyrinthBatchResumeRunResult.Failed -> false
+                    }
+                } else {
+                    val next = checkpoint.advanceGoal(clock())
+                    persist(next)
+                    if (next.stage != LabyrinthBatchStage.COMPLETED) runCycle(next)
+                    true
+                }
+            }
             LabyrinthBatchStage.IDLE,
-            LabyrinthBatchStage.PAUSED,
             LabyrinthBatchStage.RECORDING_RESULT,
             -> {
                 val next = checkpoint.advanceGoal(clock())
@@ -196,6 +235,119 @@ class LabyrinthBatchController(
         }
     }
 
+    /**
+     * Protocol-verifies that the server still holds the exact same interrupted run, synchronizes
+     * the client session without rerolling, and re-attaches with a fresh [currentRunId] so
+     * [onRunTerminal]'s idempotency guard (`lastRecordedRunId == event.runId`) never drops the
+     * resumed run's completion event.
+     */
+    suspend fun resumePausedRun(
+        expectedAccountId: Long,
+        expectedGuildId: Int,
+        expectedDifficulty: Int,
+    ): LabyrinthBatchResumeRunResult = mutex.withLock {
+        val current = _state.value
+            ?: return@withLock LabyrinthBatchResumeRunResult.Stale("没有待恢复的暂停对局")
+        if (current.stage != LabyrinthBatchStage.PAUSED ||
+            current.currentRunOutcome != LabyrinthRunOutcome.ABORTED_UNKNOWN
+        ) {
+            return@withLock LabyrinthBatchResumeRunResult.Stale("当前批次不在可恢复的异常暂停状态")
+        }
+        if (current.accountId != expectedAccountId) {
+            return@withLock LabyrinthBatchResumeRunResult.Stale("当前账号与暂停对局不一致")
+        }
+        if (current.currentGuildId != expectedGuildId || current.currentDifficulty != expectedDifficulty) {
+            return@withLock LabyrinthBatchResumeRunResult.Stale("目标公会或难度已变化")
+        }
+        if (current.currentEnterId == null) {
+            return@withLock LabyrinthBatchResumeRunResult.Stale("缺少暂停对局 Enter ID")
+        }
+        resumePausedCheckpointLocked(current)
+    }
+
+    private suspend fun resumePausedCheckpointLocked(
+        paused: LabyrinthBatchCheckpoint,
+    ): LabyrinthBatchResumeRunResult {
+        val enterId = paused.currentEnterId
+            ?: return LabyrinthBatchResumeRunResult.Stale("缺少暂停对局 Enter ID")
+        val guildId = paused.currentGuildId
+            ?: return LabyrinthBatchResumeRunResult.Stale("缺少暂停对局公会信息")
+        val opening = LabyrinthBatchReusableOpening(
+            enterId = enterId,
+            guildId = guildId,
+            difficulty = paused.currentDifficulty,
+        )
+        when (val checked = ports.verifyResumableRun(paused.accountId, opening)) {
+            LabyrinthBatchReusableOpeningCheck.Valid -> Unit
+            is LabyrinthBatchReusableOpeningCheck.Stale ->
+                return LabyrinthBatchResumeRunResult.Stale(checked.message)
+            is LabyrinthBatchReusableOpeningCheck.Failure -> {
+                val reason = "无法通过协议确认暂停对局状态（已保持暂停）：${checked.message}"
+                AppLogger.w("LabyrinthBatch", "恢复暂停对局核对失败（enterId=$enterId）：${checked.message}")
+                _haltReason.value = LabyrinthBatchHaltReason.REUSABLE_OPENING_VALIDATION_FAILED
+                persist(paused.copy(stage = LabyrinthBatchStage.PAUSED, message = reason, updatedAt = clock()))
+                return LabyrinthBatchResumeRunResult.Failed(checked.message)
+            }
+        }
+
+        // Protocol verification took over the server session; resynchronize the game client so it
+        // cleanly reloads back into the preserved server run without hitting a 6002 session kick.
+        val syncing = paused.copy(
+            stage = LabyrinthBatchStage.INVALIDATING_OLD_CLIENT_SESSION,
+            clientSessionNeedsInvalidation = true,
+            message = "协议已确认同一对局（#$enterId），正在同步客户端状态",
+            updatedAt = clock(),
+        )
+        persist(syncing)
+        val syncAction = when (val sync = ports.invalidateClientSessionAndReturn(paused.accountId)) {
+            is LabyrinthBatchInvalidationResult.Failure -> {
+                val reason = "协议已确认同一对局，但客户端状态未能同步（已保持暂停）：${sync.message}"
+                AppLogger.w("LabyrinthBatch", "恢复暂停对局同步客户端失败（enterId=$enterId）：${sync.message}")
+                _haltReason.value = LabyrinthBatchHaltReason.CLIENT_INVALIDATION_FAILED
+                persist(paused.copy(stage = LabyrinthBatchStage.PAUSED, message = reason, updatedAt = clock()))
+                return LabyrinthBatchResumeRunResult.Failed(sync.message)
+            }
+            is LabyrinthBatchInvalidationResult.Success -> sync.action
+        }
+
+        _haltReason.value = null
+        val resumedRunId = nextResumedRunId(paused)
+        val running = syncing.copy(
+            stage = LabyrinthBatchStage.RUNNING_LABYRINTH,
+            currentRunId = resumedRunId,
+            currentRunOutcome = null,
+            clientSessionNeedsInvalidation = false,
+            lastSessionInvalidationAction = syncAction,
+            message = "已确认同一对局，继续执行：$guildId",
+            updatedAt = clock(),
+        )
+        persist(running)
+        val started = ports.startRun(paused.accountId, guildId, resumedRunId)
+        if (!started) {
+            val reason = "协议已确认同一对局，但无法重启单局识别（已保持暂停）"
+            AppLogger.w("LabyrinthBatch", "恢复暂停对局重启识别失败（enterId=$enterId，runId=$resumedRunId）")
+            _haltReason.value = LabyrinthBatchHaltReason.RUN_START_FAILED
+            persist(paused.copy(stage = LabyrinthBatchStage.PAUSED, message = reason, updatedAt = clock()))
+            return LabyrinthBatchResumeRunResult.Failed("无法恢复当前对局")
+        }
+        return LabyrinthBatchResumeRunResult.Resumed
+    }
+
+    private fun nextResumedRunId(checkpoint: LabyrinthBatchCheckpoint): String {
+        val base = (checkpoint.currentRunId ?: runIdFactory(checkpoint)).substringBefore("-resume")
+        val previousAttempt = checkpoint.currentRunId
+            ?.substringAfter("-resume", "")
+            ?.toIntOrNull()
+            ?: 0
+        var attempt = previousAttempt + 1
+        var candidate = "$base-resume$attempt"
+        while (candidate == checkpoint.currentRunId || candidate == checkpoint.lastRecordedRunId) {
+            attempt += 1
+            candidate = "$base-resume$attempt"
+        }
+        return candidate
+    }
+
     /** Delivered by the single-run FSM when a run ends. Idempotent on runId. */
     suspend fun onRunTerminal(event: LabyrinthRunTerminalEvent) = mutex.withLock {
         val current = _state.value ?: return@withLock
@@ -210,7 +362,18 @@ class LabyrinthBatchController(
 
         when (event) {
             is LabyrinthRunTerminalEvent.UserStopped -> halt(recorded, LabyrinthBatchHaltReason.USER_STOPPED, "用户停止")
-            is LabyrinthRunTerminalEvent.FatalUnknown -> halt(recorded, LabyrinthBatchHaltReason.FATAL_RUN, event.reason)
+            is LabyrinthRunTerminalEvent.FatalUnknown -> {
+                // Keep the run resumable as PAUSED; the next start verifies via protocol that the
+                // server still holds the exact same active run before re-attaching.
+                _haltReason.value = LabyrinthBatchHaltReason.FATAL_RUN
+                persist(
+                    recorded.copy(
+                        stage = LabyrinthBatchStage.PAUSED,
+                        message = "已暂停（可恢复）：${event.reason}",
+                        updatedAt = clock(),
+                    ),
+                )
+            }
             is LabyrinthRunTerminalEvent.RetiredScoreTarget -> {
                 val updated = recorded.copy(message = "未达刷分目标撤退：${event.reason}")
                 val advanced = updated.advanceGoal(clock())
@@ -228,7 +391,7 @@ class LabyrinthBatchController(
     }
 
     suspend fun pause(reason: String) {
-        activeRerollJob?.cancel()
+        activeRerollJob?.cancel(RerollStoppedByBatch())
         mutex.withLock {
             val current = _state.value ?: return@withLock
             if (current.stage !in ACTIVE_STAGES) return@withLock
@@ -238,7 +401,7 @@ class LabyrinthBatchController(
     }
 
     suspend fun stop(reason: String) {
-        activeRerollJob?.cancel()
+        activeRerollJob?.cancel(RerollStoppedByBatch())
         mutex.withLock {
             val current = _state.value ?: return@withLock
             if (current.stage == LabyrinthBatchStage.RUNNING_LABYRINTH) ports.stopRun(reason)
@@ -248,7 +411,7 @@ class LabyrinthBatchController(
 
     /** External safety signal (capture revoked, accessibility gone). Never widens actions. */
     suspend fun haltForEnvironment(reason: LabyrinthBatchHaltReason, message: String) {
-        activeRerollJob?.cancel()
+        activeRerollJob?.cancel(RerollStoppedByBatch())
         mutex.withLock {
             val current = _state.value ?: return@withLock
             if (current.stage !in ACTIVE_STAGES) return@withLock
@@ -291,12 +454,20 @@ class LabyrinthBatchController(
                     if (activeRerollJob === job) activeRerollJob = null
                 }
             }
-        } catch (cancelled: CancellationException) {
+        } catch (_: RerollStoppedByBatch) {
             currentCoroutineContext().ensureActive()
+            return
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            val reason = AppLogger.redact(error.message.orEmpty()).ifBlank { error.javaClass.simpleName }.take(200)
+            AppLogger.w("LabyrinthBatch", "批量协议筛图异常（公会 ${goal.guildId}，难度 ${checkpoint.currentDifficulty}）", error)
+            halt(checkpoint, LabyrinthBatchHaltReason.REROLL_FAILED, reason)
             return
         }
         checkpoint = when (reroll) {
             is LabyrinthBatchRerollResult.Failure -> {
+                AppLogger.w("LabyrinthBatch", "批量协议筛图失败（公会 ${goal.guildId}，难度 ${checkpoint.currentDifficulty}）：${reroll.message}")
                 halt(checkpoint, LabyrinthBatchHaltReason.REROLL_FAILED, reroll.message)
                 return
             }

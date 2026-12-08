@@ -1110,6 +1110,9 @@ class LabyrinthEntryRecognitionSession(
     private var pendingBattleCharacterToggle: PendingBattleCharacterToggle? = null
     @Volatile
     private var unavailableBattleCharacterIds = emptySet<String>()
+    /** 本局最近一次非空角色池；新局或会话停止时清空，防止空快照偶发覆盖导致编队误判缺人。 */
+    @Volatile
+    private var lastKnownJoinedCharacters: List<LabyrinthJoinedCharacter> = emptyList()
     @Volatile
     private var battleTeamScrollActions = 0
     private val battleRosterSearch = LabyrinthBattleRosterSearch()
@@ -1867,6 +1870,7 @@ class LabyrinthEntryRecognitionSession(
         roleRewardJoinedSequenceStarted = false
         lastObservedRoleRewardSelectionSignature = null
         existingRunResumeHandoffArmed = false
+        lastKnownJoinedCharacters = emptyList()
         // resetSession resets the shop transaction, baseline and scan together.
         shopRequiredCapturedAfter = Long.MIN_VALUE
         shopEvidenceVersion++
@@ -1914,6 +1918,7 @@ class LabyrinthEntryRecognitionSession(
                 listOfNotNull(executionGateMessage, "路线自动执行已启动，等待游戏切到前台").joinToString("；")
             },
         )
+        lastKnownJoinedCharacters = resumed?.joinedCharacters.orEmpty()
         if (!dryRun && resumed != null) {
             val node = currentLedgerNode()
             lastEventChoiceOnBlock = restoredLedgerChoice(node?.blockId)
@@ -2138,6 +2143,7 @@ class LabyrinthEntryRecognitionSession(
         roleRewardJoinedSequenceStarted = false
         lastObservedRoleRewardSelectionSignature = null
         existingRunResumeHandoffArmed = false
+        lastKnownJoinedCharacters = emptyList()
         val keepTerminalScoreStatus = pendingTerminalOutcome == LabyrinthRunTerminalOutcome.CLEARED
         val recordId = scoreRecordId(sessionId)
         relicStackLedger.clearPending()
@@ -4073,6 +4079,7 @@ class LabyrinthEntryRecognitionSession(
                         joinedCharacters = snapshot?.joinedCharacters.orEmpty(),
                         observedRelics = snapshot?.observedRelics ?: grants,
                     )
+                    lastKnownJoinedCharacters = emptyList()
                     true
                 }
             } catch (failure: Exception) {
@@ -4218,9 +4225,11 @@ class LabyrinthEntryRecognitionSession(
                         pendingAcquiredCharacterId = pendingAcquiredCharacterIds.firstOrNull()
                     }
                 }
+                val nextJoined = snapshot?.joinedCharacters ?: LabyrinthRosterMerger.merge(
+                    _state.value.joinedCharacters, characters, timestampMillis, labyrinthRosterReplacesExisting(result, reconciled))
+                if (nextJoined.isNotEmpty()) lastKnownJoinedCharacters = nextJoined
                 _state.value = _state.value.copy(
-                    joinedCharacters = snapshot?.joinedCharacters ?: LabyrinthRosterMerger.merge(
-                        _state.value.joinedCharacters, characters, timestampMillis, labyrinthRosterReplacesExisting(result, reconciled)),
+                    joinedCharacters = nextJoined,
                     observedRelics = snapshot?.observedRelics ?: LabyrinthRelicMerger.merge(_state.value.observedRelics, relics, timestampMillis),
                     pendingAcquiredCharacterId = pendingAcquiredCharacterId,
                 )
@@ -5266,11 +5275,11 @@ class LabyrinthEntryRecognitionSession(
         } else {
             1
         }
-        val acquiredCharacterIds = current.joinedCharacters
+        val acquiredCharacterIds = labyrinthBattlePlanningRoster(current.joinedCharacters, lastKnownJoinedCharacters)
             .map(LabyrinthJoinedCharacter::characterId)
             .map(::canonicalLabyrinthRoleId)
             .distinct()
-        val usedCharacterIds = committedBossCharacterIds()
+        val usedCharacterIds = labyrinthBattleCommittedExclusions(currentCombatContext?.kind, committedBossCharacterIds())
         val unresponsiveIds = unavailableBattleCharacterIds
         val eligibleCharacterIds = acquiredCharacterIds.filterNot { it in usedCharacterIds || it in unresponsiveIds }
         val autoDowngradeBossMaxTeams = if (
@@ -9444,7 +9453,10 @@ class LabyrinthEntryRecognitionSession(
     ) {
         if (activeSessionId != sessionId) return
         val current = _state.value
-        val remaining = labyrinthRosterAfterUnfindableExclusion(current.joinedCharacters, unfindable)
+        val remaining = labyrinthRosterAfterUnfindableExclusion(
+            labyrinthBattlePlanningRoster(current.joinedCharacters, lastKnownJoinedCharacters),
+            unfindable,
+        )
         if (remaining == null) {
             _state.value = current.copy(
                 battleTeamSelectionPlan = null,
@@ -9454,6 +9466,7 @@ class LabyrinthEntryRecognitionSession(
         }
         lastBattleTeamRecommendationKey = null
         lastBattleTeamSelectionPlanLog = null
+        lastKnownJoinedCharacters = remaining
         _state.value = current.copy(
             joinedCharacters = remaining,
             battleTeamRecommendation = null,
@@ -12855,3 +12868,18 @@ class LabyrinthEntryRecognitionSession(
         const val BACKGROUND_EXPECTED_SCORE_TIMEOUT_MILLIS = 3_000L
     }
 }
+
+internal fun labyrinthBattlePlanningRoster(
+    currentJoined: List<LabyrinthJoinedCharacter>,
+    lastKnownJoined: List<LabyrinthJoinedCharacter>,
+): List<LabyrinthJoinedCharacter> = currentJoined.ifEmpty { lastKnownJoined }
+
+/**
+ * Only BOSS battles share a multi-team committed exclusion pool across teams. Normal and EX
+ * battles are single-team: if a start tap is dropped and the frame returns to team selection,
+ * reusing committed IDs would exclude the opening five-character roster and misreport empty pool.
+ */
+internal fun labyrinthBattleCommittedExclusions(
+    combatKind: LabyrinthCombatKind?,
+    committedBossIds: Set<String>,
+): Set<String> = if (combatKind == LabyrinthCombatKind.BOSS) committedBossIds else emptySet()

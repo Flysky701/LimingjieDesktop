@@ -1065,5 +1065,36 @@ class LabyrinthEntryRecognitionSessionTest {
         assertFalse(shouldHandOff.invoke(session, LabyrinthEntryPageState.TITLE_WAITING_TAP) as Boolean)
     }
 
+    @Test fun `normal and EX battles ignore committed boss exclusions and empty roster falls back to last known`() {
+        val committed = setOf("1001", "1002", "1003", "1004", "1005")
+        assertEquals(emptySet<String>(), labyrinthBattleCommittedExclusions(LabyrinthCombatKind.NORMAL, committed))
+        assertEquals(emptySet<String>(), labyrinthBattleCommittedExclusions(LabyrinthCombatKind.EX, committed))
+        assertEquals(emptySet<String>(), labyrinthBattleCommittedExclusions(null, committed))
+        assertEquals(committed, labyrinthBattleCommittedExclusions(LabyrinthCombatKind.BOSS, committed))
+
+        val remembered = listOf(
+            LabyrinthJoinedCharacter(
+                characterId = "1001",
+                displayName = "日和莉",
+                confidence = 0.95,
+                firstSeenAt = 1L,
+                lastSeenAt = 1L,
+                orderIndex = 0,
+            ),
+        )
+        assertEquals(remembered, labyrinthBattlePlanningRoster(emptyList(), remembered))
+        val live = listOf(
+            LabyrinthJoinedCharacter(
+                characterId = "1002",
+                displayName = "优衣",
+                confidence = 0.95,
+                firstSeenAt = 2L,
+                lastSeenAt = 2L,
+                orderIndex = 0,
+            ),
+        )
+        assertEquals(live, labyrinthBattlePlanningRoster(live, remembered))
+    }
+
     private suspend fun settle() = withContext(Dispatchers.Default) { delay(200L) }
 }

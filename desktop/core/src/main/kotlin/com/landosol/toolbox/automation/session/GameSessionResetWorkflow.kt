@@ -680,6 +680,8 @@ class GameSessionResetWorkflow(
         entryPlanner: LabyrinthEntryActionPlanner,
     ) {
         // 识别帧回调驱动推进；此处等待目标阶段被 onFrame 转换到达
+        var relaunchAttempts = 0
+        var lastRelaunchAt = activeClock()
         while (activeSessionId == sessionId && stage != target) {
             throwIfResetFailed()
             if (_state.value.paused) {
@@ -700,7 +702,20 @@ class GameSessionResetWorkflow(
                 preAnnouncementActionCount = 0
                 entryPlanner.start(activeClock())
                 transitionTo(sessionId, GameSessionResetStage.WAITING_LOGIN, "已从失效弹窗返回标题，等待重新登录")
+                relaunchAttempts = 0
+                lastRelaunchAt = activeClock()
                 continue
+            }
+            // 冷启动可能被系统丢弃（低配模拟器常见）：登录阶段长时间看不到游戏前台时按 60s 间隔重发启动命令。
+            if (stage == GameSessionResetStage.WAITING_LOGIN && !clientObserved &&
+                relaunchAttempts < MAX_LOGIN_RELAUNCH_ATTEMPTS &&
+                activeClock() - lastRelaunchAt >= LOGIN_RELAUNCH_INTERVAL_MILLIS
+            ) {
+                relaunchAttempts++
+                lastRelaunchAt = activeClock()
+                setMessage("游戏未回到前台，重新发送启动命令（第${relaunchAttempts}次）")
+                val relaunch = backend.relaunchClient()
+                debugLog("login-relaunch attempt=$relaunchAttempts result=$relaunch")
             }
             pollChannelPrompts(sessionId)
             kotlinx.coroutines.delay(FRAME_POLL_MILLIS)
@@ -1305,6 +1320,10 @@ class GameSessionResetWorkflow(
         const val CHANNEL_PROMPT_HOLD_MILLIS = 1_500L
         /** How long the PENDING peek waits for a recognised page before defaulting to termination. */
         const val PAGE_PEEK_TIMEOUT_MILLIS = 6_000L
+        /** WAITING_LOGIN 阶段看不到游戏前台时，每隔 60 秒重新发送一次启动命令。 */
+        const val LOGIN_RELAUNCH_INTERVAL_MILLIS = 60_000L
+        /** 登录阶段最多主动重发启动命令的次数。 */
+        const val MAX_LOGIN_RELAUNCH_ATTEMPTS = 3
 
 /**
  * How long a round waits for the client to reach the foreground before deciding there is no

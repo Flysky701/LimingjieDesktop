@@ -965,6 +965,35 @@ class LabyrinthEntryFrameProcessorTest {
         assertEquals(LabyrinthBattleEndConfirmationStage.RETREAT_CONFIRM, confirmation?.stage)
     }
 
+    @Test
+    fun `strong live battle menu button blocks union-burst battle failure override while weak score still allows it`() {
+        val strongAnchors = LabyrinthAnchorScores(
+            mapOf(EntryAnchorId.BATTLE_IN_PROGRESS_MENU_BUTTON to 0.982),
+        )
+        val strongClassified = LabyrinthEntryPageClassifier().classify(strongAnchors)
+        assertEquals(LabyrinthEntryPageState.BATTLE_IN_PROGRESS, strongClassified.state)
+        for (layout in LabyrinthBattleFailureLayout.entries) {
+            val frame = battleFailureAndRetreatConfirmationFrame(layout)
+            val (failure, _) = resolveLabyrinthBattleFailureAndEndConfirmation(
+                frame, strongClassified, strongAnchors, battleFailureDetector, battleEndConfirmationDetector,
+            )
+            assertNull("$layout must not override a bright live BATTLE_IN_PROGRESS menu button", failure)
+        }
+
+        val weakAnchors = LabyrinthAnchorScores(
+            mapOf(EntryAnchorId.BATTLE_IN_PROGRESS_MENU_BUTTON to 0.60),
+        )
+        val weakClassified = LabyrinthEntryPageClassifier().classify(weakAnchors)
+        assertEquals(LabyrinthEntryPageState.BATTLE_IN_PROGRESS, weakClassified.state)
+        for (layout in LabyrinthBattleFailureLayout.entries) {
+            val frame = battleFailureAndRetreatConfirmationFrame(layout)
+            val (failure, _) = resolveLabyrinthBattleFailureAndEndConfirmation(
+                frame, weakClassified, weakAnchors, battleFailureDetector, battleEndConfirmationDetector,
+            )
+            assertEquals(layout, failure?.layout)
+        }
+    }
+
     private fun battleFailureAndRetreatConfirmationFrame(layout: LabyrinthBattleFailureLayout): PixelImage {
         val width = 1920
         val height = 1080

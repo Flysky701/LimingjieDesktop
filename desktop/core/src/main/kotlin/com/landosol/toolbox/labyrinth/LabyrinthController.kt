@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.labyrinth.batch.LabyrinthBatchRerollResult
 import com.landosol.toolbox.labyrinth.kernel.planning.ShopPlanningPolicy
 import kotlinx.serialization.Serializable
 import kotlinx.coroutines.CoroutineScope
@@ -197,6 +198,39 @@ internal fun labyrinthReusableOpeningSnapshotCheck(
             route.shopPolicy != shopPolicy -> "商店策略已变化，需要重新评估开局"
         route.blockIds.isEmpty() || !resume.map.mapTo(hashSetOf()) { it.blockId }.containsAll(route.blockIds) ->
             "服务端地图与本机保存路线不一致"
+        else -> null
+    }
+    return if (staleReason == null) {
+        com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpeningCheck.Valid
+    } else {
+        com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpeningCheck.Stale(staleReason)
+    }
+}
+
+/**
+ * Verifies via server top + resume snapshots that an interrupted batch run still refers to the
+ * exact same active labyrinth run (allowing mid-run progress as long as currentBlockId stays on
+ * the saved route).
+ */
+internal fun labyrinthResumableRunSnapshotCheck(
+    opening: com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpening,
+    top: com.landosol.toolbox.protocol.labyrinth.LabyrinthTop,
+    resume: com.landosol.toolbox.protocol.labyrinth.LabyrinthResume,
+    route: LabyrinthRouteJson?,
+): com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpeningCheck {
+    val mapIds by lazy { resume.map.mapTo(hashSetOf()) { it.blockId } }
+    val staleReason = when {
+        top.enterId != opening.enterId || resume.enterId != opening.enterId ->
+            "服务端当前 Enter ID 已变化（期望 ${opening.enterId}，实际 ${top.enterId}）"
+        (resume.guildId ?: top.guildId) != opening.guildId -> "服务端当前公会已变化"
+        top.difficulty != null && top.difficulty != opening.difficulty -> "服务端当前难度已变化"
+        resume.map.isEmpty() -> "服务端未返回完整地图"
+        route == null || route.enterId != opening.enterId -> "本机没有对应对局的已保存路线"
+        route.guildId != opening.guildId -> "本机路线与服务端公会不一致"
+        route.blockIds.isEmpty() || !mapIds.containsAll(route.blockIds) ->
+            "服务端地图与本机保存路线不一致"
+        resume.currentBlockId != null && resume.currentBlockId !in route.blockIds ->
+            "服务端当前节点（${resume.currentBlockId}）已偏离本机保存路线"
         else -> null
     }
     return if (staleReason == null) {
@@ -550,16 +584,23 @@ class LabyrinthController(
         accountId: Long,
         guildId: Int,
         difficulty: Int,
-    ): com.landosol.toolbox.labyrinth.batch.LabyrinthBatchRerollResult {
-        val admission = configurationAdmission() ?: return com.landosol.toolbox.labyrinth.batch.LabyrinthBatchRerollResult.Failure(
-            com.landosol.toolbox.automation.TaskConfigurationGate.TRANSFER_MESSAGE)
+    ): LabyrinthBatchRerollResult {
+        val admission = configurationAdmission() ?: return batchRerollFailure(
+            guildId, difficulty, com.landosol.toolbox.automation.TaskConfigurationGate.TRANSFER_MESSAGE)
         return try { rerollForBatchAdmitted(accountId, guildId, difficulty) } finally { admission.close() }
+    }
+
+    private fun batchRerollFailure(
+        guildId: Int, difficulty: Int, message: String, details: String = "", error: Exception? = null,
+    ): LabyrinthBatchRerollResult.Failure {
+        AppLogger.w("Labyrinth", "协议刷取开局失败（公会 $guildId，难度 $difficulty$details）：$message", error)
+        return LabyrinthBatchRerollResult.Failure(message)
     }
 
     private suspend fun rerollForBatchAdmitted(
         accountId: Long, guildId: Int, difficulty: Int,
-    ): com.landosol.toolbox.labyrinth.batch.LabyrinthBatchRerollResult {
-        val failure = { message: String -> com.landosol.toolbox.labyrinth.batch.LabyrinthBatchRerollResult.Failure(message) }
+    ): LabyrinthBatchRerollResult {
+        fun failure(message: String) = batchRerollFailure(guildId, difficulty, message)
         if (chrome.value.isWorking || chrome.value.captcha != null || !chrome.value.settingsReady) {
             return failure("刷开局任务尚未就绪或已有任务运行")
         }
@@ -623,7 +664,7 @@ class LabyrinthController(
                                 message = "批量：第 ${result.attempt} 次刷到目标路线",
                             )
                         }
-                        return com.landosol.toolbox.labyrinth.batch.LabyrinthBatchRerollResult.Success(result.route.enterId)
+                        return LabyrinthBatchRerollResult.Success(result.route.enterId)
                     }
                     is LabyrinthRerollResult.NeedsExistingRunDecision ->
                         return failure("检测到已有黎明界开局但未被撤退")
@@ -631,7 +672,7 @@ class LabyrinthController(
                         return failure("已完成 ${result.attempts} 次尝试，未找到目标路线")
                     is LabyrinthRerollResult.Failure -> {
                         if (result.kind != LabyrinthFailureKind.REJECTED || sessionResets >= MAX_SESSION_RESETS) {
-                            return failure(result.message)
+                            return batchRerollFailure(guildId, difficulty, result.message, "，${result.kind}，已重登 $sessionResets 次")
                         }
                         sessionResets += 1
                         sessionRegistry.delete(account.id)
@@ -650,7 +691,8 @@ class LabyrinthController(
             try { AppLogger.e("Labyrinth", "批量刷取开局发生严重错误", fatal) } catch (_: Throwable) {}
             throw fatal
         } catch (error: Exception) {
-            return failure(error.message.orEmpty().ifBlank { "黎明界刷取失败" }.take(200))
+            val reason = AppLogger.redact(error.message.orEmpty()).ifBlank { error.javaClass.simpleName }.take(200)
+            return batchRerollFailure(guildId, difficulty, reason, error = error)
         } finally {
             withContext(NonCancellable) { runCatching { refreshCheckpoint(account.id) } }
             chrome.update { it.copy(isWorking = false, progress = null) }
@@ -719,6 +761,135 @@ class LabyrinthController(
             )
         }
         return checked
+    }
+
+    /**
+     * Queries the game server via native protocol (top + resume) to verify whether a paused batch
+     * run is still the exact same active run before re-attaching without rerolling.
+     */
+    suspend fun verifyResumableRunForBatch(
+        accountId: Long,
+        opening: com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpening,
+    ): com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpeningCheck {
+        val admission = configurationAdmission() ?: return com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpeningCheck.Failure(
+            com.landosol.toolbox.automation.TaskConfigurationGate.TRANSFER_MESSAGE,
+        )
+        return try {
+            verifyResumableRunForBatchAdmitted(accountId, opening)
+        } finally {
+            admission.close()
+        }
+    }
+
+    private suspend fun verifyResumableRunForBatchAdmitted(
+        accountId: Long,
+        opening: com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpening,
+    ): com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpeningCheck {
+        if (chrome.value.isWorking || chrome.value.captcha != null || !chrome.value.settingsReady) {
+            return com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpeningCheck.Failure("刷开局任务尚未就绪或已有任务运行")
+        }
+        val account = uiState.value.selectedAccount
+        if (account == null || account.id != accountId || account.id != settingsAccountId) {
+            return com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpeningCheck.Failure("当前账号已变化")
+        }
+        chrome.update { it.copy(isWorking = true, message = null, progress = "正在通过协议核对暂停对局状态…") }
+        try {
+            beforeRerollLogin(account.id, false)?.let { reason ->
+                return com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpeningCheck.Failure(reason)
+            }
+            var sessionResets = 0
+            while (true) {
+                val session = ensureGameSession(account, PendingLoginAction.BATCH)
+                if (session == null) {
+                    if (chrome.value.captcha != null) {
+                        val waiter = CompletableDeferred<BatchCaptchaOutcome>()
+                        batchCaptchaWaiter = waiter
+                        chrome.update {
+                            it.copy(isWorking = false, progress = "核对对局状态需要人工验证，完成后自动继续")
+                        }
+                        val outcome = try {
+                            waiter.await()
+                        } finally {
+                            if (batchCaptchaWaiter === waiter) batchCaptchaWaiter = null
+                        }
+                        when (outcome) {
+                            BatchCaptchaOutcome.Solved -> {
+                                chrome.update {
+                                    it.copy(isWorking = true, message = null, progress = "验证已通过，继续核对暂停对局状态…")
+                                }
+                                continue
+                            }
+                            is BatchCaptchaOutcome.Aborted ->
+                                return com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpeningCheck.Failure(outcome.message)
+                        }
+                    }
+                    return com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpeningCheck.Failure(
+                        chrome.value.message ?: "无法登录游戏服核对当前对局状态",
+                    )
+                }
+                val api = BilibiliLabyrinthApi(session)
+                val top = when (val result = api.top()) {
+                    is LabyrinthOperationResult.Success -> result.value
+                    is LabyrinthOperationResult.Failure -> {
+                        if (result.kind == LabyrinthFailureKind.REJECTED && sessionResets < MAX_SESSION_RESETS) {
+                            sessionResets += 1
+                            sessionRegistry.delete(account.id)
+                            continue
+                        }
+                        return com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpeningCheck.Failure(result.message)
+                    }
+                }
+                val enterId = top.enterId
+                    ?: return com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpeningCheck.Stale(
+                        "服务端当前没有进行中的迷宫对局",
+                    )
+                if (enterId != opening.enterId) {
+                    return com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpeningCheck.Stale(
+                        "服务端当前 Enter ID 已变化（期望 ${opening.enterId}，实际 $enterId）",
+                    )
+                }
+                val resume = when (val result = api.resume(enterId)) {
+                    is LabyrinthOperationResult.Success -> result.value
+                    is LabyrinthOperationResult.Failure -> {
+                        if (result.kind == LabyrinthFailureKind.REJECTED && sessionResets < MAX_SESSION_RESETS) {
+                            sessionResets += 1
+                            sessionRegistry.delete(account.id)
+                            continue
+                        }
+                        return com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpeningCheck.Failure(result.message)
+                    }
+                }
+                val store = RoomLabyrinthRouteStore(database)
+                val route = store.loadLatest(accountId)
+                val checked = labyrinthResumableRunSnapshotCheck(opening, top, resume, route)
+                if (checked == com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpeningCheck.Valid) {
+                    if (resume.currentBlockId != null) {
+                        store.syncAuthoritativeCurrentBlock(accountId, enterId, resume.currentBlockId)
+                    } else {
+                        store.updateOpeningRelics(
+                            accountId,
+                            enterId,
+                            com.landosol.toolbox.protocol.labyrinth.LabyrinthOpeningRelicState(opening.guildId, top.enhanceNodeIds),
+                        )
+                    }
+                }
+                return checked
+            }
+        } catch (cancelled: CancellationException) {
+            val pendingAccountId = chrome.value.captcha?.accountId
+            if (pendingLoginAction == PendingLoginAction.BATCH) pendingLoginAction = null
+            if (pendingAccountId == account.id) {
+                chrome.update { it.copy(captcha = null) }
+                withContext(NonCancellable) { runCatching { loginCoordinator.cancel(account.id) } }
+            }
+            throw cancelled
+        } catch (error: Exception) {
+            val reason = AppLogger.redact(error.message.orEmpty()).ifBlank { error.javaClass.simpleName }.take(200)
+            AppLogger.w("Labyrinth", "核对暂停对局状态异常（公会 ${opening.guildId}，Enter ID ${opening.enterId}）：$reason", error)
+            return com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpeningCheck.Failure(reason)
+        } finally {
+            chrome.update { it.copy(isWorking = false, progress = null) }
+        }
     }
 
     /** Only the foreground service may consume this explicitly authorized snapshot. */

@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.core.logging.AppLogger
 import com.landosol.toolbox.account.AccountRepository
 import com.landosol.toolbox.core.AppContext
 import com.landosol.toolbox.data.local.AccountEntity
@@ -210,6 +211,9 @@ class LabyrinthControllerCaptchaFlowTest {
             withTimeout(5_000) { job.await() }
             assertEquals(LabyrinthBatchStage.FAILED, batch.state.value?.stage)
             assertTrue(batch.state.value?.message.orEmpty().contains("超时"))
+            assertTrue(AppLogger.snapshot().decodeToString().lineSequence().any {
+                " W" in it && " Labyrinth: 协议刷取开局失败" in it && "超时" in it
+            })
             assertNull(fixture.controller.uiState.value.captcha)
             assertFalse(fixture.controller.uiState.value.isWorking)
         }

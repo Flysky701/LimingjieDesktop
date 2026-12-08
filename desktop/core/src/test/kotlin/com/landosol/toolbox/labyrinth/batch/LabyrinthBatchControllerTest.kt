@@ -1,5 +1,7 @@
 package com.landosol.toolbox.labyrinth.batch
 
+import com.landosol.toolbox.core.logging.AppLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -32,14 +34,17 @@ class LabyrinthBatchControllerTest {
         val saved = mutableListOf<LabyrinthBatchCheckpoint>()
         var nextEnterId = 100L
         var rerollFails = false
+        var rerollException: Exception? = null
         var invalidationFails = false
         var runStartFails = false
         var reusableOpeningCheck: LabyrinthBatchReusableOpeningCheck = LabyrinthBatchReusableOpeningCheck.Valid
+        var resumableRunCheck: LabyrinthBatchReusableOpeningCheck = LabyrinthBatchReusableOpeningCheck.Valid
         val startedRuns = mutableListOf<Triple<Long, Int, String>>()
         val stoppedRuns = mutableListOf<String>()
 
         override suspend fun reroll(accountId: Long, guildId: Int, difficulty: Int): LabyrinthBatchRerollResult {
             log += "reroll:$guildId"
+            rerollException?.let { throw it }
             if (rerollFails) return LabyrinthBatchRerollResult.Failure("reroll failed")
             return LabyrinthBatchRerollResult.Success(nextEnterId++)
         }
@@ -59,6 +64,14 @@ class LabyrinthBatchControllerTest {
         ): LabyrinthBatchReusableOpeningCheck {
             log += "verify:${opening.enterId}"
             return reusableOpeningCheck
+        }
+
+        override suspend fun verifyResumableRun(
+            accountId: Long,
+            opening: LabyrinthBatchReusableOpening,
+        ): LabyrinthBatchReusableOpeningCheck {
+            log += "verify-run:${opening.enterId}"
+            return resumableRunCheck
         }
 
         override suspend fun startRun(accountId: Long, guildId: Int, runId: String): Boolean {
@@ -134,7 +147,29 @@ class LabyrinthBatchControllerTest {
         assertEquals(listOf("reroll:1"), ports.log)
         assertEquals(LabyrinthBatchStage.FAILED, batch.state.value?.stage)
         assertEquals(LabyrinthBatchHaltReason.REROLL_FAILED, batch.haltReason.value)
+        assertTrue(AppLogger.snapshot().decodeToString().lineSequence().any { " W" in it && " LabyrinthBatch:" in it && "reroll failed" in it })
         assertTrue(ports.startedRuns.isEmpty())
+    }
+
+    @Test
+    fun `reroll exception records its cause and halts before touching the client`() = runTest {
+        val ports = FakePorts().apply { rerollException = IllegalStateException("route evaluation failed") }
+        val batch = controller(ports)
+        batch.start("b1", 7L, listOf(goal(9, 1)), difficulty = 5)
+        assertEquals(listOf("reroll:9"), ports.log)
+        assertEquals(LabyrinthBatchHaltReason.REROLL_FAILED, batch.haltReason.value)
+        assertEquals("route evaluation failed", batch.state.value?.message)
+        assertTrue(AppLogger.snapshot().decodeToString().contains("IllegalStateException: route evaluation failed"))
+    }
+
+    @Test
+    fun `cancellation from the reroll port propagates`() = runTest {
+        val ports = FakePorts().apply { rerollException = CancellationException("reroll cancelled") }
+        val batch = controller(ports)
+        val error = runCatching { batch.start("b1", 7L, listOf(goal(9, 1)), difficulty = 5) }.exceptionOrNull()
+        assertTrue(error is CancellationException)
+        assertNull(batch.haltReason.value)
+        assertEquals(listOf("reroll:9"), ports.log)
     }
 
     // 4. reroll success but invalidation unconfirmed must not start a run
@@ -259,18 +294,127 @@ class LabyrinthBatchControllerTest {
     // --- additional safety behaviour ---
 
     @Test
-    fun `unknown fatal run halts without counting a round`() = runTest {
+    fun `unknown fatal run pauses as resumable without counting a round`() = runTest {
         val ports = FakePorts()
         val batch = controller(ports)
         batch.start("b1", 7L, listOf(goal(guild = 1, count = 1)), difficulty = 1)
 
         batch.onRunTerminal(LabyrinthRunTerminalEvent.FatalUnknown(currentRunId(batch), "capture size changed"))
 
-        assertEquals(LabyrinthBatchStage.FAILED, batch.state.value?.stage)
+        assertEquals(LabyrinthBatchStage.PAUSED, batch.state.value?.stage)
+        assertEquals(LabyrinthRunOutcome.ABORTED_UNKNOWN, batch.state.value?.currentRunOutcome)
         assertEquals(LabyrinthBatchHaltReason.FATAL_RUN, batch.haltReason.value)
         assertEquals(0, batch.state.value?.activeGoal?.completedCount)
         assertEquals(1, batch.state.value?.abnormalRuns)
         assertEquals(1, ports.startedRuns.size)
+    }
+
+    @Test
+    fun `resumed paused run verifies via protocol uses a fresh runId and completes without deadlock`() = runTest {
+        val ports = FakePorts()
+        val batch = controller(ports)
+        batch.start("b1", 7L, listOf(goal(guild = 1, count = 2)), difficulty = 5)
+        val firstRun = currentRunId(batch)
+        val firstEnter = requireNotNull(batch.state.value?.currentEnterId)
+
+        // First run stalls -> PAUSED with lastRecordedRunId == firstRun.
+        batch.onRunTerminal(LabyrinthRunTerminalEvent.FatalUnknown(firstRun, "node conflict"))
+        assertEquals(LabyrinthBatchStage.PAUSED, batch.state.value?.stage)
+        assertEquals(firstRun, batch.state.value?.lastRecordedRunId)
+
+        // Mismatched account / guild / difficulty must not resume the paused run.
+        assertTrue(batch.resumePausedRun(expectedAccountId = 99L, expectedGuildId = 1, expectedDifficulty = 5) is LabyrinthBatchResumeRunResult.Stale)
+        assertTrue(batch.resumePausedRun(expectedAccountId = 7L, expectedGuildId = 2, expectedDifficulty = 5) is LabyrinthBatchResumeRunResult.Stale)
+        assertTrue(batch.resumePausedRun(expectedAccountId = 7L, expectedGuildId = 1, expectedDifficulty = 4) is LabyrinthBatchResumeRunResult.Stale)
+
+        // Matching resume verifies server state via protocol, re-syncs client without rerolling, and assigns a new runId.
+        assertEquals(
+            LabyrinthBatchResumeRunResult.Resumed,
+            batch.resumePausedRun(expectedAccountId = 7L, expectedGuildId = 1, expectedDifficulty = 5),
+        )
+        val resumedRun = currentRunId(batch)
+        assertTrue("resumed runId must differ from lastRecordedRunId to prevent deadlock", resumedRun != firstRun)
+        assertEquals(1, batch.state.value?.runsStarted)
+        assertEquals(firstEnter, batch.state.value?.currentEnterId)
+        assertEquals(LabyrinthBatchStage.RUNNING_LABYRINTH, batch.state.value?.stage)
+        assertEquals(
+            listOf("reroll:1", "invalidate", "start:$firstRun", "verify-run:$firstEnter", "invalidate", "start:$resumedRun"),
+            ports.log,
+        )
+
+        // Late duplicate of the old fatal event is ignored.
+        batch.onRunTerminal(LabyrinthRunTerminalEvent.FatalUnknown(firstRun, "late duplicate"))
+        assertEquals(LabyrinthBatchStage.RUNNING_LABYRINTH, batch.state.value?.stage)
+
+        // Clearing the resumed run must NOT be dropped by lastRecordedRunId; it counts and advances to run 2.
+        batch.onRunTerminal(LabyrinthRunTerminalEvent.Cleared(resumedRun))
+        assertEquals(1, batch.state.value?.activeGoal?.completedCount)
+        assertEquals(LabyrinthBatchStage.RUNNING_LABYRINTH, batch.state.value?.stage)
+        assertEquals("b1-run002", currentRunId(batch))
+    }
+
+    @Test
+    fun `resumePausedRun reports stale on changed server run and preserves paused state on verification failure`() = runTest {
+        val ports = FakePorts()
+        val batch = controller(ports)
+        batch.start("b1", 7L, listOf(goal(guild = 1, count = 1)), difficulty = 5)
+        batch.onRunTerminal(LabyrinthRunTerminalEvent.FatalUnknown(currentRunId(batch), "stalled"))
+
+        ports.resumableRunCheck = LabyrinthBatchReusableOpeningCheck.Failure("network timeout")
+        val failed = batch.resumePausedRun(expectedAccountId = 7L, expectedGuildId = 1, expectedDifficulty = 5)
+        assertTrue(failed is LabyrinthBatchResumeRunResult.Failed)
+        assertEquals(LabyrinthBatchStage.PAUSED, batch.state.value?.stage)
+        assertEquals(LabyrinthRunOutcome.ABORTED_UNKNOWN, batch.state.value?.currentRunOutcome)
+
+        ports.resumableRunCheck = LabyrinthBatchReusableOpeningCheck.Stale("服务端当前没有进行中的迷宫对局")
+        val stale = batch.resumePausedRun(expectedAccountId = 7L, expectedGuildId = 1, expectedDifficulty = 5)
+        assertTrue(stale is LabyrinthBatchResumeRunResult.Stale)
+        assertEquals(1, ports.startedRuns.size)
+    }
+
+    @Test
+    fun `resumable run snapshot check accepts mid-run currentBlockId on route and rejects drifted or replaced runs`() {
+        val opening = LabyrinthBatchReusableOpening(enterId = 500L, guildId = 6, difficulty = 5)
+        val map = listOf(
+            com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode(1, 1, 1, 10101L, 1, null, listOf(10201L), false),
+            com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode(1, 2, 1, 10201L, 2, null, listOf(10301L), false),
+            com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode(1, 3, 1, 10301L, 4, null, emptyList(), true),
+            com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode(1, 2, 2, 10202L, 6, null, emptyList(), false),
+        )
+        val route = com.landosol.toolbox.labyrinth.LabyrinthRouteJson(
+            enterId = 500L,
+            guildId = 6,
+            difficulty = 5,
+            attempt = 1,
+            rerollUntilFound = false,
+            perfectStart = false,
+            thirdBlockChoice = "EITHER",
+            area3BossIds = emptyList(),
+            area5BossIds = emptyList(),
+            nodes = map.take(3).map {
+                com.landosol.toolbox.labyrinth.LabyrinthNodeJson(
+                    it.area, it.column, it.row, it.blockId, it.blockType, it.questId, it.nextBlockIds, it.isAreaLastPoint,
+                )
+            },
+            currentBlockId = 10101L,
+        )
+        val top = com.landosol.toolbox.protocol.labyrinth.LabyrinthTop(500L, 6, 5, emptyList())
+        val midRunResume = com.landosol.toolbox.protocol.labyrinth.LabyrinthResume(500L, 6, 10201L, map)
+
+        assertEquals(
+            LabyrinthBatchReusableOpeningCheck.Valid,
+            com.landosol.toolbox.labyrinth.labyrinthResumableRunSnapshotCheck(opening, top, midRunResume, route),
+        )
+        assertTrue(
+            com.landosol.toolbox.labyrinth.labyrinthResumableRunSnapshotCheck(
+                opening, top, midRunResume.copy(currentBlockId = 10202L), route,
+            ) is LabyrinthBatchReusableOpeningCheck.Stale,
+        )
+        assertTrue(
+            com.landosol.toolbox.labyrinth.labyrinthResumableRunSnapshotCheck(
+                opening, top.copy(enterId = 501L), midRunResume, route,
+            ) is LabyrinthBatchReusableOpeningCheck.Stale,
+        )
     }
 
     @Test

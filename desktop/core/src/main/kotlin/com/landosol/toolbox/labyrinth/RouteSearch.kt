@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth
 
+import com.landosol.toolbox.core.logging.AppLogger
 import com.landosol.toolbox.labyrinth.kernel.planning.ShopPlanningPolicy
 import com.landosol.toolbox.labyrinth.kernel.planning.DEFAULT_MAX_DP_STATES
 import com.landosol.toolbox.labyrinth.kernel.planning.OfficialRouteSolverBudgetExceededException
@@ -333,8 +334,8 @@ class LabyrinthOpeningRouteMatcher(
                 maxStates = maxOfficialStates,
                 checkCancelled = checkCancelled,
             )
-        } catch (_: OfficialRouteSolverBudgetExceededException) {
-            return RouteSearchResult.Rejected("刷分路线评估超出状态预算，保留当前开局", fatal = true)
+        } catch (error: OfficialRouteSolverBudgetExceededException) {
+            return RouteSearchResult.Rejected("${error.message}，保留当前开局", fatal = true)
         }
         return if (evaluation.shouldRetire) {
             RouteSearchResult.Rejected(evaluation.gate.reason, fatal = false)
@@ -388,9 +389,9 @@ class LabyrinthOpeningRouteMatcher(
                 policy.targetScore, guildId, enhanceNodeIds,
                 if (screenSix) 6 else 0, policy, checkCancelled, maxOfficialStates, enforceTarget,
             ) ?: return RouteSearchResult.NoRoute
-        } catch (_: OfficialRouteSolverBudgetExceededException) {
+        } catch (error: OfficialRouteSolverBudgetExceededException) {
             return RouteSearchResult.Rejected(
-                "路线规划状态数超过安全上限，已中止评估并保留当前开局待人工确认",
+                "${error.message}，已保留当前开局待人工确认",
                 fatal = true,
             )
         }
@@ -516,7 +517,7 @@ class LabyrinthOpeningRouteMatcher(
                 RequiredBlockScoreResult(evaluation.bestRoute)
             }
         }
-        return RequiredBlockScoreResult(
+        val route = try {
             evaluateOfficialScoreRoute(
                 graph = expanded,
                 difficulty = difficulty,
@@ -528,8 +529,15 @@ class LabyrinthOpeningRouteMatcher(
                 checkCancelled = checkCancelled,
                 includeDistribution = false,
                 targetScore = 0L,
-            ).dp.bestRoute,
-        )
+            ).dp.bestRoute
+        } catch (error: OfficialRouteSolverBudgetExceededException) {
+            // Every retained edge leads to a clear satisfying the same boss, block and EX constraints.
+            AppLogger.w("PathB", "无目标分的路线排序超预算，采用满足筛图条件的通关路线（公会 $guildId，难度 $difficulty，" +
+                "需要 $requiredEx 个地图 EX，${error.resource} ${error.states}/${error.budget}）")
+            generateSequence(expanded.starts.first()) { expanded.children.getValue(it).firstOrNull() }
+                .map(expanded.nodes::getValue).toList()
+        }
+        return RequiredBlockScoreResult(route)
     }
 
     private fun searchLegacyTemplate(

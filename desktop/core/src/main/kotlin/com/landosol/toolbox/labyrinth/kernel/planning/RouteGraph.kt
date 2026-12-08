@@ -128,14 +128,20 @@ internal fun RouteGraph.withOpeningRequirements(requiredTypes: Set<Int>, require
     }
     if (attainable < 0) return EligibleRoutes(null, -1)
     if (attainable < requiredEx) return EligibleRoutes(null, attainable)
-    val viable = clearEnds.toMutableSet()
+    // Histories reaching the same block with identical legal continuations are the same
+    // planning state (e.g. all remaining clears already guarantee the sixth EX).
+    val representative = mutableMapOf<Long, Long>()
+    val suffixes = mutableMapOf<Pair<Long, List<Long>>, Long>()
     for (id in originals.keys.reversed()) {
-        children[id] = children.getValue(id).filter { it in viable }
-        if (children.getValue(id).isNotEmpty()) viable += id
+        val next = children.getValue(id).mapNotNull(representative::get).distinct()
+        if (next.isEmpty() && id !in clearEnds) continue
+        children[id] = next
+        representative[id] = suffixes.getOrPut(originals.getValue(id).blockId to next) { id }
     }
+    val viable = representative.values.toSet()
     val expanded = RouteGraph(
-        originals.filterKeys(viable::contains), children.filterKeys(viable::contains), starts.filter(viable::contains),
-        originals.keys.filter(viable::contains), areaEnds.intersect(viable), clearEnds,
+        originals.filterKeys(viable::contains), children.filterKeys(viable::contains), starts.mapNotNull(representative::get).distinct(),
+        originals.keys.filter(viable::contains), areaEnds.intersect(viable), clearEnds.intersect(viable),
     )
     return EligibleRoutes(expanded, attainable)
 }

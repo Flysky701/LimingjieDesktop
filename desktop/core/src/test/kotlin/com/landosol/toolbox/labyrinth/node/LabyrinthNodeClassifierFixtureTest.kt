@@ -574,6 +574,69 @@ class LabyrinthNodeClassifierFixtureTest {
         error("Cannot locate project root from ${System.getProperty("user.dir")}")
     }
 
+    @Test fun `active link color override falls back to passing sibling template instead of relic`() {
+        val width = 280
+        val height = 350
+        fun rgb(r: Int, g: Int, b: Int) = (0xff shl 24) or (r shl 16) or (g shl 8) or b
+        fun paintRect(pixels: IntArray, l: Int, t: Int, w: Int, h: Int, color: Int) {
+            for (y in t until (t + h).coerceAtMost(height)) {
+                val row = y * width
+                for (x in l until (l + w).coerceAtMost(width)) pixels[row + x] = color
+            }
+        }
+        // Build a synthetic active pink LINK crop (strong cyan rails + bright magenta upper statue + neutral lower platform).
+        val framePixels = IntArray(width * height) { rgb(35, 35, 65) }
+        paintRect(framePixels, 0, 0, 40, height, rgb(50, 220, 255))
+        paintRect(framePixels, width - 40, 0, 40, height, rgb(50, 220, 255))
+        paintRect(framePixels, 55, 25, 170, 160, rgb(245, 130, 235))
+        // Add clear horizontal/vertical structural bars inside the lower platform ROI (30%-78%) so gradients match.
+        paintRect(framePixels, 45, 195, 190, 45, rgb(225, 240, 250))
+        paintRect(framePixels, 45, 240, 190, 40, rgb(30, 155, 210))
+        val frame = PixelImage(width, height, framePixels)
+
+        // Primary LINK template matches luminance & color ROI but carries animated vertical light
+        // streaks (like real node_link_active.png), nudging gradient correlation just below 0.0
+        // so the strict minimumChannelScore=0.0 pass zeroes it out.
+        val linkPrimaryPixels = framePixels.copyOf()
+        for (beamX in listOf(72, 118, 166, 214)) {
+            paintRect(linkPrimaryPixels, beamX, 12, 8, height - 24, rgb(252, 255, 255))
+        }
+        val linkPrimary = PixelImage(width, height, linkPrimaryPixels)
+        // Secondary LINK template has the same sharp edges (high gradient score) but inverted/dark color ROI (< 0.75).
+        val linkSecondaryPixels = framePixels.copyOf()
+        for (i in linkSecondaryPixels.indices) {
+            val c = linkSecondaryPixels[i]
+            val r = 255 - (c ushr 16 and 0xff)
+            val g = 255 - (c ushr 8 and 0xff)
+            val b = 255 - (c and 0xff)
+            linkSecondaryPixels[i] = rgb(r, g, b)
+        }
+        val linkSecondary = PixelImage(width, height, linkSecondaryPixels)
+        // RELIC template shares the frame structure and color ROI so it would win structural fallback if LINK override dropped.
+        val relicTemplate = PixelImage(width, height, framePixels.copyOf())
+
+        val rect = EntryPixelRect(0, 0, width, height)
+        val probeMatcher = GradientTemplateMatcher(maxSamples = 2_400)
+        assertTrue(
+            "expected animated streaks to keep luminance correlation >= 0.28",
+            probeMatcher.score(frame, rect, linkPrimary, minimumChannelScore = -0.08) >= 0.28,
+        )
+
+        val templates = NodeTemplateSet(
+            mapOf(
+                "node.relic.active" to relicTemplate,
+                "node.link.active.map" to linkSecondary,
+                "node.link.active" to linkPrimary,
+            ),
+        )
+        val result = requireNotNull(
+            LabyrinthNodeClassifier().classifyNode(frame, rect, templates),
+        )
+        assertEquals(LabyrinthNodeTypes.LINK, result.blockType)
+        assertEquals("node.link.active", result.templateId)
+        assertTrue(result.isClickable)
+    }
+
     private companion object {
         /**
          * Ceiling for an aimed scan, against roughly 2 ms per window on device.

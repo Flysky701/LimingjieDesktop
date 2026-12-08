@@ -387,17 +387,41 @@ class LabyrinthNodeClassifier(
                 }
             }.orEmpty()
             if (activeTypeEvidence != null && activeTypeTemplates.isNotEmpty()) {
-                val bestTemplate = activeTypeTemplates.keys.maxByOrNull { templateId ->
-                    scores[templateId] ?: 0.0
-                }
-                val ownScore = bestTemplate?.let { scores[it] } ?: 0.0
-                val ownColorScore = bestTemplate?.let {
-                    stableNodeColorRoiScore(frame, iconRect, requireNotNull(templates.templates[it]))
-                } ?: 0.0
+                // Evaluate templates of the colour-inferred class in descending structural order and
+                // accept the strongest variant that also passes the color ROI gate, so a shifted
+                // secondary template (e.g. node.link.active.map) cannot shadow a passing primary
+                // template (e.g. node.link.active). A proven active platform can also have slight
+                // negative gradient noise (~-0.03) when animated glow streaks differ from the
+                // template capture (e.g. node_link_active.png), so re-score zeroed candidates with
+                // a narrow negative channel tolerance while keeping the >= 0.28 and >= 0.75 gates.
+                val bestMatch = activeTypeTemplates.entries
+                    .asSequence()
+                    .map { (templateId, template) ->
+                        val baseScore = scores[templateId] ?: 0.0
+                        val effectiveScore = if (baseScore >= ACTIVE_OVERRIDE_MIN_SCORE) {
+                            baseScore
+                        } else {
+                            val gradientTemplate = templates.gradientTemplates[templateId] ?: template
+                            matcher.score(
+                                frame = frame,
+                                rect = iconRect,
+                                template = gradientTemplate,
+                                minimumChannelScore = ACTIVE_OVERRIDE_MIN_CHANNEL_SCORE,
+                            )
+                        }
+                        Triple(templateId, effectiveScore, template)
+                    }
+                    .filter { (_, effectiveScore, _) -> effectiveScore >= ACTIVE_OVERRIDE_MIN_SCORE }
+                    .sortedByDescending { (_, effectiveScore, _) -> effectiveScore }
+                    .firstNotNullOfOrNull { (templateId, effectiveScore, template) ->
+                        val colorScore = stableNodeColorRoiScore(frame, iconRect, template) ?: 0.0
+                        if (colorScore >= MIN_ACTIVE_COLOR_ROI_SCORE) Triple(templateId, effectiveScore, colorScore) else null
+                    }
                 // A colour override must have structural support from its own class. When that
                 // support is absent, fall through to strongestStructuralActive rather than dropping
                 // the valid detection entirely.
-                if (bestTemplate != null && ownScore >= 0.28 && ownColorScore >= MIN_ACTIVE_COLOR_ROI_SCORE) {
+                if (bestMatch != null) {
+                    val (bestTemplate, ownScore, ownColorScore) = bestMatch
                     return NodeClassification(
                         column = 0,
                         row = 0,
@@ -1200,6 +1224,8 @@ class LabyrinthNodeClassifier(
         private const val DIRECTED_PLATFORM_PROPOSALS_PER_TEMPLATE = 4
         private const val DIRECTED_SILHOUETTE_PROPOSALS_PER_TEMPLATE = 2
         private const val MIN_CHANNEL_SCORE = 0.0
+        private const val ACTIVE_OVERRIDE_MIN_SCORE = 0.28
+        private const val ACTIVE_OVERRIDE_MIN_CHANNEL_SCORE = -0.08
         private const val MAX_DETECTIONS_PER_SEARCH_ANCHOR = 3
         private const val COLOR_GATE_TOP_TEMPLATE_COUNT = 4
         // Active nodes vary more because their glow and character/reward art animate. Inactive

@@ -445,6 +445,33 @@ class RoomLabyrinthRouteStore(
         updated
     }
 
+    /** Aligns the saved route cursor to the authoritative block returned by server resume(). */
+    suspend fun syncAuthoritativeCurrentBlock(
+        accountId: Long,
+        enterId: Long,
+        currentBlockId: Long?,
+    ): Boolean = database.writeTransaction {
+        val dao = database.labyrinthRouteDao()
+        val entity = dao.getLatestByAccount(accountId) ?: return@writeTransaction false
+        if (entity.enterId != enterId) return@writeTransaction false
+        val saved = runCatching {
+            Json.decodeFromString(LabyrinthRouteJson.serializer(), entity.routeJson)
+        }.getOrNull() ?: return@writeTransaction false
+        if (saved.enterId != enterId) return@writeTransaction false
+        if (currentBlockId != null && currentBlockId !in saved.blockIds) return@writeTransaction false
+        if (saved.currentBlockId == currentBlockId) {
+            LabyrinthRoutePreviewCache.publish(saved)
+            return@writeTransaction true
+        }
+        val synced = saved.copy(currentBlockId = currentBlockId)
+        val updated = dao.updateRouteJson(
+            id = entity.id,
+            routeJson = Json.encodeToString(LabyrinthRouteJson.serializer(), synced),
+        ) == 1
+        if (updated) LabyrinthRoutePreviewCache.publish(synced)
+        updated
+    }
+
     override suspend fun updatePlannedRoute(
         accountId: Long,
         enterId: Long,

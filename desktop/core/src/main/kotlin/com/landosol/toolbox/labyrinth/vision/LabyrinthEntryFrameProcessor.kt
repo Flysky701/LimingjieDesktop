@@ -1471,6 +1471,7 @@ class GradientTemplateMatcher(
 
 private const val BATTLE_FAILURE_OVERRIDE_MAX_PAGE_CONFIDENCE = 0.75
 private const val BATTLE_RESULT_PROTECT_SCORE = 0.75
+private const val BATTLE_IN_PROGRESS_PROTECT_SCORE = 0.85
 private const val BATTLE_FAILURE_TWO_BUTTON_REJECT_ANCHOR_SCORE = 0.70
 private const val TITLE_LOGO_BATTLE_FAILURE_VETO_SCORE = 0.65
 private const val ENTRY_PAGE_DEFAULT_MIN_SCORE = 0.45 // LabyrinthEntryPageClassifier's default minScore.
@@ -1508,6 +1509,9 @@ internal fun resolveLabyrinthBattleFailureAndEndConfirmation(
         ) && !(
         classified.state == LabyrinthEntryPageState.BATTLE_RESULT &&
             anchorScores[EntryAnchorId.BATTLE_RESULT_NEXT_BUTTON] >= BATTLE_RESULT_PROTECT_SCORE
+        ) && !(
+        classified.state == LabyrinthEntryPageState.BATTLE_IN_PROGRESS &&
+            anchorScores[EntryAnchorId.BATTLE_IN_PROGRESS_MENU_BUTTON] >= BATTLE_IN_PROGRESS_PROTECT_SCORE
         ) && !(
         detectedFailure.layout == LabyrinthBattleFailureLayout.TWO_BUTTON &&
             maxOf(

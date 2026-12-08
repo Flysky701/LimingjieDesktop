@@ -509,6 +509,78 @@ class DesktopGraphIntegrationTest {
         } finally { withTimeout(15_000) { graph.shutdown() } }
     }
 
+    @Test fun batchFailureSurfacesToUserLogAndForegroundLossExposesDiagnosticsAndBackoff() = runBlocking {
+        val fake = FixtureDevice(1920, 1080, IntArray(1920 * 1080))
+        val graph = DesktopAppGraph(directory.root.toPath().resolve("observability"), suppliedDevice = fake, startupUpdates = false)
+        try {
+            graph.connectDevice("fixture-only")
+            graph.database.accountDao().insert(
+                AccountEntity(
+                    alias = "obs-account",
+                    serverId = GameServer.CN_BILIBILI.storageId,
+                    gameUid = null,
+                    credentialKey = "synthetic-obs",
+                    isSelected = true,
+                    createdAt = 1,
+                    updatedAt = 1,
+                ),
+            )
+            withTimeout(5_000) {
+                while (graph.selectedGameServer != GameServer.CN_BILIBILI) delay(20)
+            }
+
+            // 1. Batch FAILED outcome must be logged to UserLog instead of halting silently.
+            val stateField = graph.labyrinthBatchController.javaClass.getDeclaredField("_state").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val batchState = stateField.get(graph.labyrinthBatchController)
+                as MutableStateFlow<com.landosol.toolbox.labyrinth.batch.LabyrinthBatchCheckpoint?>
+            batchState.value = com.landosol.toolbox.labyrinth.batch.LabyrinthBatchCheckpoint(
+                batchId = "fail-log-test",
+                accountId = 1L,
+                goals = listOf(com.landosol.toolbox.labyrinth.batch.LabyrinthBatchGoal(6, 1, com.landosol.toolbox.labyrinth.batch.LabyrinthBatchGoalMode.CLEARS)),
+                stage = com.landosol.toolbox.labyrinth.batch.LabyrinthBatchStage.FAILED,
+                currentDifficulty = 5,
+                message = "状态预算超限，保留当前开局",
+                updatedAt = 1L,
+            )
+            withTimeout(3_000) {
+                while (!graph.log.text().contains("批量任务已停止：状态预算超限，保留当前开局")) delay(20)
+            }
+
+            // 2. Foreground loss must be reflected in environment.json and back off capture interval to 500ms.
+            fake.foreground = "com.android.launcher3"
+            val envJson = ZipInputStream(graph.exportDiagnosticZip().inputStream()).use { zip ->
+                var content: String? = null
+                while (true) {
+                    val entry = zip.nextEntry ?: break
+                    if (entry.name == "environment.json") {
+                        content = zip.readBytes().decodeToString()
+                        break
+                    }
+                }
+                requireNotNull(content)
+            }
+            val env = Json.parseToJsonElement(envJson).jsonObject.getValue("desktop").jsonObject
+            assertEquals("com.android.launcher3", env.getValue("foregroundPackage").jsonPrimitive.content)
+            assertEquals(GameServer.CN_BILIBILI.packageName, env.getValue("targetPackage").jsonPrimitive.content)
+
+            val session = graph.automationSessionManager.start(AutomationMode.LABYRINTH, dryRun = false) as AutomationSessionStartResult.Started
+            val registered = CaptureFrameBus.register("obs-test") { }
+                as com.landosol.toolbox.automation.capture.CaptureFrameRegistrationResult.Registered
+            try {
+                val intervalMethod = graph.javaClass.getDeclaredMethod("adaptiveCaptureIntervalMillis").apply { isAccessible = true }
+                assertEquals(500L, intervalMethod.invoke(graph))
+                fake.foreground = GameServer.CN_BILIBILI.packageName
+                assertNotEquals(500L, intervalMethod.invoke(graph))
+            } finally {
+                CaptureFrameBus.unregister(registered.lease)
+                graph.automationSessionManager.stop(session.session.id)
+            }
+        } finally {
+            withTimeout(15_000) { graph.shutdown() }
+        }
+    }
+
     /** Map and expected route copied from the upstream workflow test; only network I/O is fake. */
     private class RerollApi : LabyrinthApi {
         val retired = mutableListOf<Long>()

@@ -133,7 +133,10 @@ internal fun RunConsole(
                                 }",
                                 style = MaterialTheme.typography.titleMedium,
                             )
-                            BatchStages(cp.stage, s.overlay?.paused == true)
+                            val resumablePause = cp.stage == LabyrinthBatchStage.PAUSED &&
+                                cp.currentRunOutcome == LabyrinthRunOutcome.ABORTED_UNKNOWN &&
+                                cp.currentEnterId != null
+                            BatchStages(cp.stage, s.overlay?.paused == true, resumablePause = resumablePause)
                             if (cp.stage == LabyrinthBatchStage.REROLLING) {
                                 (s.task.progress ?: cp.message)?.let { Text(it, color = Muted, style = MaterialTheme.typography.bodySmall) }
                             }
@@ -156,6 +159,14 @@ internal fun RunConsole(
                                 if (target == "Run") select(DesktopTask.RECOGNIZE) else navigate(Page.valueOf(target))
                             },
                             onExportDiagnostics = ::exportDiagnostics,
+                            resumeHint = if (s.batch?.stage == LabyrinthBatchStage.PAUSED &&
+                                s.batch.currentRunOutcome == LabyrinthRunOutcome.ABORTED_UNKNOWN &&
+                                s.batch.currentEnterId != null
+                            ) {
+                                "本局仍保留：点「开始 F5」将先通过协议核对当前对局状态，一致则直接继续当前对局（不重开）"
+                            } else {
+                                null
+                            },
                         )
                     }
 
@@ -709,7 +720,11 @@ internal fun ConsoleCard(title: String, modifier: Modifier = Modifier, action: (
 }
 
 @Composable
-internal fun BatchStages(stage: LabyrinthBatchStage, paused: Boolean) {
+internal fun BatchStages(
+    stage: LabyrinthBatchStage,
+    paused: Boolean,
+    resumablePause: Boolean = false,
+) {
     val names = listOf("刷开局", "重置会话", "执行中", "记录结果")
     val current = when (stage) {
         LabyrinthBatchStage.REROLLING -> 0
@@ -740,7 +755,11 @@ internal fun BatchStages(stage: LabyrinthBatchStage, paused: Boolean) {
         Text(
             when (stage) {
                 LabyrinthBatchStage.COMPLETED -> "全部目标已完成"
-                LabyrinthBatchStage.PAUSED -> "批量任务已停止 / 暂停"
+                LabyrinthBatchStage.PAUSED -> if (resumablePause) {
+                    "已暂停：再点一次「开始批量执行」将核对协议状态并继续当前对局"
+                } else {
+                    "批量任务已停止 / 暂停"
+                }
                 LabyrinthBatchStage.FAILED -> "批量任务已停止"
                 else -> "等待开始"
             },
@@ -755,6 +774,7 @@ internal fun StopReasonCard(
     info: StopExplanation,
     onNavigate: (String) -> Unit,
     onExportDiagnostics: (() -> Unit)? = null,
+    resumeHint: String? = null,
 ) {
     var details by remember(info) { mutableStateOf(false) }
     val tone = if (info.title.contains("手动停止")) StatusTone.NEUTRAL else StatusTone.ERROR
@@ -772,6 +792,9 @@ internal fun StopReasonCard(
             }
             Text(info.reason, style = MaterialTheme.typography.bodyMedium)
             Text(info.advice, color = Muted, style = MaterialTheme.typography.bodySmall)
+            resumeHint?.let {
+                Text(it, color = fg, style = MaterialTheme.typography.bodySmall)
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 TextButton(onClick = { onNavigate(info.destination) }) { Text(info.action) }
                 TextButton(onClick = { details = !details }) { Text(if (details) "收起详情" else "详情") }

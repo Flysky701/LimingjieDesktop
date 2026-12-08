@@ -327,9 +327,18 @@ class DesktopAppGraph(
             lastObservedPageState = null
             return 350L
         }
-        val activeMode = automationSessionManager.currentSnapshot()?.mode
+        val activeSession = automationSessionManager.currentSnapshot()
+        val activeMode = activeSession?.mode
         if (activeMode != null && activeMode != com.landosol.toolbox.automation.AutomationMode.LABYRINTH) {
             lastObservedPageState = null
+        }
+        if (activeSession?.mode == com.landosol.toolbox.automation.AutomationMode.LABYRINTH &&
+            !activeSession.dryRun
+        ) {
+            val target = gamePackageName
+            if (target != null && device.foregroundPackage != target) {
+                return 500L
+            }
         }
         if (lastObservedPageState == com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState.BATTLE_IN_PROGRESS) {
             return 350L
@@ -376,6 +385,8 @@ class DesktopAppGraph(
                 put("captureRunning", CaptureStateRegistry.isActive())
                 put("touchReady", ready?.touchReady ?: false)
                 put("awake", ready?.awake ?: false)
+                put("foregroundPackage", device.foregroundPackage)
+                put("targetPackage", gamePackageName)
                 put("lastFrameMillis", lastCapturedFrameMillis)
                 put("screenshotP95Millis", ready?.timing?.firstOrNull { it.mode == ready.selectedMode }?.p95Millis ?: 0)
             }
@@ -565,6 +576,7 @@ class DesktopAppGraph(
             var lastPage: LabyrinthEntryPageState? = null
             var lastActionCount = -1
             var lastMessage: String? = null
+            var waitingForForeground = false
             labyrinthEntryRecognitionSession.state.collect { state ->
                 val page = state.lastResult?.observation?.state
                 if (state.running && page != null && page != lastPage) {
@@ -579,6 +591,23 @@ class DesktopAppGraph(
                     if (label != null) log.add("执行操作：$label")
                 } else if (state.actionCount == 0) {
                     lastActionCount = 0
+                }
+                val isWaitingForForeground = state.running && !state.paused &&
+                    state.message == "游戏不在前台，保持会话并等待返回"
+                if (isWaitingForForeground && !waitingForForeground) {
+                    waitingForForeground = true
+                    val actual = device.foregroundPackage ?: "未检测到"
+                    val expected = gamePackageName ?: "未知"
+                    log.add(
+                        "游戏不在前台（当前前台：$actual，目标：$expected），保持会话并等待返回",
+                        kind = UserLogKind.WARNING,
+                    )
+                } else if (!isWaitingForForeground && waitingForForeground) {
+                    waitingForForeground = false
+                    val expected = gamePackageName
+                    if (state.running && !state.paused && expected != null && device.foregroundPackage == expected) {
+                        log.add("游戏已返回前台，恢复识别与执行", kind = UserLogKind.KEY)
+                    }
                 }
                 val message = state.message?.takeIf { it.isNotBlank() }
                 if (message != null && message != lastMessage) {
@@ -1225,6 +1254,11 @@ class DesktopAppGraph(
                     opening: com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpening,
                 ) = labyrinthController.verifyReusableOpeningForBatch(accountId, opening)
 
+                override suspend fun verifyResumableRun(
+                    accountId: Long,
+                    opening: com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpening,
+                ) = labyrinthController.verifyResumableRunForBatch(accountId, opening)
+
                 override suspend fun invalidateClientSessionAndReturn(accountId: Long):
                     com.landosol.toolbox.labyrinth.batch.LabyrinthBatchInvalidationResult {
                     fun failure(detail: String) =
@@ -1290,6 +1324,41 @@ class DesktopAppGraph(
                 ) = labyrinthBatchCheckpointStore.save(checkpoint)
             },
         ).also { controller ->
+            // Surface terminal batch outcomes to UserLog / process.log so halted rerolls are never silent.
+            autoRunScope.launch {
+                var lastTerminal: Triple<String, com.landosol.toolbox.labyrinth.batch.LabyrinthBatchStage, String>? = null
+                controller.state.collect { checkpoint ->
+                    if (checkpoint == null) {
+                        lastTerminal = null
+                        return@collect
+                    }
+                    val stage = checkpoint.stage
+                    val detail = checkpoint.message?.takeIf { it.isNotBlank() } ?: stage.name
+                    val key = Triple(checkpoint.batchId, stage, detail)
+                    if (key == lastTerminal) return@collect
+                    when (stage) {
+                        com.landosol.toolbox.labyrinth.batch.LabyrinthBatchStage.FAILED -> {
+                            lastTerminal = key
+                            val halt = controller.haltReason.value
+                            AppLogger.w("LabyrinthBatch", "batch=${checkpoint.batchId} stage=FAILED halt=$halt message=$detail")
+                            log.add("批量任务已停止：$detail", error = true)
+                        }
+                        com.landosol.toolbox.labyrinth.batch.LabyrinthBatchStage.PAUSED -> {
+                            lastTerminal = key
+                            val halt = controller.haltReason.value
+                            if (halt != com.landosol.toolbox.labyrinth.batch.LabyrinthBatchHaltReason.USER_STOPPED) {
+                                AppLogger.w("LabyrinthBatch", "batch=${checkpoint.batchId} stage=PAUSED halt=$halt message=$detail")
+                                log.add("批量任务已暂停：$detail", kind = UserLogKind.WARNING)
+                            }
+                        }
+                        com.landosol.toolbox.labyrinth.batch.LabyrinthBatchStage.COMPLETED -> {
+                            lastTerminal = key
+                            log.add("批量任务已完成：$detail", kind = UserLogKind.KEY)
+                        }
+                        else -> Unit
+                    }
+                }
+            }
             // Environment loss must pause the batch without widening any action (§18).
             autoRunScope.launch {
                 CaptureStateRegistry.observe().collect { state ->
@@ -1386,14 +1455,41 @@ class DesktopAppGraph(
             currentCoroutineContext().ensureActive()
             resolutionGuard.beforeClientReset()?.let { error(it) }
             log.add(if (wasRunning) "批量启动前已关闭 PCR：$targetPackage" else "PCR 未运行，继续准备批量任务：$targetPackage", kind = UserLogKind.KEY)
+            gameClientHardCloseLedger.clear()
+            gameClientHardCloseLedger.issue(id, targetPackage)
+            batchPreparedClient = id to targetPackage
+            val pausedCheckpoint = labyrinthBatchController.state.value
+            if (pausedCheckpoint?.stage == com.landosol.toolbox.labyrinth.batch.LabyrinthBatchStage.PAUSED &&
+                pausedCheckpoint.currentRunOutcome == com.landosol.toolbox.labyrinth.batch.LabyrinthRunOutcome.ABORTED_UNKNOWN &&
+                pausedCheckpoint.accountId == id &&
+                pausedCheckpoint.currentGuildId == goals.first().guildId &&
+                pausedCheckpoint.currentDifficulty == ui.selectedDifficulty
+            ) {
+                when (val resumed = labyrinthBatchController.resumePausedRun(id, goals.first().guildId, ui.selectedDifficulty)) {
+                    com.landosol.toolbox.labyrinth.batch.LabyrinthBatchResumeRunResult.Resumed -> {
+                        log.add(
+                            "协议已确认同一对局，继续当前对局：${pausedCheckpoint.currentGuildId}（第 ${pausedCheckpoint.runsStarted} 局，不重新筛图）",
+                            kind = UserLogKind.KEY,
+                        )
+                        return@launch
+                    }
+                    is com.landosol.toolbox.labyrinth.batch.LabyrinthBatchResumeRunResult.Stale -> {
+                        log.add("上次暂停对局状态已变化（${resumed.reason}），改为正常开局", kind = UserLogKind.WARNING)
+                    }
+                    is com.landosol.toolbox.labyrinth.batch.LabyrinthBatchResumeRunResult.Failed -> {
+                        resolutionGuard.disarm()
+                        batchPreparedClient = null
+                        gameClientHardCloseLedger.clear()
+                        captureService.stop("恢复暂停对局失败：${resumed.reason}")
+                        return@launch
+                    }
+                }
+            }
             val reusableOpening = labyrinthController.consumeReusableOpeningForBatch(
                 expectedGuildId = goals.first().guildId,
                 expectedDifficulty = ui.selectedDifficulty,
             )
             val batchId = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.ROOT).format(java.util.Date())
-            gameClientHardCloseLedger.clear()
-            gameClientHardCloseLedger.issue(id, targetPackage)
-            batchPreparedClient = id to targetPackage
             labyrinthBatchController.start(
                 batchId = batchId,
                 accountId = id,
@@ -1401,11 +1497,14 @@ class DesktopAppGraph(
                 difficulty = ui.selectedDifficulty,
                 reusableOpening = reusableOpening,
             )
-            if (labyrinthBatchController.state.value?.stage !in ACTIVE_BATCH_STAGES) {
+            val settledBatch = labyrinthBatchController.state.value
+            if (settledBatch?.stage !in ACTIVE_BATCH_STAGES) {
                 resolutionGuard.disarm()
                 batchPreparedClient = null
                 gameClientHardCloseLedger.clear()
-                captureService.stop("批量任务未进入执行状态")
+                val stopReason = settledBatch?.message?.takeIf { it.isNotBlank() }?.let { "批量任务未进入执行状态：$it" }
+                    ?: "批量任务未进入执行状态"
+                captureService.stop(stopReason)
             }
           } catch (cancelled: CancellationException) {
               if (batchPreparedClient != null) gameClientHardCloseLedger.clear()

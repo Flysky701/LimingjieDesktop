@@ -866,4 +866,39 @@ class GameSessionResetWorkflowTest {
             session.stop()
         }
     }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun `waiting login relaunches client every 60s up to max attempts while unobserved and stops once observed`() = runTest {
+        val backend = FakeBackend(kind = ClientTerminationKind.FORCE_STOP)
+        val logs = mutableListOf<String>()
+        val planner = LabyrinthEntryActionPlanner(LabyrinthEntryActionPlannerConfig(stableFrames = 1))
+        val session = expiryWorkflow(
+            backend = backend,
+            planner = planner,
+            debugLog = logs::add,
+        )
+        try {
+            val started = session.start(clientHardClosed = true) as GameSessionResetStartResult.Started
+            testScheduler.runCurrent()
+            assertEquals(GameSessionResetStage.WAITING_LOGIN, session.state.value.stage)
+            // Initial cold start triggered 1 relaunch; 59s later no retry yet.
+            assertEquals(1, backend.relaunchCalls)
+            testScheduler.advanceTimeBy(59_000L)
+            assertEquals(1, backend.relaunchCalls)
+
+            // Crossing 60s triggers retry #1.
+            testScheduler.advanceTimeBy(2_000L)
+            assertEquals(2, backend.relaunchCalls)
+            assertTrue(logs.any { it.startsWith("login-relaunch attempt=1") })
+
+            // Once a foreground game frame is observed, further 60s intervals must not relaunch again.
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.TITLE_WAITING_TAP), planner)
+            testScheduler.runCurrent()
+            testScheduler.advanceTimeBy(70_000L)
+            assertEquals(2, backend.relaunchCalls)
+        } finally {
+            session.stop()
+        }
+    }
 }
