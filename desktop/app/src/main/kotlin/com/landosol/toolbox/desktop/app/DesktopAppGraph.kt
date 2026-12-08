@@ -1312,6 +1312,21 @@ class DesktopAppGraph(
                 frozenPackage == targetPackage && gamePackageName == targetPackage) {
                 "账号服务器与游戏客户端尚未同步，请重新启动批量任务"
             }
+            // 识别类停机后游戏内对局仍然存活：优先接管当前对局，不关闭客户端、不重新筛图。
+            val pausedCheckpoint = labyrinthBatchController.state.value
+            if (pausedCheckpoint?.stage == com.landosol.toolbox.labyrinth.batch.LabyrinthBatchStage.PAUSED &&
+                pausedCheckpoint.currentRunOutcome == com.landosol.toolbox.labyrinth.batch.LabyrinthRunOutcome.ABORTED_UNKNOWN
+            ) {
+                val resumed = labyrinthBatchController.resumePausedRun()
+                if (resumed) {
+                    log.add(
+                        "已恢复当前对局：${pausedCheckpoint.currentGuildId ?: 0}（第 ${pausedCheckpoint.runsStarted} 局，不重置客户端）",
+                        kind = UserLogKind.KEY,
+                    )
+                    return@launch
+                }
+                log.add("恢复当前对局失败，改为重新开局", true)
+            }
             val wasRunning = prepareBatchClient(actionDevice, targetPackage)
             currentCoroutineContext().ensureActive()
             resolutionGuard.beforeClientReset()?.let { error(it) }

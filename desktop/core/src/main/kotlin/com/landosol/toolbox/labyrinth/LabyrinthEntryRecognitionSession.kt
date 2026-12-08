@@ -1113,6 +1113,8 @@ class LabyrinthEntryRecognitionSession(
     /** 本局最近一次非空角色池；新局开始时清空，仅用于防止状态层被空快照误覆盖后编队直接判负。 */
     @Volatile
     private var lastKnownJoinedCharacters: List<LabyrinthJoinedCharacter> = emptyList()
+    /** 已按高置信视觉证据强制点击过的类型冲突目标；每个节点只强制一次，避免反复误点。 */
+    private val forcedTypeConflictClicks = mutableSetOf<Long>()
     @Volatile
     private var battleTeamScrollActions = 0
     private val battleRosterSearch = LabyrinthBattleRosterSearch()
@@ -3289,6 +3291,7 @@ class LabyrinthEntryRecognitionSession(
         nodeEvidenceFrameWidth = 0
         nodeEvidenceFrameHeight = 0
         nodeConflictRecovery.reset()
+        synchronized(forcedTypeConflictClicks) { forcedTypeConflictClicks.clear() }
         resetBattleWait()
         resetExEncounter()
         pendingLedgerUnit = null
@@ -10351,6 +10354,7 @@ class LabyrinthEntryRecognitionSession(
         nodeEvidenceFrameWidth = 0
         nodeEvidenceFrameHeight = 0
         nodeConflictRecovery.reset()
+        synchronized(forcedTypeConflictClicks) { forcedTypeConflictClicks.clear() }
         resetBattleWait()
         resetExEncounter()
         pendingLedgerUnit = null
@@ -10804,6 +10808,31 @@ class LabyrinthEntryRecognitionSession(
                 // watching the same bad crop forever.
                 nodeErrorStreak++
                 publishRouteProgress(sessionId, session, nextLabel = label, nextRect = action.screenRect)
+                // 高置信度（>=0.90）可点击目标：按视觉节点强制点击一次，点进去后按真实页面
+                // 校正；否则会在"协议类型 vs 视觉类型"的确认上扫图耗尽后整局停机。
+                val forceClick = !_state.value.dryRun && action.confidence >= 0.90 &&
+                    synchronized(forcedTypeConflictClicks) { forcedTypeConflictClicks.add(action.blockId) }
+                if (forceClick) {
+                    nodeLog(
+                        "node-decision TYPE_CONFLICT force-click target=$label detected=$detected " +
+                            "confidence=${"%.3f".format(action.confidence)} rect=${action.screenRect}",
+                        warning = true,
+                    )
+                    onNodeClickPlanned(
+                        sessionId = sessionId,
+                        session = session,
+                        action = NodeAction.ClickNode(
+                            blockId = action.blockId,
+                            blockType = action.detectedBlockType,
+                            screenRect = action.screenRect,
+                        ),
+                        frameWidth = frameWidth,
+                        frameHeight = frameHeight,
+                        timestampMillis = timestampMillis,
+                        viewportSignature = viewportSignature,
+                    )
+                    return
+                }
                 val message = "节点类型待复核：视觉$detected / 路线$label，正在结合路线与当前画面自恢复"
                 if (activeSessionId == sessionId) {
                     _state.value = _state.value.copy(message = message)

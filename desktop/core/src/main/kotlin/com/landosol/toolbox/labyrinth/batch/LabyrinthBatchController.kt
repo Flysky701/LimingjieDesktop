@@ -162,8 +162,29 @@ class LabyrinthBatchController(
         if (_state.value?.stage in ACTIVE_STAGES) return false
         _haltReason.value = null
         when (checkpoint.stage) {
+            LabyrinthBatchStage.PAUSED -> {
+                // A recognition stall leaves the in-game run alive: re-attach instead of reroll.
+                if (checkpoint.currentRunOutcome == LabyrinthRunOutcome.ABORTED_UNKNOWN &&
+                    checkpoint.currentGuildId != null && checkpoint.currentRunId != null
+                ) {
+                    val resumed = checkpoint.copy(
+                        stage = LabyrinthBatchStage.RUNNING_LABYRINTH,
+                        currentRunOutcome = null,
+                        message = "恢复当前对局：${checkpoint.currentGuildId}",
+                        updatedAt = clock(),
+                    )
+                    persist(resumed)
+                    val started = ports.startRun(resumed.accountId, checkpoint.currentGuildId, checkpoint.currentRunId)
+                    if (!started) halt(resumed, LabyrinthBatchHaltReason.RUN_START_FAILED, "无法恢复当前对局")
+                    started
+                } else {
+                    val next = checkpoint.advanceGoal(clock())
+                    persist(next)
+                    if (next.stage != LabyrinthBatchStage.COMPLETED) runCycle(next)
+                    true
+                }
+            }
             LabyrinthBatchStage.IDLE,
-            LabyrinthBatchStage.PAUSED,
             LabyrinthBatchStage.RECORDING_RESULT,
             -> {
                 val next = checkpoint.advanceGoal(clock())
@@ -196,6 +217,33 @@ class LabyrinthBatchController(
         }
     }
 
+    /**
+     * Re-attaches the recognition session to the still-alive in-game run after a recognisable
+     * fatal stall. Unlike [resume] it never rerolls and never invalidates the client: the game
+     * keeps the current map, roster and relics, and the run session resumes from the saved run
+     * snapshot at the last confirmed node.
+     */
+    suspend fun resumePausedRun(): Boolean = mutex.withLock {
+        val current = _state.value ?: return@withLock false
+        if (current.stage != LabyrinthBatchStage.PAUSED) return@withLock false
+        if (current.currentRunOutcome != LabyrinthRunOutcome.ABORTED_UNKNOWN) return@withLock false
+        val guildId = current.currentGuildId ?: return@withLock false
+        val runId = current.currentRunId ?: return@withLock false
+        _haltReason.value = null
+        val checkpoint = current.copy(
+            stage = LabyrinthBatchStage.RUNNING_LABYRINTH,
+            currentRunOutcome = null,
+            message = "恢复当前对局：$guildId",
+            updatedAt = clock(),
+        )
+        persist(checkpoint)
+        val started = ports.startRun(checkpoint.accountId, guildId, runId)
+        if (!started) {
+            halt(checkpoint, LabyrinthBatchHaltReason.RUN_START_FAILED, "无法恢复当前对局")
+        }
+        started
+    }
+
     /** Delivered by the single-run FSM when a run ends. Idempotent on runId. */
     suspend fun onRunTerminal(event: LabyrinthRunTerminalEvent) = mutex.withLock {
         val current = _state.value ?: return@withLock
@@ -210,7 +258,20 @@ class LabyrinthBatchController(
 
         when (event) {
             is LabyrinthRunTerminalEvent.UserStopped -> halt(recorded, LabyrinthBatchHaltReason.USER_STOPPED, "用户停止")
-            is LabyrinthRunTerminalEvent.FatalUnknown -> halt(recorded, LabyrinthBatchHaltReason.FATAL_RUN, event.reason)
+            is LabyrinthRunTerminalEvent.FatalUnknown -> {
+                // Most fatal events are recognition stalls (node type conflicts, unrecognized
+                // pages) while the in-game run is still alive. Pausing keeps the run resumable
+                // instead of discarding the whole opening; resumePausedRun() re-attaches the
+                // recognition session without rerolling or invalidating the client.
+                _haltReason.value = LabyrinthBatchHaltReason.FATAL_RUN
+                persist(
+                    recorded.copy(
+                        stage = LabyrinthBatchStage.PAUSED,
+                        message = "已暂停（可恢复）：${event.reason}",
+                        updatedAt = clock(),
+                    ),
+                )
+            }
             is LabyrinthRunTerminalEvent.RetiredScoreTarget -> {
                 val updated = recorded.copy(message = "未达刷分目标撤退：${event.reason}")
                 val advanced = updated.advanceGoal(clock())

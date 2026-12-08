@@ -740,7 +740,7 @@ internal fun BatchStages(stage: LabyrinthBatchStage, paused: Boolean) {
         Text(
             when (stage) {
                 LabyrinthBatchStage.COMPLETED -> "全部目标已完成"
-                LabyrinthBatchStage.PAUSED -> "批量任务已停止 / 暂停"
+                LabyrinthBatchStage.PAUSED -> "已暂停：再点一次「开始批量执行」可继续当前对局（不重开）"
                 LabyrinthBatchStage.FAILED -> "批量任务已停止"
                 else -> "等待开始"
             },
