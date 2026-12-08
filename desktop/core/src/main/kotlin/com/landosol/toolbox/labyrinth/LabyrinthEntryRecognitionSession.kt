@@ -1110,6 +1110,9 @@ class LabyrinthEntryRecognitionSession(
     private var pendingBattleCharacterToggle: PendingBattleCharacterToggle? = null
     @Volatile
     private var unavailableBattleCharacterIds = emptySet<String>()
+    /** 本局最近一次非空角色池；新局开始时清空，仅用于防止状态层被空快照误覆盖后编队直接判负。 */
+    @Volatile
+    private var lastKnownJoinedCharacters: List<LabyrinthJoinedCharacter> = emptyList()
     @Volatile
     private var battleTeamScrollActions = 0
     private val battleRosterSearch = LabyrinthBattleRosterSearch()
@@ -1914,6 +1917,7 @@ class LabyrinthEntryRecognitionSession(
                 listOfNotNull(executionGateMessage, "路线自动执行已启动，等待游戏切到前台").joinToString("；")
             },
         )
+        lastKnownJoinedCharacters = resumed?.joinedCharacters.orEmpty()
         if (!dryRun && resumed != null) {
             val node = currentLedgerNode()
             lastEventChoiceOnBlock = restoredLedgerChoice(node?.blockId)
@@ -4073,6 +4077,8 @@ class LabyrinthEntryRecognitionSession(
                         joinedCharacters = snapshot?.joinedCharacters.orEmpty(),
                         observedRelics = snapshot?.observedRelics ?: grants,
                     )
+                    // 新局开场（初始选角）明确清空旧局角色记忆，避免跨局兜底。
+                    lastKnownJoinedCharacters = emptyList()
                     true
                 }
             } catch (failure: Exception) {
@@ -4218,9 +4224,12 @@ class LabyrinthEntryRecognitionSession(
                         pendingAcquiredCharacterId = pendingAcquiredCharacterIds.firstOrNull()
                     }
                 }
+                val nextJoined = snapshot?.joinedCharacters ?: LabyrinthRosterMerger.merge(
+                    _state.value.joinedCharacters, characters, timestampMillis, labyrinthRosterReplacesExisting(result, reconciled))
+                // 空快照不覆盖最近一次非空角色池：状态层偶发清空不应被当作"本局没有角色"的证据。
+                if (nextJoined.isNotEmpty()) lastKnownJoinedCharacters = nextJoined
                 _state.value = _state.value.copy(
-                    joinedCharacters = snapshot?.joinedCharacters ?: LabyrinthRosterMerger.merge(
-                        _state.value.joinedCharacters, characters, timestampMillis, labyrinthRosterReplacesExisting(result, reconciled)),
+                    joinedCharacters = nextJoined,
                     observedRelics = snapshot?.observedRelics ?: LabyrinthRelicMerger.merge(_state.value.observedRelics, relics, timestampMillis),
                     pendingAcquiredCharacterId = pendingAcquiredCharacterId,
                 )
@@ -5266,11 +5275,19 @@ class LabyrinthEntryRecognitionSession(
         } else {
             1
         }
-        val acquiredCharacterIds = current.joinedCharacters
+        // 状态层被空快照覆盖时用本局最近一次非空角色池兜底，避免"有角色却报没有角色"直接判负。
+        val rosterForPlanning = current.joinedCharacters.ifEmpty { lastKnownJoinedCharacters }
+        val acquiredCharacterIds = rosterForPlanning
             .map(LabyrinthJoinedCharacter::characterId)
             .map(::canonicalLabyrinthRoleId)
             .distinct()
-        val usedCharacterIds = committedBossCharacterIds()
+        // 普通战没有多队共享角色池：committedBattleCharacterIds 只在 Boss 多队里避免重复。
+        // 若普通战也按它过滤，开战点击未被游戏收下、画面弹回编队页的重试帧会拿到空角色池并直接判负。
+        val usedCharacterIds = if (currentCombatContext?.kind == LabyrinthCombatKind.BOSS) {
+            committedBossCharacterIds()
+        } else {
+            emptySet()
+        }
         val unresponsiveIds = unavailableBattleCharacterIds
         val eligibleCharacterIds = acquiredCharacterIds.filterNot { it in usedCharacterIds || it in unresponsiveIds }
         val autoDowngradeBossMaxTeams = if (
@@ -9454,6 +9471,8 @@ class LabyrinthEntryRecognitionSession(
         }
         lastBattleTeamRecommendationKey = null
         lastBattleTeamSelectionPlanLog = null
+        // 这是有扫描证据的排除，同步更新兜底记忆（包括排除到空）。
+        lastKnownJoinedCharacters = remaining
         _state.value = current.copy(
             joinedCharacters = remaining,
             battleTeamRecommendation = null,
