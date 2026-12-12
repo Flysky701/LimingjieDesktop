@@ -675,7 +675,7 @@ internal fun labyrinthGenericConfirmDialogRect(
     // 干扰：压暗的编组页可能被判成「单按钮确认弹窗」，把点击派发到弹窗2「确认」的位置上，从而
     // 绕过「先弹窗2 再判弹窗1」那条判态顺序。窄排除：只在观测确实给出弹窗 stage 时
     // 生效；stage 为 null（真实的会话失效弹窗、事件后的单按钮确认弹窗）时本函数逐字不变。
-    if (result.specialEquipment?.stage != null) return null
+    if (result.specialEquipment?.stage != null || result.characterDetailConfirmRect != null) return null
     // 「遗物效果结果」 proves its own identity, so it is resolved before any of the guards below
     // and regardless of which page won the classifier.
     //

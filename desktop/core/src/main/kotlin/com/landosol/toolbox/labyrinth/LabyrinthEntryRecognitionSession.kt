@@ -1631,6 +1631,8 @@ class LabyrinthEntryRecognitionSession(
     @Volatile
     private var lastEffectiveCharacterScanActionAt = Long.MIN_VALUE
     @Volatile
+    private var lastBattleRosterSwipeAt: Long? = null
+    @Volatile
     private var effectiveCharacterUnsafeStartedAt = Long.MIN_VALUE
     @Volatile
     private var effectiveCharacterScanSkippedUnsafe = false
@@ -4344,6 +4346,9 @@ class LabyrinthEntryRecognitionSession(
         val previous = lastObservedPageState
         if (previous == pageState) return
         lastObservedPageState = pageState
+        if (pageState != LabyrinthEntryPageState.BATTLE_TEAM_SELECTION && pageState != LabyrinthEntryPageState.UNKNOWN) {
+            lastBattleRosterSwipeAt = null
+        }
 
         if (pageState != LabyrinthEntryPageState.NODE_SELECTION) {
             finalBossLocalizationStartedAt = Long.MIN_VALUE
@@ -4551,34 +4556,17 @@ class LabyrinthEntryRecognitionSession(
                             return
                         }
                         val toTop = searchDecision == LabyrinthBattleRosterSearchDecision.TO_TOP
-                        // Match the normal roster-search gesture: the Boss editor has a shorter
-                        // viewport, so use a smaller drag there and keep at least one full card
-                        // height overlapped between consecutive captures.  Without this, the old
-                        // 0.67H -> 0.43H drag could move ~259 px on a 1080p frame while the Boss
-                        // viewport is only ~386 px tall, leaving less than one ~195 px card of
-                        // overlap and making a skipped row possible if the list moves as far as
-                        // the gesture.
-                        val upper = ScreenPoint(
-                            frameWidth * 0.75f,
-                            frameHeight * if (observation.bossTeamIndex != null) 0.50f else 0.43f,
-                        )
-                        val lower = ScreenPoint(frameWidth * 0.75f, frameHeight * 0.67f)
+                        val step = labyrinthBattleRosterScrollStep(
+                            observation, frameWidth, frameHeight,
+                            if (toTop) LabyrinthBattleRosterScrollDirection.TO_TOP else LabyrinthBattleRosterScrollDirection.NEXT_PAGE,
+                        ) ?: return
                         dispatchEffectiveCharacterScanAction(
                             sessionId = sessionId,
                             label = if (toTop) "有效效果扫描：返回列表顶部" else "有效效果扫描：查看下一页",
-                            action = AutomationAction.Swipe(
-                                start = if (toTop) upper else lower,
-                                end = if (toTop) lower else upper,
-                                durationMillis = EFFECTIVE_SCAN_SCROLL_DURATION_MILLIS,
-                            ),
+                            action = step.action,
                             timestampMillis = timestampMillis,
-                            scrollDirection = if (toTop) {
-                                LabyrinthBattleRosterScrollDirection.TO_TOP
-                            } else {
-                                LabyrinthBattleRosterScrollDirection.NEXT_PAGE
-                            },
-                            scrollOriginPosition = observation.scrollbar.position
-                                .takeIf { it.isFinite() && it in 0.0..1.0 } ?: 0.5,
+                            scrollDirection = step.scrollDirection,
+                            scrollOriginPosition = step.scrollOriginPosition,
                         )
                     }
                 }
@@ -4643,6 +4631,7 @@ class LabyrinthEntryRecognitionSession(
             }
             when (result) {
                 is AutomationActionResult.Executed -> if (activeSessionId == sessionId) {
+                    lastBattleRosterSwipeAt = if (scrollDirection != null) clock() else null
                     if (scrollDirection != null && scrollOriginPosition != null) {
                         effectiveRosterSearch.recordExecutedScroll(scrollDirection, scrollOriginPosition)
                         // Give each newly exposed viewport its own short recognition grace period.
@@ -7949,6 +7938,14 @@ class LabyrinthEntryRecognitionSession(
 
             LabyrinthEntryPageState.UNKNOWN -> when {
                 labyrinthHasBattleControls(result) -> null
+                result.characterDetailConfirmRect != null -> {
+                    // Only undo an accidental long press from our own recent roster swipe.
+                    val swipeAt = lastBattleRosterSwipeAt
+                    if (swipeAt != null && timestampMillis - swipeAt in 1L..ROSTER_DETAIL_RECOVERY_MILLIS) {
+                        LabyrinthPostEntryTapPlan(LabyrinthPostEntryActionKind.CONFIRM_GENERIC_DIALOG,
+                            "关闭编组滑动后打开的角色详情", result.characterDetailConfirmRect)
+                    } else null
+                }
                 else -> {
                     val bossNext = labyrinthBossSettlementNextButtonRect(
                         pageState = pageState,
@@ -9316,6 +9313,7 @@ class LabyrinthEntryRecognitionSession(
             when (actionResult) {
                 is AutomationActionResult.Executed -> if (activeSessionId == sessionId) {
                     tabReceipt?.inputFinished(clock())
+                    lastBattleRosterSwipeAt = if (step.kind == LabyrinthBattleTeamExecutionKind.SCROLL_CHARACTERS) clock() else null
                     if (step.kind.isCharacterToggle) {
                         pendingBattleCharacterToggle = PendingBattleCharacterToggle(step, clock(), membershipBefore)
                     }
@@ -9519,6 +9517,7 @@ class LabyrinthEntryRecognitionSession(
         effectiveCharacterUnsafeStartedAt = Long.MIN_VALUE
         effectiveCharacterScanSkippedUnsafe = false
         lastEffectiveCharacterScanActionAt = Long.MIN_VALUE
+        lastBattleRosterSwipeAt = null
         lastBattleTeamRecommendationKey = null
     }
 
@@ -9951,6 +9950,7 @@ class LabyrinthEntryRecognitionSession(
                 }
             }
             if (activeSessionId != sessionId || activeRunStartedAt != selectedRewardStartedAt) return@launchKernelInput
+            if (actionResult is AutomationActionResult.Executed) lastBattleRosterSwipeAt = null
             if (actionResult is AutomationActionResult.Executed && activeNodeType == LabyrinthNodeTypes.SHOP && shopDispatch == null) {
                 val landedAt = clock()
                 shopDomain.onImprintRewardClosed(kind, landedAt)?.let { settleMillis ->
@@ -12848,7 +12848,7 @@ class LabyrinthEntryRecognitionSession(
         const val MAX_BATTLE_TEAM_STEP_ATTEMPTS = 3
         const val MAX_BATTLE_TEAM_SCROLL_ACTIONS = 48
         const val MAX_EFFECTIVE_SCAN_SCROLL_ACTIONS = 48
-        const val EFFECTIVE_SCAN_SCROLL_DURATION_MILLIS = 360L
+        const val ROSTER_DETAIL_RECOVERY_MILLIS = 8_000L
         const val EFFECTIVE_SCAN_UNSAFE_SETTLE_MILLIS = 1_500L
         val EFFECTIVE_SCAN_CONTEXT_IDS = listOf("__effective-effect-scan__")
         const val MAX_EVENT_ACTIONS = 16

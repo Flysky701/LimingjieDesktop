@@ -39,6 +39,63 @@ import org.junit.Test
 class VisionRedundancyHardeningTest {
 
     @Test
+    fun `character detail requires a strong button and two matching title reads on the unknown page`() {
+        val bitmap = NativeBitmap.create(1920, 1080)
+        val rect = EntryPixelRect(745, 910, 430, 110)
+        fun frame(score: Double, page: LabyrinthEntryPageState = LabyrinthEntryPageState.UNKNOWN) =
+            LabyrinthEntryFrameResult(
+                LabyrinthEntryPageObservation(page, 0.0, emptyMap(), LabyrinthAnchorScores(emptyMap())),
+                emptyList(), 0L, mapOf(EntryAnchorId.RUN_CLEAR_CHEST_CONFIRM_BUTTON to EntryAnchorMatch(score, rect)),
+            )
+        var now = 0L
+        var title = "角色详情"
+        val resolver = LabyrinthCharacterDetailResolver({ _, done -> done(title) }, { now })
+        fun observe(result: LabyrinthEntryFrameResult) = resolver.confirmRect(bitmap, result).also { now += 500 }
+        try {
+            assertNull(observe(frame(0.7)))
+            assertNull(observe(frame(0.99)))
+            assertNull(observe(frame(0.99)))
+            assertEquals(rect, observe(frame(0.99)))
+            assertNull(observe(frame(0.99, LabyrinthEntryPageState.RUN_CLEAR_CHEST_RESULT)))
+            title = "获得报酬"
+            repeat(3) { assertNull(observe(frame(0.99))) }
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    @Test
+    fun `exhausted null shop reads let other crops vote but never count as agreement`() {
+        val bitmap = NativeBitmap.create(1280, 720)
+        val frame = LabyrinthEntryFrameResult(
+            LabyrinthEntryPageObservation(LabyrinthEntryPageState.SHOP, 0.95, emptyMap(), LabyrinthAnchorScores(emptyMap())),
+            emptyList(), 0L, shopObservation = LabyrinthShopObservation(emptyList()),
+        )
+        try {
+            for (failedWidth in listOf(140, 144)) for (tieBreak in listOf("10580", "1080")) {
+                var now = 0L
+                val resolver = LabyrinthShopCoinResolver({ crop, done ->
+                    done(when (crop.width) {
+                        failedWidth -> null
+                        148 -> tieBreak
+                        else -> "10,580"
+                    })
+                }, { now })
+                val reads = List(12) {
+                    now += 800
+                    requireNotNull(resolver.resolve(bitmap, frame).shopObservation)
+                }
+                assertFalse(reads.first().coinBalanceConfirmed)
+                assertEquals(tieBreak == "10580", reads.last().coinBalanceConfirmed)
+                if (tieBreak == "10580") assertEquals(10_580, reads.last().coinBalance)
+                else assertTrue(reads.none { it.coinBalanceConfirmed })
+            }
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    @Test
     fun `failure and end confirmation detectors cannot override high confidence unrelated or session pages`() {
         val failureDetector = LabyrinthBattleFailureDetector()
         // Construct a synthetic frame that satisfies BattleFailureDetector TWO_BUTTON thresholds

@@ -60,6 +60,42 @@ class LabyrinthBattleTeamActionRecoveryTest {
     private val roleIds = (1..5).map { "r$it" }
 
     @Test
+    fun `effective roster swipe permits one verified character detail close only`() = runBlocking {
+        val actions = AtomicInteger()
+        withSession(specialEquipment = false, runId = "roster-swipe", backend = {
+            actions.incrementAndGet()
+            AutomationBackendResult.Completed
+        }) { session, _ ->
+            set(session, "combatContext", LabyrinthCombatContext(LabyrinthCombatKind.EX))
+            val button = EntryPixelRect(745, 910, 430, 110)
+            val unknown = nonEditorFrame(LabyrinthEntryPageState.UNKNOWN, mapOf(
+                EntryAnchorId.RUN_CLEAR_CHEST_CONFIRM_BUTTON to EntryAnchorMatch(0.999, button),
+            ))
+            val detail = unknown.copy(characterDetailConfirmRect = button)
+            // A manually opened detail has no preceding swipe.
+            assertNull(feedRecognizedFrame(session, detail, 500L))
+            assertNull(feedRecognizedFrame(session, detail, 1_000L))
+            val frame = teamFrame()
+            val team = requireNotNull(frame.battleTeamSelection)
+            val effective = frame.copy(battleTeamSelection = team.copy(
+                currentFilter = LabyrinthBattleElementFilter.EFFECTIVE_EFFECT,
+                scrollbar = team.scrollbar.copy(visible = true, canScroll = true,
+                    thumbRect = EntryPixelRect(1825, 235, 28, 180)),
+            ))
+            assertNull(feedRecognizedFrame(session, effective, 1_500L))
+            assertNotNull(feedRecognizedFrame(session, effective, 2_000L))
+            awaitActions(session)
+            assertEquals(1, actions.get())
+            assertNull(feedRecognizedFrame(session, unknown, 4_500L))
+            assertNull(feedRecognizedFrame(session, unknown, 5_000L))
+            assertNotNull(feedRecognizedFrame(session, detail, 5_500L))
+            awaitActions(session)
+            assertNull(feedRecognizedFrame(session, detail, 7_500L))
+            assertEquals(2, actions.get())
+        }
+    }
+
+    @Test
     fun `ignored character taps switch to a replacement after three attempts despite viewport revisions`() = runBlocking {
         withSession(specialEquipment = false, roleCount = 6) { session, _ ->
             val frame = teamFrame()

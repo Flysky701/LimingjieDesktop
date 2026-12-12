@@ -403,6 +403,8 @@ data class LabyrinthEntryFrameResult(
      * null 表示这一帧既不是特别装备弹窗、也没在编组页上（上层据此知道「与特别装备无关」）。
      */
     val specialEquipment: LabyrinthSpecialEquipmentObservation? = null,
+    /** The shared bottom button is only a character-detail close after title verification. */
+    @Transient val characterDetailConfirmRect: EntryPixelRect? = null,
     val frameWidth: Int = 0,
     val frameHeight: Int = 0,
     val stageMillis: Map<String, Long> = emptyMap(),

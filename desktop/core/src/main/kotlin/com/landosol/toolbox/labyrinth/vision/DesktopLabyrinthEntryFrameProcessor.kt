@@ -263,6 +263,7 @@ class DesktopLabyrinthEntryFrameProcessor private constructor(
     private val shopEvidenceVersion: () -> Long,
 ) {
     private val resultScoreResolver = LabyrinthResultScoreResolver()
+    private val characterDetailResolver = LabyrinthCharacterDetailResolver()
     private var lastShopEvidenceVersion: Long? = null
 
     fun process(frame: CapturedFrame): LabyrinthEntryFrameResult = process(frame, null)
@@ -324,6 +325,7 @@ class DesktopLabyrinthEntryFrameProcessor private constructor(
         val resolved = if (readResultScore) resultScoreResolver.resolve(frame.bitmap, hudResolved) else hudResolved
         val finished = System.nanoTime()
         return resolved.copy(
+            characterDetailConfirmRect = characterDetailResolver.confirmRect(frame.bitmap, resolved),
             // A scroll/purchase/refresh invalidated this frame while recognition was in flight.
             shopObservation = resolved.shopObservation.takeIf { shopEvidenceVersion() == shopVersion },
             shopRefreshDialog = resolved.shopRefreshDialog.takeIf { shopEvidenceVersion() == shopVersion },

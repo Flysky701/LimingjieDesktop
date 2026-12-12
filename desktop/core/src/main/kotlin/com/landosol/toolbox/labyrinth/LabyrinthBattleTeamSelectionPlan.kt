@@ -494,8 +494,9 @@ internal fun labyrinthBattleRosterScrollStep(
     ) return null
     // Keep at least one card-height of overlap, particularly in the short Boss viewport.
     // Returning to the top reverses the same in-roster gesture; neither end crosses tabs.
-    val upper = ScreenPoint(frameWidth * 0.75f, frameHeight * if (observation.bossTeamIndex != null) 0.50f else 0.43f)
-    val lower = ScreenPoint(frameWidth * 0.75f, frameHeight * 0.67f)
+    // The gutter between columns 4 and 5 (x=952..968 at 1080p) avoids long-pressing a portrait.
+    val upper = ScreenPoint(frameWidth * 0.5f, frameHeight * if (observation.bossTeamIndex != null) 0.50f else 0.43f)
+    val lower = ScreenPoint(frameWidth * 0.5f, frameHeight * 0.67f)
     val toTop = direction == LabyrinthBattleRosterScrollDirection.TO_TOP
     val defaultLabel = if (toTop) "下滑角色列表，返回顶部查找" else "上滑角色列表，查找下方角色"
     return LabyrinthBattleTeamExecutionStep(

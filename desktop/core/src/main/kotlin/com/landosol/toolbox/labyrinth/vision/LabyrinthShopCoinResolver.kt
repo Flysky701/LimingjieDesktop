@@ -38,34 +38,26 @@ class LabyrinthShopCoinResolver(
             referenceRect = COIN_ROI,
         ) ?: return result
         val rect = tightenToInk(bitmap, rawRect)
-        val crossCheckRect = padded(rect, bitmap, 2)
-        val read1 = ocr.read(bitmap, "shop-coin-primary", rect)
-        val val1 = parseCoinBalance(read1?.text)
-        val read2 = if (read1 != null && crossCheckRect != rect) {
-            ocr.read(bitmap, "shop-coin-cross-check", crossCheckRect)
-        } else null
-        val val2 = parseCoinBalance(read2?.text)
-        if (val1 != null && val2 == val1) {
-            return result.copy(
-                shopObservation = shop.copy(coinBalance = val1, coinBalanceConfirmed = true),
-            )
+        val crops = listOf(
+            "shop-coin-primary" to rect,
+            "shop-coin-cross-check" to padded(rect, bitmap, 2),
+            "shop-coin-tie-break" to padded(rect, bitmap, 4),
+        ).distinctBy { it.second }
+        val amounts = mutableListOf<Int>()
+        for ((slot, crop) in crops) {
+            val fingerprint = relicRoiFingerprint(bitmap, crop)
+            val read = ocr.read(bitmap, slot, crop, fingerprint = fingerprint)
+            // A null callback never becomes a cached Read. Once retries run out, let the
+            // remaining crops establish agreement without counting the failed crop as a vote.
+            if (read == null && !ocr.isExhaustedWithoutRead(slot, fingerprint)) break
+            val amount = parseCoinBalance(read?.text) ?: continue
+            if (amount in amounts) {
+                return result.copy(shopObservation = shop.copy(coinBalance = amount, coinBalanceConfirmed = true))
+            }
+            amounts += amount
         }
-        val read3 = if (read1 != null && read2 != null) {
-            val tieBreakRect = padded(rect, bitmap, 4)
-            if (tieBreakRect != rect && tieBreakRect != crossCheckRect) {
-                ocr.read(bitmap, "shop-coin-tie-break", tieBreakRect)
-            } else null
-        } else null
-        val val3 = parseCoinBalance(read3?.text)
-        val agreed = listOfNotNull(val1, val2, val3)
-            .groupingBy { it }.eachCount()
-            .entries.firstOrNull { it.value >= 2 }?.key
-        val candidate = agreed ?: val3 ?: val2 ?: val1
         return result.copy(
-            shopObservation = shop.copy(
-                coinBalance = candidate,
-                coinBalanceConfirmed = agreed != null,
-            ),
+            shopObservation = shop.copy(coinBalance = amounts.lastOrNull(), coinBalanceConfirmed = false),
         )
     }
 

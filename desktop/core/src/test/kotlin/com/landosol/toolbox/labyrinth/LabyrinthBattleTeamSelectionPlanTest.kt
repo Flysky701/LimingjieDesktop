@@ -715,7 +715,9 @@ class LabyrinthBattleTeamSelectionPlanTest {
 
         assertEquals(LabyrinthBattleTeamExecutionKind.SELECT_FILTER, filterStep.kind)
         assertEquals(LabyrinthBattleTeamExecutionKind.SCROLL_CHARACTERS, scrollStep.kind)
-        assertTrue(scrollStep.action is AutomationAction.Swipe)
+        val swipe = scrollStep.action as AutomationAction.Swipe
+        assertEquals(960f, swipe.start.x, 0f)
+        assertEquals(960f, swipe.end.x, 0f)
     }
 
     @Test
