@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth.vision
 
+import com.landosol.toolbox.vision.NativeBitmap
 import com.landosol.toolbox.vision.PixelImage
 import java.io.File
 import org.junit.Assert.*
@@ -73,15 +74,51 @@ class LabyrinthRelicRewardRecognitionTest {
 
     @Test fun `alpha coin rewards are a non-relic class independent of amount`() {
         for (text in listOf("阿尔法金币×3000", "阿尔法 金币 × 3000", "阿尔法金币x3000",
-            "阿尔法金币X3000", "阿尔法金币3000", "阿尔法金币×200", "阿尔法金币")) {
+            "阿尔法金币X3000", "阿尔法金币3000", "阿尔法金币×200", "阿尔法金币",
+            "阿尔法金币×3,000", "阿尔法金币 × 3，000", "阿尔法金币*3,000", "阿尔法金币×３，０００",
+            "阿爾法金幣×3,000", "阿尔法金市×3000", "阿尔法全币×3,000", "阿耳法金币×3000",
+            "阿尔法卢比✕12,500", "阿爾法盧比＊１，２５０，０００")) {
             assertTrue(text, LabyrinthRelicRewardText.nonRelic(text))
         }
     }
 
     @Test fun `coin-like names and unknown rewards are not excluded as currency`() {
         for (text in listOf("阿尔法金币袋", "阿尔法金币的加护", "阿尔法金币×未知", "金币×3000",
-            "未知奖励×3000", "3000", "高贵紫藤庐", "")) {
+            "未知奖励×3000", "3000", "高贵紫藤庐", "啊耳法金币×3000", "")) {
             assertFalse(text, LabyrinthRelicRewardText.nonRelic(text))
+        }
+    }
+
+    @Test fun `truncated currency requires gold row structure and a positive amount`() {
+        for (text in listOf("金币×3,000", "尔法金币✖３，０００", "法全币╳12,500")) {
+            assertTrue(text, LabyrinthRelicRewardText.nonRelicGoldRow(text, hasGoldRowStructure = true))
+            assertFalse(text, LabyrinthRelicRewardText.nonRelicGoldRow(text, hasGoldRowStructure = false))
+        }
+        for (text in listOf("金币", "金币×０", "金币袋×3,000", "未知奖励×3000", "3000")) {
+            assertFalse(text, LabyrinthRelicRewardText.nonRelicGoldRow(text, hasGoldRowStructure = true))
+        }
+    }
+
+    @Test fun `mercury gold receipt completes after full or truncated formatted text is confirmed`() {
+        val frame = readImage(File("src/test/resources/relic-effect-window/mercury-720.png"))
+        assertTrue(recognizer.recognize(frame).rows.single().hasGoldRowStructure)
+        val bitmap = NativeBitmap.create(frame.pixels, frame.width, frame.height)
+        try {
+            for (name in listOf("阿尔法金币×3,000", "金币×3,000")) {
+                var time = 0L
+                val resolver = LabyrinthRelicRewardResolver(recognizer, { _, complete -> complete(name) }, { time })
+                fun next(): LabyrinthRelicRewardObservation {
+                    time += 1_000
+                    return requireNotNull(resolver.resolve(bitmap, frame, result(), time).relicRewardObservation)
+                }
+                assertFalse(next().layoutComplete)
+                assertFalse(next().layoutComplete)
+                val receipt = next()
+                assertTrue(name, receipt.layoutComplete)
+                assertTrue(receipt.relics.isEmpty())
+            }
+        } finally {
+            bitmap.recycle()
         }
     }
 

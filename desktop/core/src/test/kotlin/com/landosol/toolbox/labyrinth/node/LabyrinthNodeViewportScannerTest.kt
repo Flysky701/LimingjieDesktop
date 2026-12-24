@@ -318,6 +318,75 @@ class LabyrinthNodeViewportScannerTest {
         assertNull(scanner.expectedScreenCenterX(6))
     }
 
+    @Test
+    fun `animation jitter merges repeated visits with reliable and unreliable geometry`() {
+        val pixels = NodeViewportPixels.sample(texturedFrame(shift = 0))
+        for (reliable in listOf(true, false)) {
+            val scanner = LabyrinthNodeViewportScanner()
+            repeat(200) { index ->
+                val jitter = index % 3
+                val snapshot = requireNotNull(scanner.observe(2, "jitter-$index", 1920, 1080, match(
+                    mapping(blockId = 20402, logicalColumn = 4, left = 500 + jitter),
+                    mapping(blockId = 20501, logicalColumn = 5, left = (if (reliable) 1040 else 1400) + jitter),
+                ), viewportPixels = pixels))
+                assertEquals(reliable, snapshot.geometryReliable)
+            }
+            assertEquals("jitter-199", scanner.snapshots().single().signature)
+            assertEquals("jitter-199", scanner.globalCoordinates(20402).single().viewportSignature)
+            assertEquals(reliable, scanner.targetLikelyVisible(4))
+            if (reliable) assertEquals(641.0, requireNotNull(scanner.expectedScreenCenterX(4)), 0.01)
+            else assertNull(scanner.expectedScreenCenterX(4))
+            assertEquals(LabyrinthMapScanDirection.FORWARD, scanner.plan(20701, 7)?.direction)
+        }
+    }
+
+    @Test
+    fun `same signature with unreliable geometry retains the reliable fit only within the recall window`() {
+        val scanner = LabyrinthNodeViewportScanner()
+        val pixels = NodeViewportPixels.sample(texturedFrame(shift = 0))
+        scanner.observe(2, "still", 1920, 1080, match(mapping(20402, 4, 500)), pixels)
+        repeat(2) {
+            scanner.observe(2, "still", 1920, 1080, match(), pixels)
+            assertEquals(640.0, requireNotNull(scanner.expectedScreenCenterX(4)), 0.01)
+        }
+        scanner.observe(2, "still", 1920, 1080, match(), pixels)
+        assertEquals(2, scanner.snapshots().size)
+        assertNull(scanner.expectedScreenCenterX(4))
+    }
+
+    @Test
+    fun `old scrolled segments are evicted along with their node observations`() {
+        val scanner = LabyrinthNodeViewportScanner()
+        repeat(100) { index ->
+            scanner.observe(2, "segment-$index", 1920, 1080, match(mapping(20_000L + index, index, 500)))
+        }
+        assertEquals(24, scanner.snapshots().size)
+        assertEquals("segment-76", scanner.snapshots().first().signature)
+        assertTrue(scanner.globalCoordinates(20_075).isEmpty())
+        assertEquals("segment-76", scanner.globalCoordinates(20_076).single().viewportSignature)
+        assertEquals("segment-99", scanner.currentSignature())
+        assertEquals("segment-99", scanner.globalCoordinates(20_099).single().viewportSignature)
+        assertEquals(640.0, requireNotNull(scanner.expectedScreenCenterX(99)), 0.01)
+        assertTrue(scanner.targetLikelyVisible(99))
+        assertEquals(LabyrinthMapScanDirection.FORWARD, scanner.plan(20_100, 100)?.direction)
+    }
+
+    @Test
+    fun `global node history is capped even when segments never need eviction`() {
+        val scanner = LabyrinthNodeViewportScanner()
+        repeat(100) { index ->
+            scanner.observe(2, "jitter-$index", 1920, 1080, match(mapping(20_000L + index, 4, 500)))
+        }
+        assertEquals(1, scanner.snapshots().size)
+        assertTrue(scanner.globalCoordinates(20_035).isEmpty())
+        assertEquals("jitter-36", scanner.globalCoordinates(20_036).single().viewportSignature)
+
+        repeat(12) { index ->
+            scanner.observe(2, "pan-$index", 1920, 1080, match(mapping(20_099, 4, 500 + index * 60)))
+        }
+        assertEquals((4..11).map { "pan-$it" }, scanner.globalCoordinates(20_099).map { it.viewportSignature })
+    }
+
     private fun texturedFrame(shift: Int) = com.landosol.toolbox.vision.PixelImage(
         1920, 1080,
         IntArray(1920 * 1080) { index ->

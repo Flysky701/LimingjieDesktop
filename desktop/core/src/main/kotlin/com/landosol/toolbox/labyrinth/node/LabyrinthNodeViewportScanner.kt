@@ -61,23 +61,25 @@ data class LabyrinthNodeScanPlan(
 class LabyrinthNodeViewportScanner {
     private data class PendingSwipe(
         val direction: LabyrinthMapScanDirection,
-        val sourceSignature: String,
+        val sourceSnapshot: LabyrinthNodeViewportSnapshot?,
         val unchangedObservations: Int = 0,
         val uncertainObservations: Int = 0,
         val sourcePixels: NodeViewportPixels? = null,
     )
+    private data class SnapshotKey(val signature: String, val geometryReliable: Boolean)
+    private data class ObservedSnapshot(val snapshot: LabyrinthNodeViewportSnapshot, val observedAtSeq: Long)
 
     private var area: Int? = null
     private var frameWidth: Int = 0
     private var frameHeight: Int = 0
-    private var currentSignature: String = ""
-    private var currentPixels: NodeViewportPixels? = null
+    private var currentSnapshot: LabyrinthNodeViewportSnapshot? = null
+    private var observationSequence = 0L
     private val uncertainSwipes = mutableMapOf<LabyrinthMapScanDirection, Int>()
     private var activeTargetBlockId: Long? = null
     private var pendingSwipe: PendingSwipe? = null
     private var lastDirection: LabyrinthMapScanDirection? = null
     private var consecutiveInferredGeometryFrames: Int = 0
-    private val snapshots = linkedMapOf<String, LabyrinthNodeViewportSnapshot>()
+    private val snapshots = linkedMapOf<SnapshotKey, ObservedSnapshot>()
     private val globalNodesByBlockId = linkedMapOf<Long, MutableList<LabyrinthGlobalNodeCoordinate>>()
     private val boundarySignatures = mutableMapOf(
         LabyrinthMapScanDirection.FORWARD to linkedSetOf<String>(),
@@ -89,8 +91,8 @@ class LabyrinthNodeViewportScanner {
         area = null
         frameWidth = 0
         frameHeight = 0
-        currentSignature = ""
-        currentPixels = null
+        currentSnapshot = null
+        observationSequence = 0L
         activeTargetBlockId = null
         pendingSwipe = null
         lastDirection = null
@@ -117,16 +119,8 @@ class LabyrinthNodeViewportScanner {
             return if (abs(currentWorldLeft - sourceWorldLeft) >= threshold) NodeViewportMotion.MOVED else NodeViewportMotion.UNCHANGED
         }
 
-        val sourceById = source.globalNodes.associateBy(LabyrinthGlobalNodeCoordinate::blockId)
-        val commonDeltas = current.globalNodes.mapNotNull { node ->
-            sourceById[node.blockId]?.let { previous ->
-                val previousCenter = previous.screenRect.left + previous.screenRect.width / 2.0
-                val currentCenter = node.screenRect.left + node.screenRect.width / 2.0
-                abs(currentCenter - previousCenter)
-            }
-        }
-        if (commonDeltas.isNotEmpty()) {
-            val medianDelta = commonDeltas.medianOrNull() ?: 0.0
+        val medianDelta = current.medianScreenDeltaFrom(source)
+        if (medianDelta != null) {
             val threshold = labyrinthReferenceColumnPitch(frameHeight) * MIN_CAMERA_MOVE_PITCH_RATIO
             return if (medianDelta >= threshold) NodeViewportMotion.MOVED else NodeViewportMotion.UNCHANGED
         }
@@ -182,7 +176,7 @@ class LabyrinthNodeViewportScanner {
         if (directlyReliable) {
             consecutiveInferredGeometryFrames = 0
         } else if (consecutiveInferredGeometryFrames < MAX_CONSECUTIVE_INFERRED_GEOMETRY_FRAMES) {
-            val previous = snapshots[currentSignature]
+            val previous = currentSnapshot
             val previousWorldLeft = previous?.viewportWorldLeft
             if (previous?.geometryReliable == true && previousWorldLeft != null) {
                 val previousById = previous.globalNodes.associateBy(LabyrinthGlobalNodeCoordinate::blockId)
@@ -236,8 +230,7 @@ class LabyrinthNodeViewportScanner {
         // actually moved the viewport. Require several unchanged observations so the first frames
         // of the swipe animation are never mistaken for an edge.
         pendingSwipe?.let { swipe ->
-            val source = snapshots[swipe.sourceSignature]
-            val motion = viewportMovedAfterSwipe(source, snapshot, swipe.sourcePixels, viewportPixels)
+            val motion = viewportMovedAfterSwipe(swipe.sourceSnapshot, snapshot, swipe.sourcePixels, viewportPixels)
             if (motion == NodeViewportMotion.MOVED) {
                 pendingSwipe = null
                 uncertainSwipes.remove(swipe.direction)
@@ -253,7 +246,10 @@ class LabyrinthNodeViewportScanner {
             } else {
                 val unchangedObservations = swipe.unchangedObservations + 1
                 if (unchangedObservations >= MIN_UNCHANGED_OBSERVATIONS_FOR_BOUNDARY) {
-                    boundarySignatures.getValue(swipe.direction) += viewportSignature
+                    val signatures = boundarySignatures.getValue(swipe.direction)
+                    signatures.remove(viewportSignature)
+                    signatures.add(viewportSignature)
+                    if (signatures.size > MAX_BOUNDARY_SIGNATURES) signatures.remove(signatures.first())
                     reachedBoundaries += swipe.direction
                     pendingSwipe = null
                 } else {
@@ -262,23 +258,63 @@ class LabyrinthNodeViewportScanner {
             }
         }
 
-        snapshots[viewportSignature] = snapshot
-        snapshotGlobalNodes.forEach { coordinate ->
-            val observations = globalNodesByBlockId.getOrPut(coordinate.blockId) { mutableListOf() }
-            observations.removeAll { it.viewportSignature == viewportSignature }
-            observations += coordinate
+        currentSnapshot = snapshot
+        val mergeDistance = pitch * VIEWPORT_MERGE_PITCH_RATIO
+        val key = SnapshotKey(viewportSignature, geometryReliable)
+        val replaced = if (key in snapshots) key else snapshots.entries.reversed()
+            .firstOrNull { it.value.snapshot.sameRegionAs(snapshot, mergeDistance) }?.key
+        replaced?.let(snapshots::remove)
+        snapshots[key] = ObservedSnapshot(snapshot, ++observationSequence)
+        if (snapshots.size > MAX_SNAPSHOTS) {
+            val evicted = snapshots.keys.first { it != key }
+            snapshots.remove(evicted)
+            if (snapshots.keys.none { it.signature == evicted.signature }) {
+                globalNodesByBlockId.values.removeAll { observations ->
+                    observations.removeAll { it.viewportSignature == evicted.signature }
+                    observations.isEmpty()
+                }
+            }
         }
-        currentSignature = viewportSignature
-        currentPixels = viewportPixels
+        snapshotGlobalNodes.forEach { rememberCoordinate(it, mergeDistance) }
         return snapshot
     }
+
+    private fun LabyrinthNodeViewportSnapshot.medianScreenDeltaFrom(other: LabyrinthNodeViewportSnapshot): Double? {
+        val sourceById = other.globalNodes.associateBy(LabyrinthGlobalNodeCoordinate::blockId)
+        return globalNodes.mapNotNull { node ->
+            sourceById[node.blockId]?.let { abs(node.screenRect.centerX() - it.screenRect.centerX()) }
+        }.medianOrNull()
+    }
+
+    private fun LabyrinthNodeViewportSnapshot.sameRegionAs(other: LabyrinthNodeViewportSnapshot, distance: Double): Boolean {
+        if (geometryReliable != other.geometryReliable) return false
+        if (geometryReliable) return viewportWorldLeft != null && other.viewportWorldLeft != null &&
+            abs(viewportWorldLeft - other.viewportWorldLeft) < distance
+        return medianScreenDeltaFrom(other)?.let { it < distance } == true ||
+            (pixels != null && other.pixels != null && pixels.motionFrom(other.pixels) == NodeViewportMotion.UNCHANGED)
+    }
+
+    private fun rememberCoordinate(coordinate: LabyrinthGlobalNodeCoordinate, distance: Double) {
+        val observations = globalNodesByBlockId.remove(coordinate.blockId) ?: mutableListOf()
+        observations.removeAll {
+            it.viewportSignature == coordinate.viewportSignature ||
+                (it.area == coordinate.area && it.logicalColumn == coordinate.logicalColumn && it.visualRow == coordinate.visualRow &&
+                    abs(it.screenRect.centerX() - coordinate.screenRect.centerX()) < distance)
+        }
+        observations += coordinate
+        if (observations.size > MAX_OBSERVATIONS_PER_BLOCK) observations.removeAt(0)
+        globalNodesByBlockId[coordinate.blockId] = observations
+        if (globalNodesByBlockId.size > MAX_GLOBAL_NODE_BLOCKS) globalNodesByBlockId.remove(globalNodesByBlockId.keys.first())
+    }
+
+    private fun EntryPixelRect.centerX() = left + width / 2.0
 
     fun plan(targetBlockId: Long, targetLogicalColumn: Int): LabyrinthNodeScanPlan? {
         if (activeTargetBlockId != targetBlockId) {
             resetTargetTraversal()
             activeTargetBlockId = targetBlockId
         }
-        val snapshot = snapshots[currentSignature] ?: return defaultPlan()
+        val snapshot = currentSnapshot ?: return defaultPlan()
         val preferred = preferredDirection(snapshot, targetLogicalColumn)
         val opposite = preferred.opposite()
         val selected = when {
@@ -300,7 +336,9 @@ class LabyrinthNodeViewportScanner {
     }
 
     fun recordSwipe(direction: LabyrinthMapScanDirection, sourceSignature: String) {
-        pendingSwipe = PendingSwipe(direction, sourceSignature, sourcePixels = currentPixels)
+        val source = currentSnapshot?.takeIf { it.signature == sourceSignature }
+            ?: snapshots.values.lastOrNull { it.snapshot.signature == sourceSignature }?.snapshot
+        pendingSwipe = PendingSwipe(direction, source, sourcePixels = source?.pixels ?: currentSnapshot?.pixels)
         lastDirection = direction
     }
 
@@ -308,7 +346,7 @@ class LabyrinthNodeViewportScanner {
     fun awaitingSwipeOutcome(): Boolean = pendingSwipe != null
 
     /** Signature of the most recently observed viewport; the key [recordSwipe] should be given. */
-    fun currentSignature(): String = currentSignature
+    fun currentSignature(): String = currentSnapshot?.signature.orEmpty()
 
     fun exhaustionReason(): String = if (uncertainSwipes.values.any { it >= MAX_UNCERTAIN_SWIPES_PER_DIRECTION }) {
         "map-motion-probes-exhausted"
@@ -323,7 +361,7 @@ class LabyrinthNodeViewportScanner {
      */
     fun targetLikelyVisible(logicalColumn: Int): Boolean {
         if (frameWidth <= 0 || frameHeight <= 0) return false
-        val snapshot = snapshots[currentSignature] ?: return false
+        val snapshot = currentSnapshot ?: return false
         if (!snapshot.geometryReliable) return false
         if (logicalColumn in snapshot.mappedLogicalColumns) return true
         val expectedX = expectedScreenCenterX(logicalColumn) ?: return false
@@ -341,7 +379,7 @@ class LabyrinthNodeViewportScanner {
             .map(LabyrinthGlobalNodeCoordinate::viewportSignature)
             .distinct()
             .size
-        val current = snapshots[currentSignature]
+        val current = currentSnapshot
         return "segments=${snapshots.size} globalNodes=${globalNodesByBlockId.size} " +
             "targetSegments=$targetSegments boundaries=[$boundaries] " +
             "uncertainSwipes=$uncertainSwipes geometryReliable=${current?.geometryReliable ?: false} " +
@@ -349,7 +387,7 @@ class LabyrinthNodeViewportScanner {
             "spacingResidual=${current?.columnSpacingResidual?.let { "%.1f".format(it) } ?: "n/a"}"
     }
 
-    fun snapshots(): List<LabyrinthNodeViewportSnapshot> = snapshots.values.toList()
+    fun snapshots(): List<LabyrinthNodeViewportSnapshot> = snapshots.values.map(ObservedSnapshot::snapshot)
 
     fun globalCoordinates(blockId: Long): List<LabyrinthGlobalNodeCoordinate> =
         globalNodesByBlockId[blockId].orEmpty().toList()
@@ -360,7 +398,7 @@ class LabyrinthNodeViewportScanner {
      */
     fun expectedScreenCenterX(logicalColumn: Int): Double? {
         if (frameHeight <= 0) return null
-        val snapshot = snapshots[currentSignature]?.takeIf { it.geometryReliable && it.viewportWorldLeft != null }
+        val snapshot = currentSnapshot?.takeIf { it.geometryReliable && it.viewportWorldLeft != null }
             ?: recalledStillSnapshot()
             ?: return null
         val worldLeft = snapshot.viewportWorldLeft ?: return null
@@ -373,17 +411,14 @@ class LabyrinthNodeViewportScanner {
      * An exact signature match is the cheap path, but the signature hashes node classifications,
      * which the map's glow animation perturbs while the camera is still. The pixel comparison is
      * the same one the swipe logic trusts to tell an edge from a scroll. Only the last few
-     * snapshots are candidates: the map repeats its backdrop, so a far-away segment that merely
+     * observations are candidates: the map repeats its backdrop, so a far-away segment that merely
      * looks alike must never lend its camera fit to the current frame, and the comparison itself
      * is not free.
      */
     private fun recalledStillSnapshot(): LabyrinthNodeViewportSnapshot? {
-        val pixels = currentPixels ?: return null
-        var examined = 0
-        val iterator = snapshots.values.reversed().iterator()
-        while (iterator.hasNext() && examined < MAX_PIXEL_RECALL_CANDIDATES) {
-            val candidate = iterator.next()
-            examined++
+        val pixels = currentSnapshot?.pixels ?: return null
+        for ((candidate, observedAtSeq) in snapshots.values.reversed()) {
+            if (observationSequence - observedAtSeq >= MAX_PIXEL_RECALL_CANDIDATES) break
             if (!candidate.geometryReliable || candidate.viewportWorldLeft == null) continue
             val previous = candidate.pixels ?: continue
             if (pixels.motionFrom(previous) == NodeViewportMotion.UNCHANGED) return candidate
@@ -392,7 +427,7 @@ class LabyrinthNodeViewportScanner {
     }
 
     private fun defaultPlan(): LabyrinthNodeScanPlan? {
-        if (currentSignature.isBlank()) return null
+        if (currentSignature().isBlank()) return null
         val preferred = lastDirection ?: LabyrinthMapScanDirection.FORWARD
         val opposite = preferred.opposite()
         val selected = when {
@@ -452,8 +487,13 @@ class LabyrinthNodeViewportScanner {
 
     private companion object {
         const val MIN_TOPOLOGY_CONFIDENCE_FOR_GLOBAL_COORDINATE = 0.70
-        /** Snapshots (newest first) that [expectedScreenCenterX] may recall by pixel comparison. */
+        /** Recent observations that [expectedScreenCenterX] may recall by pixel comparison. */
         const val MAX_PIXEL_RECALL_CANDIDATES = 3
+        const val VIEWPORT_MERGE_PITCH_RATIO = 0.10
+        const val MAX_SNAPSHOTS = 24
+        const val MAX_OBSERVATIONS_PER_BLOCK = 8
+        const val MAX_GLOBAL_NODE_BLOCKS = 64
+        const val MAX_BOUNDARY_SIGNATURES = 16
         const val MAX_COLUMN_SPACING_RESIDUAL_NODE_WIDTH_RATIO = 0.55
         const val MIN_UNCHANGED_OBSERVATIONS_FOR_BOUNDARY = 3
         const val MIN_CAMERA_MOVE_PITCH_RATIO = 0.16

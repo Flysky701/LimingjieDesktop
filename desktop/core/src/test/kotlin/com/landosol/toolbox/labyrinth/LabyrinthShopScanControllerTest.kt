@@ -290,6 +290,52 @@ class LabyrinthShopScanControllerTest {
             frozen) is LabyrinthShopScanController.Step.Stop)
     }
 
+    @Test fun sixFirstAttemptSlotReadsCanCompleteAcrossThirtySeconds() {
+        for (aggregate in listOf(false, true)) {
+            val driver = Driver(aggregate)
+            val shelf = sixSlotShelf()
+            assertTrue(driver.stable(shelf) is LabyrinthShopScanController.Step.Wait)
+            for (completed in 1..6) {
+                driver.now += 5_100
+                val current = shelf.copy(items = shelf.items.mapIndexed { index, item ->
+                    if (index < completed) item.copy(categoryState = LabyrinthShopCategoryState.READY) else item
+                })
+                val step = driver.next(current)
+                if (completed < 6) {
+                    assertTrue("aggregate=$aggregate completed=$completed step=$step", step is LabyrinthShopScanController.Step.Wait)
+                } else {
+                    assertTrue(step is LabyrinthShopScanController.Step.Evaluate)
+                    assertFalse(driver.controller.readTimedOut(driver.now + 19_999))
+                    assertTrue(driver.controller.readTimedOut(driver.now + 20_000))
+                    driver.controller.advance(current, driver.now)
+                    assertTrue(driver.controller.complete)
+                    if (aggregate) assertEquals(6, driver.controller.wholeShelfItems(current).size)
+                }
+            }
+        }
+    }
+
+    @Test fun oneResolvedSlotCannotKeepStalledSlotsAliveByOscillating() {
+        for (aggregate in listOf(false, true)) {
+            val driver = Driver(aggregate)
+            val shelf = sixSlotShelf()
+            driver.stable(shelf)
+            driver.now += 5_000
+            val ready = shelf.items.first().copy(categoryState = LabyrinthShopCategoryState.READY)
+            val partlyRead = shelf.copy(items = listOf(ready) + shelf.items.drop(1))
+            assertTrue(driver.next(partlyRead) is LabyrinthShopScanController.Step.Wait)
+            val lastProgressAt = driver.now
+            val regressed = shelf.copy(items = listOf(shelf.items.first().copy(categoryAttempt = 2, titleEvidenceId = 7L)) +
+                shelf.items.drop(1))
+            listOf(regressed, partlyRead, partlyRead).forEach { frame ->
+                driver.now += 5_000
+                assertTrue(driver.next(frame) is LabyrinthShopScanController.Step.Wait)
+            }
+            driver.now = lastProgressAt + LabyrinthShopScanController.ITEM_READ_TIMEOUT - 1
+            assertTrue(driver.next(regressed) is LabyrinthShopScanController.Step.Stop)
+        }
+    }
+
     @Test fun completedShelfTimesANewUnreadStreakFromItsFirstMissingFrame() {
         val driver = Driver(aggregate = true)
         val known = shop(top = true, bottom = true, position = 0, fingerprint = 1)
@@ -948,6 +994,12 @@ class LabyrinthShopScanControllerTest {
     private fun shop(top: Boolean = false, bottom: Boolean = false, position: Int? = null, fingerprint: Long) =
         LabyrinthShopObservation(items = listOf(item()), visualFingerprint = fingerprint,
             viewport = position?.let { LabyrinthShopViewport(top, bottom, it) })
+    private fun sixSlotShelf() = shop(top = true, bottom = true, position = 0, fingerprint = 1).copy(
+        items = List(6) { index ->
+            item().copy(slotId = "slot-$index", categoryState = LabyrinthShopCategoryState.READING, categoryAttempt = 1,
+                buyButtonRect = EntryPixelRect(index % 3 * 20, index / 3 * 20, 10, 10))
+        },
+    )
     private fun decision(shop: LabyrinthShopObservation, step: LabyrinthShopScanController.Step.Evaluate) =
         LabyrinthShopPolicy().decide(5, shop.items, emptyList(), refreshAvailable = true,
             coinBalance = 10_000, stockScanComplete = step.complete)

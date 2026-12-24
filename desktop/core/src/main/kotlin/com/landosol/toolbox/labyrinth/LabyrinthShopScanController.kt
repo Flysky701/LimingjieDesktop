@@ -40,7 +40,15 @@ internal class LabyrinthShopScanController {
     private var stableFrames = 0
     private var stabilityStartedAt = Long.MIN_VALUE
     private var viewStartedAt = Long.MIN_VALUE
-    private val titleAttempts = mutableMapOf<String, Int>()
+    private var readingProgress: ReadingProgress? = null
+    private class ReadingProgress {
+        var aligned = false
+        val confirmedStatus = mutableMapOf<String, Boolean>()
+        val seenUnreadSlotIds = mutableSetOf<String>()
+        val resolvedSlotIds = mutableSetOf<String>()
+        val titleEvidence = mutableMapOf<String, TitleEvidence>()
+    }
+    private data class TitleEvidence(val attempt: Int, val id: Long?)
     private var lastReadView: ViewKey? = null
     private var lastReadSemantic: String? = null
     private var lastWasTop = false
@@ -127,20 +135,13 @@ internal class LabyrinthShopScanController {
             // Begin a new verification window on the first loss of completed evidence.
             viewStartedAt = now
             stabilityStartedAt = now
+            readingProgress = null
         }
         if (missing.isNotEmpty()) {
             pendingSlots = missing
-            if (stable == key && pending == null) {
-                for (item in shop.items) {
-                    if (item.visibility != LabyrinthShopItemVisibility.FULL || item.status != LabyrinthShopItemStatus.AVAILABLE ||
-                        item.categoryState != LabyrinthShopCategoryState.READING) continue
-                    val previous = titleAttempts.getOrPut(item.slotId) { item.categoryAttempt }
-                    if (item.categoryAttempt > previous) {
-                        titleAttempts[item.slotId] = item.categoryAttempt
-                        viewStartedAt = now
-                    }
-                }
-            }
+            val baseline = readingProgress == null
+            if (action == null && (baseline || stable == key) && updateReadingProgress(shop) && !baseline)
+                viewStartedAt = now
         }
         if (readTimedOut(now) && missing.isNotEmpty())
             return fail("本页商品读取预算已耗尽，未完成覆盖，不回顶、不刷新")
@@ -241,7 +242,11 @@ internal class LabyrinthShopScanController {
             if (readTimedOut(now)) return fail("商店可见商品未完成识别：" + missing.joinToString("、"))
             return Step.Wait("等待本页可见商品识别完成：" + missing.joinToString("、"))
         }
-        pendingSlots = emptyList()
+        if (pendingSlots.isNotEmpty()) {
+            viewStartedAt = now
+            pendingSlots = emptyList()
+            readingProgress = null
+        }
         if (wholeShelf) {
             when (merge(shop, allowNew = phase == Phase.BROWSE)) {
                 MergeResult.MERGED -> {
@@ -597,17 +602,52 @@ internal class LabyrinthShopScanController {
         if (!shop.layoutReady || shop.visualFingerprint == 0L) return listOf("可见卡片布局未对齐")
         val full = shop.items.filter { it.visibility == LabyrinthShopItemVisibility.FULL }
         if (full.isEmpty()) return listOf("没有已对齐的完整可见商品")
-        return full.mapNotNull { item -> when {
-            wholeShelf && item.blocksWholeShelf(shop.coinBalance?.takeIf { shop.coinBalanceConfirmed }) -> item.slotId
-            wholeShelf -> null
-            item.status == LabyrinthShopItemStatus.UNKNOWN -> item.slotId + "按钮待确认"
-            item.status == LabyrinthShopItemStatus.DISABLED || item.status == LabyrinthShopItemStatus.UNCONFIRMED -> null
-            item.categoryState == LabyrinthShopCategoryState.READING -> item.slotId + "类别待确认"
-            item.categoryState == LabyrinthShopCategoryState.EXHAUSTED -> null
-            item.kind == LabyrinthShopItemKind.UNKNOWN -> item.slotId + "类别待确认"
-            item.kind == LabyrinthShopItemKind.ROLE_IMPRINT && item.imprintLabelPending -> item.slotId + "印记形式或职能名待确认"
-            else -> null
-        } }
+        val coins = shop.coinBalance?.takeIf { shop.coinBalanceConfirmed }
+        return full.mapNotNull { unreadReason(it, coins) }
+    }
+
+    private fun unreadReason(item: LabyrinthShopItemMatch, coins: Int?): String? = when {
+        wholeShelf && item.blocksWholeShelf(coins) -> item.slotId
+        wholeShelf -> null
+        item.status == LabyrinthShopItemStatus.UNKNOWN -> item.slotId + "按钮待确认"
+        item.status == LabyrinthShopItemStatus.DISABLED || item.status == LabyrinthShopItemStatus.UNCONFIRMED -> null
+        item.categoryState == LabyrinthShopCategoryState.READING -> item.slotId + "类别待确认"
+        item.categoryState == LabyrinthShopCategoryState.EXHAUSTED -> null
+        item.kind == LabyrinthShopItemKind.UNKNOWN -> item.slotId + "类别待确认"
+        item.kind == LabyrinthShopItemKind.ROLE_IMPRINT && item.imprintLabelPending -> item.slotId + "印记形式或职能名待确认"
+        else -> null
+    }
+
+    private fun updateReadingProgress(shop: LabyrinthShopObservation): Boolean {
+        val progress = readingProgress ?: ReadingProgress().also { readingProgress = it }
+        val full = shop.items.filter { it.visibility == LabyrinthShopItemVisibility.FULL }
+        var advanced = !progress.aligned && shop.layoutReady && full.isNotEmpty()
+        progress.aligned = progress.aligned || advanced
+        val coins = shop.coinBalance?.takeIf { shop.coinBalanceConfirmed }
+        for (item in full) {
+            val slot = item.slotId
+            val confirmed = item.status != LabyrinthShopItemStatus.UNKNOWN
+            if (progress.confirmedStatus.putIfAbsent(slot, confirmed) == false && confirmed) {
+                progress.confirmedStatus[slot] = true
+                advanced = true
+            }
+            if (unreadReason(item, coins) == null) {
+                if (slot in progress.seenUnreadSlotIds && progress.resolvedSlotIds.add(slot)) advanced = true
+                continue
+            }
+            progress.seenUnreadSlotIds += slot
+            if (slot in progress.resolvedSlotIds || item.status != LabyrinthShopItemStatus.AVAILABLE ||
+                (item.categoryState != LabyrinthShopCategoryState.READING && !item.imprintLabelPending)) continue
+            val id = item.titleEvidenceId
+            val previous = progress.titleEvidence.putIfAbsent(slot, TitleEvidence(item.categoryAttempt, id)) ?: continue
+            val newId = id != null && (previous.id == null || id > previous.id)
+            if (item.categoryAttempt > previous.attempt || newId) {
+                progress.titleEvidence[slot] = TitleEvidence(maxOf(item.categoryAttempt, previous.attempt),
+                    if (newId) id else previous.id)
+                advanced = true
+            }
+        }
+        return advanced
     }
     private fun semanticKey(shop: LabyrinthShopObservation) = shop.items.filter { it.visibility == LabyrinthShopItemVisibility.FULL }
         .joinToString("|") { if (it.status == LabyrinthShopItemStatus.DISABLED) it.slotId + ":DISABLED"
@@ -651,7 +691,8 @@ internal class LabyrinthShopScanController {
         stabilityStartedAt = Long.MIN_VALUE
         viewStartedAt = Long.MIN_VALUE
         mismatchFrames = 0
-        titleAttempts.clear()
+        pendingSlots = emptyList()
+        readingProgress = null
     }
     private fun escalateInstability() {
         if (instabilityEscalation < SETTLE_TIERS.lastIndex) instabilityEscalation++

@@ -201,9 +201,21 @@ object LabyrinthExEncounterText {
         return normalized.contains("极难") || normalized.contains("極難")
     }
 
+    fun isNormalChallenge(text: String?): Boolean = text?.let { "普通" in normalize(it) } == true
+
+    fun resolveDifficulty(text: String?): LabyrinthChallengeDifficulty {
+        if (!isChallengeTitle(text)) return LabyrinthChallengeDifficulty.UNKNOWN
+        val normal = isNormalChallenge(text)
+        val extreme = isExtremeChallenge(text)
+        return when {
+            normal && !extreme -> LabyrinthChallengeDifficulty.NORMAL
+            extreme && !normal -> LabyrinthChallengeDifficulty.EXTREME
+            else -> LabyrinthChallengeDifficulty.UNKNOWN
+        }
+    }
+
     private fun normalize(value: String): String = value
-        .replace(" ", "")
-        .replace("\n", "")
+        .filterNot(Char::isWhitespace)
         .replace('（', '(')
         .replace('）', ')')
 }

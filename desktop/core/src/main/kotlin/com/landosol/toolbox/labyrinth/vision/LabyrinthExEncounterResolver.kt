@@ -1,27 +1,40 @@
 package com.landosol.toolbox.labyrinth.vision
 
+import com.landosol.toolbox.core.MonotonicClock
+import com.landosol.toolbox.labyrinth.LabyrinthExEncounterCatalog
 import com.landosol.toolbox.vision.NativeBitmap
 import com.landosol.toolbox.vision.PixelImage
-import com.landosol.toolbox.labyrinth.LabyrinthExEncounterCatalog
 
 /**
  * OCR resolver for EX encounter identity.
  *
- * It never recognizes animated monster artwork.  On the challenge page it reads a broad text ROI
- * for “极难” and single-EX names.  For multi-monster EX the session opens slot 3's info dialog;
- * this resolver then reads only the stable monster-name row.  Two distinct OCR completions must
- * agree before an identity is trusted.
+ * It reads the challenge title and single-EX names in separate crops. For multi-monster EX the
+ * session opens slot 3's info dialog and this resolver reads the stable name row. Two independent
+ * OCR completions must agree before an identity is trusted.
  */
 class LabyrinthExEncounterResolver(
     submitTextRead: (NativeBitmap, (String?) -> Unit) -> Unit = DesktopChineseRoleNameOcr::readAsync,
     private val allowUnknownDifficultyExOcr: () -> Boolean = { true },
     private val submitDetailRead: (NativeBitmap, (String?) -> Unit) -> Unit = submitTextRead,
+    private val submitTitleRead: (NativeBitmap, (String?) -> Unit) -> Unit = submitDetailRead,
+    clock: () -> Long = MonotonicClock::elapsedRealtime,
 ) {
-    private val ocr = RelicRoiOcr(submitTextRead)
+    private val ocr = RelicRoiOcr(submitTextRead, clock = clock)
+    private class TitleCrop(val fingerprint: Long) {
+        @Volatile var completedReads = 0
+    }
+    private class TitleEvidence {
+        var seenDifficulty: LabyrinthChallengeDifficulty? = null
+        var ambiguous = false
+    }
+    private data class TitleResult(val difficulty: LabyrinthChallengeDifficulty, val pending: Boolean = false)
+    private var titleCrop: TitleCrop? = null
+    private val titleEvidence = mutableMapOf<Long, TitleEvidence>()
 
     @Synchronized
     fun resolve(bitmap: NativeBitmap, result: LabyrinthEntryFrameResult): LabyrinthEntryFrameResult {
         val page = result.observation.state
+        if (page != LabyrinthEntryPageState.BATTLE_CHALLENGE) titleEvidence.clear()
 
         // A monster-detail modal does not necessarily replace the challenge-page anchors: the
         // dimmed BATTLE_CHALLENGE page remains visible behind it and can still win the generic
@@ -55,19 +68,26 @@ class LabyrinthExEncounterResolver(
 
         if (page == LabyrinthEntryPageState.BATTLE_CHALLENGE) {
             val structural = result.exChallenge
-            val difficulty = LabyrinthChallengeDifficultyResolver.resolve(
+            val templateDifficulty = LabyrinthChallengeDifficultyResolver.resolve(
                 normalScore = result.observation.anchorScores[EntryAnchorId.BATTLE_CHALLENGE_SUFFIX_NORMAL],
                 extremeScore = result.observation.anchorScores[EntryAnchorId.BATTLE_CHALLENGE_SUFFIX_EXTREME],
                 extremeAlternativeScore =
                     result.observation.anchorScores[EntryAnchorId.BATTLE_CHALLENGE_SUFFIX_EXTREME_ALT],
             )
+            val title = if (templateDifficulty == LabyrinthChallengeDifficulty.UNKNOWN) {
+                readChallengeTitle(bitmap)
+            } else {
+                titleEvidence.clear()
+                TitleResult(templateDifficulty)
+            }
+            val difficulty = title.difficulty
 
             // Multi-monster and special dual-target EX identities are intentionally resolved by
             // opening one stable monster-detail panel.  Only an unstructured EX challenge page is
             // eligible for direct single-target name OCR; normal and non-EX boss battles skip it.
             val singleTargetCandidate =
                 (difficulty == LabyrinthChallengeDifficulty.EXTREME ||
-                    (difficulty == LabyrinthChallengeDifficulty.UNKNOWN && allowUnknownDifficultyExOcr())) &&
+                    (difficulty == LabyrinthChallengeDifficulty.UNKNOWN && !title.pending && allowUnknownDifficultyExOcr())) &&
                     structural?.multiMonsterLikely != true &&
                     structural?.specialDualLikely != true
             val nameRead = if (singleTargetCandidate) {
@@ -106,6 +126,36 @@ class LabyrinthExEncounterResolver(
         // Do not clear the physical OCR scheduler on every unrelated animation; its own ROI
         // fingerprints prevent stale reads from applying to a changed frame.
         return result
+    }
+
+    private fun readChallengeTitle(bitmap: NativeBitmap): TitleResult {
+        val unknown = LabyrinthChallengeDifficulty.UNKNOWN
+        val rect = map(bitmap, CHALLENGE_TITLE_RECT) ?: return TitleResult(unknown)
+        val fingerprint = relicRoiFingerprint(bitmap, rect)
+        val evidence = titleEvidence.getOrPut(fingerprint) { TitleEvidence() }
+        if (evidence.ambiguous) return TitleResult(unknown)
+        val crop = titleCrop?.takeIf { it.fingerprint == fingerprint } ?: TitleCrop(fingerprint).also { titleCrop = it }
+        val exhausted = crop.completedReads >= MAX_TITLE_OCR_READS
+        val read = ocr.read(bitmap, CHALLENGE_TITLE_OCR_SLOT, rect, scale = 2, fingerprint = fingerprint,
+            readText = { input, complete ->
+                submitTitleRead(input) { text ->
+                    // Count agreement after parsing, including two differently formatted titles.
+                    complete(LabyrinthExEncounterText.resolveDifficulty(text).name)
+                    crop.completedReads++
+                }
+            })
+        val difficulty = read?.text?.let(LabyrinthChallengeDifficulty::valueOf) ?: unknown
+        if (difficulty != unknown) {
+            if (evidence.seenDifficulty?.let { it != difficulty } == true) {
+                evidence.ambiguous = true
+                return TitleResult(unknown)
+            }
+            evidence.seenDifficulty = difficulty
+            if (confirmed(read)) return TitleResult(difficulty)
+        }
+        val pending = !confirmed(read) && !exhausted &&
+            !ocr.isExhaustedWithoutRead(CHALLENGE_TITLE_OCR_SLOT, fingerprint)
+        return TitleResult(unknown, pending)
     }
 
     /**
@@ -203,6 +253,8 @@ class LabyrinthExEncounterResolver(
         val DETAIL_CLOSE_SAMPLE = EntryReferenceRect(790, 930, 340, 60)
 
         const val REQUIRED_STABLE_OCR_READS = 2
+        // The serial scheduler allows up to five attempts on a crop after disagreement.
+        const val MAX_TITLE_OCR_READS = 5
         const val MIN_HEADER_BLUE = 0.35
         const val MIN_NAME_LIGHT = 0.70
         const val MIN_BODY_LIGHT = 0.50

@@ -21,25 +21,77 @@ data class LabyrinthRelicRewardObservation(
 )
 
 internal object LabyrinthRelicRewardText {
-    private val coinReward = Regex("阿尔法金币(?:[×xX]?[0-9]+)?")
-    private fun normalized(text: String?) = text?.filterNot(Char::isWhitespace)
+    private val currencyNames = setOf("阿尔法金币", "阿爾法金幣", "阿尔法卢比", "阿爾法盧比")
+    private val goldCharacterVariants = listOf("阿啊", "尔尓耳爾", "法去注", "金全", "币市巾布幣")
+    private val optionalAmount = Regex("(?:×?[0-9]+)?")
+    private val truncatedGold = Regex("(?:[尔爾]法|法)?(?:金币|金幣|金市|全币|卢比|盧比)×?([0-9]+)")
+    private val thousandsSeparator = Regex("(?<=[0-9])[,，](?=[0-9]{3}(?:[,，]|$))")
+    private val quantitySuffix = Regex("×[0-9]+$")
+
+    fun normalized(text: String?): String? = text?.filterNot(Char::isWhitespace)?.map { char ->
+        when (char) {
+            in '０'..'９' -> '0' + (char - '０')
+            'x', 'X', '*', '✕', '✖', '╳', '＊' -> '×'
+            else -> char
+        }
+    }?.joinToString("")?.replace(thousandsSeparator, "")
+
     fun kind(text: String?): LabyrinthRelicRewardKind? = when (normalized(text)) {
         "迷宫遗物效果" -> LabyrinthRelicRewardKind.RELIC_EFFECT
         else -> null
     }
     fun ordinaryTitle(text: String?): Boolean = normalized(text) == "获得道具"
     fun seriesTitle(text: String?): Boolean = normalized(text) == "系列效果一览"
-    private val ordinaryConsumable = Regex("(?:玛那|宝石|扫荡券|.*记忆碎片|.*经验药水|装备(?:碎片|设计图)?)(?:[×xX]?[0-9,]+)?")
+    private val ordinaryConsumable = Regex("(?:玛那|宝石|扫荡券|.*记忆碎片|.*经验药水|装备(?:碎片|设计图)?)(?:×?[0-9,]+)?")
     fun nonRelicItemReward(text: String?): Boolean = nonRelic(text) ||
         normalized(text)?.matches(ordinaryConsumable) == true
 
-    fun nonRelic(text: String?): Boolean = normalized(text)?.let {
-        "选择印记" in it || "随机印记" in it || coinReward.matches(it)
-    } == true
+    fun nonRelic(text: String?): Boolean {
+        val value = normalized(text) ?: return false
+        if ("选择印记" in value || "随机印记" in value) return true
+        if (value.length < 5 || !optionalAmount.matches(value.substring(5))) return false
+        val name = value.take(5)
+        return name in currencyNames || (name.indices.all { name[it] in goldCharacterVariants[it] } &&
+            name.indices.count { name[it] != "阿尔法金币"[it] } <= 1)
+    }
+
+    fun nonRelicGoldRow(text: String?, hasGoldRowStructure: Boolean): Boolean {
+        if (nonRelic(text)) return true
+        if (!hasGoldRowStructure) return false
+        val amount = normalized(text)?.let(truncatedGold::matchEntire)?.groupValues?.get(1)
+        return amount?.any { it != '0' } == true
+    }
+
+    fun extractRelicName(text: String?): String? = normalized(text)?.replace(quantitySuffix, "")?.takeIf(String::isNotEmpty)
 }
 
-data class LabyrinthRelicRewardRow(val match: LabyrinthRelicMatch, val hasDetailButton: Boolean, val nameRect: EntryPixelRect)
+data class LabyrinthRelicIconCandidate(val template: LabyrinthRelicTemplate, val score: Double)
+
+data class LabyrinthRelicRewardRow(
+    val match: LabyrinthRelicMatch,
+    val hasDetailButton: Boolean,
+    val nameRect: EntryPixelRect,
+    val iconCandidates: List<LabyrinthRelicIconCandidate> = emptyList(),
+    val hasGoldRowStructure: Boolean = false,
+) {
+    internal fun confirmRelicName(text: String?): LabyrinthRelicMatch? {
+        val name = LabyrinthRelicRewardText.extractRelicName(text) ?: return null
+        val candidate = iconCandidates.singleOrNull { (template, score) ->
+            score >= MIN_ICON_CANDIDATE_SCORE &&
+                (name == LabyrinthRelicRewardText.extractRelicName(template.displayName) ||
+                    (template.relicId == "21001" && name == "流烈耳饰"))
+        } ?: return null
+        val template = candidate.template
+        return match.copy(relicId = template.relicId, displayName = template.displayName, attribute = template.attribute,
+            attributeBonus = template.attributeBonus, effect = template.effect, rarity = template.rarity, confidence = candidate.score,
+            suspectedRelicId = template.relicId, suspectedDisplayName = template.displayName, suspectedAttribute = template.attribute)
+    }
+}
 data class LabyrinthRelicRewardLayout(val rows: List<LabyrinthRelicRewardRow>, val complete: Boolean)
+
+private const val MIN_ICON_CANDIDATE_SCORE = 0.50
+private const val MAX_ICON_CANDIDATES = 5
+private const val MAX_ICON_CANDIDATE_GAP = 0.15
 
 /** Scans the icon column independently of detail buttons, including rows without one. */
 class LabyrinthRelicRewardRecognizer(private val templates: List<LabyrinthRelicTemplate>) {
@@ -134,6 +186,10 @@ class LabyrinthRelicRewardRecognizer(private val templates: List<LabyrinthRelicT
             val rival = ranked.getOrNull(1)?.second ?: 0.0
             val score = best?.second ?: 0.0
             val template = best?.first?.takeIf { score >= 0.80 && score - rival >= 0.06 }
+            val hasDetailButton = detailPixels >= (40 * scale * scale).roundToInt()
+            val iconCandidates = ranked.take(MAX_ICON_CANDIDATES).takeWhile {
+                it.second >= MIN_ICON_CANDIDATE_SCORE && score - it.second <= MAX_ICON_CANDIDATE_GAP
+            }.map { LabyrinthRelicIconCandidate(it.first, it.second) }
             LabyrinthRelicRewardRow(LabyrinthRelicMatch(
                 slotId = "reward_${rowsPosition(centerY, column.top, scale)}",
                 relicId = template?.relicId, displayName = template?.displayName,
@@ -142,12 +198,25 @@ class LabyrinthRelicRewardRecognizer(private val templates: List<LabyrinthRelicT
                 rarity = template?.rarity ?: 0, suspectedRelicId = best?.first?.relicId,
                 suspectedDisplayName = best?.first?.displayName, suspectedAttribute = best?.first?.attribute,
                 rivalConfidence = rival, rivalMargin = score - rival,
-            ), detailPixels >= (40 * scale * scale).roundToInt(), nameRect)
+            ), hasDetailButton, nameRect, iconCandidates,
+                hasGoldRowStructure = !hasDetailButton && template == null && hasOrangeQuantityInk(frame, nameRect, scale))
         }
         return LabyrinthRelicRewardLayout(rows, rows.isNotEmpty() && full.size == spans.size)
     }
 
     private fun rowsPosition(centerY: Int, top: Int, scale: Double) = ((centerY - top) / scale / 15).roundToInt()
+    private fun hasOrangeQuantityInk(frame: PixelImage, rect: EntryPixelRect, scale: Double): Boolean {
+        val minimum = (12 * scale * scale).roundToInt().coerceAtLeast(4)
+        var count = 0
+        for (y in rect.top until rect.top + rect.height) for (x in rect.left until rect.left + rect.width) {
+            val pixel = frame[x, y]
+            val r = pixel ushr 16 and 255
+            val g = pixel ushr 8 and 255
+            val b = pixel and 255
+            if (r >= 180 && g in 80..190 && b <= 70 && r - b >= 120 && ++count >= minimum) return true
+        }
+        return false
+    }
     private fun blue(pixel: Int): Boolean {
         val r = pixel ushr 16 and 255
         val g = pixel ushr 8 and 255

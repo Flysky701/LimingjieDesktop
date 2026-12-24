@@ -1,5 +1,6 @@
 package com.landosol.toolbox.labyrinth.vision
 
+import com.landosol.toolbox.vision.NativeBitmap
 import com.landosol.toolbox.vision.PixelImage
 import java.io.File
 import org.junit.Assert.*
@@ -55,6 +56,49 @@ class LabyrinthRelicEffectWindowTemplateTest {
                 EntryAnchorId.ITEM_REWARD_CLOSE to 0.95))))
             assertFalse(recognizer.templateConfirmed(ordinary))
             assertFalse(recognizer.candidate(frame, ordinary))
+        }
+    }
+
+    @Test fun labyristaDetailRowRequiresTwoMatchingNameReadsToBreakAnIconTie() {
+        val icon = image(File("src/main/resources/assets/resource-packs/cn-bilibili/icons/relics/12001.png"))
+        val relic = LabyrinthRelicTemplate("12001", "紫晶琉璃", "弱体", "1", "", icon)
+        val recognizer = LabyrinthRelicRewardRecognizer(listOf(relic.copy(relicId = "rival", displayName = "竞争遗物"), relic))
+        val frame = image(File("src/test/resources/relic-effect-window/labyrista-720.png"))
+        val row = recognizer.recognize(frame).rows.single()
+        assertTrue(row.hasDetailButton)
+        assertTrue(row.match.rivalMargin < 0.06)
+        assertFalse(row.match.recognized)
+        assertTrue(row.iconCandidates.any { it.template.relicId == "12001" })
+        val result = LabyrinthEntryFrameResult(LabyrinthEntryPageObservation(
+            LabyrinthEntryPageState.ITEM_REWARD, 0.9, emptyMap(), LabyrinthAnchorScores(mapOf(
+                EntryAnchorId.RELIC_EFFECT_TITLE to 0.9, EntryAnchorId.RELIC_EFFECT_INSTRUCTION to 0.9,
+                EntryAnchorId.ITEM_REWARD_CLOSE to 0.9,
+            ))), emptyList(), 0)
+        val bitmap = NativeBitmap.create(frame.pixels, frame.width, frame.height)
+        try {
+            for ((reads, expected) in listOf(
+                listOf("紫晶琉璃 × 1", "紫晶 琉璃＊１") to "12001",
+                listOf("其他遗物 × 1", "其他遗物×1") to null,
+            )) {
+                var time = 0L
+                var readCount = 0
+                val resolver = LabyrinthRelicRewardResolver(recognizer,
+                    { _, complete -> complete(reads.getOrElse(readCount++) { reads.last() }) }, { time })
+                fun next(): LabyrinthRelicRewardObservation {
+                    time += 1_000
+                    return requireNotNull(resolver.resolve(bitmap, frame, result, time).relicRewardObservation)
+                }
+                assertFalse(next().layoutComplete)
+                val single = next()
+                assertFalse(single.layoutComplete)
+                assertFalse(single.relics.single().recognized)
+                val receipt = next()
+                assertEquals(expected != null, receipt.layoutComplete)
+                assertEquals(expected, receipt.relics.single().relicId)
+                assertEquals(expected != null, receipt.relics.single().recognized)
+            }
+        } finally {
+            bitmap.recycle()
         }
     }
 
