@@ -32,9 +32,11 @@ import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthOpeningRelicState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.runCurrent
 import org.junit.Assert.assertEquals
@@ -60,6 +62,36 @@ import kotlin.coroutines.resumeWithException
 import kotlin.coroutines.suspendCoroutine
 
 class LabyrinthEntryRecognitionSessionTest {
+    @Test fun persistentReconnectPromptPausesUntilManuallyResumed() = kotlinx.coroutines.runBlocking {
+        val fixture = Batch2SessionFixture()
+        try {
+            fixture.start()
+            val prompt = LabyrinthEntryFrameResult(LabyrinthEntryPageObservation(LabyrinthEntryPageState.UNKNOWN,
+                0.0, emptyMap(), LabyrinthAnchorScores(mapOf(EntryAnchorId.SESSION_ERROR_TITLE to 0.95))),
+                emptyList(), 0, frameWidth = 1920, frameHeight = 1080)
+            fixture.feed(prompt, 100)
+            fixture.feed(prompt, 10_099)
+            assertFalse(fixture.session.state.value.paused)
+            fixture.feed(prompt, 10_100)
+            assertTrue(fixture.session.state.value.paused)
+            assertTrue(fixture.session.state.value.message.orEmpty().contains("设备预览"))
+            assertTrue(fixture.session.setPaused(false))
+            val withButton = prompt.copy(anchorMatches = mapOf(EntryAnchorId.SESSION_RETURN_TITLE to
+                EntryAnchorMatch(0.95, EntryPixelRect(756, 692, 410, 94))))
+            var at = 11_000L
+            repeat(34) {
+                if (!fixture.session.state.value.paused) {
+                    fixture.feed(withButton, at)
+                    fixture.awaitActions()
+                    at += 2_000L
+                }
+            }
+            assertEquals(6, fixture.calls.get())
+            assertTrue(fixture.session.state.value.paused)
+        } finally { fixture.close() }
+    }
+
+
     @Test fun `fork review waits for a meaningful change and shares its score gate`() = runTest {
         fun node(id: Long, column: Int, type: Int, vararg next: Long) =
             LabyrinthMapNode(1, column, if (id < 10) 1 else 2, id, type, null, next.toList(), next.isEmpty())
@@ -135,6 +167,49 @@ class LabyrinthEntryRecognitionSessionTest {
             assertFalse(dirty.get())
             assertEquals(listOf(1L, 2L, 3L, 14L), nodeSession.plannedRoute.take(4).map { it.blockId })
             assertTrue(nodeSession.currentRouteTarget()?.blockId in deviation.nextBlockIds)
+        } finally { host.stop() }
+    }
+
+    @Test fun `fork replanning preserves six map EX wins only on difficulty five`() = runTest {
+        fun node(id: Long, column: Int, type: Int, vararg next: Long, row: Int = 1) =
+            LabyrinthMapNode(5, column, row, id, type, null, next.toList(), next.isEmpty())
+        val start = node(1, 1, Node.START, 2)
+        val clearedEx = (2L..5L).map { node(it, it.toInt(), Node.EX_BATTLE, it + 1) } +
+            node(6, 6, Node.EX_BATTLE, 7, 8)
+        val fork = node(7, 7, Node.LINK, 8, 9)
+        val finalEx = node(8, 8, Node.EX_BATTLE)
+        val relicBranch = (9L..12L).map { node(it, it.toInt() - 1, Node.RELIC, it + 1, row = 2) } +
+            node(13, 12, Node.RELIC, row = 2)
+        val routeNodes = listOf(start) + clearedEx + finalEx
+        val fullMap = routeNodes + fork + relicBranch
+        val route = LabyrinthRouteJson(1, 1, 5, 1, false, false, LabyrinthThirdBlockChoice.EITHER.name,
+            emptyList(), emptyList(), routeNodes.map { it.toLabyrinthNodeJson() }, fullMap.map { it.toLabyrinthNodeJson() },
+            routeEvaluationMode = LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP.name)
+        val nodeSession = LabyrinthNodeSession().apply { initialize(fullMap, routeNodes, NodeTemplateSet(emptyMap())) }
+        val host = LabyrinthEntryRecognitionSession(sessionManager = AutomationSessionManager(),
+            actionScope = this, captureActive = { true }, processorFactory = { { error("offline fixture") } })
+        fun field(name: String) = host.javaClass.getDeclaredField(name).apply { isAccessible = true }
+        val replan = host.javaClass.declaredMethods.single { it.name.substringBefore('-') == "maybeDynamicReplanAtFork" }
+            .apply { isAccessible = true }
+        try {
+            field("validatedRoute").set(host, route)
+            field("nodeSession").set(host, nodeSession)
+            val ledger = field("alphaRupeeLedger").get(host) as LabyrinthAlphaRupeeLedger
+            for (ex in clearedEx) {
+                nodeSession.afterClick(ex.blockId)
+                ledger.onBattleWon(ex.blockId, ex.area, LabyrinthCombatKind.EX, timestampMillis = ex.blockId)
+            }
+            nodeSession.afterClick(fork.blockId)
+            (field("forkReviewDirty").get(host) as AtomicBoolean).set(true)
+
+            replan.invoke(host, 1L, nodeSession, nodeSession.getState())
+
+            assertEquals(finalEx.blockId, nodeSession.currentRouteTarget()?.blockId)
+
+            field("validatedRoute").set(host, route.copy(difficulty = 4))
+            (field("forkReviewDirty").get(host) as AtomicBoolean).set(true)
+            replan.invoke(host, 1L, nodeSession, nodeSession.getState())
+            assertEquals(relicBranch.first().blockId, nodeSession.currentRouteTarget()?.blockId)
         } finally { host.stop() }
     }
 
@@ -431,6 +506,7 @@ class LabyrinthEntryRecognitionSessionTest {
 
         assertTrue(result is LabyrinthEntryRecognitionStartResult.Blocked)
         assertFalse(factoryCalled)
+        assertTrue(session.state.value.message.orEmpty().contains("横屏"))
         assertTrue(session.state.value.status == LabyrinthEntryRecognitionStatus.ERROR)
     }
 
@@ -457,7 +533,7 @@ class LabyrinthEntryRecognitionSessionTest {
     }
 
     @Test
-    fun `live mode checks accessibility before capture`() = runTest {
+    fun `live mode checks desktop touch connection before capture`() = runTest {
         var captureChecked = false
         val manager = AutomationSessionManager()
         val session = LabyrinthEntryRecognitionSession(
@@ -475,7 +551,7 @@ class LabyrinthEntryRecognitionSessionTest {
 
         assertTrue(result is LabyrinthEntryRecognitionStartResult.Blocked)
         assertFalse(captureChecked)
-        assertTrue(session.state.value.message?.contains("无障碍服务未连接") == true)
+        assertTrue(session.state.value.message?.contains("触控服务未就绪") == true)
     }
 
     @Test
@@ -498,6 +574,28 @@ class LabyrinthEntryRecognitionSessionTest {
         assertFalse(manager.current()!!.dryRun)
         assertTrue(launchCalls == 1)
         assertTrue(session.stop())
+    }
+
+    @Test
+    fun `cancelling a suspended game launch releases startup resources and propagates cancellation`() = runTest {
+        val manager = AutomationSessionManager()
+        var captureStops = 0
+        val session = LabyrinthEntryRecognitionSession(
+            sessionManager = manager,
+            captureActive = { true },
+            captureStop = { captureStops++ },
+            processorFactory = { { error("unused") } },
+            actionExecutor = SessionBoundActionExecutor(manager) { AutomationBackendResult.Completed },
+            actionsAvailable = { true },
+            gameLauncher = { assertNotNull(manager.current()); awaitCancellation() },
+        )
+
+        assertNull(withTimeoutOrNull(100L) { session.startAutomation(runId = "cancelled-start") })
+        assertEquals(LabyrinthEntryRecognitionStatus.STOPPED, session.state.value.status)
+        assertNull(session.state.value.sessionId)
+        assertNull(manager.current())
+        assertNull(CaptureFrameBus.currentOwner())
+        assertEquals(1, captureStops)
     }
 
     @Test

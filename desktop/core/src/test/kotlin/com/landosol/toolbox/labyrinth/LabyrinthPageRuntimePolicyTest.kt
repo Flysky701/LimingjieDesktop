@@ -23,6 +23,13 @@ import org.junit.Test
 import org.junit.Assert.assertFalse
 
 class LabyrinthPageRuntimePolicyTest {
+    @Test fun areaOneThirdColumnExtremeChallengeRequiresFiveAvailableIdentities() {
+        assertTrue(labyrinthUnderstrengthVeryHardReason(1, 3, true, 4)!!.contains("4名"))
+        assertNull(labyrinthUnderstrengthVeryHardReason(1, 3, true, 5))
+        assertNull(labyrinthUnderstrengthVeryHardReason(1, 3, false, 4))
+        assertNull(labyrinthUnderstrengthVeryHardReason(2, 3, true, 4))
+    }
+
     @Test fun `shop joined popup owns reward flow without opening invitation or purchase memory`() {
         val frame = result(LabyrinthEntryPageState.CHARACTER_JOINED, anchorScores = mapOf(
             EntryAnchorId.SHOP_TITLE to 0.9, EntryAnchorId.SHOP_CLOSE to 0.8))

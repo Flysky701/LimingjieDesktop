@@ -1,10 +1,13 @@
 package com.landosol.toolbox.labyrinth.vision
 
+import com.landosol.toolbox.core.logging.AppLogger
 import com.landosol.toolbox.desktop.shared.OcrRecognizedBox
 import com.landosol.toolbox.vision.NativeBitmap
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -27,6 +30,41 @@ class LabyrinthEntryRedundancyResolverTest {
     )
 
     @Test
+    fun `verification screens expose no OCR text or click target in observations or resolver logs`() {
+        val bitmap = solidBitmap(640, 360, 0x303030)
+        val frame = frameResult(LabyrinthEntryPageState.UNKNOWN, bitmap.width, bitmap.height)
+        val phone = "13800138000"
+        val code = "492817"
+        try {
+            for (prompt in listOf("输入密码", "重新输入密码", "密码登录", "短信验证", "手机验证",
+                "滑动验证", "滑块验证", "拖动滑块", "安全验证", "输入验证码")) {
+                val resolver = LabyrinthEntryRedundancyResolver(
+                    submitBoxesRead = { _, callback -> callback(listOf(
+                        OcrRecognizedBox(200, 50, 440, 80, "实名认证 $prompt", 0.95f),
+                        OcrRecognizedBox(200, 100, 440, 130, phone, 0.95f),
+                        OcrRecognizedBox(200, 150, 440, 180, code, 0.95f),
+                        OcrRecognizedBox(260, 230, 380, 260, "确认", 0.95f),
+                    )) },
+                    shouldInspect = { true },
+                    clock = { 1_000L },
+                )
+                resolver.resolve(bitmap, frame, 1_000L)
+                val observation = requireNotNull(resolver.resolve(bitmap, frame, 1_100L).entryRedundancy)
+                assertEquals(prompt, LabyrinthEntryRedundancyObservation(
+                    kind = LabyrinthEntryRedundancyKind.MANUAL_VERIFICATION,
+                    label = "检测到登录验证界面",
+                    signature = "manual-verification",
+                    capturedAtMillis = 1_000L,
+                    evidenceId = 1L,
+                ), observation)
+            }
+            val logs = AppLogger.snapshot().decodeToString().lineSequence().filter { "EntryRedundancy:" in it }
+            assertTrue(logs.any { "kind=MANUAL_VERIFICATION" in it })
+            assertFalse(logs.any { phone in it || code in it })
+        } finally { bitmap.recycle() }
+    }
+
+    @Test
     fun `disabled resolver submits no OCR and downscale maps boxes back to original 1080p pixels`() {
         val submits = AtomicInteger(0)
         val submittedSizes = mutableListOf<Pair<Int, Int>>()
@@ -40,6 +78,7 @@ class LabyrinthEntryRedundancyResolverTest {
                 cb(
                     listOf(
                         OcrRecognizedBox(573, 177, 707, 210, "数据下载", 0.96f),
+                        OcrRecognizedBox(400, 260, 880, 290, "下载批次482615", 0.96f),
                         OcrRecognizedBox(707, 473, 873, 520, "确认", 0.96f),
                     ),
                 )
@@ -67,6 +106,10 @@ class LabyrinthEntryRedundancyResolverTest {
             assertEquals("确认", obs?.targetText)
             assertEquals(1061, obs?.targetRect?.left)
             assertEquals(710, obs?.targetRect?.top)
+            assertTrue("下载批次482615" in requireNotNull(obs?.ocrSummary))
+            val log = AppLogger.snapshot().decodeToString().lineSequence().last { "EntryRedundancy: kind=DOWNLOAD_PROMPT" in it }
+            assertTrue("evidenceId=${obs.evidenceId}" in log)
+            assertFalse("下载批次482615" in log)
         } finally {
             bmp.recycle()
         }

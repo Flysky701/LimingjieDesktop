@@ -9,6 +9,7 @@ import com.landosol.toolbox.labyrinth.vision.EntryAnchorId
 import com.landosol.toolbox.labyrinth.vision.EntryAnchorMatch
 import com.landosol.toolbox.labyrinth.vision.EntryPixelRect
 import com.landosol.toolbox.labyrinth.vision.LabyrinthAnchorScores
+import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleElementFilter
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleCharacterMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleTeamObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleTeamRecognitionState
@@ -175,13 +176,56 @@ class LabyrinthEntryActionPlanner(
     private var characterAcquisitionActive = false
     private var joinedPageDetected = false
     private var joinedCloseRequested = false
-    private var openingRosterStarted = false
+    internal var openingRosterStarted = false
+        private set
     private var openingRosterCompleted = false
     private var resumedExistingRun = false
     private var preLabyrinthObserved = false
     private var allowFreshDawnStart = true
     private var openingRosterPolicy: LabyrinthOpeningRosterPolicy? = null
-    private val selectedOpeningCharacterIds = linkedSetOf<String>()
+    private val selectedOpening = linkedMapOf<String, LabyrinthBattleCharacterMatch>()
+    private val selectedOpeningCharacterIds get() = selectedOpening.keys
+    private val openingSearch = LabyrinthBattleRosterSearch()
+    private var proposedOpeningScroll: Pair<LabyrinthBattleRosterScrollDirection, Double>? = null
+    internal fun confirmOpeningScrollExecuted() {
+        proposedOpeningScroll?.let { (direction, origin) ->
+            openingSearch.recordExecutedScroll(direction, origin)
+            openingRosterScrollAttempts++
+        }
+        proposedOpeningScroll = null
+    }
+
+    private var openingBlankSince: Long? = null
+    private var openingVerifySince: Long? = null
+    private var invitedOpening = emptyList<LabyrinthBattleCharacterMatch>()
+    private var inviteExecuted = false
+
+    internal fun confirmInviteExecuted() {
+        inviteExecuted = invitedOpening.size == REQUIRED_INITIAL_CHARACTERS
+    }
+
+    internal fun openingReceipt(page: LabyrinthEntryPageState): List<LabyrinthBattleCharacterMatch> {
+        if (openingRosterCompleted) return emptyList()
+        val joined = page == LabyrinthEntryPageState.CHARACTER_JOINED
+        if (joined && config.manualCharacterSelection && invitedOpening.isEmpty() &&
+            selectedOpening.size == REQUIRED_INITIAL_CHARACTERS) return selectedOpening.values.toList()
+        val transition = joined || page == LabyrinthEntryPageState.ITEM_REWARD ||
+            page == LabyrinthEntryPageState.NODE_SELECTION && lastState == page
+        return invitedOpening.takeIf { inviteExecuted && transition }.orEmpty()
+    }
+
+    internal fun consumeOpeningReceipt() {
+        openingRosterCompleted = true
+        inviteExecuted = false
+    }
+
+    private fun openingIdentityStatus(policy: LabyrinthOpeningRosterPolicy?): String {
+        val missing = policy?.missingSlotNumbers(selectedOpeningCharacterIds)
+        val slots = if (missing == null) "仍需核实${(3 - selectedOpening.size).coerceAtLeast(0)}个角色槽"
+            else if (missing.isEmpty()) "请核实已选角色是否恰好三名" else "缺少第${missing.joinToString("、")}槽"
+        return "已确认角色：${selectedOpening.keys.joinToString("、").ifEmpty { "无" }}；$slots"
+    }
+
     private var pendingOpeningCharacterId: String? = null
     private var pendingOpeningCharacterName: String? = null
     private var pendingOpeningCharacterClickedAt = Long.MIN_VALUE
@@ -223,17 +267,27 @@ class LabyrinthEntryActionPlanner(
         attemptsForState = 0
         preAnnouncementClicks = 0
         lastActionAt = Long.MIN_VALUE
-        selectedCharacterClicks = 0
-        characterAcquisitionStartedAt = Long.MIN_VALUE
-        characterAcquisitionClicks = 0
-        characterAcquisitionActive = false
-        joinedPageDetected = false
-        joinedCloseRequested = false
-        openingRosterStarted = false
-        openingRosterCompleted = false
         resumedExistingRun = false
         preLabyrinthObserved = false
-        selectedOpeningCharacterIds.clear()
+        resetOpeningSelection()
+    }
+
+    internal fun resetOpeningSelection() {
+        openingRosterStarted = false
+        characterAcquisitionStartedAt = Long.MIN_VALUE
+        characterAcquisitionClicks = 0
+        selectedCharacterClicks = 0
+        joinedCloseRequested = false
+        joinedPageDetected = false
+        proposedOpeningScroll = null
+        openingRosterCompleted = false
+        characterAcquisitionActive = false
+        selectedOpening.clear()
+        invitedOpening = emptyList()
+        inviteExecuted = false
+        openingSearch.reset()
+        openingBlankSince = null
+        openingVerifySince = null
         pendingOpeningCharacterId = null
         pendingOpeningCharacterName = null
         pendingOpeningCharacterClickedAt = Long.MIN_VALUE
@@ -252,13 +306,7 @@ class LabyrinthEntryActionPlanner(
         displayNameFor: (String) -> String? = { null },
     ) {
         openingRosterPolicy = LabyrinthOpeningRosterCatalog.policyFor(guildId, openingRosters, displayNameFor)
-        selectedOpeningCharacterIds.clear()
-        pendingOpeningCharacterId = null
-        pendingOpeningCharacterName = null
-        pendingOpeningCharacterClickedAt = Long.MIN_VALUE
-        pendingOpeningStableFramesSeen = 0
-        openingRosterScrollAttempts = 0
-        openingRosterBottomMissFrames = 0
+        resetOpeningSelection()
     }
 
     /** Called only on the actual opening branch, before allowing a failed preferred-1088 fallback. */
@@ -357,7 +405,13 @@ class LabyrinthEntryActionPlanner(
         val effectiveElapsed = (nowMillis - startedAt - accumulatedDownloadWaitMillis).coerceAtLeast(0L)
         if (effectiveElapsed > config.totalTimeoutMillis) {
             val blockSuffix = lastDangerousBlockLabel?.let { "（最近阻塞：$it）" }.orEmpty()
-            return LabyrinthEntryActionDecision.Stop("入口流程超过总超时$blockSuffix")
+            val openingStatus = if (openingRosterStarted && !openingRosterCompleted)
+                "；" + openingIdentityStatus(openingRosterPolicy.takeUnless { config.manualCharacterSelection }) else ""
+            return LabyrinthEntryActionDecision.Stop("入口流程超过总超时$blockSuffix$openingStatus")
+        }
+        if (entryRedundancy != null && entryRedundancy.kind in WAIT_ONLY_OVERLAY_KINDS) {
+            lastDangerousBlockLabel = entryRedundancy.label
+            return LabyrinthEntryActionDecision.Wait("${entryRedundancy.label}，已暂停自动点击")
         }
         if (
             state == LabyrinthEntryPageState.NODE_SELECTION &&
@@ -370,6 +424,20 @@ class LabyrinthEntryActionPlanner(
             // A fresh run exposes a short node-map glimpse before initial role selection. A map
             // that remains stable beyond that window is a user-started mid-run session instead.
             resumedExistingRun = true
+        }
+        if (characterAcquisitionActive && state == LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION &&
+            openingCharacterSelection?.recognitionState != LabyrinthBattleTeamRecognitionState.WAITING_FOR_STABILITY &&
+            openingCharacterMatches.any { it.trusted && !it.selected && it.characterId in selectedOpeningCharacterIds }
+        ) {
+            characterAcquisitionActive = false
+            inviteExecuted = false
+            invitedOpening = emptyList()
+            openingSearch.reset()
+        }
+        if (openingRosterStarted && !openingRosterCompleted && !characterAcquisitionActive &&
+            state == LabyrinthEntryPageState.NODE_SELECTION && stableFrameCount >= maxOf(2, config.stableFrames)) {
+            return LabyrinthEntryActionDecision.Stop("开局选人未完成；" +
+                openingIdentityStatus(openingRosterPolicy.takeUnless { config.manualCharacterSelection }))
         }
         if (characterAcquisitionActive) {
             return planCharacterAcquisition(state, nowMillis, frameWidth, frameHeight)
@@ -391,7 +459,7 @@ class LabyrinthEntryActionPlanner(
                 return it
             }
         }
-        return when (state) {
+        val decision = when (state) {
             LabyrinthEntryPageState.TITLE_WAITING_TAP -> planPageAction(
                 nowMillis,
                 frameWidth,
@@ -500,8 +568,9 @@ class LabyrinthEntryActionPlanner(
             )
 
             LabyrinthEntryPageState.CHARACTER_JOINED -> {
-                if (!config.manualCharacterSelection) {
-                    LabyrinthEntryActionDecision.Stop("未经过初始邀请流程却进入角色加入页面")
+                if (!config.manualCharacterSelection || !openingRosterCompleted) {
+                    LabyrinthEntryActionDecision.Stop("初始邀请身份未核实；" +
+                        openingIdentityStatus(openingRosterPolicy.takeUnless { config.manualCharacterSelection }))
                 } else {
                     // 用户可能在识别到“已选满”前手动按下邀请；从加入结果页安全接管。
                     openingRosterStarted = true
@@ -613,6 +682,11 @@ class LabyrinthEntryActionPlanner(
                 "已识别最终结算页面，交由路线执行阶段继续处理",
             )
         }
+        if (decision is LabyrinthEntryActionDecision.Complete && openingRosterStarted && !openingRosterCompleted) {
+            return LabyrinthEntryActionDecision.Stop("离开选人页前未确认初始名单；" +
+                openingIdentityStatus(openingRosterPolicy.takeUnless { config.manualCharacterSelection }))
+        }
+        return decision
     }
 
     private fun planInitialCharacterSelection(
@@ -630,18 +704,37 @@ class LabyrinthEntryActionPlanner(
         if (!config.manualCharacterSelection && configuredPolicy == null && config.requireConfiguredOpeningRoster) {
             return LabyrinthEntryActionDecision.Wait("当前开局没有可用的公会初始三人配置，禁止随机选人")
         }
-        val recognizedOpening = openingCharacterMatches.filter { !it.characterId.isNullOrBlank() }
-        if (configuredPolicy != null) {
-            selectedOpeningCharacterIds += recognizedOpening
-                .filter(LabyrinthBattleCharacterMatch::selected)
-                .mapNotNull(LabyrinthBattleCharacterMatch::characterId)
-
+        val ready = selectionReady(anchorScores)
+        val policy = configuredPolicy.takeUnless { config.manualCharacterSelection }
+        val recognizedOpening = openingCharacterMatches.filter {
+            it.trusted && !it.characterId.isNullOrBlank()
+        }
+        if (openingCharacterSelection?.recognitionState != LabyrinthBattleTeamRecognitionState.WAITING_FOR_STABILITY) {
+            for (card in recognizedOpening) {
+                val id = requireNotNull(card.characterId)
+                if (!card.selected) selectedOpening.remove(id)
+                else if (!card.displayName.isNullOrBlank()) selectedOpening[id] = card
+            }
+        }
+        val confirmed = selectedOpening.size == REQUIRED_INITIAL_CHARACTERS &&
+            policy?.isSatisfied(selectedOpeningCharacterIds) != false
+        val missing = openingIdentityStatus(policy)
+        if (ready && !confirmed) {
+            if (openingVerifySince == null) {
+                openingVerifySince = nowMillis
+                openingSearch.reset()
+                openingRosterScrollAttempts = 0
+            }
+            if (nowMillis - requireNotNull(openingVerifySince) >= 45_000L) {
+                return LabyrinthEntryActionDecision.Stop("3/3选中身份复核超时；$missing")
+            }
+        } else openingVerifySince = null
+        if (policy != null) {
             pendingOpeningCharacterId?.let { pendingId ->
-                if (pendingId in selectedOpeningCharacterIds) {
+                if (pendingId in selectedOpeningCharacterIds || ready) {
                     pendingOpeningCharacterId = null
                     pendingOpeningCharacterName = null
                     pendingOpeningCharacterClickedAt = Long.MIN_VALUE
-        pendingOpeningStableFramesSeen = 0
                     pendingOpeningStableFramesSeen = 0
                 } else {
                     // Feedback can only be observed on a STABLE roster frame: while the recognizer
@@ -675,21 +768,17 @@ class LabyrinthEntryActionPlanner(
                 }
             }
         }
-        if (selectionReady(anchorScores)) {
-            if (!config.manualCharacterSelection && configuredPolicy != null) {
-                if (!configuredPolicy.isSatisfied(selectedOpeningCharacterIds)) {
-                    return LabyrinthEntryActionDecision.Wait(
-                        "画面虽为3/3，但累计选中角色未满足当前公会配置；" +
-                            configuredPolicy.missingReason(selectedOpeningCharacterIds),
-                    )
-                }
-            }
+        if (ready && confirmed && openingCharacterSelection?.recognitionState == LabyrinthBattleTeamRecognitionState.WAITING_FOR_STABILITY) {
+            return LabyrinthEntryActionDecision.Wait("等待选人视口稳定后确认邀请")
+        }
+        if (ready && confirmed) {
             val action = mapTap(INITIAL_INVITE, frameWidth, frameHeight)
                 ?: return LabyrinthEntryActionDecision.Stop("邀请按钮坐标无法映射")
             if (!intervalElapsed(nowMillis, config.characterSelectionClickIntervalMillis)) {
                 return LabyrinthEntryActionDecision.Wait("等待邀请动作间隔")
             }
             lastActionAt = nowMillis
+            invitedOpening = selectedOpening.values.toList()
             characterAcquisitionStartedAt = nowMillis
             characterAcquisitionClicks = 0
             characterAcquisitionActive = true
@@ -705,34 +794,19 @@ class LabyrinthEntryActionPlanner(
                 action,
             )
         }
-        if (config.manualCharacterSelection) {
+        if (config.manualCharacterSelection && !ready) {
             return LabyrinthEntryActionDecision.Wait("等待人工选择三名初始角色；选满后程序自动确认")
         }
-        if (configuredPolicy != null) {
-            if (configuredPolicy.isSatisfied(selectedOpeningCharacterIds)) {
+        if (policy != null || ready) {
+            if (confirmed) {
                 openingRosterBottomMissFrames = 0
                 return LabyrinthEntryActionDecision.Wait("已选择配置中的三个初始角色，等待 3/3 与邀请按钮就绪")
             }
             if (openingCharacterSelection?.recognitionState == LabyrinthBattleTeamRecognitionState.WAITING_FOR_STABILITY) {
                 return LabyrinthEntryActionDecision.Wait("初始角色列表正在滚动，等待视口稳定")
             }
-            if (
-                openingCharacterSelection?.recognitionState == LabyrinthBattleTeamRecognitionState.STABLE &&
-                openingCharacterMatches.isEmpty() &&
-                openingCharacterSelection.visibleCharacters.isEmpty()
-            ) {
-                // At either end elastic scrolling can expose a temporary blank band before the
-                // list rebounds to the first/last real row. A cardless frame is not a new page or
-                // bottom-boundary evidence, so never chain another blind scroll from it.
-                openingRosterBottomMissFrames = 0
-                return LabyrinthEntryActionDecision.Wait("初始角色列表越界回弹中，等待角色卡片重新出现")
-            }
-
             val availableIds = recognizedOpening.mapNotNull(LabyrinthBattleCharacterMatch::characterId).toSet()
-            val target = configuredPolicy.nextVisibleCandidate(
-                availableCharacterIds = availableIds,
-                selectedCharacterIds = selectedOpeningCharacterIds,
-            )
+            val target = if (ready) null else policy?.nextVisibleCandidate(availableIds, selectedOpeningCharacterIds)
             if (target != null) {
                 openingRosterBottomMissFrames = 0
                 if (!intervalElapsed(nowMillis, config.characterSelectionClickIntervalMillis)) {
@@ -763,16 +837,24 @@ class LabyrinthEntryActionPlanner(
 
             val viewport = openingCharacterSelection
                 ?: return LabyrinthEntryActionDecision.Wait("初始角色视口尚未生成，等待滚动条与卡片布局识别")
-            val scrollbar = viewport.scrollbar
-            // Missing/full-height thumbs carry no measured position. Like battle-roster search,
-            // keep swiping until an actual bottom thumb or visible content end proves the boundary.
-            val atBottom = scrollbar.contentEndVisible ||
-                (scrollbar.visible && scrollbar.thumbRect != null && scrollbar.canScroll &&
-                    scrollbar.position.isFinite() && scrollbar.position >= OPENING_SCROLL_BOTTOM_POSITION)
-            if (atBottom) {
+            if (openingCharacterMatches.isEmpty() && viewport.visibleCharacters.isEmpty()) {
+                val since = openingBlankSince ?: nowMillis.also { openingBlankSince = it }
+                if (nowMillis - since < config.openingRosterScrollIntervalMillis.coerceAtLeast(600L)) {
+                    return LabyrinthEntryActionDecision.Wait("初始角色列表回弹中，等待角色卡片")
+                }
+            } else openingBlankSince = null
+            val searchViewport = viewport.copy(
+                currentFilter = LabyrinthBattleElementFilter.ALL,
+                visibleCharacters = openingCharacterMatches.ifEmpty { viewport.visibleCharacters },
+            )
+            val search = openingSearch.observe(null, searchViewport, emptyList(), nowMillis)
+            if (search == LabyrinthBattleRosterSearchDecision.WAIT_FOR_SETTLE) {
+                return LabyrinthEntryActionDecision.Wait("等待初始角色视口位移或回弹；$missing")
+            }
+            if (openingRosterBottomMissFrames > 0 || search == LabyrinthBattleRosterSearchDecision.EXHAUSTED) {
                 openingRosterBottomMissFrames++
                 return if (openingRosterBottomMissFrames >= config.openingRosterBottomStableFrames) {
-                    LabyrinthEntryActionDecision.Stop(configuredPolicy.missingReason(selectedOpeningCharacterIds))
+                    LabyrinthEntryActionDecision.Stop("初始角色全列表复核结束；$missing")
                 } else {
                     LabyrinthEntryActionDecision.Wait(
                         "已到初始角色列表底部，复核剩余目标 " +
@@ -783,18 +865,20 @@ class LabyrinthEntryActionPlanner(
 
             openingRosterBottomMissFrames = 0
             if (openingRosterScrollAttempts >= config.maxOpeningRosterScrolls) {
-                return LabyrinthEntryActionDecision.Stop("初始角色列表滚动达到上限，仍未找到配置中的三名角色")
+                return LabyrinthEntryActionDecision.Stop("初始角色列表滚动达到上限；$missing")
             }
             if (!intervalElapsed(nowMillis, config.openingRosterScrollIntervalMillis)) {
                 return LabyrinthEntryActionDecision.Wait("当前视口没有剩余目标，等待初始角色列表滚动间隔")
             }
-            val scroll = openingRosterScroll(frameWidth, frameHeight)
+            val toTop = search == LabyrinthBattleRosterSearchDecision.TO_TOP
+            val direction = if (toTop) LabyrinthBattleRosterScrollDirection.TO_TOP else LabyrinthBattleRosterScrollDirection.NEXT_PAGE
+            val scroll = openingRosterScroll(frameWidth, frameHeight, toTop)
                 ?: return LabyrinthEntryActionDecision.Stop("初始角色列表滚动坐标无法映射")
-            openingRosterScrollAttempts++
+            proposedOpeningScroll = direction to viewport.scrollbar.position
             lastActionAt = nowMillis
             return LabyrinthEntryActionDecision.Execute(
                 LabyrinthEntryActionKind.SCROLL_INITIAL_CHARACTERS,
-                "当前视口无剩余目标，向下搜索初始角色 ${openingRosterScrollAttempts}/${config.maxOpeningRosterScrolls}",
+                "复核初始角色（${if (toTop) "返回顶部" else "向下翻页"}）${openingRosterScrollAttempts + 1}/${config.maxOpeningRosterScrolls}",
                 scroll,
             )
         }
@@ -849,8 +933,8 @@ class LabyrinthEntryActionPlanner(
         if (nowMillis - characterAcquisitionStartedAt > config.characterAcquisitionTimeoutMillis) {
             return LabyrinthEntryActionDecision.Stop("角色获得流程超时")
         }
-        if (state == LabyrinthEntryPageState.NODE_SELECTION && joinedCloseRequested) {
-            openingRosterCompleted = true
+        if (state == LabyrinthEntryPageState.NODE_SELECTION && openingRosterCompleted &&
+            (joinedCloseRequested || stableFrameCount >= maxOf(2, config.stableFrames))) {
             return LabyrinthEntryActionDecision.Complete(
                 state,
                 if (config.manualCharacterSelection) {
@@ -1126,10 +1210,6 @@ class LabyrinthEntryActionPlanner(
         frameHeight: Int,
         resetPageAttemptsOnExecute: Boolean,
     ): LabyrinthEntryActionDecision? {
-        if (observation.kind == LabyrinthEntryRedundancyKind.BLOCKED_DANGEROUS) {
-            lastDangerousBlockLabel = observation.label
-            return LabyrinthEntryActionDecision.Wait("${observation.label}，已暂停自动点击")
-        }
         lastDangerousBlockLabel = null
         if (observation.requiresPreLabyrinthContext && !preLabyrinthObserved) {
             return LabyrinthEntryActionDecision.Wait("尚未确认处于登录启动流程，暂不执行冗余点击")
@@ -1295,7 +1375,7 @@ class LabyrinthEntryActionPlanner(
         return mapping.toScreen(referencePoint)?.let(AutomationAction::Tap)
     }
 
-    private fun openingRosterScroll(frameWidth: Int, frameHeight: Int): AutomationAction.Swipe? {
+    private fun openingRosterScroll(frameWidth: Int, frameHeight: Int, toTop: Boolean): AutomationAction.Swipe? {
         if (frameWidth <= 0 || frameHeight <= 0) return null
         val mapping = coordinateMapper.createMapping(
             PixelRect(0f, 0f, frameWidth.toFloat(), frameHeight.toFloat()),
@@ -1303,8 +1383,8 @@ class LabyrinthEntryActionPlanner(
         val start = mapping.toScreen(OPENING_SCROLL_START) ?: return null
         val end = mapping.toScreen(OPENING_SCROLL_END) ?: return null
         return AutomationAction.Swipe(
-            start = start,
-            end = end,
+            start = if (toTop) end else start,
+            end = if (toTop) start else end,
             durationMillis = OPENING_SCROLL_DURATION_MILLIS,
         )
     }
@@ -1327,7 +1407,6 @@ class LabyrinthEntryActionPlanner(
         const val ACTION_ANCHOR_MIN_SCORE = 0.45
         const val REQUIRED_INITIAL_CHARACTERS = 3
         const val OPENING_SCROLL_DURATION_MILLIS = 360L
-        const val OPENING_SCROLL_BOTTOM_POSITION = 0.95
         const val LOADING_OCR_INSPECT_DELAY_MILLIS = 2_500L
         val DEFAULT_CHARACTER_CANDIDATES = listOf(
             ScreenPoint(220f, 430f),
@@ -1371,10 +1450,13 @@ class LabyrinthEntryActionPlanner(
             LabyrinthEntryRedundancyKind.DOWNLOAD_RETRY_PROMPT,
             LabyrinthEntryRedundancyKind.LANDOSOL_CUP,
         )
-        val ALWAYS_INTERCEPT_OVERLAY_KINDS = setOf(
+        val WAIT_ONLY_OVERLAY_KINDS = setOf(
+            LabyrinthEntryRedundancyKind.BLOCKED_DANGEROUS,
+            LabyrinthEntryRedundancyKind.MANUAL_VERIFICATION,
+        )
+        val ALWAYS_INTERCEPT_OVERLAY_KINDS = WAIT_ONLY_OVERLAY_KINDS + setOf(
             LabyrinthEntryRedundancyKind.DOWNLOAD_PROMPT,
             LabyrinthEntryRedundancyKind.DOWNLOAD_RETRY_PROMPT,
-            LabyrinthEntryRedundancyKind.BLOCKED_DANGEROUS,
         )
         val ATTEMPT_GATED_OVERLAY_KINDS = setOf(
             LabyrinthEntryRedundancyKind.STORY_SKIP_CONFIRM,

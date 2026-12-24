@@ -271,6 +271,11 @@ internal fun labyrinthSingleExDetailProbeRect(
     )
 }
 
+internal fun labyrinthUnderstrengthVeryHardReason(
+    area: Int?, column: Int?, extreme: Boolean, confirmedAvailable: Int,
+): String? = if (area == 1 && column == 3 && extreme && confirmedAvailable < 5)
+    "区域1第3节点极难战斗需要5名角色，当前仅确认${confirmedAvailable}名可用，请调整阵容后再挑战" else null
+
 /**
  * Final safety gate for the challenge button.
  *
@@ -831,7 +836,7 @@ private fun openingRosterIsConfirmed(result: LabyrinthEntryFrameResult): Boolean
     return minOf(selectionComplete, inviteEnabled) >= ROLE_PAGE_ANCHOR_MIN_SCORE
 }
 
-private fun toRosterMatch(match: LabyrinthBattleCharacterMatch) = LabyrinthCharacterMatch(
+internal fun toRosterMatch(match: LabyrinthBattleCharacterMatch) = LabyrinthCharacterMatch(
     slotId = match.slotId,
     characterId = match.characterId,
     displayName = match.displayName,

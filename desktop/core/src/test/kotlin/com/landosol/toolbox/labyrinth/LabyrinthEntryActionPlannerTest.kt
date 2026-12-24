@@ -286,6 +286,38 @@ class LabyrinthEntryActionPlannerTest {
         assertTrue(decide(1_700L, waiting, emptyList()) is LabyrinthEntryActionDecision.Stop)
     }
 
+    @Test fun completeCountRewindsAndRechecksRevocableSelectedIdentitiesAcrossViewports() {
+        val planner = LabyrinthEntryActionPlanner(LabyrinthEntryActionPlannerConfig(
+            stableFrames = 1, characterSelectionClickIntervalMillis = 1, openingRosterScrollIntervalMillis = 1))
+        planner.configureOpeningRoster(2)
+        val ready = scores(EntryAnchorId.SELECTION_COUNT_COMPLETE to 0.9, EntryAnchorId.INVITE_ENABLED to 0.9)
+        fun see(time: Long, pos: Double, vararg cards: LabyrinthBattleCharacterMatch) =
+            planner.decide(LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION, 1920, 1080, time, ready,
+                openingCharacterMatches = cards.toList(), openingCharacterSelection = openingViewport(pos))
+        val a = openingMatch("1088", "优衣", 200, true)
+        val b = openingMatch("1003", "怜", 400, true)
+        val c = openingMatch("1089", "新年怜", 600, true)
+        val rewind = see(1, 0.7, a) as LabyrinthEntryActionDecision.Execute
+        planner.confirmOpeningScrollExecuted()
+        val swipe = rewind.action as AutomationAction.Swipe
+        assertTrue(swipe.start.y < swipe.end.y)
+        assertTrue(see(2, 0.7, a) is LabyrinthEntryActionDecision.Wait)
+        see(3, 0.0, b, a.copy(selected = false))
+        see(4, 0.4, c)
+        assertTrue(planner.openingReceipt(LabyrinthEntryPageState.CHARACTER_JOINED).isEmpty())
+        val invite = see(5, 0.8, a) as LabyrinthEntryActionDecision.Execute
+        assertEquals(LabyrinthEntryActionKind.INVITE_INITIAL_CHARACTERS, invite.kind)
+        planner.confirmInviteExecuted()
+        assertEquals(setOf("1088", "1003", "1089"), planner.openingReceipt(LabyrinthEntryPageState.CHARACTER_JOINED)
+            .map { it.characterId }.toSet())
+        see(6, 0.8, a.copy(selected = false))
+        assertTrue(planner.openingReceipt(LabyrinthEntryPageState.CHARACTER_JOINED).isEmpty())
+        val stopped = see(50_006, 0.8, a.copy(selected = false)) as LabyrinthEntryActionDecision.Stop
+        assertTrue(stopped.reason.contains("缺少第") && stopped.reason.contains("1003"))
+        planner.start(51_000)
+        assertTrue(planner.openingReceipt(LabyrinthEntryPageState.NODE_SELECTION).isEmpty())
+    }
+
     @Test
     fun `configured opening roster invites only after the exact three targets are visibly selected`() {
         val planner = LabyrinthEntryActionPlanner(
@@ -393,7 +425,7 @@ class LabyrinthEntryActionPlannerTest {
             ) as LabyrinthEntryActionDecision.Execute
             assertEquals(LabyrinthEntryActionKind.SCROLL_INITIAL_CHARACTERS, decision.kind)
             val swipe = decision.action as AutomationAction.Swipe
-            assertTrue(swipe.start.y > swipe.end.y)
+            assertTrue(swipe.start.y < swipe.end.y)
         }
     }
 
@@ -415,6 +447,11 @@ class LabyrinthEntryActionPlannerTest {
         )
         val viewport = openingViewport(position = 1.0)
 
+        val top = planner.decide(LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION, 1920, 1080, -1L,
+            selecting, openingCharacterMatches = listOf(openingMatch("9999", "无关角色", 200)),
+            openingCharacterSelection = openingViewport(0.0))
+        assertTrue(top is LabyrinthEntryActionDecision.Execute)
+        planner.confirmOpeningScrollExecuted()
         val first = planner.decide(
             state = LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION,
             frameWidth = 1920,
@@ -436,7 +473,7 @@ class LabyrinthEntryActionPlannerTest {
 
         assertTrue(first is LabyrinthEntryActionDecision.Wait)
         assertTrue(second is LabyrinthEntryActionDecision.Stop)
-        assertTrue((second as LabyrinthEntryActionDecision.Stop).reason.contains("滑到底"))
+        assertTrue((second as LabyrinthEntryActionDecision.Stop).reason.contains("缺少第"))
     }
 
     @Test
@@ -480,6 +517,9 @@ class LabyrinthEntryActionPlannerTest {
         assertTrue(blankBottom is LabyrinthEntryActionDecision.Wait)
         assertTrue((blankTop as LabyrinthEntryActionDecision.Wait).reason.contains("回弹"))
         assertTrue((blankBottom as LabyrinthEntryActionDecision.Wait).reason.contains("回弹"))
+        val reposition = planner.decide(LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION, 1920, 1080, 900L,
+            selecting, openingCharacterSelection = openingViewport(1.0))
+        assertEquals(LabyrinthEntryActionKind.SCROLL_INITIAL_CHARACTERS, (reposition as LabyrinthEntryActionDecision.Execute).kind)
     }
 
     @Test
@@ -745,20 +785,20 @@ class LabyrinthEntryActionPlannerTest {
             assertEquals(AutomationAction.Tap(point), decision.action)
         }
 
-        val invite = decide(
-            planner,
-            LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION,
-            3L,
+        val invite = planner.decide(
+            LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION, 1920, 1080, 3L,
             scores(
                 EntryAnchorId.SELECTION_COUNT_NONE to 0.10,
                 EntryAnchorId.SELECTION_COUNT_COMPLETE to 0.92,
                 EntryAnchorId.INVITE_DISABLED to 0.11,
                 EntryAnchorId.INVITE_ENABLED to 0.94,
             ),
+            openingCharacterMatches = (1..3).map { openingMatch("100$it", "角色$it", it * 100, true) },
         ) as LabyrinthEntryActionDecision.Execute
         assertEquals(LabyrinthEntryActionKind.INVITE_INITIAL_CHARACTERS, invite.kind)
         assertEquals(AutomationAction.Tap(ScreenPoint(1630f, 950f)), invite.action)
 
+        planner.confirmInviteExecuted()
         val transientNode = decide(planner, LabyrinthEntryPageState.NODE_SELECTION, 4L)
         assertTrue(transientNode is LabyrinthEntryActionDecision.Wait)
 
@@ -766,6 +806,8 @@ class LabyrinthEntryActionPlannerTest {
             LabyrinthEntryActionDecision.Execute
         assertEquals(LabyrinthEntryActionKind.ADVANCE_CHARACTER_ACQUISITION, animation.kind)
 
+        assertEquals(3, planner.openingReceipt(LabyrinthEntryPageState.CHARACTER_JOINED).size)
+        planner.consumeOpeningReceipt()
         val joined = decide(planner, LabyrinthEntryPageState.CHARACTER_JOINED, 6L) as
             LabyrinthEntryActionDecision.Execute
         assertEquals(LabyrinthEntryActionKind.CLOSE_CHARACTER_JOINED, joined.kind)
@@ -808,23 +850,22 @@ class LabyrinthEntryActionPlannerTest {
         )
         assertTrue(stillWaiting is LabyrinthEntryActionDecision.Wait)
 
-        val invite = decide(
-            planner,
-            LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION,
-            180_001L,
+        val invite = planner.decide(
+            LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION, 1920, 1080, 180_001L,
             scores(
                 EntryAnchorId.SELECTION_COUNT_NONE to 0.10,
                 EntryAnchorId.SELECTION_COUNT_COMPLETE to 0.92,
                 EntryAnchorId.INVITE_DISABLED to 0.11,
                 EntryAnchorId.INVITE_ENABLED to 0.94,
             ),
+            openingCharacterMatches = (1..3).map { openingMatch("100$it", "角色$it", it * 100, true) },
         ) as LabyrinthEntryActionDecision.Execute
         assertEquals(LabyrinthEntryActionKind.INVITE_INITIAL_CHARACTERS, invite.kind)
         assertEquals(AutomationAction.Tap(ScreenPoint(1630f, 950f)), invite.action)
     }
 
     @Test
-    fun `manual invitation can be resumed safely from character joined page`() {
+    fun `external manual invite without verified identities reports the missing slots`() {
         val planner = LabyrinthEntryActionPlanner(
             LabyrinthEntryActionPlannerConfig(
                 stableFrames = 1,
@@ -840,12 +881,8 @@ class LabyrinthEntryActionPlannerTest {
                 0L,
             ) is LabyrinthEntryActionDecision.Wait,
         )
-        val joined = decide(planner, LabyrinthEntryPageState.CHARACTER_JOINED, 1L) as
-            LabyrinthEntryActionDecision.Execute
-        assertEquals(LabyrinthEntryActionKind.CLOSE_CHARACTER_JOINED, joined.kind)
-
-        val node = decide(planner, LabyrinthEntryPageState.NODE_SELECTION, 2L)
-        assertTrue(node is LabyrinthEntryActionDecision.Complete)
+        val stopped = decide(planner, LabyrinthEntryPageState.CHARACTER_JOINED, 1L) as LabyrinthEntryActionDecision.Stop
+        assertTrue(stopped.reason.contains("3个角色槽"))
     }
 
     @Test
@@ -889,10 +926,12 @@ class LabyrinthEntryActionPlannerTest {
             EntryAnchorId.INVITE_ENABLED to 0.94,
         )
 
-        assertTrue(
-            decide(planner, LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION, 0L, ready) is
-                LabyrinthEntryActionDecision.Execute,
-        )
+        val invite = planner.decide(
+            LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION, 1920, 1080, 0L, ready,
+            openingCharacterMatches = (1..3).map { openingMatch("100$it", "角色$it", it * 100, true) },
+        ) as LabyrinthEntryActionDecision.Execute
+        assertEquals(LabyrinthEntryActionKind.INVITE_INITIAL_CHARACTERS, invite.kind)
+        planner.confirmInviteExecuted()
         assertTrue(decide(planner, LabyrinthEntryPageState.UNKNOWN, 1L) is LabyrinthEntryActionDecision.Execute)
         assertTrue(decide(planner, LabyrinthEntryPageState.UNKNOWN, 2L) is LabyrinthEntryActionDecision.Execute)
         assertTrue(decide(planner, LabyrinthEntryPageState.UNKNOWN, 3L) is LabyrinthEntryActionDecision.Stop)
@@ -1285,6 +1324,20 @@ class LabyrinthEntryActionPlannerTest {
         val blocked = planner.decide(LabyrinthEntryPageState.UNKNOWN, 1920, 1080, 1_100L, entryRedundancy = dangerous)
         assertTrue(blocked is LabyrinthEntryActionDecision.Wait)
         assertTrue((blocked as LabyrinthEntryActionDecision.Wait).reason.contains("撤退"))
+    }
+
+    @Test
+    fun `manual verification intercepts both unknown fallback and the first announcement click`() {
+        val planner = LabyrinthEntryActionPlanner(LabyrinthEntryActionPlannerConfig(stableFrames = 1))
+        planner.start(0L)
+        assertTrue(decide(planner, LabyrinthEntryPageState.TITLE_WAITING_TAP, 100L) is LabyrinthEntryActionDecision.Execute)
+        val prompt = LabyrinthEntryRedundancyObservation(
+            kind = LabyrinthEntryRedundancyKind.MANUAL_VERIFICATION,
+            label = "检测到登录验证界面",
+        )
+        for (page in listOf(LabyrinthEntryPageState.UNKNOWN, LabyrinthEntryPageState.HOME_ANNOUNCEMENT)) {
+            assertTrue(planner.decide(page, 1920, 1080, 5_000L, entryRedundancy = prompt) is LabyrinthEntryActionDecision.Wait)
+        }
     }
 
     private fun decide(

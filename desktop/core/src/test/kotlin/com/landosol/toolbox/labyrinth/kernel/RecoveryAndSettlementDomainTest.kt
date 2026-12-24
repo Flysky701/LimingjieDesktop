@@ -100,6 +100,17 @@ class RecoveryAndSettlementDomainTest {
     }
 
     @Test
+    fun missingReconnectButtonTimesOutOnlyAfterAContinuousWait() {
+        val missing = reconnect(withButton = false)
+        evaluateBlock(missing, 100)
+        evaluateBlock(reconnect(), 9_900)
+        assertTrue(evaluateBlock(missing, 10_100).decision is KernelDecision.Wait)
+        val expired = evaluateBlock(missing, 20_100)
+        assertEquals("return_title_button_missing", (expired.decision as KernelDecision.NeedEvidence).error.code)
+        assertNull(expired.permit)
+    }
+
+    @Test
     fun shopTransitionClearsRecoveryAndSuppressesOnlyWithinItsGuard() {
         val result = reconnect()
         evaluateBlock(result, 100)

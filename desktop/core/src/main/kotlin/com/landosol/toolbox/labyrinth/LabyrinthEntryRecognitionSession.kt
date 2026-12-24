@@ -244,7 +244,7 @@ class LabyrinthEntryRecognitionSession(
     private val actionExecutor: SessionBoundActionExecutor? = null,
     private val actionsAvailable: () -> Boolean = { actionExecutor != null },
     private val actionTargetReady: () -> Boolean = { true },
-    private val gameLauncher: () -> Boolean = { true },
+    private val gameLauncher: suspend () -> Boolean = { true },
     private val actionPlannerFactory: () -> LabyrinthEntryActionPlanner = { LabyrinthEntryActionPlanner() },
     private var relicChoicePolicy: LabyrinthRelicChoicePolicy = LabyrinthRelicChoicePolicy(),
     private var shopPolicy: LabyrinthShopPolicy = LabyrinthShopPolicy(relicChoicePolicy),
@@ -1109,7 +1109,9 @@ class LabyrinthEntryRecognitionSession(
     @Volatile
     private var pendingBattleCharacterToggle: PendingBattleCharacterToggle? = null
     @Volatile
-    private var unavailableBattleCharacterIds = emptySet<String>()
+    private var missingBattleRosterIds = emptySet<String>()
+    private var unresponsiveTeamCharacterIds = emptySet<String>()
+    private val unavailableBattleCharacterIds get() = missingBattleRosterIds + unresponsiveTeamCharacterIds
     /** 本局最近一次非空角色池；新局或会话停止时清空，防止空快照偶发覆盖导致编队误判缺人。 */
     @Volatile
     private var lastKnownJoinedCharacters: List<LabyrinthJoinedCharacter> = emptyList()
@@ -1703,12 +1705,12 @@ class LabyrinthEntryRecognitionSession(
             return LabyrinthEntryRecognitionStartResult.Blocked(reason)
         }
         if (!dryRun && (actionExecutor == null || !actionsAvailable())) {
-            val reason = "无障碍服务未连接；若系统开关显示已开启，请关闭后重新开启"
+            val reason = "触控服务未就绪，请在设备页重新连接模拟器"
             _state.value = _state.value.copy(status = LabyrinthEntryRecognitionStatus.ERROR, message = reason)
             return LabyrinthEntryRecognitionStartResult.Blocked(reason)
         }
         if (!captureActive()) {
-            val reason = "请先在权限中心开启屏幕捕获"
+            val reason = "请在设备页连接模拟器，恢复游戏横屏并确认预览有画面"
             _state.value = _state.value.copy(status = LabyrinthEntryRecognitionStatus.ERROR, message = reason)
             return LabyrinthEntryRecognitionStartResult.Blocked(reason)
         }
@@ -1977,29 +1979,38 @@ class LabyrinthEntryRecognitionSession(
             return LabyrinthEntryRecognitionStartResult.Blocked(reason)
         }
         armFirstFrameWatchdog(session.id)
-        if (!dryRun) startChannelPromptPoll(session.id)
-        if (!dryRun && !gameLauncher()) {
-            closeFramePipeline()
-            stopKernelSession("launcher_unavailable")
-            firstFrameWatchdog?.cancel()
-            firstFrameWatchdog = null
-            lease?.let(CaptureFrameBus::unregister)
-            lease = null
-            activeSessionId = null
-            currentRunId = null
-            pendingTerminalOutcome = null
-            validatedRoute = null
-            actionPlanner = null
-            sessionManager.stop(session.id)
-            overlayCoordinator.detach(session.id)
-            requestCaptureStop()
-            val reason = "无法启动公主连结"
-            _state.value = _state.value.copy(
-                status = LabyrinthEntryRecognitionStatus.ERROR,
-                sessionId = null,
-                message = reason,
-            )
-            return LabyrinthEntryRecognitionStartResult.Blocked(reason)
+        if (!dryRun) {
+            val channelPromptJob = startChannelPromptPoll(session.id)
+            suspend fun releaseStartup(status: LabyrinthEntryRecognitionStatus, reason: String, message: String) = withContext(kotlinx.coroutines.NonCancellable) {
+                channelPromptJob?.cancel()
+                closeFramePipeline()
+                stopKernelSession(reason)
+                firstFrameWatchdog?.cancel()
+                firstFrameWatchdog = null
+                lease?.let(CaptureFrameBus::unregister)
+                lease = null
+                activeSessionId = null
+                currentRunId = null
+                activeRunAccountId = null
+                pendingTerminalOutcome = null
+                validatedRoute = null
+                actionPlanner = null
+                sessionManager.stop(session.id)
+                overlayCoordinator.detach(session.id)
+                requestCaptureStop()
+                _state.value = _state.value.copy(status = status, sessionId = null, runId = null, message = message)
+            }
+            val launched = try {
+                gameLauncher()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                releaseStartup(LabyrinthEntryRecognitionStatus.STOPPED, "launch_cancelled", "启动已取消")
+                throw cancelled
+            }
+            if (!launched) {
+                val reason = "无法启动公主连结"
+                releaseStartup(LabyrinthEntryRecognitionStatus.ERROR, "launcher_unavailable", reason)
+                return LabyrinthEntryRecognitionStartResult.Blocked(reason)
+            }
         }
         LabyrinthEntryRecognitionStartResult.Started(session.id)
     }
@@ -2954,7 +2965,7 @@ class LabyrinthEntryRecognitionSession(
         if (!persistObservation(sessionId, result, timestampMillis, stagedRelics)) return
         if (activeSessionId != sessionId || _state.value.paused || processingShopVersion != shopEvidenceVersion ||
             (balancedMode && (manualPauseRequested.get() || stopRequested.get() || balancedDetailEpoch != balancedSceneEpoch))) return
-        if (pageState == LabyrinthEntryPageState.CHARACTER_JOINED && !current.dryRun && !skipRoleRewardJoinedRecognition &&
+        if (pageState == LabyrinthEntryPageState.CHARACTER_JOINED && !current.dryRun && !openingInviteOwnsJoinedPopup() && !skipRoleRewardJoinedRecognition &&
             holdJoinedPopup(sessionId, result, timestampMillis)) return
         if (holdRelicRewardReceipt(sessionId, result, timestampMillis)) return
         if (!observeRoleRewardRound(sessionId, result, timestampMillis)) return
@@ -3184,14 +3195,14 @@ class LabyrinthEntryRecognitionSession(
                     buildString {
                         append("5秒未收到首帧：屏幕捕获已停止")
                         CaptureStateRegistry.lastStopReason()?.let { append("（$it）") }
-                        append("，请停止Dry Run后重新开启屏幕捕获")
+                        append("，请在设备页重新连接并检查横屏预览")
                     }
 
                 currentOwner != OWNER ->
                     "5秒未收到首帧：截图消费者异常（${currentOwner ?: "无消费者"}）"
 
                 else ->
-                    "5秒未收到首帧：屏幕捕获仍运行但没有图像帧，请重新开启屏幕捕获"
+                    "5秒未收到首帧，请在设备页检查连接并恢复横屏预览"
             }
             _state.value = current.copy(message = reason)
             runCatching {
@@ -3218,7 +3229,7 @@ class LabyrinthEntryRecognitionSession(
      * recognizable HOME page behind it, so allowing the regular planner to run here would tap
      * through the modal instead of returning to the title screen.
      */
-    private fun handleSessionBlockFrame(
+    private suspend fun handleSessionBlockFrame(
         sessionId: AutomationSessionId,
         result: LabyrinthEntryFrameResult,
         frameWidth: Int,
@@ -3238,7 +3249,11 @@ class LabyrinthEntryRecognitionSession(
         resetBattleWait()
         when (val decision = evaluation.decision) {
             is KernelDecision.Act -> dispatchSessionReturnTitle(sessionId, evaluation, timestampMillis)
-            is KernelDecision.NeedEvidence -> publishSessionRecoveryMessage(sessionId, decision.reason)
+            is KernelDecision.NeedEvidence -> if (setPaused(true)) {
+                recoveryDomain.resetTracking()
+                mirrorSessionRecovery()
+                publishSessionRecoveryMessage(sessionId, decision.reason)
+            }
             is KernelDecision.Wait -> if (decision.reason != "等待当前动作结束" && !decision.reason.endsWith("点击冷却")) {
                 publishSessionRecoveryMessage(sessionId, decision.reason)
             }
@@ -3551,6 +3566,9 @@ class LabyrinthEntryRecognitionSession(
                 forkReviewDirty.set(true)
         }
     }
+
+    private fun openingInviteOwnsJoinedPopup() = !entryPhaseComplete &&
+        synchronized(actionPlannerLock) { actionPlanner?.openingRosterStarted == true }
 
     private fun holdJoinedPopup(sessionId: AutomationSessionId, result: LabyrinthEntryFrameResult, now: Long): Boolean {
         val needsScroll = !joinedPopup.scrolled && result.characterMatches.any { it.moreJoinedRows }
@@ -4227,10 +4245,13 @@ class LabyrinthEntryRecognitionSession(
         } else if (result.observation.state == LabyrinthEntryPageState.SHOP_PURCHASE_COMPLETE && !ledgerPurchaseIsRelic) {
             commitLedgerPurchase(timestampMillis)
         }
-        val reconciled = if (result.observation.state == LabyrinthEntryPageState.CHARACTER_JOINED) {
-            joinedPopup.stable.takeUnless { skipRoleRewardJoinedRecognition }.orEmpty()
-        } else if (eventFreeRoleSelection) emptyList() else labyrinthRosterReconciliationMatches(result)
-        val characters = if (labyrinthRosterReplacesExisting(result, reconciled)) {
+        val openingInvite = synchronized(actionPlannerLock) { actionPlanner?.openingReceipt(result.observation.state).orEmpty() }
+        val reconciled = if (openingInvite.isNotEmpty()) openingInvite.map(::toRosterMatch)
+        else if (result.observation.state == LabyrinthEntryPageState.CHARACTER_JOINED) {
+            joinedPopup.stable.takeUnless { skipRoleRewardJoinedRecognition || openingInviteOwnsJoinedPopup() }.orEmpty()
+        } else if (eventFreeRoleSelection || initialSelection && !_state.value.dryRun) emptyList() else labyrinthRosterReconciliationMatches(result)
+        val replaceOpening = openingInvite.isNotEmpty() || labyrinthRosterReplacesExisting(result, reconciled)
+        val characters = if (replaceOpening) {
             // The three confirmed picks replace the roster; add the guild's automatic grant
             // (2026-09-17: 拉比林斯 → 菈比莉斯塔) so it is never lost to an unrecognised popup.
             reconciled + labyrinthGuildGrantedRosterMatches(
@@ -4326,7 +4347,7 @@ class LabyrinthEntryRecognitionSession(
                     characters = characters,
                     nowMillis = timestampMillis,
                     relics = relics,
-                    replaceCharacters = labyrinthRosterReplacesExisting(result, reconciled),
+                    replaceCharacters = replaceOpening,
                     expectedStartedAt = expectedStartedAt,
                     relicStacks = stagedRelics.records,
                     openingRelicReceipt = openingReceipt,
@@ -4346,7 +4367,8 @@ class LabyrinthEntryRecognitionSession(
                     }
                 }
                 val nextJoined = snapshot?.joinedCharacters ?: LabyrinthRosterMerger.merge(
-                    _state.value.joinedCharacters, characters, timestampMillis, labyrinthRosterReplacesExisting(result, reconciled))
+                    _state.value.joinedCharacters, characters, timestampMillis, replaceOpening)
+                if (openingInvite.isNotEmpty()) synchronized(actionPlannerLock) { actionPlanner?.consumeOpeningReceipt() }
                 if (nextJoined.isNotEmpty()) lastKnownJoinedCharacters = nextJoined
                 _state.value = _state.value.copy(
                     joinedCharacters = nextJoined,
@@ -4359,7 +4381,7 @@ class LabyrinthEntryRecognitionSession(
                     .filterNot { it in receiptRelicIds || it == purchasedRelicId }
                 val block = currentLedgerNode()?.blockId
                 var resolvedUnidentified = false
-                if (result.observation.state == LabyrinthEntryPageState.CHARACTER_JOINED) {
+                if (result.observation.state == LabyrinthEntryPageState.CHARACTER_JOINED && !replaceOpening) {
                     for (match in characters) match.characterId?.let { id ->
                         if (alphaRupeeLedger.resolveUnidentifiedUnit(
                                 joinedSlotReceiptKey(block, joinedPopup.batchId, joinedPopup.scrolled, match.slotId),
@@ -4384,7 +4406,7 @@ class LabyrinthEntryRecognitionSession(
                     )
                 } else false
                 val regularAdded = alphaRupeeLedger.onAssetsConfirmed(characters.mapNotNull { it.characterId }, regularRelicIds,
-                    timestampMillis, currentLedgerNode()?.blockId, initial = initialSelection)
+                    timestampMillis, currentLedgerNode()?.blockId, initial = initialSelection || replaceOpening)
                 val receiptAdded = if (receiptRelicIds.isNotEmpty()) {
                     alphaRupeeLedger.onAssetsConfirmed(emptyList(), receiptRelicIds,
                         timestampMillis, currentLedgerNode()?.blockId,
@@ -4426,7 +4448,7 @@ class LabyrinthEntryRecognitionSession(
             return
         }
         if (bossEditorTeamIndex == index) return
-        unavailableBattleCharacterIds = emptySet()
+        unresponsiveTeamCharacterIds = emptySet()
         val pending = pendingBossTeamAdvance
         if (bossEditorTeamIndex == null) {
             bossEditorBlocked = index != 1
@@ -5635,17 +5657,20 @@ class LabyrinthEntryRecognitionSession(
                         LabyrinthBattleFormationFailure.NO_LEGAL_FORMATION,
                         LabyrinthBattleFormationFailure.EXHAUSTED_AFTER_STABLE,
                     )
-                battleFormationExhaustedReason = recommendationResult.reason.takeIf { exhausted }
+                val reason = if (eligibleCharacterIds.isEmpty() && missingBattleRosterIds.isNotEmpty()) {
+                    "本局已获得${acquiredCharacterIds.size}名角色；本场筛选后无可用候选"
+                } else recommendationResult.reason
+                battleFormationExhaustedReason = reason.takeIf { exhausted }
                 _state.value = current.copy(
                     battleTeamRecommendation = null,
-                    battleTeamRecommendationUnavailableReason = recommendationResult.reason,
+                    battleTeamRecommendationUnavailableReason = reason,
                     message = labyrinthBattleTeamSelectionMessage(
                         combatContext = currentCombatContext,
                         recommendation = null,
-                        unavailableReason = recommendationResult.reason,
+                        unavailableReason = reason,
                     ),
                 )
-                val log = "第一队建议不可用：${recommendationResult.reason}"
+                val log = "第一队建议不可用：${reason}"
                 if (lastBattleTeamRecommendationLog != log) {
                     lastBattleTeamRecommendationLog = log
                     runCatching { AppLogger.w(TEAM_RECOMMENDATION_LOG_TAG, log) }
@@ -5756,9 +5781,9 @@ class LabyrinthEntryRecognitionSession(
      * is still seen. The loop ends by itself within one interval once this session is no longer
      * the active one.
      */
-    private fun startChannelPromptPoll(sessionId: AutomationSessionId) {
-        val prompts = channelPrompts ?: return
-        actionScope.launch {
+    private fun startChannelPromptPoll(sessionId: AutomationSessionId): Job? {
+        val prompts = channelPrompts ?: return null
+        return actionScope.launch {
             while (activeSessionId == sessionId) {
                 if (!entryPhaseComplete && !_state.value.paused) pollChannelPrompt(sessionId, prompts)
                 delay(CHANNEL_PROMPT_POLL_MILLIS)
@@ -5919,7 +5944,14 @@ class LabyrinthEntryRecognitionSession(
             }
             when (result) {
                 is AutomationActionResult.Executed -> {
+                    if (activeSessionId == sessionId && decision.kind == LabyrinthEntryActionKind.SCROLL_INITIAL_CHARACTERS) {
+                        synchronized(actionPlannerLock) { actionPlanner?.confirmOpeningScrollExecuted() }
+                    }
+                    if (activeSessionId == sessionId && decision.kind == LabyrinthEntryActionKind.INVITE_INITIAL_CHARACTERS) {
+                        synchronized(actionPlannerLock) { actionPlanner?.confirmInviteExecuted() }
+                    }
                     if (activeSessionId == sessionId && decision.kind == LabyrinthEntryActionKind.START_DAWN_REALM) {
+                        synchronized(actionPlannerLock) { actionPlanner?.resetOpeningSelection() }
                         initialStartExecuted = true
                         openingStateReset.set(false)
                         openingRelicBaselineKnown = false
@@ -6214,6 +6246,7 @@ class LabyrinthEntryRecognitionSession(
             passEstimator = planningEstimator,
             area3BossIds = route.area3BossIds.toSet(),
             area5BossIds = route.area5BossIds.toSet(),
+            remainingRequiredEx = route.remainingRequiredEx(snapshot.confirmedCounts.exWins),
             onLegalForkEntered = {
                 legalForkEntered = true
                 lastPseudoForkKey = null
@@ -7609,6 +7642,17 @@ class LabyrinthEntryRecognitionSession(
         if (currentFrameForcedByOcr) postEntryObservedForcedFrame = true
         postEntryStableFrames++
 
+        if (pageState == LabyrinthEntryPageState.BATTLE_CHALLENGE || pageState == LabyrinthEntryPageState.BATTLE_TEAM_SELECTION) {
+            val node = currentLedgerNode() ?: nodeSession?.currentNode()
+            val extreme = combatContext?.kind == LabyrinthCombatKind.EX || result.exEncounter?.extremeChallenge == true ||
+                node?.blockType == LabyrinthNodeTypes.EX_BATTLE
+            val available = labyrinthBattlePlanningRoster(_state.value.joinedCharacters, lastKnownJoinedCharacters)
+                .map { canonicalLabyrinthRoleId(it.characterId) }.toSet() - unavailableBattleCharacterIds
+            labyrinthUnderstrengthVeryHardReason(node?.area, node?.column, extreme, available.size)?.let { reason ->
+                finishFromPlanner(sessionId, reason, stopImmediately = true)
+                return
+            }
+        }
         val strategyBefore = exEncounter.strategy
         val handledByEx = exEncounter.handleFrame(sessionId, result, timestampMillis)
         val strategyAfter = exEncounter.strategy
@@ -8509,7 +8553,7 @@ class LabyrinthEntryRecognitionSession(
         if (id == null || step.kind == LabyrinthBattleTeamExecutionKind.DESELECT_CHARACTER) {
             stopStalledBattleTeam(sessionId, reason)
         } else {
-            unavailableBattleCharacterIds += id
+            unresponsiveTeamCharacterIds += id
             lastBattleTeamRecommendationKey = null
             lastBattleTeamRecommendationLog = null
             lastBattleTeamSelectionPlanLog = null
@@ -8619,7 +8663,7 @@ class LabyrinthEntryRecognitionSession(
             val unavailableReason = exhaustedReason ?: _state.value.battleTeamRecommendationUnavailableReason
                 ?.takeIf { lastBattleTeamRecommendationKey != null }
             if (unavailableReason != null) {
-                stopStalledBattleTeam(sessionId, "本队排除点击无反馈的角色后没有替代阵容" +
+                stopStalledBattleTeam(sessionId, "本场编组排除无法选择的角色后没有替代阵容" +
                     "（${unavailableBattleCharacterIds.joinToString("、")}）：$unavailableReason")
                 return
             }
@@ -8767,7 +8811,7 @@ class LabyrinthEntryRecognitionSession(
                             // roles are simply not in this editor. Clearing the exhausted set here
                             // used to restart the identical sweep on the next frame (8 full
                             // 火→光→全部 cycles, 66 swipes in the 2026-09-15 20:58 bundle). Keep
-                            // the set, drop the unfindable roles from the run roster so the next
+                            // the set, exclude missing roles for this battle so the next
                             // recommendation is built from characters that actually exist, and
                             // let the plan be rebuilt from that.
                             val scanned = exhaustedBattleRosterFilters.joinToString("、") { it.label }
@@ -9571,12 +9615,7 @@ class LabyrinthEntryRecognitionSession(
         _state.value = current.copy(frameTrace = current.frameTrace.copy(actionLabel = label))
     }
 
-    /**
-     * The run roster can contain characters this editor cannot show: a stale roster restored
-     * from a previous run, or a recognition mistake at join time. Once every tab has been scanned
-     * they are provably absent, so remove them from the roster the recommendation is built from.
-     * Nothing is persisted: the store still holds the full list, this only shapes planning.
-     */
+    /** A completed editor search changes eligibility only for this encounter. */
     private fun excludeUnfindableBattleCharacters(
         sessionId: AutomationSessionId,
         unfindable: Set<String>,
@@ -9585,30 +9624,25 @@ class LabyrinthEntryRecognitionSession(
     ) {
         if (activeSessionId != sessionId) return
         val current = _state.value
-        val remaining = labyrinthRosterAfterUnfindableExclusion(
-            labyrinthBattlePlanningRoster(current.joinedCharacters, lastKnownJoinedCharacters),
-            unfindable,
-        )
-        if (remaining == null) {
-            _state.value = current.copy(
-                battleTeamSelectionPlan = null,
-                message = "已在${scannedLabel}筛选均扫到底仍未识别推荐角色：$missingLabel；未能从角色库排除，保持编组页",
-            )
+        val roster = labyrinthBattlePlanningRoster(current.joinedCharacters, lastKnownJoinedCharacters)
+        val missing = labyrinthUnfindableBattleIds(roster, unfindable)
+        if ((missing - unavailableBattleCharacterIds).isEmpty()) {
+            stopStalledBattleTeam(sessionId, "编组筛选${scannedLabel}查找失败：$missingLabel；已获得角色共${roster.size}名")
             return
         }
+        missingBattleRosterIds += missing
         lastBattleTeamRecommendationKey = null
         lastBattleTeamSelectionPlanLog = null
-        lastKnownJoinedCharacters = remaining
+        if (balancedMode) battlePlanning.invalidate()
         _state.value = current.copy(
-            joinedCharacters = remaining,
             battleTeamRecommendation = null,
             battleTeamSelectionPlan = null,
             battleTeamRecommendationUnavailableReason = null,
-            message = "已在${scannedLabel}筛选均扫到底仍未识别推荐角色：$missingLabel；已从本局可用角色中排除，重新规划编组",
+            message = "已在${scannedLabel}筛选均扫到底仍未识别推荐角色：$missingLabel；仅标记为本场不可用，保留已获得的${roster.size}名角色并重新编组",
         )
         nodeLog(
             "battle-roster-exclude unfindable=${unfindable.joinToString(",")} " +
-                "scanned=$scannedLabel remaining=${remaining.size}",
+                "scanned=$scannedLabel acquired=${roster.size}",
             warning = true,
         )
     }
@@ -9628,7 +9662,8 @@ class LabyrinthEntryRecognitionSession(
         battleCharacterToggleAttempts.clear()
         unexpectedBattleCharacterIds.clear()
         pendingBattleCharacterToggle = null
-        unavailableBattleCharacterIds = emptySet()
+        missingBattleRosterIds = emptySet()
+        unresponsiveTeamCharacterIds = emptySet()
     }
 
 

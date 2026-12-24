@@ -1,6 +1,10 @@
 package com.landosol.toolbox.labyrinth
 
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes
+import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -153,6 +157,24 @@ class LabyrinthFirstAreaBattleTeamTest {
         assertNull(labyrinthBattleTeamArea(null, null, null, null))
         assertEquals(2, labyrinthBattleTeamArea(null, LabyrinthCombatKind.NORMAL, null, 2))
         assertNull(legacyFrontlineContext(defenseMarkStacks = 2).currentArea)
+    }
+
+    @Test fun eventExtremeChallengeStopsBeforeDispatchWithFourAvailableCharacters() = runBlocking {
+        val event = node(1, LabyrinthNodeTypes.EVENT).copy(blockId = 10301, column = 3)
+        val fixture = Batch2SessionFixture(route = route(1, LabyrinthNodeTypes.EVENT)
+            .copy(nodes = listOf(event), currentBlockId = event.blockId))
+        try {
+            fixture.start()
+            fixture.state { state -> state.copy(joinedCharacters = expanded.take(5).mapIndexed { index, id ->
+                LabyrinthJoinedCharacter(id, id, index, 0.95, 0L, 0L)
+            }) }
+            fixture.set("missingBattleRosterIds", setOf(expanded[4]))
+            fixture.set("combatContext", LabyrinthCombatContext(LabyrinthCombatKind.EX))
+            fixture.feed(fixture.team(null, page = LabyrinthEntryPageState.BATTLE_TEAM_SELECTION), 1_000)
+            withTimeout(2_000) { while (fixture.session.state.value.status != LabyrinthEntryRecognitionStatus.STOPPED) yield() }
+            assertTrue(fixture.session.state.value.message.orEmpty().contains("4名可用"))
+            assertEquals(0, fixture.calls.get())
+        } finally { fixture.close() }
     }
 
     private fun context(area: Int?, kind: LabyrinthCombatKind = LabyrinthCombatKind.NORMAL) = legacyFrontlineContext(

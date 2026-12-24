@@ -60,6 +60,7 @@ class RecoveryDomainModule(private val runtime: KernelRuntime) : KernelDomainMod
     var returnTitleStableFrames: Int = 0
         private set
     private var returnTitleStableSince = Long.MIN_VALUE
+    private var missingButtonSince = Long.MIN_VALUE
     var returnTitleAttempts: Int = 0
         private set
     var lastReturnTitleActionAt: Long = Long.MIN_VALUE
@@ -160,19 +161,24 @@ class RecoveryDomainModule(private val runtime: KernelRuntime) : KernelDomainMod
         returnTitleStableFrames = labyrinthSessionReturnTitleStreak(returnTitleStableFrames, rect != null)
         if (rect == null) returnTitleStableSince = Long.MIN_VALUE
         else if (returnTitleStableSince == Long.MIN_VALUE) returnTitleStableSince = timestampMillis
+        if (rect != null) missingButtonSince = Long.MIN_VALUE
+        else if (missingButtonSince == Long.MIN_VALUE) missingButtonSince = timestampMillis
         val label = block.actionLabel
         val promptSubject = if (block.isDateChange) "每日更新（日期变更）弹窗" else "账号会话失效"
         val decision: KernelDecision = when {
             dryRun -> KernelDecision.Wait("检测到${promptSubject}；只读模式不会点击$label")
             block.kind == SessionBlockKind.UNKNOWN_PROMPT -> KernelDecision.Wait("检测到未知会话弹窗，已暂停普通点击")
+            !actionInFlight && pending == null && returnTitleAttempts >= MAX_SESSION_RETURN_TITLE_ATTEMPTS &&
+                timestampMillis - lastReturnTitleActionAt >= cooldownMillis ->
+                KernelDecision.NeedEvidence(KernelError("return_title_attempt_limit", KernelErrorCategory.EVIDENCE, id),
+                    "已尝试点击“${label}”6次，请在设备预览中处理弹窗后恢复任务")
+            rect == null && timestampMillis - missingButtonSince >= 10_000L ->
+                KernelDecision.NeedEvidence(KernelError("return_title_button_missing", KernelErrorCategory.TIMEOUT, id),
+                    "持续10秒未找到“${label}”，请在设备预览中处理弹窗后恢复任务")
             rect == null -> KernelDecision.Wait("检测到${promptSubject}，等待识别“${label}”按钮")
             returnTitleStableFrames < SESSION_BLOCK_STABLE_FRAMES ||
                 timestampMillis - returnTitleStableSince < LABYRINTH_ADB_FRAME_INTERVAL_MILLIS ->
                 KernelDecision.Wait("检测到${promptSubject}，正在确认“${label}”按钮")
-            returnTitleAttempts >= MAX_SESSION_RETURN_TITLE_ATTEMPTS -> {
-                val reason = "${label}多次无响应，请手动点击；自动会话仍保持运行"
-                KernelDecision.NeedEvidence(KernelError("return_title_attempt_limit", KernelErrorCategory.EVIDENCE, id), reason)
-            }
             rect.left.toLong() + rect.width > frameWidth || rect.top.toLong() + rect.height > frameHeight ->
                 KernelDecision.Wait("${label}按钮坐标越界，等待重新识别")
             actionInFlight || pending != null -> KernelDecision.Wait("等待当前动作结束")
@@ -307,6 +313,7 @@ class RecoveryDomainModule(private val runtime: KernelRuntime) : KernelDomainMod
         returnTitleStableFrames = 0
         returnTitleStableSince = Long.MIN_VALUE
         returnTitleAttempts = 0
+        missingButtonSince = Long.MIN_VALUE
         lastReturnTitleActionAt = Long.MIN_VALUE
     }
 

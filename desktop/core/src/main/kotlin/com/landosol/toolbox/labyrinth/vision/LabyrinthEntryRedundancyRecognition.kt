@@ -34,6 +34,9 @@ enum class LabyrinthEntryRedundancyKind {
     /** 识别到高危/需人工确认界面（撤退/消费/实名/商店更新等），禁止自动点击。 */
     BLOCKED_DANGEROUS,
 
+    /** 登录验证界面，仅等待用户操作，不保留 OCR 原文。 */
+    MANUAL_VERIFICATION,
+
     /** OCR 已完成且无危险提示，但当前画面无已知可点按钮（如纯动画/新角色介绍）。 */
     NO_ACTIONABLE_BUTTON,
 }
@@ -77,6 +80,12 @@ object LabyrinthEntryRedundancyAnalyzer {
     private val PROGRESS_SIZE_REGEX = Regex("""\d+(?:\.\d+)?\s*(?:KB|MB|GB)\s*/\s*\d+(?:\.\d+)?\s*(?:KB|MB|GB)?""")
     private val SIZE_UNIT_REGEX = Regex("""\d+(?:\.\d+)?\s*(?:KB|MB|GB)""")
 
+    private val MANUAL_VERIFICATION_KEYWORDS = listOf(
+        "输入密码", "重新输入密码", "密码登录", "短信验证", "手机验证",
+        "滑动验证", "滑块验证", "拖动滑块", "安全验证", "输入验证码",
+        "验证码登录", "获取验证码", "重新获取", "短信验证码", "手机登录", "账号登录",
+    )
+
     private val SCREEN_HARD_VETO_KEYWORDS = listOf(
         // 迷宫内撤退/失败确认弹窗，绝不能由入口冗余代点。
         "结束确认",
@@ -85,18 +94,12 @@ object LabyrinthEntryRedundancyAnalyzer {
         "有报酬",
         "放弃挑战",
         "退场确认",
-        // 账号/安全/实名/验证码页面。
+        // 账号/实名页面。
         "注销账号",
         "删除账号",
         "解除绑定",
         "实名认证",
         "防沉迷",
-        "输入密码",
-        "重新输入密码",
-        "短信验证",
-        "手机验证",
-        "滑动验证",
-        "安全验证",
         // 客户端大版本更新（需要跳转外部商店/官网，不可自动点）。
         "前往应用商店",
         "前往商店更新",
@@ -437,6 +440,16 @@ object LabyrinthEntryRedundancyAnalyzer {
         }
         val projected = projectBoxes(boxes, frameWidth, frameHeight)
         val fullText = projected.joinToString("|") { it.norm }
+        if (MANUAL_VERIFICATION_KEYWORDS.any { fullText.contains(it) }) {
+            return LabyrinthEntryRedundancyObservation(
+                kind = LabyrinthEntryRedundancyKind.MANUAL_VERIFICATION,
+                label = "检测到登录验证界面",
+                signature = "manual-verification",
+                ocrSummary = null,
+                capturedAtMillis = capturedAtMillis,
+                evidenceId = evidenceId,
+            )
+        }
         val summary = buildSummary(projected)
         val baseSignature = buildSignature(projected)
 

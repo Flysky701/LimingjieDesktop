@@ -18,7 +18,7 @@ internal enum class LabyrinthBattleRosterSearchDecision {
 /** Search progress belongs to one session, team, recommendation and attribute filter. */
 internal class LabyrinthBattleRosterSearch {
     private data class Context(
-        val sessionId: AutomationSessionId,
+        val sessionId: AutomationSessionId?,
         val team: Int?,
         val filter: LabyrinthBattleElementFilter,
         val recommendedIds: List<String>,
@@ -70,7 +70,7 @@ internal class LabyrinthBattleRosterSearch {
     }
 
     fun observe(
-        sessionId: AutomationSessionId,
+        sessionId: AutomationSessionId?,
         observation: LabyrinthBattleTeamObservation,
         recommendedIds: List<String>,
         timestampMillis: Long,
@@ -187,7 +187,7 @@ internal class LabyrinthBattleRosterSearch {
         // A roster page without a trustworthy thumb is still scrollable. `canScroll == false` and
         // the 0.0 position that comes with it are an absent measurement, never a confirmed single
         // page, so they must fall through to a real swipe probe instead of ending the search.
-        if (!scrollbar.isTrustedForBoundaryEvidence()) return probe(observation, null)
+        if (observation.visibleCharacters.isEmpty() || !scrollbar.isTrustedForBoundaryEvidence()) return probe(observation, null)
 
         // Only visual evidence can finish rewinding. A dispatched gesture is not confirmation.
         if (scrollbar.position <= TOP_POSITION_THRESHOLD) topObserved = true
@@ -314,20 +314,9 @@ internal class LabyrinthBattleRosterSearch {
     }
 }
 
-/**
- * Roster left after every attribute tab was scanned end to end without finding [unfindableIds].
- *
- * The run roster can list characters this editor cannot show: a stale roster restored from a
- * previous run, or a recognition mistake at join time. Once the whole editor has been swept they
- * are provably absent, so planning must stop asking for them. Returns null when nothing would
- * change, which keeps the caller from looping on an exclusion that cannot make progress.
- */
-internal fun labyrinthRosterAfterUnfindableExclusion(
+/** A complete search excludes these acquired identities only from this battle's candidates. */
+internal fun labyrinthUnfindableBattleIds(
     roster: List<LabyrinthJoinedCharacter>,
     unfindableIds: Set<String>,
-): List<LabyrinthJoinedCharacter>? {
-    if (unfindableIds.isEmpty()) return null
-    val canonical = unfindableIds.map(::canonicalLabyrinthRoleId).toSet()
-    val remaining = roster.filterNot { canonicalLabyrinthRoleId(it.characterId) in canonical }
-    return remaining.takeIf { it.size != roster.size }
-}
+): Set<String> = roster.map { canonicalLabyrinthRoleId(it.characterId) }.toSet()
+    .intersect(unfindableIds.map(::canonicalLabyrinthRoleId).toSet())

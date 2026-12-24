@@ -17,6 +17,56 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LabyrinthRoleRewardCommitTest {
+    @Test fun openingInviteCommitsAllPicksAndGuildGrantBeforeUnreadablePopup() =
+        verifyOpeningReceipt(LabyrinthEntryPageState.CHARACTER_JOINED)
+
+    @Test fun openingInviteCommitsOnStableMapWhenJoinedPopupWasMissed() =
+        verifyOpeningReceipt(LabyrinthEntryPageState.NODE_SELECTION)
+
+    private fun verifyOpeningReceipt(destination: LabyrinthEntryPageState) = runBlocking {
+        val route = LabyrinthRouteJson(1, 5, 1, 1, false, false, "EITHER", emptyList(), emptyList(), emptyList(), emptyList())
+        val fixture = Batch2SessionFixture(route = route)
+        val store = MemoryStore(false)
+        try {
+            fixture.set("runStateStore", store)
+            fixture.start()
+            fixture.set("entryPhaseComplete", false)
+            val planner = LabyrinthEntryActionPlanner(LabyrinthEntryActionPlannerConfig(stableFrames = 1))
+            planner.configureOpeningRoster(5)
+            fixture.set("actionPlanner", planner)
+            val scores = LabyrinthAnchorScores(mapOf(EntryAnchorId.SELECTION_COUNT_COMPLETE to 0.95, EntryAnchorId.INVITE_ENABLED to 0.95))
+            val sample = fixture.team(null).battleTeamSelection!!
+            val picks = listOf("1091", "1171", "1011")
+            picks.forEachIndexed { index, id ->
+                val card = sample.selectedCharacters.first().copy(characterId = id, displayName = "角色$id")
+                val opening = LabyrinthEntryFrameResult(LabyrinthEntryPageObservation(
+                    LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION, 0.95, emptyMap(), scores), emptyList(), 0,
+                    openingCharacterMatches = listOf(card), openingCharacterSelection = sample.copy(visibleCharacters = listOf(card)),
+                    frameWidth = 1920, frameHeight = 1080)
+                fixture.feed(opening, 1_000L + index * 2_000)
+                fixture.awaitActions()
+            }
+            assertEquals(0, store.characterWrites)
+            val transition = fixture.team(null, false, destination).copy(battleTeamSelection = null)
+            fixture.feed(transition, 8_000L)
+            if (destination == LabyrinthEntryPageState.NODE_SELECTION) {
+                assertEquals(0, store.characterWrites)
+                fixture.feed(transition, 9_000L)
+            }
+            val acquired = fixture.session.state.value.joinedCharacters
+            assertEquals((picks + "1068").toSet(), acquired.map { it.characterId }.toSet())
+            assertEquals(acquired, store.snapshot.joinedCharacters)
+            assertEquals(acquired, fixture.get("lastKnownJoinedCharacters"))
+            assertEquals(1, store.characterWrites)
+
+            val all = acquired.map { it.characterId }.toSet()
+            fixture.invoke("excludeUnfindableBattleCharacters", fixture.id, all, "全部", "全部")
+            assertEquals(all, fixture.get("missingBattleRosterIds"))
+            assertEquals(acquired, fixture.session.state.value.joinedCharacters)
+            assertEquals(acquired, fixture.get("lastKnownJoinedCharacters"))
+        } finally { fixture.close() }
+    }
+
     @Test fun `successful choice persists before any joined page and stop clears the bypass`() =
         exercise(AutomationBackendResult.Completed, failStore = false, expectedWrites = 1, expectedBypass = true,
             rewardFrame = Batch2SessionFixture().roleFrame(listOf("1002", "1003", "1004")))
@@ -211,7 +261,10 @@ class LabyrinthRoleRewardCommitTest {
         var characterWrites = 0
         var snapshot = LabyrinthRunSnapshot("test", null, "ACTIVE", null, 0, emptyList(), 0)
         override suspend fun begin(accountId: Long?, nowMillis: Long) = snapshot
-        override suspend fun startNew(accountId: Long?, nowMillis: Long) = snapshot
+        override suspend fun startNew(accountId: Long?, nowMillis: Long): LabyrinthRunSnapshot {
+            snapshot = snapshot.copy(startedAt = nowMillis, joinedCharacters = emptyList())
+            return snapshot
+        }
         override suspend fun load(accountId: Long?) = snapshot
         override suspend fun recordPage(accountId: Long?, page: String, characters: List<LabyrinthCharacterMatch>,
             nowMillis: Long, relics: List<LabyrinthRelicMatch>, replaceCharacters: Boolean,
@@ -221,7 +274,7 @@ class LabyrinthRoleRewardCommitTest {
             if (characters.isNotEmpty()) characterWrites++
             if (fail) error("test disk failure")
             snapshot = snapshot.copy(joinedCharacters = LabyrinthRosterMerger.merge(
-                snapshot.joinedCharacters, characters, nowMillis,
+                snapshot.joinedCharacters, characters, nowMillis, replaceCharacters,
             ))
             return snapshot
         }

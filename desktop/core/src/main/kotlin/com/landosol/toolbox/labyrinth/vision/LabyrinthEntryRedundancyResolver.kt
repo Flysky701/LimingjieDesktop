@@ -202,7 +202,7 @@ class LabyrinthEntryRedundancyResolver(
                                     AppLogger.d(
                                         LOG_TAG,
                                         "kind=${analyzed.kind} target=${analyzed.targetText ?: "-"} " +
-                                            "label=${analyzed.label} ocr=\"${analyzed.ocrSummary.orEmpty()}\"",
+                                            "label=${analyzed.label} evidenceId=${analyzed.evidenceId}",
                                     )
                                 }
                             }

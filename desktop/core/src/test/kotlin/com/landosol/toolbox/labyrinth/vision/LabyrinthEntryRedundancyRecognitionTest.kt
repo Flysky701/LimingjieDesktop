@@ -19,6 +19,25 @@ class LabyrinthEntryRedundancyRecognitionTest {
     ) = OcrRecognizedBox(left, top, right, bottom, text, confidence)
 
     @Test
+    fun `typed SMS form keeps manual verification after input placeholders disappear`() {
+        for (label in listOf("验证码登录", "获取验证码", "重新获取", "短信验证码", "手机登录", "账号登录")) {
+            val result = LabyrinthEntryRedundancyAnalyzer.analyze(
+                boxes = listOf(
+                    box(label, 860, 265, 1060, 315),
+                    box("13800138000", 680, 390, 1240, 445),
+                    box("492817", 680, 510, 1240, 565),
+                    box("关闭", 610, 710, 860, 780),
+                    box("确认", 1060, 710, 1310, 780),
+                ),
+                frameWidth = 1920, frameHeight = 1080, capturedAtMillis = 1_000L, evidenceId = 1L,
+            )
+            assertEquals(label, LabyrinthEntryRedundancyKind.MANUAL_VERIFICATION, result.kind)
+            assertNull(result.ocrSummary)
+            assertNull(result.targetRect)
+        }
+    }
+
+    @Test
     fun `download prompt prioritizes no-voice option and retains secondary confirm button`() {
         val result = LabyrinthEntryRedundancyAnalyzer.analyze(
             boxes = listOf(
