@@ -18,7 +18,7 @@
 
 普通 `:app:test` 不生成应用镜像。`:app:packagedRuntimeTest` 默认构建含战斗模型的发布镜像，传入 `-PpackagedWorkerExecutable=<exe 绝对路径>` 可复用已有的可执行文件。
 
-`:app:packagePortableZip` 生成应用镜像（`desktop/app/build/compose/binaries/main-release/app/LimingjieAssistant/`）以及便携 ZIP 和校验文件（`desktop/app/build/dist/`）。包内含 Java、识别模型、战斗模型和许可文件，打包时裁剪多平台依赖中其他平台的原生库。默认战斗模型由构建脚本指定，也可用 `-PlimingjieNnBundleDir=<模型目录>` 或 `LIMINGJIE_NN_BUNDLE` 覆盖，打包时核对模型文件的 SHA-256。成品自检入口 `--self-test` 使用独立数据目录检查运行环境，联网项仅执行 TLS 握手。参见 [应用构建脚本](../desktop/app/build.gradle.kts)和[运行环境自检](USER-GUIDE.md#日志与常见问题)。
+`:app:packagePortableZip` 生成应用镜像（`desktop/app/build/compose/binaries/main-release/app/LimingjieAssistant/`）以及便携 ZIP 和校验文件（`desktop/app/build/dist/`），并强制校验最终便携 ZIP 严格小于 `100 MB`（`100,000,000` 字节，满足 Gitee Release 单附件上限）。包内含 Java、识别模型、战斗模型和许可文件，打包时裁剪多平台依赖中其他平台的原生库并由 `ReleasePackageOptimizer` 做体积与启动优化。默认战斗模型由构建脚本指定，也可用 `-PlimingjieNnBundleDir=<模型目录>` 或 `LIMINGJIE_NN_BUNDLE` 覆盖，打包时核对模型文件的 SHA-256。成品自检入口 `--self-test` 使用独立数据目录检查运行环境，联网项仅执行 TLS 握手。参见 [应用构建脚本](../desktop/app/build.gradle.kts)和[运行环境自检](USER-GUIDE.md#日志与常见问题)。
 
 ## 模块与运行边界
 

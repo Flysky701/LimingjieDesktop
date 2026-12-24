@@ -71,7 +71,9 @@ import org.jetbrains.skia.Surface;
  *    optimizes vision templates (verified pixel-for-pixel / exact luminance), and regenerates
  *    assets-manifest.txt and sample.properties.
  * 4. Strips runtime-unused @kotlin.Metadata annotations from packaged .class files (app has zero
- *    kotlin-reflect dependency), shrinking JAR size and JVM Metaspace footprint.
+ *    kotlin-reflect dependency), shrinking JAR size and JVM Metaspace footprint, and writes JAR
+ *    entries as STORED so HotSpot reads classes without per-entry inflation while the outer
+ *    portable ZIP shares one Deflate window across all classes (~10 MB smaller ZIP).
  * 5. Converts FP32 ONNX model weights (OCR and bundled Battle NN) to FP16 initializers with
  *    Cast(to=FLOAT) nodes (constant-folded by ORT at load time -> FP32 compute speed unchanged),
  *    slims bundled golden_io.json to the self-test case, minifies feature_pack.json (preserving
@@ -232,7 +234,6 @@ public final class ReleasePackageOptimizer {
             int removedEntries = 0;
 
             try (ZipOutputStream out = new ZipOutputStream(Files.newOutputStream(tempJar))) {
-                out.setLevel(Deflater.BEST_COMPRESSION);
                 for (ZipEntry entry : entries) {
                     String name = entry.getName();
                     if (entry.isDirectory()) continue;
@@ -799,6 +800,12 @@ public final class ReleasePackageOptimizer {
     private static void writeEntry(ZipOutputStream out, String name, long time, byte[] data) throws IOException {
         ZipEntry next = new ZipEntry(name);
         next.setTime(time);
+        next.setMethod(ZipEntry.STORED);
+        next.setSize(data.length);
+        next.setCompressedSize(data.length);
+        CRC32 crc = new CRC32();
+        crc.update(data);
+        next.setCrc(crc.getValue());
         out.putNextEntry(next);
         out.write(data);
         out.closeEntry();
