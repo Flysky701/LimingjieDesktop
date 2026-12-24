@@ -18,6 +18,7 @@ import com.landosol.toolbox.labyrinth.LabyrinthShopScanController
 import com.landosol.toolbox.labyrinth.LabyrinthShopScanController.Step
 import com.landosol.toolbox.labyrinth.LabyrinthShopWaitKind
 import com.landosol.toolbox.labyrinth.hasRefreshStock
+import com.landosol.toolbox.labyrinth.isRandomRoleImprint
 import com.landosol.toolbox.labyrinth.isIdentifiedOffer
 import com.landosol.toolbox.labyrinth.refreshButtonEnabled
 import com.landosol.toolbox.labyrinth.shopPrice
@@ -742,6 +743,7 @@ class ShopDomainModule internal constructor(
             val discount = ShopDiscountModel(planning.enhanceNodeIds?.contains(21) ?: planning.enhanceNode21,
                 40003 in planning.observedRelicIds || acquired.any { it.relicId.toIntOrNull() == 40003 })
             if (coins == null || fresh.stockIdentity() != plannedItem.stockIdentity() || !fresh.isIdentifiedOffer() ||
+                decision is LabyrinthShopDecision.BuyRoleImprint && !fresh.isRandomRoleImprint() ||
                 fresh.shopPrice(discount)?.let { it <= coins } != true) {
                 if (shopScan.readTimedOut(now)) return stop("目标商品价格或可购买状态复核超时", "shop_read_timeout")
                 return wait("等待目标商品价格与可购买状态复核", "shop_offer_unconfirmed")
@@ -1092,10 +1094,7 @@ class ShopDomainModule internal constructor(
             it.visibility == LabyrinthShopItemVisibility.FULL && it.purchasable &&
                 it.categoryState == LabyrinthShopCategoryState.READY
         }
-        if (full.any {
-                it.kind == LabyrinthShopItemKind.ROLE_IMPRINT && !it.choiceRoleImprint &&
-                    !it.roleImprintLabel.isNullOrBlank()
-            }) {
+        if (full.any { it.isRandomRoleImprint() }) {
             val imprintAllowed = when (area) {
                 3 -> coins != null && when (refreshesUsedInVisit) {
                     0 -> coins >= 7_620
@@ -1119,14 +1118,10 @@ class ShopDomainModule internal constructor(
                 it.kind != LabyrinthShopItemKind.ROLE_IMPRINT && relic != null && relic.recognized &&
                     relic.rarity == 3 && relic.relicId !in ownedIds
             }
-            val hasChoiceImprint = full.any {
-                it.kind == LabyrinthShopItemKind.ROLE_IMPRINT && it.choiceRoleImprint &&
-                    !it.roleImprintLabel.isNullOrBlank()
-            }
             val clearanceBuyable = when (refreshesUsedInVisit) {
                 0 -> (hasRarity2 && coins >= 15_000) || (hasRarity3 && coins >= 17_000)
                 1 -> (hasRarity2 && coins >= 12_320) || (hasRarity3 && coins >= 14_520)
-                else -> hasRarity2 || hasRarity3 || hasChoiceImprint
+                else -> hasRarity2 || hasRarity3
             }
             if (clearanceBuyable) sawClearanceInScan = true
         }

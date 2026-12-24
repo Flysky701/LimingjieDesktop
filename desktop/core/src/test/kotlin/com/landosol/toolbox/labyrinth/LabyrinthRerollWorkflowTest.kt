@@ -19,6 +19,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LabyrinthRerollWorkflowTest {
+    @Test fun savedSixExScoreRouteCarriesOnlyItsOutstandingDeficit() {
+        val ex = com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes.EX_BATTLE
+        val nodes = (1L..6L).map { LabyrinthNodeJson(1, it.toInt(), 1, it, ex, null, emptyList(), false) }
+        val route = LabyrinthRouteJson(1, 1, 5, 1, false, false, "EITHER", emptyList(), emptyList(), nodes,
+            routeEvaluationMode = LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP.name)
+        assertEquals(2, route.remainingRequiredEx(4))
+        assertEquals(6, route.remainingRequiredEx(0))
+        assertEquals(0, route.remainingRequiredEx(7))
+        assertEquals(0, route.copy(nodes = nodes.take(5)).remainingRequiredEx(0))
+        for (difficulty in 1..4) assertEquals(0, route.copy(difficulty = difficulty).remainingRequiredEx(0))
+    }
+
     @Test
     fun `retires unmatched map and saves matching route`() = runTest {
         val api = FakeApi(

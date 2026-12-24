@@ -153,13 +153,14 @@ class ShopDomainKernelTest {
         assertWait(f.plan(frame(SHOP_PURCHASE_COMPLETE), 1_900L), "人工购买完成")
     }
 
-    @Test fun choiceImprintConfirmationUsesItsAnchorAndKeepsThePickerPending() {
+    @Test fun previouslyPurchasedSelectorResumesConfirmationButASelectorOnTheShelfIsSkipped() {
         val f = Fixture()
-        val stock = shop(imprintItem())
-        val buy = f.plan(stock, 1_000L).expectAction(SHOP_BUY_IMPRINT)
-        assertTrue(f.module.choiceImprintRolePending)
-        assertEquals("全体选择印记", f.module.plannedRoleImprintLabel)
-        f.perform(buy, 1_000L)
+        val stock = shop(imprintItem().copy(roleImprintLabel = "全体选择印记", choiceRoleImprint = true))
+        f.plan(stock, 1_000L).expectAction(SHOP_CLOSE)
+        fun restorePurchase(at: Long) = f.module.restoreVisit(f.module.visitProgress().copy(
+            imprint = "全体选择印记", choiceImprintPending = true, purchaseStartedAt = at,
+            purchaseCounted = false, purchaseConfirmationExecuted = false, purchaseCompacted = false))
+        restorePurchase(1_000L)
         assertWait(f.plan(confirmation(null, anchor = null), 1_100L), "确认按钮未达到安全识别线")
         val outside = EntryAnchorMatch(0.9, EntryPixelRect(WIDTH - 10, 20, 11, 10))
         assertWait(f.plan(confirmation(null, outside), 1_150L), "与当前捕获尺寸不符")
@@ -172,7 +173,7 @@ class ShopDomainKernelTest {
         f.module.clearChoiceImprintRolePending()
         assertFalse(f.module.choiceImprintRolePending)
 
-        f.perform(f.plan(stock, 2_000L).expectAction(SHOP_BUY_IMPRINT), 2_000L)
+        restorePurchase(2_000L)
         f.perform(f.plan(confirmation(null), 2_100L).expectAction(SHOP_CONFIRM_IMPRINT), 2_100L)
         assertTrue(f.module.choiceImprintRolePending)
         val exit = f.plan(
@@ -919,7 +920,7 @@ class ShopDomainKernelTest {
         f.perform(pending, 12_100L)
         f.perform(f.plan(confirmation(null), 12_200L).expectAction(SHOP_CONFIRM_IMPRINT), 12_200L)
         val outstanding = f.plan(frame(SHOP_PURCHASE_COMPLETE), 12_300L).expectAction(SHOP_CLOSE_PURCHASE_COMPLETE)
-        assertTrue(f.module.choiceImprintRolePending)
+        assertFalse(f.module.choiceImprintRolePending)
         assertEquals(1, f.module.relicPurchasesThisCycle)
         assertEquals(1, f.module.refreshesUsedInVisit)
         assertEquals(ACCELERATION, f.module.focusMark)
@@ -1098,7 +1099,8 @@ class ShopDomainKernelTest {
             assertTrue(session.setPaused(true))
             now += 9_000L
             assertTrue(session.setPaused(false))
-            val paid = refreshedShelf(coins = 19_700, visual = 90)
+            val paid = shelf(imprintItem().copy(roleImprintLabel = "全体选择印记", choiceRoleImprint = true),
+                coins = 19_700, visual = 90)
             feed(paid, 100L)
             assertTrue(runtime.log.filter(reasonCode = "refresh_committed").isEmpty())
             feed(paid, 100L)
@@ -1564,7 +1566,7 @@ class ShopDomainKernelTest {
 
         fun imprintItem() = LabyrinthShopItemMatch(
             "imprint-slot", BUTTON, BUTTON, 0.9, status = LabyrinthShopItemStatus.AVAILABLE,
-            kind = LabyrinthShopItemKind.ROLE_IMPRINT, roleImprintLabel = "全体选择印记", choiceRoleImprint = true,
+            kind = LabyrinthShopItemKind.ROLE_IMPRINT, roleImprintLabel = "攻击型职能印记", choiceRoleImprint = false,
         )
 
         fun shop(vararg items: LabyrinthShopItemMatch, refreshScore: Double? = null): LabyrinthEntryFrameResult {

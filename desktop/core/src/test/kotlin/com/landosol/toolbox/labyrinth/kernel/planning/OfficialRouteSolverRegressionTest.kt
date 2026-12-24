@@ -128,35 +128,35 @@ class OfficialRouteSolverRegressionTest {
             assertEquals(route.expectedScore, live.value.expectedScore, 0.0)
             assertEquals(seconds, live.value.timeSeconds, 0.0)
         }
-        check(policy, 0, 1500, 6.0)
+        check(policy, 0, 1400, 2.0)
         check(policy.copy(area4ShelfModel = emptyShelf), 0, 1300, 0.0)
-        // Either imprint reaches 1400. Buying both maximizes the score after securing the floor.
-        check(policy, 1400, 1500, 6.0)
-        check(policy.copy(purchaseSeconds = 7.0), 1400, 1500, 11.0)
-        check(policy.copy(choiceImprintSeconds = 1.0), 1400, 1500, 3.0)
+        // Only the random imprint contributes to the reachable score and purchase time.
+        check(policy, 1400, 1400, 2.0)
+        check(policy.copy(purchaseSeconds = 7.0), 1400, 1400, 7.0)
+        check(policy.copy(choiceImprintSeconds = 1.0), 1400, 1400, 2.0)
         val stock = ShopShelfModel.unseenArea4
         val items = stock.shelves.single().second
         assertEquals(5, items.count { it.bannedEconomicOffer })
         assertEquals(1, items.count { it.relicId == 30001 })
         assertEquals(2, items.count { it.kind == ShopItemKind.ROLE_IMPRINT })
-        assertEquals(1, items.count { it.kind == ShopItemKind.ROLE_CHOICE_IMPRINT })
+        assertEquals(0, items.count { it.kind == ShopItemKind.ROLE_CHOICE_IMPRINT })
         assertFalse(policy.copy(area4ShelfModel = null).area4Stock(ownedRelicIds = setOf(30001))
             .shelves.single().second.any { it.relicId == 30001 })
-        assertTrue(stock.shelves.all { (p, items) -> p > 0 && items.size == 9 })
+        assertTrue(stock.shelves.all { (p, items) -> p > 0 && items.size == 8 })
         val ceilingItems = stock.feasibleShelves.single()
         assertEquals(0, ceilingItems.count { it.bannedEconomicOffer })
         assertEquals(6, ceilingItems.count { it.kind == ShopItemKind.RELIC_3STAR })
         assertEquals(1, ceilingItems.count { it.relicId == 30001 })
         assertEquals(2, ceilingItems.count { it.kind == ShopItemKind.ROLE_IMPRINT })
-        assertEquals(1, ceilingItems.count { it.kind == ShopItemKind.ROLE_CHOICE_IMPRINT })
+        assertEquals(0, ceilingItems.count { it.kind == ShopItemKind.ROLE_CHOICE_IMPRINT })
         val unseen = evaluateOfficialScoreRoute(graph, 1, enhanceNodeIds = emptySet(), initialGold = 20_000).dp
         assertEquals(2100L, unseen.hardUpperBound)
         val unseenP90 = evaluateOfficialScoreRoute(graph, 1, enhanceNodeIds = emptySet(), initialGold = 20_000,
             config = ScoreTargetGateConfig(ceilingQuantile = 0.90, fallbackCeilingRemainingSec = 75.0)).dp
-        assertEquals(1600L, unseenP90.hardUpperBound)
-        assertEquals(mapOf(1600L to 1.0), unseen.scoreDistribution)
-        assertEquals(1600.0, unseen.expectedScore, 1e-8)
-        assertEquals(22.0, unseen.expectedTimeSec, 1e-8)
+        assertEquals(1500L, unseenP90.hardUpperBound)
+        assertEquals(mapOf(1500L to 1.0), unseen.scoreDistribution)
+        assertEquals(1500.0, unseen.expectedScore, 1e-8)
+        assertEquals(18.0, unseen.expectedTimeSec, 1e-8)
         val floorFive = listOf(route(Node.SHOP).single().copy(area = 5)).toPlanningRouteGraph()
         val regular = evaluateOfficialScoreRoute(floorFive, 1, enhanceNodeIds = setOf(11),
             shelfModel = emptyShelf, config = ScoreTargetGateConfig(shopPolicy = policy)).dp
@@ -164,10 +164,10 @@ class OfficialRouteSolverRegressionTest {
     }
 
     @Test fun observedDiscountRelicRepricesTheRemainingBasketAndCeiling() {
-        val graph = route(Node.SHOP).toPlanningRouteGraph()
+        val graph = route(Node.SHOP).map { it.copy(area = 3) }.toPlanningRouteGraph()
         val discount = ShopItem("discount", ShopItemKind.RELIC_2STAR, 2800, relicId = 40003, observedPrice = 100)
         val relic = ShopItem("relic", ShopItemKind.RELIC_1STAR, 1800, relicId = 11001)
-        val state = PlanningState(5, 1, emptySet(), emptySet(), emptyMap(), 1, false, false, alphaRupee = 1720,
+        val state = PlanningState(5, 3, emptySet(), emptySet(), emptyMap(), 1, false, false, alphaRupee = 1720,
             enhanceNodeIds = emptySet(), openShop = ShopVisitState(1, shelf = listOf(relic, discount)))
         fun forecast(s: PlanningState, confirmed: Long) = evaluateOfficialScoreRoute(graph, 5, planningState = s,
             confirmedPts = confirmed, zeroRewardNodeIds = setOf(1), targetScore = 1800).dp
@@ -181,8 +181,8 @@ class OfficialRouteSolverRegressionTest {
 
         val picker = ShopItem("pick", ShopItemKind.ROLE_CHOICE_IMPRINT, 100, choicePool = setOf("1047"))
         val overlapping = forecast(state.copy(openShop = ShopVisitState(1, shelf = listOf(picker, picker.copy(itemId = "other")))), 1000)
-        assertEquals(1200L, overlapping.hardUpperBound)
-        assertEquals(1200.0, overlapping.expectedScore, 0.0)
+        assertEquals(1000L, overlapping.hardUpperBound)
+        assertEquals(1000.0, overlapping.expectedScore, 0.0)
     }
 
     @Test fun clearConditionedExpectationDoesNotDiluteHigherScoringBattleFork() {
@@ -528,7 +528,7 @@ class OfficialRouteSolverRegressionTest {
         assertEquals(0.98, result.clearProb, 1e-12)
     }
 
-    @Test fun choiceImprintWithJunInPoolPrefersNonJunRoleBeforeEvent1112() {
+    @Test fun unbuyableSelectorsDoNotChangeJunOwnershipBeforeEvent1112() {
         val graph = listOf(
             LabyrinthMapNode(3, 1, 1, 301L, Node.SHOP, null, listOf(302L), false),
             LabyrinthMapNode(3, 2, 1, 302L, Node.EVENT, null, emptyList(), true),
@@ -547,7 +547,7 @@ class OfficialRouteSolverRegressionTest {
         val junOnly = eval(setOf("1047"))
         assertEquals(withoutJun.hardUpperBound, withJunAndOthers.hardUpperBound)
         assertEquals(withoutJun.expectedScore, withJunAndOthers.expectedScore, 1e-9)
-        assertEquals(withoutJun.hardUpperBound - 200L, junOnly.hardUpperBound)
+        assertEquals(withoutJun.hardUpperBound, junOnly.hardUpperBound)
     }
 
     @Test fun nonFinalBossTeamCountDistributionWeightsDownstreamShopExpectation() {

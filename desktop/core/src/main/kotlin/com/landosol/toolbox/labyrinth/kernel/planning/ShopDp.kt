@@ -43,6 +43,9 @@ data class ShopItem(
             (observedPrice == null || observedPrice >= 0))
     }
 
+    internal val isSelector: Boolean
+        get() = kind == ShopItemKind.ROLE_CHOICE_IMPRINT || kind == ShopItemKind.ROLE_IMPRINT && choicePool.isNotEmpty()
+
     internal val isRelic: Boolean
         get() = kind != ShopItemKind.ROLE_IMPRINT && kind != ShopItemKind.ROLE_CHOICE_IMPRINT
 }
@@ -56,7 +59,6 @@ data class ShopShelfModel(
             ShopItem("RELIC_1STAR", ShopItemKind.RELIC_1STAR, 1800),
         ),
         0.5 to listOf(
-            ShopItem("ROLE_CHOICE_IMPRINT", ShopItemKind.ROLE_CHOICE_IMPRINT, 2800),
             ShopItem("RELIC_2STAR", ShopItemKind.RELIC_2STAR, 2800),
         ),
     ),
@@ -109,7 +111,7 @@ data class ShopShelfModel(
 
         /** Area 4 is outside the regular calibration. Repeat only its identified assortment. */
         internal fun forArea4(identified: List<ShopItem>): ShopShelfModel = ShopShelfModel(
-            listOf(1.0 to identified.map { item ->
+            listOf(1.0 to identified.filterNot { it.isSelector }.map { item ->
                 val kind = when {
                     item.bannedEconomicOffer -> ShopItemKind.RELIC_4STAR
                     item.relicId == 30001 -> ShopItemKind.RELIC_3STAR
@@ -125,18 +127,16 @@ data class ShopShelfModel(
             val expectedShelf = buildList {
                 if (30001 !in ownedRelicIds) add(ShopItem("area4-30001", ShopItemKind.RELIC_3STAR, 3800, relicId = 30001))
                 repeat(5) { add(ShopItem("area4-capstone-$it", ShopItemKind.RELIC_4STAR, 9999)) }
-                add(ShopItem("area4-choice-0", ShopItemKind.ROLE_CHOICE_IMPRINT, 2800))
                 repeat(2) { add(ShopItem("area4-imprint-$it", ShopItemKind.ROLE_IMPRINT, 1200)) }
             }
             // Live automation bans 9,999g capstones (31006..35006); ceiling support covers up to
-            // 6 regular 3★ relics (incl. 30001 if unowned) + 3 imprints without unreachable 9,999g capstones.
+            // 6 regular 3★ relics (incl. 30001 if unowned) + 2 random imprints without unreachable 9,999g capstones.
             val ceilingShelf = buildList {
                 val regularRelics = if (30001 !in ownedRelicIds) {
                     add(ShopItem("area4-30001", ShopItemKind.RELIC_3STAR, 3800, relicId = 30001))
                     5
                 } else 6
                 repeat(regularRelics) { add(ShopItem("area4-regular-3star-$it", ShopItemKind.RELIC_3STAR, 3800)) }
-                add(ShopItem("area4-choice-0", ShopItemKind.ROLE_CHOICE_IMPRINT, 2800))
                 repeat(2) { add(ShopItem("area4-imprint-$it", ShopItemKind.ROLE_IMPRINT, 1200)) }
             }
             return ShopShelfModel(listOf(1.0 to expectedShelf), listOf(ceilingShelf))
@@ -288,7 +288,6 @@ private fun calibratedShelf(vararg relicKinds: ShopItemKind): List<ShopItem> =
     } + listOf(
         ShopItem("ROLE_IMPRINT_0", ShopItemKind.ROLE_IMPRINT, 1200),
         ShopItem("ROLE_IMPRINT_1", ShopItemKind.ROLE_IMPRINT, 1200),
-        ShopItem("ROLE_CHOICE_IMPRINT_0", ShopItemKind.ROLE_CHOICE_IMPRINT, 2800),
     )
 
 // Fallback mid-run shelf distribution matching 1,793 non-Area-4 shelves / 5,379 relic offers
@@ -334,7 +333,7 @@ fun clearanceLadder(
     return buildList {
         for (item in items.sortedBy { efficiency(discountModel.price(it.basePrice), gain(it)) }) {
             val price = discountModel.price(item.basePrice)
-            if (price > wallet) continue
+            if (item.isSelector || price > wallet) continue
             val opportunity = coinRetentionValueFn?.let { it(wallet) - it(wallet - price) } ?: 0.0
             if (gain(item) > opportunity) {
                 add(item)
@@ -425,7 +424,7 @@ private class ShopDp(
         budget.reserve()
         var best = Decision(futureValue(state.wallet, state.shops - 1), EXIT)
         for ((index, item) in state.shelf.withIndex()) {
-            if (index in state.bought || discount.price(item.basePrice) > state.wallet.gold) continue
+            if (item.isSelector || index in state.bought || discount.price(item.basePrice) > state.wallet.gold) continue
             if (index > 0 && (index - 1) !in state.bought) {
                 val prev = state.shelf[index - 1]
                 if (prev.characterId == null && item.characterId == null &&
@@ -526,11 +525,10 @@ sealed interface ShopFirstAction {
 // feature packs which group them with the other 3xxxx relics.
 private val fourStarRelics = setOf(31006, 32006, 33006, 34006, 35006)
 internal val ShopItem.bannedEconomicOffer: Boolean
-    get() = kind == ShopItemKind.RELIC_4STAR || basePrice >= 9999 || (observedPrice ?: 0) >= 9999 || relicId in fourStarRelics
+    get() = isSelector || kind == ShopItemKind.RELIC_4STAR || basePrice >= 9999 || (observedPrice ?: 0) >= 9999 || relicId in fourStarRelics
 
 private val ShopItem.needsOverflow: Boolean
-    get() = relicId != 40003 && (kind == ShopItemKind.RELIC_3STAR || relicId == 30001 ||
-        kind == ShopItemKind.ROLE_CHOICE_IMPRINT)
+    get() = relicId != 40003 && (kind == ShopItemKind.RELIC_3STAR || relicId == 30001)
 
 internal data class EconomicShopPlan(val action: ShopFirstAction, val tiedRelics: Set<String>,
     val hitProbability: Double, val expectedPoints: Double)
@@ -727,35 +725,7 @@ internal fun planEconomicShop(
         EconomicRound(noEconomicStock, next, incomePmf, refill, refreshFee ?: 0, overflowProven, conservativeIncome, nonShopPmf)
     }
 
-    // Role assignment can be deferred until a winning basket is known. Augmenting
-    // paths handle overlapping picker pools without branching over roster permutations.
-    val pools = stock.map { item ->
-        (item.choicePool.ifEmpty { setOfNotNull(item.characterId) } - ownedRoles).sorted()
-    }
-    val named = stock.indices.filter { stock[it].choicePool.isNotEmpty() || stock[it].characterId != null }.toSet()
-    val assignments = mutableMapOf<Set<Int>, Map<Int, String>?>()
-    fun assignment(basket: Set<Int>): Map<Int, String>? {
-        val cards = basket.intersect(named)
-        if (cards.isEmpty()) return emptyMap()
-        if (cards in assignments) return assignments[cards]
-        val users = mutableMapOf<String, Int>()
-        fun assign(card: Int, seen: MutableSet<String>): Boolean {
-            for (role in pools[card]) {
-                if (!seen.add(role)) continue
-                val previous = users[role]
-                if (previous == null || assign(previous, seen)) {
-                    users[role] = card
-                    return true
-                }
-            }
-            return false
-        }
-        val match = if (cards.all { assign(it, mutableSetOf()) }) users.entries.associate { it.value to it.key } else null
-        assignments[cards] = match
-        return match
-    }
-
-    data class ObservedPlan(val value: ShopPayout, val basket: Set<Int>, val action: ShopFirstAction)
+    data class ObservedPlan(val value: ShopPayout, val action: ShopFirstAction)
     val decisions = mutableMapOf<Pair<Set<Int>, Int>, ObservedPlan>()
     val ties = linkedSetOf<String>()
     fun solve(bought: Set<Int>, left: Int, ticks: Long, prices: ShopDiscountModel): ObservedPlan =
@@ -767,10 +737,10 @@ internal fun planEconomicShop(
 
             val ownsSpecial = 30001 in ownedRelics || bought.any { stock[it].relicId == 30001 }
             val root = rounds(prices)
-            var best = ObservedPlan(root.leave(left, gap, rem, ownsSpecial).add(earned, 0.0), bought, ShopFirstAction.Exit)
+            var best = ObservedPlan(root.leave(left, gap, rem, ownsSpecial).add(earned, 0.0), ShopFirstAction.Exit)
             if (root.refill != null && refreshFee != null && left >= refreshFee) {
                 val draw = root.refill.value(left - refreshFee, gap, rem, ownsSpecial).add(earned, 1.0)
-                if (draw.compare(best.value) > 0) best = ObservedPlan(draw, bought,
+                if (draw.compare(best.value) > 0) best = ObservedPlan(draw,
                     ShopFirstAction.Refresh(ShopRefreshQuote(version, used, refreshFee)))
             }
             for ((index, item) in stock.withIndex()) {
@@ -779,7 +749,8 @@ internal fun planEconomicShop(
                 val wallet = left - cost
                 if (wallet < 0 || item.needsOverflow && (!root.allowOverflow || wallet < root.reserve)) continue
                 val basket = bought + index
-                if (index in named && assignment(basket) == null) continue
+                val role = item.characterId
+                if (role != null && (role in ownedRoles || bought.any { stock[it].characterId == role })) continue
                 val gain = item.collectionCount.toLong() * rate * (if (item.isRelic) settings.relicPts else settings.unitPts)
                 val after = solve(basket, wallet, ticks + gain,
                     if (item.relicId == 40003) prices.copy(relic40003 = true) else prices)
@@ -787,7 +758,7 @@ internal fun planEconomicShop(
                 val cmp = value.compare(best.value)
                 if (cmp < 0) continue
                 if (cmp > 0 || best.action == ShopFirstAction.Exit) {
-                    best = ObservedPlan(value, after.basket, ShopFirstAction.Buy(item.itemId))
+                    best = ObservedPlan(value, ShopFirstAction.Buy(item.itemId, role))
                     if (bought.isEmpty()) ties.clear()
                 }
                 if (bought.isEmpty() && item.isRelic) ties += item.itemId
@@ -796,15 +767,14 @@ internal fun planEconomicShop(
         }
     val best = solve(emptySet(), gold, 0, discount)
     val first = best.action
-    val action = if (first is ShopFirstAction.Buy) {
+    if (first is ShopFirstAction.Buy) {
         val index = stock.indexOfFirst { it.itemId == first.offerKey }
         val item = stock[index]
         val price = item.observedPrice ?: discount.price(item.basePrice)
         ties.retainAll(stock.filter { it.kind == item.kind && it.collectionCount == item.collectionCount &&
             (it.observedPrice ?: discount.price(it.basePrice)) == price }.map { it.itemId }.toSet())
-        first.copy(characterId = assignment(best.basket)?.get(index))
-    } else first
-    return EconomicShopPlan(action, ties, best.value.hit, best.value.points)
+    }
+    return EconomicShopPlan(first, ties, best.value.hit, best.value.points)
 }
 
 internal data class ShopExitState(

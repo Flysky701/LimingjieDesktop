@@ -503,6 +503,22 @@ class ScoreTargetGateTest {
         assertEquals(PlanningDecision.ACCEPT, weighted.gate.decision)
     }
 
+    @Test fun `a completed EX at a fork cannot satisfy the outstanding map EX deficit`() {
+        val start = LabyrinthMapNode(5, 1, 1, 10, Node.EX_BATTLE, null, listOf(11, 12), false)
+        val ex = start.copy(blockId = 11, column = 2, nextBlockIds = listOf(13))
+        val link = ex.copy(blockId = 12, row = 2, blockType = Node.LINK)
+        val end = link.copy(blockId = 13, column = 3, nextBlockIds = emptyList(), isAreaLastPoint = true)
+        val nodes = listOf(start, ex, link, end)
+        val state = PlanningState(5, 5, emptySet(), emptySet(), emptyMap(), 0, false, false, enhanceNodeIds = emptySet())
+        val result = requireNotNull(replanMidRunRouteFromCurrentNode(nodes, listOf(link, end), 10,
+            ScoreCounts(), 5, 0, state, remainingRequiredEx = 1))
+        assertTrue(result.shouldSwitch)
+        assertEquals(listOf(10L, 11L, 13L), result.bestRemainingRoute.map { it.blockId })
+        assertTrue(buildForwardReachableGraph(nodes, 10, remainingRequiredEx = 2) == null)
+        val unconstrained = requireNotNull(buildForwardReachableGraph(nodes, 10))
+        assertEquals(2, unconstrained.children.getValue(unconstrained.starts.single()).size)
+    }
+
     @Test fun `equal hit probability switches to the slower higher scoring fork`() {
         val start = LabyrinthMapNode(5, 1, 1, 1, Node.START, null, listOf(2, 3), false)
         val fast = LabyrinthMapNode(5, 3, 1, 2, Node.RELIC, null, emptyList(), true)

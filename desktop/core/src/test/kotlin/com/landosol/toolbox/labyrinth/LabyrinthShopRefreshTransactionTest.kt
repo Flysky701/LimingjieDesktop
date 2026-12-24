@@ -253,7 +253,7 @@ class LabyrinthShopRefreshTransactionTest {
         assertTrue(decide(policy, 3, emptyList(), 1_768, 1) is LabyrinthShopDecision.Close)
         assertTrue(decide(policy, 3, emptyList(), 1_769, 1) is LabyrinthShopDecision.Close)
         assertTrue(decide(policy, 5, listOf(imprint()), 780, 2) is LabyrinthShopDecision.BuyRoleImprint)
-        assertTrue(decide(policy, 5, listOf(imprint().copy(choiceRoleImprint = true)), 10_000, 2) is LabyrinthShopDecision.BuyRoleImprint)
+        assertTrue(decide(policy, 5, listOf(imprint().copy(choiceRoleImprint = true)), 10_000, 2) is LabyrinthShopDecision.Close)
     }
 
     private fun begin(transaction: LabyrinthShopRefreshTransaction, at: Long, coins: Int, visual: Long, fee: Int) =

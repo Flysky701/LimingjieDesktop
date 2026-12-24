@@ -139,7 +139,7 @@ object LabyrinthShopItemText {
      */
     fun looksLikeRoleImprint(text: String?): Boolean {
         val value = normalized(text)
-        if (value.contains("全体选择印记")) return true
+        if (value.contains("选择印记") || value.contains("自选印记")) return true
         if (!value.contains("职能")) return false
         // Shop OCR occasionally drops/misreads the last "印记" glyph while preserving the much
         // more distinctive "职能...随机/选择" title. That evidence is sufficient to reject the
@@ -157,8 +157,14 @@ object LabyrinthShopItemText {
     fun isChoiceRoleImprint(text: String?): Boolean {
         val value = normalized(text)
         if (!looksLikeRoleImprint(value)) return false
-        if (value.contains("随机")) return false
-        return value.contains("选择")
+        return value.contains("选择") || value.contains("自选")
+    }
+
+    fun hasRandomImprintForm(text: String?): Boolean {
+        val value = normalized(text)
+        val form = value.substringAfterLast("职能").removePrefix("的")
+        return !value.contains("选择") && !value.contains("自选") &&
+            (form.startsWith("随机") && value.contains("职能") || value.contains("随机印记"))
     }
 
     fun roleImprintLabel(text: String?): String? {
@@ -167,7 +173,8 @@ object LabyrinthShopItemText {
         val role = roleLabels.firstOrNull { label ->
             normalized.contains("${label}型职能") || normalized.contains("${label}职能")
         }
-        if (role != null && (normalized.contains("选择") || normalized.contains("随机"))) {
+        val form = normalized.substringAfterLast("职能")
+        if (role != null && (form.contains("选择") || form.startsWith("的随机") || form.startsWith("随机"))) {
             return "${role}型职能印记"
         }
         if (normalized.contains("全体选择印记")) return "全体选择印记"

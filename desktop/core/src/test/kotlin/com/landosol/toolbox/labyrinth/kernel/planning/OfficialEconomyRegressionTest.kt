@@ -344,11 +344,11 @@ class OfficialEconomyRegressionTest {
         val unseen = rich.copy(openShop = ShopVisitState(1, 2, null))
         val specialStock = ShopShelfModel.unseenArea4.shelves.single().second
         val observed = unseen.copy(openShop = ShopVisitState(1, 2, specialStock))
-        // Default strict ceiling covers up to 6 regular 3★ relics + 3 imprints (7,200);
-        // practical P90 quantile matches observed special stock (30001 + 3 imprints = 5,200).
-        assertEquals(7200L, bound(unseen))
-        assertEquals(5200L, bound(unseen, quantile = 0.90))
-        assertEquals(5200L, bound(observed))
+        // The default strict ceiling covers 6 regular 3★ relics and 2 random imprints (7,000).
+        // The practical P90 ceiling matches observed special stock (30001 and 2 random imprints, 5,000).
+        assertEquals(7000L, bound(unseen))
+        assertEquals(5000L, bound(unseen, quantile = 0.90))
+        assertEquals(5000L, bound(observed))
         val afterPurchase = observed.copy(alphaRupee = 29_800, relicIds = setOf(30001),
             openShop = ShopVisitState(1, 2, specialStock.filterNot { it.relicId == 30001 }))
         assertEquals(bound(observed), 400 + bound(afterPurchase))

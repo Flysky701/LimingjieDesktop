@@ -19,6 +19,7 @@ import com.landosol.toolbox.labyrinth.kernel.planning.ShopStockVersion
 import com.landosol.toolbox.labyrinth.kernel.planning.bannedEconomicOffer
 import com.landosol.toolbox.labyrinth.kernel.planning.planEconomicShop
 import com.landosol.toolbox.labyrinth.kernel.planning.planShopVisit
+import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemText
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemKind
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopCategoryState
@@ -31,6 +32,11 @@ enum class LabyrinthShopWaitKind { COINS, ITEMS, SCAN, PLANNING, OTHER }
 internal fun LabyrinthShopItemMatch.isPrincessFestivalImprint(): Boolean =
     kind == LabyrinthShopItemKind.ROLE_IMPRINT &&
         (roleImprintLabel?.contains("公主庆典") == true || titleText?.contains("公主庆典") == true)
+
+internal fun LabyrinthShopItemMatch.isRandomRoleImprint(): Boolean =
+    kind == LabyrinthShopItemKind.ROLE_IMPRINT && !roleImprintLabel.isNullOrBlank() &&
+        !choiceRoleImprint && !LabyrinthShopItemText.isChoiceRoleImprint(roleImprintLabel) &&
+        (titleText.isNullOrBlank() || LabyrinthShopItemText.hasRandomImprintForm(titleText))
 
 internal fun LabyrinthShopItemMatch.shopBasePrice(): Int? = when (kind) {
     LabyrinthShopItemKind.ROLE_IMPRINT, LabyrinthShopItemKind.RELIC ->
@@ -122,16 +128,8 @@ class LabyrinthShopPolicy(
      */
     private val skipRelicRaritiesByArea: Map<Int, Set<Int>> =
         mapOf(3 to setOf(3, 4), 5 to setOf(3, 4)),
-    /**
-     * Per-area imprint form gate. When true for the current area, only 随机 imprints are bought:
-     * a role-specific 选择 imprint (choiceRoleImprint = true) is treated as if it did not exist
-     * and the run falls through to the refresh / close decisions. 2026-11-01 request: 随机 780
-     * against 选择 1,820 for the same role, and the choice variant additionally opens a roster
-     * picker the run then has to answer. 全体选择印记 is deliberately NOT gated (user 2026-11-01:
-     * the rule only covers role-specific 选择 imprints), so it keeps the fallback behaviour.
-     * Areas absent from this map keep the unrestricted behaviour.
-     */
-    private val randomRoleImprintsOnlyByArea: Map<Int, Boolean> =
+    /** Kept for constructor compatibility. All areas now skip selectors. */
+    @Suppress("UNUSED_PARAMETER") randomRoleImprintsOnlyByArea: Map<Int, Boolean> =
         mapOf(3 to true, 5 to true),
     /**
      * Per-area cap on 300-coin refills inside one shop visit. Area 3 defaults to a single refill:
@@ -146,7 +144,7 @@ class LabyrinthShopPolicy(
      * the remaining balance can only become score through goods the value gates below otherwise
      * refuse. The clearance ladder runs after every normal buy decision and follows the coin cost
      * per point: ★1/★2 relics (5.85–9.10) -> random imprint (9.00) -> ★3 relic (12.35) ->
-     * role-specific 选择 imprint (21.00). ★4 relics stay refused (32.5). Areas absent from this
+     * close. ★4 relics stay refused (32.5). Areas absent from this
      * set keep the historical behaviour: buy what the gates allow, then close.
      */
     private val clearanceArea: Set<Int> = setOf(5),
@@ -154,7 +152,7 @@ class LabyrinthShopPolicy(
     private val clearanceRelicRarities: Set<Int> = setOf(3),
     private val planningInputs: (() -> Pair<LabyrinthRunPlanningContext?, Set<String>>)? = null,
     private val observeDecision: ((LabyrinthShopDecision) -> Unit)? = null,
-    private val choicePoolFor: (String) -> Set<String> = { emptySet() },
+    @Suppress("UNUSED_PARAMETER") choicePoolFor: (String) -> Set<String> = { emptySet() },
     internal val planningPolicy: ShopPlanningPolicy = ShopPlanningPolicy(refreshEnabled, finalArea, refreshLimitsByArea = refreshLimitsByArea, buyRelics = buyRelics),
     private val planningNanoTime: (() -> Long)? = null,
 ) {
@@ -290,7 +288,7 @@ class LabyrinthShopPolicy(
         // Only inputs that affect the viewport decision participate. Bind the button to this frame below.
         val offers = items.map { item ->
             val relic = item.relicMatch
-            listOf(item.slotId, item.stockIdentity(), item.purchasable, item.categoryState, item.imprintLabelPending,
+            listOf(item.slotId, item.stockIdentity(), item.isRandomRoleImprint(), item.purchasable, item.categoryState, item.imprintLabelPending,
                 relic?.relicId, relic?.attribute, relic?.attributeBonus,
                 (relic?.confidence ?: 0.0) >= ambiguousRelicLikeConfidence)
         }
@@ -353,10 +351,7 @@ class LabyrinthShopPolicy(
                     else -> null
                 }
             } + listOfNotNull(imprint?.let {
-                if (it.roleImprintLabel == "全体选择印记") return null
-                val basePrice = it.shopBasePrice() ?: if (it.choiceRoleImprint) 2800 else 1200
-                if (it.choiceRoleImprint) ShopItem(it.slotId, ShopItemKind.ROLE_CHOICE_IMPRINT, basePrice)
-                else ShopItem(it.slotId, ShopItemKind.ROLE_IMPRINT, basePrice)
+                ShopItem(it.slotId, ShopItemKind.ROLE_IMPRINT, it.shopBasePrice() ?: 1200)
             })
             if (offers.size != relics.size + (if (imprint == null) 0 else 1) ||
                 offers.map { it.itemId }.distinct().size != offers.size || items.any { it.imprintLabelPending }) return null
@@ -396,22 +391,7 @@ class LabyrinthShopPolicy(
         // Exact role identity is required before spending coins on an imprint. A coarse
         // ROLE_IMPRINT classification is still useful because it proves the slot is not a relic
         // and can recover an exhausted stock cycle after an app restart/reinstall.
-        // Prefer the random imprint over the choice imprint of the same role class. Both grant a
-        // character of that class, but the choice variant costs well over twice as much (2026-09-22
-        // shop: 随机印记 780 against 选择印记 1,820) and it opens a full-roster picker the run then
-        // has to answer. Cheaper and fewer moving parts for the same reward, so it goes first;
-        // within one variant the leftmost slot still wins, keeping the pick deterministic.
-        val randomImprintsOnly = currentArea?.let { randomRoleImprintsOnlyByArea[it] } ?: false
-        val purchasableRoleImprint = items
-            .filter { item ->
-                item.categoryState == LabyrinthShopCategoryState.READY &&
-                    item.purchasable && item.kind == LabyrinthShopItemKind.ROLE_IMPRINT &&
-                    !item.roleImprintLabel.isNullOrBlank() &&
-                    // 全体选择印记 keeps the fallback behaviour; only role-specific 选择 imprints are gated.
-                    (!randomImprintsOnly || !item.choiceRoleImprint ||
-                        item.roleImprintLabel == "全体选择印记")
-            }
-            .minWithOrNull(compareBy({ it.choiceRoleImprint }, { it.slotId }))
+        val purchasableRoleImprint = bestRandomImprint(items, null, null)
 
         // A purchasable imprint whose role name OCR has not recovered yet proves the shelf is not
         // empty, so the visit must not end on it. Recognition keeps a bounded grace window open
@@ -498,15 +478,6 @@ class LabyrinthShopPolicy(
             }
         } else {
             emptyList()
-        }
-        val clearanceChoiceImprint = if (clearance) {
-            items.filter { item ->
-                item.categoryState == LabyrinthShopCategoryState.READY &&
-                    item.purchasable && item.kind == LabyrinthShopItemKind.ROLE_IMPRINT &&
-                    !item.roleImprintLabel.isNullOrBlank() && item.choiceRoleImprint
-            }.minWithOrNull(compareBy({ it.slotId }))
-        } else {
-            null
         }
         if (recognizedRelicItems.isNotEmpty()) {
             val candidates = recognizedRelicItems.mapNotNull(LabyrinthShopItemMatch::relicMatch)
@@ -606,13 +577,6 @@ class LabyrinthShopPolicy(
                 return LabyrinthShopDecision.BuyRelic(item, relicDecision)
             }
         }
-        if (clearanceChoiceImprint != null) {
-            return LabyrinthShopDecision.BuyRoleImprint(
-                item = clearanceChoiceImprint,
-                label = clearanceChoiceImprint.roleImprintLabel ?: "职能印记",
-                reason = "刷新已用完，用剩余金币购买选择印记",
-            )
-        }
 
         return waitForPendingImprint(
             when {
@@ -666,12 +630,12 @@ class LabyrinthShopPolicy(
         val current = buyable.associateBy { it.offerKey ?: it.slotId }
         if (current.size != buyable.size) return LabyrinthShopDecision.Wait("等待整店商品位置复核", LabyrinthShopWaitKind.ITEMS)
         val identifiedOffers = current.mapNotNull { (key, item) ->
-            if (!item.isIdentifiedOffer()) return@mapNotNull null
+            if (!item.isIdentifiedOffer() || item.kind == LabyrinthShopItemKind.ROLE_IMPRINT && !item.isRandomRoleImprint()) return@mapNotNull null
             val price = item.shopBasePrice() ?: return@mapNotNull null
             val relic = item.relicMatch?.takeIf { item.kind == LabyrinthShopItemKind.RELIC }
             val id = relic?.relicId?.toIntOrNull()
             val kind = if (id == null) {
-                if (item.choiceRoleImprint) ShopItemKind.ROLE_CHOICE_IMPRINT else ShopItemKind.ROLE_IMPRINT
+                ShopItemKind.ROLE_IMPRINT
             } else when (relic?.rarity) {
                 1 -> ShopItemKind.RELIC_1STAR
                 2 -> ShopItemKind.RELIC_2STAR
@@ -686,10 +650,7 @@ class LabyrinthShopPolicy(
                 mark != null && bonus != null && bonus > 0 -> RelicMarkAward(mark, bonus)
                 else -> return@mapNotNull null
             }
-            val pool = if (item.choiceRoleImprint) choicePoolFor(requireNotNull(item.roleImprintLabel))
-                .mapTo(sortedSetOf(), ::canonicalLabyrinthRoleId) else emptySet()
-            ShopItem(key, kind, price, relicId = id, markAward = award,
-                choicePool = pool, observedPrice = item.observedPrice)
+            ShopItem(key, kind, price, relicId = id, markAward = award, observedPrice = item.observedPrice)
         }
         val regular = planning.regularShopShelfModel ?: ShopShelfModel.forOwnedRelics(relicIds)
         val offers = identifiedOffers.filterNot { it.bannedEconomicOffer }
@@ -714,9 +675,7 @@ class LabyrinthShopPolicy(
             is ShopFirstAction.Buy -> {
                 val item = current.getValue(action.offerKey)
                 if (item.kind == LabyrinthShopItemKind.ROLE_IMPRINT) {
-                    val offer = offers.first { it.itemId == action.offerKey }
-                    LabyrinthShopDecision.BuyRoleImprint(item, requireNotNull(item.roleImprintLabel), reason,
-                        source, offer.choicePool, action.characterId)
+                    LabyrinthShopDecision.BuyRoleImprint(item, requireNotNull(item.roleImprintLabel), reason, source)
                 } else {
                     val candidates = current.filterKeys { it in plan.tiedRelics }.values
                     val calibrated = (planning.markStacks.keys + stacks.keys).associateWith {
@@ -820,9 +779,9 @@ class LabyrinthShopPolicy(
     }
 
     /**
-     * Area 5 explicit order: ★1 relic -> random imprint -> ★2 relic -> ★3 relic -> choice
-     * imprint -> close. Rounds 1 and 2 gate ★2/★3 on the current confirmed coin balance; the
-     * final round allows ★2/★3/choice only after the two-refresh cap is spent.
+     * Area 5 explicit order: ★1 relic -> random imprint -> ★2 relic -> ★3 relic -> close.
+     * Rounds 1 and 2 gate ★2/★3 on the current confirmed coin balance; the
+     * final round allows ★2/★3 only after the two-refresh cap is spent.
      */
     private fun decideArea5(
         items: List<LabyrinthShopItemMatch>,
@@ -871,13 +830,6 @@ class LabyrinthShopPolicy(
             } else {
                 buyBestRelic(items, setOf(2), acquired, calibratedStacks, 5, lockedFocus, planningContext, acquiredCharacterIds)?.let { return it }
                 buyBestRelic(items, setOf(3), acquired, calibratedStacks, 5, lockedFocus, planningContext, acquiredCharacterIds)?.let { return it }
-                bestChoiceImprint(items)?.let { item ->
-                    return LabyrinthShopDecision.BuyRoleImprint(
-                        item = item,
-                        label = item.roleImprintLabel ?: "职能印记",
-                        reason = "5图刷新用尽，用剩余金币购买自选印记",
-                    )
-                }
             }
         }
         waitForUnresolved(items)?.let { return it }
@@ -937,16 +889,6 @@ class LabyrinthShopPolicy(
         return LabyrinthShopDecision.BuyRelic(item, decision)
     }
 
-    /** Lowest-slot role-specific 选择 imprint; only used by the area-5 clearance tier. */
-    private fun bestChoiceImprint(items: List<LabyrinthShopItemMatch>): LabyrinthShopItemMatch? =
-        items.filter { item ->
-            item.categoryState == LabyrinthShopCategoryState.READY &&
-                item.purchasable &&
-                item.kind == LabyrinthShopItemKind.ROLE_IMPRINT &&
-                item.choiceRoleImprint &&
-                !item.roleImprintLabel.isNullOrBlank()
-        }.minByOrNull { it.slotId }
-
     private fun bestRandomImprint(
         items: List<LabyrinthShopItemMatch>,
         gate: Int?,
@@ -956,10 +898,8 @@ class LabyrinthShopPolicy(
         return items.filter { item ->
             item.categoryState == LabyrinthShopCategoryState.READY &&
                 item.purchasable &&
-                item.kind == LabyrinthShopItemKind.ROLE_IMPRINT &&
-                !item.choiceRoleImprint &&
-                !item.roleImprintLabel.isNullOrBlank()
-        }.minWithOrNull(compareBy({ it.choiceRoleImprint }, { it.slotId }))
+                item.isRandomRoleImprint()
+        }.minByOrNull { it.slotId }
     }
 
     private fun pendingImprintWait(items: List<LabyrinthShopItemMatch>): LabyrinthShopDecision? {

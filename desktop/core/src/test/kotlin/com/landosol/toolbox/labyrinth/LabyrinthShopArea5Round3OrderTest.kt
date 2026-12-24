@@ -17,7 +17,7 @@ class LabyrinthShopArea5Round3OrderTest {
     private val policy = LabyrinthShopPolicy()
 
     @Test
-    fun roundThreeBuysStarOneRandomImprintStarTwoStarThreeThenChoice() {
+    fun roundThreeBuysStarOneRandomImprintStarTwoStarThreeThenCloses() {
         val starOne = relic("r1", rarity = 1)
         val starTwo = relic("r2", rarity = 2)
         val starThree = relic("r3", rarity = 3)
@@ -56,12 +56,6 @@ class LabyrinthShopArea5Round3OrderTest {
         assertTrue(fourth is LabyrinthShopDecision.BuyRelic)
         assertEquals("r3", (fourth as LabyrinthShopDecision.BuyRelic).item.slotId)
         items.remove(starThree)
-
-        val fifth = next()
-        assertTrue(fifth is LabyrinthShopDecision.BuyRoleImprint)
-        assertTrue((fifth as LabyrinthShopDecision.BuyRoleImprint).item.choiceRoleImprint)
-        assertEquals("choice", fifth.item.slotId)
-        items.remove(choice)
 
         assertTrue(next() is LabyrinthShopDecision.Close)
     }
@@ -108,9 +102,7 @@ class LabyrinthShopArea5Round3OrderTest {
             coinBalance = 50_000,
             stockScanComplete = true,
         )
-        // ★4 is refused, but the low-value choice imprint is still the last fallback.
-        assertTrue(decision is LabyrinthShopDecision.BuyRoleImprint)
-        assertEquals("choice", (decision as LabyrinthShopDecision.BuyRoleImprint).item.slotId)
+        assertTrue(decision is LabyrinthShopDecision.Close)
     }
 
     private fun relic(id: String, rarity: Int): LabyrinthShopItemMatch {

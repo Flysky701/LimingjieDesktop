@@ -115,10 +115,10 @@ class LabyrinthGlobalShopPolicyTest {
         val route = listOf(node(401, 4, Node.SHOP, 501), node(501, 5, Node.SHOP))
         val nextShelf = ShopShelfModel(listOf(1.0 to listOf(ShopItem("next", ShopItemKind.RELIC_1STAR, 1800))))
         val ctx = context(4, 6600, route).copy(regularShopShelfModel = nextShelf)
-        val stock = listOf(imprint("choice", choice = true))
+        val stock = listOf(star("31001", 3).copy(observedPrice = 2800))
         fun plan(limit: Int) = decide(LabyrinthShopPolicy(refreshLimitsByArea = mapOf(5 to limit)), stock, ctx, 0)
-        assertTrue(plan(0) is LabyrinthShopDecision.BuyRoleImprint)
-        // 3800g after buying the imprint is 100g short of two downstream relics plus the fee.
+        assertTrue(plan(0) is LabyrinthShopDecision.BuyRelic)
+        // 3800g after buying the relic is 100g short of two downstream relics plus the fee.
         assertTrue(plan(1) is LabyrinthShopDecision.Close)
     }
 
@@ -157,7 +157,7 @@ class LabyrinthGlobalShopPolicyTest {
         assertEquals(.4, forecast.hitProbability, 1e-12)
     }
 
-    @Test fun areaFive1820ComparesTheWholeRowAndHandsTheChoicePoolToThePicker() {
+    @Test fun areaFive1820ComparesTheWholeRowAndSkipsTheSelector() {
         val stock = listOf(imprint("choice", choice = true), imprint("random-left"), relic(), imprint("random-right"))
         val route = listOf(node(501, 5, Node.SHOP, 502), node(502, 5, Node.BOSS))
         val policy = LabyrinthShopPolicy(choicePoolFor = { setOf("100601", "100701") })
@@ -166,12 +166,7 @@ class LabyrinthGlobalShopPolicyTest {
         val relic = decide(policy, stock, context, used = 2, enabled = true)
         assertTrue(relic is LabyrinthShopDecision.BuyRelic)
 
-        val choice = decide(policy, listOf(stock.first()), context.copy(targetScore = 0), used = 2)
-            as LabyrinthShopDecision.BuyRoleImprint
-        assertTrue(choice.opensRolePicker)
-        assertEquals("全体选择印记", choice.label)
-        assertEquals(setOf("100601", "100701"), choice.choicePool)
-        assertTrue(choice.preferredCharacterId in choice.choicePool)
+        assertTrue(decide(policy, listOf(stock.first()), context.copy(targetScore = 0), used = 2) is LabyrinthShopDecision.Close)
 
         val refreshOnly = context.copy(regularShopShelfModel = ShopShelfModel(listOf(1.0 to
             listOf(ShopItem("fresh", ShopItemKind.RELIC_2STAR, 1000)))))
@@ -254,7 +249,7 @@ class LabyrinthGlobalShopPolicyTest {
         assertFalse(decision is LabyrinthShopDecision.Wait)
     }
 
-    @Test fun observedBasketsRepriceAfter40003AndKeepDuplicateRelicsAndPickerAssignmentsDistinct() {
+    @Test fun observedBasketsRepriceAfter40003AndExcludeDuplicateRelicsAndSelectors() {
         val ctx = context(5, 1900, listOf(node(501, 5, Node.SHOP)))
         val empty = ShopShelfModel(listOf(1.0 to emptyList()))
         fun plan(stock: List<ShopItem>, gold: Int, context: LabyrinthRunPlanningContext = ctx) =
@@ -272,9 +267,9 @@ class LabyrinthGlobalShopPolicyTest {
         val fractional = ctx.copy(targetScore = 3, scoreRemainder = 75,
             scoreSettings = ctx.scoreSettings.copy(unitPts = 1, scoreRates = mapOf(5 to 125)))
         val choice = plan(listOf(wide, narrow), 20, fractional)
-        assertEquals(ShopFirstAction.Buy("wide", "B"), choice.action)
-        assertEquals(1.0, choice.hitProbability, 0.0)
-        assertEquals(3.0, choice.expectedPoints, 0.0)
+        assertEquals(ShopFirstAction.Exit, choice.action)
+        assertEquals(0.0, choice.hitProbability, 0.0)
+        assertEquals(0.0, choice.expectedPoints, 0.0)
     }
 
     @Test fun simulatedRefreshShelvesRespectFourStarBanAndDownstreamReserve() {
@@ -362,7 +357,7 @@ class LabyrinthGlobalShopPolicyTest {
         }
     }
 
-    @Test fun anonymousPurchasesKeepChoiceEligibilityAndOverlappingPoolsKeepDistinctRepresentatives() {
+    @Test fun randomImprintsRemainEligibleRegardlessOfOfferedSelectorPools() {
         val settings = ScoreSettings.currentOfficial()
         val random = ShopItem("random", ShopItemKind.ROLE_IMPRINT, 10)
         fun choice(key: String, vararg roles: String) = ShopItem(key, ShopItemKind.ROLE_CHOICE_IMPRINT, 10,
@@ -376,8 +371,8 @@ class LabyrinthGlobalShopPolicyTest {
         assertEquals(ShopFirstAction.Buy("random"), blocked.firstAction)
         assertEquals(unitDeltaPts(settings, 1).toDouble(), blocked.value.expectedScore, 0.0)
         val overlapping = solve(listOf(choice("wide", "A", "B"), choice("narrow", "A"), random), emptySet())
-        assertEquals(ShopFirstAction.Buy("wide", "B"), overlapping.firstAction)
-        assertEquals(3.0 * unitDeltaPts(settings, 1), overlapping.value.expectedScore, 0.0)
+        assertEquals(ShopFirstAction.Buy("random"), overlapping.firstAction)
+        assertEquals(unitDeltaPts(settings, 1).toDouble(), overlapping.value.expectedScore, 0.0)
     }
 
     @Test fun recordedAreaThreeBuysCheapRelicsEvenWhenTargetCannotBeReached() {

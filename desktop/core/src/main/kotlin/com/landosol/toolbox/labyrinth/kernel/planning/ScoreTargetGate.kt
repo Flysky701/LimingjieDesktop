@@ -273,6 +273,7 @@ fun buildForwardReachableGraph(
     area3BossIds: Set<Int> = emptySet(),
     area5BossIds: Set<Int> = emptySet(),
     policy: com.landosol.toolbox.labyrinth.LabyrinthRoutePolicy? = null,
+    remainingRequiredEx: Int = 0,
 ): RouteGraph? {
     val playable = allMapNodes.filter {
         it.blockId == startNodeId || (it.blockType != Node.CLEAR && it.blockType != Node.UNKNOWN)
@@ -385,7 +386,11 @@ fun buildForwardReachableGraph(
     val graph = RouteGraph(byId.filterKeys(valid::contains), edges, listOf(startNodeId), order,
         areaEndNodes.values.flatten().mapTo(mutableSetOf()) { it.blockId }.intersect(valid),
         maxEnds.filter { it.blockId in valid && bossAllowed(it) }.mapTo(mutableSetOf()) { it.blockId })
-    return graph.withOpeningRequirements(policy?.requiredBlockTypes.orEmpty()).graph
+    // The product graph counts its start node. The caller's deficit already accounts for it.
+    val deficit = remainingRequiredEx.coerceAtLeast(0)
+    if (deficit > 0 && deficit > valid.count { it != startNodeId && byId.getValue(it).blockType == Node.EX_BATTLE }) return null
+    val exIncludingStart = if (deficit > 0 && startNode.blockType == Node.EX_BATTLE) deficit + 1 else deficit
+    return graph.withOpeningRequirements(policy?.requiredBlockTypes.orEmpty(), exIncludingStart).graph
 }
 
 fun replanMidRunRouteFromCurrentNode(
@@ -405,14 +410,20 @@ fun replanMidRunRouteFromCurrentNode(
     maxStates: Int = MAX_MID_RUN_REPLAN_STATES,
     onLegalForkEntered: (() -> Unit)? = null,
     onScoreTargetEvaluated: ((ScoreTargetEvaluation) -> Unit)? = null,
+    remainingRequiredEx: Int = 0,
 ): MidRunRouteReplanResult? {
-    val dag = buildForwardReachableGraph(allMapNodes, currentNodeId, area3BossIds, area5BossIds, planningState.remainingPolicy) ?: return null
+    val dag = buildForwardReachableGraph(allMapNodes, currentNodeId, area3BossIds, area5BossIds,
+        planningState.remainingPolicy, remainingRequiredEx) ?: return null
     val start = dag.starts.singleOrNull() ?: return null
     val currentNode = dag.nodes.getValue(start)
-    if (dag.children[start].orEmpty().size < 2) return null
+    val incumbentMissesEx = incumbentRemainingRoute != null &&
+        incumbentRemainingRoute.count { it.blockType == Node.EX_BATTLE } < remainingRequiredEx
+    // Pruning by EX count can leave a single legal successor at a real fork.
+    if (dag.children[start].orEmpty().size < 2 && !(remainingRequiredEx > 0 &&
+            (incumbentMissesEx || incumbentRemainingRoute == null) && currentNode.nextBlockIds.distinct().size >= 2)) return null
     onLegalForkEntered?.invoke()
 
-    val incumbentGraph = incumbentRemainingRoute?.let { remaining ->
+    val incumbentGraph = incumbentRemainingRoute?.takeUnless { incumbentMissesEx }?.let { remaining ->
         val linearRaw = listOf(currentNode) + remaining
         if (linearRaw.map { it.blockId }.distinct().size != linearRaw.size) return null
         try {
@@ -449,7 +460,8 @@ fun replanMidRunRouteFromCurrentNode(
 
     val newNext = candidateDp.bestRoute.getOrNull(1)?.blockId
     val incNext = incumbentRemainingRoute?.firstOrNull()?.blockId
-    val branchChanged = newNext != null && newNext != incNext && candidateDp.bestRoute.firstOrNull()?.blockId == currentNodeId
+    val branchChanged = newNext != null && (newNext != incNext || incumbentMissesEx) &&
+        candidateDp.bestRoute.firstOrNull()?.blockId == currentNodeId
     fun isFeasible(dp: RouteDpResult): Boolean = when {
         targetScore <= 0L -> true
         dp.hardUpperBound < targetScore -> false
@@ -469,6 +481,7 @@ fun replanMidRunRouteFromCurrentNode(
     }
     val shouldSwitch = branchChanged && switchByTarget
     val reason = when {
+        shouldSwitch && incumbentMissesEx -> "原路线无法满足剩余 ${remainingRequiredEx} 个地图 EX，改走满足条件的路线"
         shouldSwitch && incumbentDp == null -> "当前位置已偏离原路线，下一节点为 #$newNext"
         shouldSwitch -> "岔路重规划：下一节点由 #$incNext 切换为 #$newNext"
         else -> "维持原路线"

@@ -1,6 +1,7 @@
 package com.landosol.toolbox.labyrinth
 
 import com.landosol.toolbox.labyrinth.kernel.planning.ShopPlanningPolicy
+import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes
 import com.landosol.toolbox.data.local.AppDatabase
 import com.landosol.toolbox.data.local.LabyrinthRerollCheckpointEntity
 import com.landosol.toolbox.data.local.LabyrinthRouteEntity
@@ -113,6 +114,13 @@ data class LabyrinthRouteJson(
 
     internal val evaluationMode: LabyrinthRouteEvaluationMode?
         get() = LabyrinthRouteEvaluationMode.entries.firstOrNull { it.name == routeEvaluationMode }
+
+    /** Only carry the six-EX opening goal on qualifying score routes. Progress is confirmed map wins. */
+    internal fun remainingRequiredEx(completedMapEx: Int): Int {
+        if (evaluationMode != LabyrinthRouteEvaluationMode.OFFICIAL_SCORE_DP || difficulty != 5 ||
+            nodes.count { it.blockType == LabyrinthNodeTypes.EX_BATTLE } < 6) return 0
+        return 6 - completedMapEx.coerceIn(0, 6)
+    }
 
     internal fun remainingPolicy(visited: Set<Long>) = LabyrinthRoutePolicy(
         requiredBlockIds = requiredBlockIds - visited, forbiddenBlockIds = forbiddenBlockIds,

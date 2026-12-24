@@ -57,6 +57,19 @@ class LabyrinthShopCategoryResolutionTest {
         LabyrinthShopPolicy().decide(area, items, emptyList(), refreshAvailable = refreshAvailable,
             relicPurchasesInCycle = purchased, coinBalance = 999999)
 
+    @Test fun `random role scope does not override the imprint form`() {
+        val selector = resolver.resolve(item(recognized = true), "随机职能的选择印记", 1, 0)
+        assertTrue(selector.choiceRoleImprint)
+        assertEquals("随机职能印记", selector.roleImprintLabel)
+        assertTrue(decide(listOf(selector)) is LabyrinthShopDecision.Close)
+        val random = resolver.resolve(item(), "随机职能的随机印记", 2, 0)
+        assertFalse(random.choiceRoleImprint)
+        assertTrue(decide(listOf(random)) is LabyrinthShopDecision.BuyRoleImprint)
+        for (title in listOf("随机职能的印记", "职能的随机/选择印记")) {
+            assertTrue(decide(listOf(random.copy(titleText = title))) is LabyrinthShopDecision.Close)
+        }
+    }
+
     @Test fun `title classification overrides even a recognized relic icon`() {
         val result = resolver.resolve(item(recognized = true), "增益型识能的随机印记", 22, 0)
         assertEquals(LabyrinthShopItemKind.ROLE_IMPRINT, result.kind)
@@ -333,10 +346,7 @@ class LabyrinthShopCategoryResolutionTest {
         // (随机 780 against 选择 1,820 for the same class), so a lone choice imprint ends the visit.
         assertTrue("area 5 must skip a lone choice imprint",
             decide(listOf(choice), area = 5, refreshAvailable = false) is LabyrinthShopDecision.Close)
-        // Areas without the imprint gate keep the old fallback behaviour.
-        val fallback = decide(listOf(choice), area = 2) as LabyrinthShopDecision.BuyRoleImprint
-        assertEquals("1", fallback.item.slotId)
-        assertTrue(fallback.opensRolePicker)
+        assertTrue(decide(listOf(choice), area = 2) is LabyrinthShopDecision.Close)
 
         // Among equals the leftmost slot keeps the pick deterministic.
         val second = resolver.resolve(item("3"), "坦克型职能的随机印记", 3, 0)

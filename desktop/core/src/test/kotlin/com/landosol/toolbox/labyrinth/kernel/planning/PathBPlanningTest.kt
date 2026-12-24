@@ -346,7 +346,9 @@ class PathBPlanningTest {
         val calibrated = ShopShelfModel.liveCalibrated()
         assertTrue(calibrated.shelves.size in 7..10)
         assertEquals(1.0, calibrated.shelves.sumOf { it.first }, 1e-12)
-        assertTrue(calibrated.shelves.all { (_, items) -> items.size == 6 })
+        assertTrue(calibrated.shelves.all { (_, items) ->
+            items.size == 5 && items.none { it.kind == ShopItemKind.ROLE_CHOICE_IMPRINT }
+        })
 
         fun marginalShare(model: ShopShelfModel, kind: ShopItemKind): Double =
             model.shelves.sumOf { (p, items) ->

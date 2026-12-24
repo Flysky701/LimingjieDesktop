@@ -608,18 +608,14 @@ class LabyrinthShopPolicyTest {
     }
 
     @Test
-    fun `area 3 skips choice imprints while area 5 only clears them out after the refill dies`() {
+    fun `every floor skips role and roster selectors even during clearance`() {
         val policy = LabyrinthShopPolicy()
-        val choiceOnly = item("s1", null, null, recognized = false,
-            kind = LabyrinthShopItemKind.ROLE_IMPRINT,
-            roleImprintLabel = "坦克型职能印记", choiceRoleImprint = true)
-        assertTrue("area 3 must skip a role-specific 选择 imprint",
-            policy.decide(3, listOf(choiceOnly), emptyList(), refreshAvailable = false, coinBalance = 999999)
-                is LabyrinthShopDecision.Close)
-        assertTrue("area 5 clears the choice imprint out once the refill dies",
-            policy.decide(5, listOf(choiceOnly), emptyList(), refreshAvailable = false,
-                refreshesUsedInVisit = 2, coinBalance = 999999)
-                is LabyrinthShopDecision.BuyRoleImprint)
+        for (area in 1..5) for (label in listOf("坦克型职能印记", "全体选择印记")) {
+            val selector = item("selector", null, null, recognized = false,
+                kind = LabyrinthShopItemKind.ROLE_IMPRINT, roleImprintLabel = label, choiceRoleImprint = true)
+            assertTrue(policy.decide(area, listOf(selector), emptyList(), refreshAvailable = false,
+                refreshesUsedInVisit = 2, coinBalance = 50_000) is LabyrinthShopDecision.Close)
+        }
     }
 
     @Test
@@ -636,43 +632,6 @@ class LabyrinthShopPolicyTest {
             assertTrue("area $area must buy a random imprint: $decision",
                 decision is LabyrinthShopDecision.BuyRoleImprint)
         }
-    }
-
-    @Test
-    fun `the all-roster choice imprint is not gated`() {
-        val policy = LabyrinthShopPolicy()
-        // In the area-5 clearance round the all-roster choice imprint is still bought; area 3
-        // never buys role-specific or all-roster choice variants.
-        assertTrue(policy.decide(
-            currentArea = 3,
-            items = listOf(item("s1", null, null, recognized = false,
-                kind = LabyrinthShopItemKind.ROLE_IMPRINT,
-                roleImprintLabel = "全体选择印记", choiceRoleImprint = true)),
-            acquired = emptyList(),
-            refreshAvailable = false, coinBalance = 999999) is LabyrinthShopDecision.Close)
-        val decision = policy.decide(
-            currentArea = 5,
-            items = listOf(item("s1", null, null, recognized = false,
-                kind = LabyrinthShopItemKind.ROLE_IMPRINT,
-                roleImprintLabel = "全体选择印记", choiceRoleImprint = true)),
-            acquired = emptyList(),
-            refreshAvailable = false, refreshesUsedInVisit = 2, coinBalance = 999999)
-        assertTrue("全体选择印记 keeps the fallback behaviour: $decision",
-            decision is LabyrinthShopDecision.BuyRoleImprint)
-    }
-
-    @Test
-    fun `areas outside the imprint gate keep buying choice imprints`() {
-        val policy = LabyrinthShopPolicy()
-        val decision = policy.decide(
-            currentArea = 2,
-            items = listOf(item("s1", null, null, recognized = false,
-                kind = LabyrinthShopItemKind.ROLE_IMPRINT,
-                roleImprintLabel = "坦克型职能印记", choiceRoleImprint = true)),
-            acquired = emptyList(),
-            refreshAvailable = false, coinBalance = 999999)
-        assertTrue("area 2 has no imprint gate: $decision",
-            decision is LabyrinthShopDecision.BuyRoleImprint)
     }
 
     @Test
@@ -776,26 +735,6 @@ class LabyrinthShopPolicyTest {
             relicPurchasesInCycle = 1, coinBalance = 999999)
         assertTrue("area 5 must clear out a ★3 relic after the refill dies: $decision",
             decision is LabyrinthShopDecision.BuyRelic)
-    }
-
-    @Test
-    fun `area 5 clear-out buys a choice imprint after everything cheaper is gone`() {
-        val policy = LabyrinthShopPolicy()
-        val decision = policy.decide(
-            currentArea = 5,
-            items = listOf(
-                item("choice", null, null, recognized = false,
-                    kind = LabyrinthShopItemKind.ROLE_IMPRINT,
-                    roleImprintLabel = "破防型职能印记", choiceRoleImprint = true),
-                item("gone1", null, null, recognized = false, status = LabyrinthShopItemStatus.DISABLED),
-                item("gone2", null, null, recognized = false, status = LabyrinthShopItemStatus.DISABLED),
-            ),
-            acquired = emptyList(),
-            refreshAvailable = false,
-            refreshesUsedInVisit = 2,
-            relicPurchasesInCycle = 1, coinBalance = 999999)
-        assertTrue("area 5 must clear out a choice imprint after the refill dies: $decision",
-            decision is LabyrinthShopDecision.BuyRoleImprint)
     }
 
     @Test

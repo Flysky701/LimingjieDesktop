@@ -161,7 +161,7 @@ class FullLabyrinthKernelFlowTest {
             feed(moveDialog(), 2)
             val imprint = LabyrinthShopItemMatch("imprint", BUTTON, BUTTON, 0.9,
                 status = LabyrinthShopItemStatus.AVAILABLE, kind = LabyrinthShopItemKind.ROLE_IMPRINT,
-                roleImprintLabel = "全体选择印记", choiceRoleImprint = true)
+                roleImprintLabel = "攻击型职能印记", choiceRoleImprint = false)
             feed(frame(Page.SHOP).copy(
                 shopObservation = LabyrinthShopObservation(listOf(imprint), LabyrinthShopDialogState.NONE),
                 anchorMatches = mapOf(EntryAnchorId.SHOP_REFRESH_BUTTON to ANCHOR),
