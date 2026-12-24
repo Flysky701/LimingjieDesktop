@@ -53,7 +53,7 @@ class WindowsMemoryDiagnosticsTest {
         var samples = 0
         val monitor = monitorWindowsMemory("MemoryMonitorRetryTest") {
             if (++samples == 1) throw IllegalStateException("temporary sampling failure")
-            WindowsMemorySnapshot(8L shl 30, 4L shl 30, 2L shl 30)
+            WindowsMemorySnapshot(8L shl 30, 4L shl 30, 2L shl 30, 8L shl 20, 20, 3L shl 20)
         }
         runCurrent()
         assertEquals(1, samples)
@@ -61,6 +61,8 @@ class WindowsMemoryDiagnosticsTest {
         advanceTimeBy(30_000L)
         runCurrent()
         assertEquals(2, samples)
+        val log = AppLogger.snapshot().decodeToString()
+        assertTrue(log.contains("进程专用内存 8 MiB，句柄 20，JVM 直接缓冲区 3 MiB"))
         assertTrue(monitor.isActive)
         monitor.cancelAndJoin()
     }

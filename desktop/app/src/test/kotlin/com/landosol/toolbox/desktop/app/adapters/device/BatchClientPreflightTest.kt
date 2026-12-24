@@ -10,7 +10,7 @@ class BatchClientPreflightTest {
     @Test fun `running client is stopped once and verified while absent client is untouched`() = runBlocking {
         val fake=FakeDevice()
         assertTrue(prepareBatchClient(fake,"pcr.selected"))
-        assertEquals(listOf("query:pcr.selected","stop:pcr.selected","query:pcr.selected"),fake.calls)
+        assertEquals(listOf("query:pcr.selected","stop:pcr.selected"),fake.calls)
         fake.calls.clear()
         assertFalse(prepareBatchClient(fake,"pcr.selected"))
         assertEquals(listOf("query:pcr.selected"),fake.calls)
@@ -43,8 +43,8 @@ class BatchClientPreflightTest {
         override suspend fun forceStop(packageName:String):Boolean {
             calls+="stop:$packageName"
             if(failure=="stop") return false
-            if(failure!="alive") running=false
-            return true
+            running = failure == "alive"
+            return !running
         }
         override suspend fun discover()=emptyList<DeviceDescriptor>()
         override suspend fun connect(serial:String,touchMode:TouchMode) {}

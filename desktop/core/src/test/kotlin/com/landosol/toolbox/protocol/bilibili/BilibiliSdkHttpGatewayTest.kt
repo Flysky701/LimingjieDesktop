@@ -110,6 +110,32 @@ class BilibiliSdkHttpGatewayTest {
         assertEquals("2", fields["captcha_type"])
     }
 
+    @Test
+    fun `captcha errors distinguish transport content missing fields and server rejection`() = runTest {
+        val gateway = BilibiliSdkHttpGateway(OkHttpClient(), server.url("/"), BilibiliSdkRequestProfile.fixture(),
+            BilibiliSdkSigner("fixture-secret"), Json { ignoreUnknownKeys = true }, { 1234L })
+        server.enqueue(MockResponse().setResponseCode(503).setBody("internal details"))
+        val http = (gateway.startCaptcha() as SdkCaptchaResult.NetworkFailure).message
+        assertTrue(http, "HTTP 503" in http)
+        assertFalse("internal details" in http)
+        for ((reply, expected) in listOf(
+            MockResponse().setBody("<html>internal details</html>") to "HTML",
+            MockResponse().setBody("not-json") to "JSON",
+            MockResponse().setBody("""{"code":0}""") to "gt, challenge, gt_user_id",
+            MockResponse().setBody("""{"code":0,"gt":"site","challenge":null}""") to "challenge, gt_user_id",
+            MockResponse().setBody("{}") to "code",
+        )) {
+            server.enqueue(reply)
+            val message = (gateway.startCaptcha() as SdkCaptchaResult.ProtocolFailure).message
+            assertTrue(message, expected in message)
+            assertFalse("internal details" in message)
+        }
+        server.enqueue(MockResponse().setBody("""{"code":403,"server_message":"服务暂不可用"}"""))
+        val rejection = gateway.startCaptcha() as SdkCaptchaResult.Rejected
+        assertEquals(403, rejection.code)
+        assertTrue(rejection.message, "403" in rejection.message && "服务暂不可用" in rejection.message)
+    }
+
     private fun fixture(path: String): String = checkNotNull(javaClass.classLoader?.getResource(path)) {
         "Missing fixture $path"
     }.readText()

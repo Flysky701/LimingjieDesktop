@@ -704,10 +704,13 @@ class AdbDeviceServiceTest {
         adb.handler = { call -> when {
             call.arguments.take(3) == listOf("cmd", "package", "resolve-activity") -> FakeAdb.success("priority=0\n${FakeAdb.GAME}/.MainActivity")
             call.arguments.take(2) == listOf("am", "start") -> FakeAdb.success("Error: Activity class does not exist.")
-            call.arguments.firstOrNull() == "pidof" -> if (polls.incrementAndGet() == 1) FakeAdb.success("123") else AdbResult.Failure(AdbFailureKind.NonZeroExit, "adb 退出码 1")
+            call.arguments.firstOrNull() == "pidof" -> AdbResult.Failure(AdbFailureKind.NonZeroExit, "adb 退出码 1")
+            call.arguments.firstOrNull() == "ps" -> FakeAdb.success(if (polls.incrementAndGet() == 1) "NAME\n${FakeAdb.GAME}:push" else "NAME\ninit")
             else -> adb.default(call)
         } }
-        virtualService(adb).useWithVirtualTime { device ->
+        AdbDeviceService(adb, directory.root.toPath(), setOf(FakeAdb.GAME),
+            touchFactory = TouchConnectionFactory { _, _, _ -> RecordingTouch() },
+            leases = UserResourceLeases(directory.root.toPath().resolve("user-runtime"))).use { device ->
             device.connect("fixture")
             assertFalse(device.launch(FakeAdb.GAME)); assertTrue(device.forceStop(FakeAdb.GAME)); assertEquals(2, polls.get())
         }

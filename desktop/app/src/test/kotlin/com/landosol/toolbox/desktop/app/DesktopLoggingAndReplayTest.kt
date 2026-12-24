@@ -9,6 +9,8 @@ import com.landosol.toolbox.labyrinth.LabyrinthRoleDecisionContext
 import com.landosol.toolbox.labyrinth.LabyrinthRoleProfile
 import com.landosol.toolbox.labyrinth.LabyrinthRouteJson
 import com.landosol.toolbox.labyrinth.LabyrinthShadowBattleRecorder
+import com.landosol.toolbox.labyrinth.kernel.BattleSamplePayload
+import com.landosol.toolbox.labyrinth.kernel.KernelJournalReader
 import com.landosol.toolbox.labyrinth.kernel.KernelJournalSink
 import com.landosol.toolbox.labyrinth.kernel.KernelRuntime
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleRosterUnit
@@ -79,11 +81,25 @@ class DesktopLoggingAndReplayTest {
         Files.createDirectories(corruptDb.parent)
         Files.writeString(corruptDb, "not-a-valid-sqlite-database", StandardCharsets.UTF_8)
 
+        // An earlier copy of the same trace can contain a sample that belongs to an unknown run.
+        // It must not consume the deduplication key of the matching sample in worker-a.
+        val originalDir = sessionsDir.resolve("worker-a/kernel-journals/worker-a-trace").toFile()
+        KernelJournalSink(globalDir.resolve("kernel-journals").toFile()).use { sink ->
+            for (event in KernelJournalReader.verifyAndLoad(originalDir).events) {
+                val payload = event.payload
+                sink.append(if (payload is BattleSamplePayload) event.copy(payload = payload.copy(replayRunKey = "unmatched")) else event)
+            }
+        }
         val batch = DesktopReplayExportService.aggregateReplayBatch(
             localRoutes = emptyList(),
             localJournalDir = globalDir.resolve("kernel-journals"),
             sessionsDirectory = sessionsDir,
         )
+
+        val stats = DesktopReplayExportService.aggregateReplayBatch(emptyList(), globalDir.resolve("kernel-journals"),
+            sessionsDir, statsOnly = true)
+        assertEquals(batch.stats, stats.stats)
+        assertTrue(stats.episodes.isEmpty())
 
         assertEquals(2, batch.episodes.size)
         assertEquals(2, batch.battleSamples)

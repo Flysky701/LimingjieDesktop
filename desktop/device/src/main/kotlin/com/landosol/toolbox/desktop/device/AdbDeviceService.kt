@@ -784,19 +784,19 @@ class AdbDeviceService internal constructor(
     }
 
     override suspend fun forceStop(packageName: String): Boolean = lifecycle.withLock {
+        require(packageName in gamePackages) { "不是当前支持的游戏包" }
         val serial = controlSession()?.serial ?: return@withLock false
         if (adb.shell(serial, listOf("am", "force-stop", packageName)) !is AdbResult.Success) return@withLock false
-        val deadline = clockNanos() + 3_000_000_000L
-        while (clockNanos() < deadline) {
-            val remaining = ((deadline - clockNanos()) / 1_000_000).coerceIn(1, 1000)
-            when (val result = adb.shell(serial, listOf("pidof", packageName), remaining)) {
-                is AdbResult.Success -> if (result.text().isBlank()) return@withLock true
-                is AdbResult.Failure -> return@withLock result.kind == AdbFailureKind.NonZeroExit && result.detail == "adb 退出码 1"
+        val exited = withTimeoutOrNull(3000) {
+            while (true) {
+                val main = adb.shell(serial, listOf("pidof", packageName), 1000)
+                if (!(main is AdbResult.Success && main.text().isNotBlank()) && !isPackageRunning(packageName)) break
+                delay(100)
             }
-            delay(100)
-        }
-        emit("游戏进程未在 3 秒内退出")
-        false
+            true
+        } == true
+        if (!exited) emit("游戏或其子进程未在 3 秒内退出")
+        exited
     }
 
     override suspend fun uiTree(): List<UiNode> = coroutineScope {

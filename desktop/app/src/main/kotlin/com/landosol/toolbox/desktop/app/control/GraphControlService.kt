@@ -2,6 +2,7 @@ package com.landosol.toolbox.desktop.app.control
 
 import com.landosol.toolbox.account.*
 import com.landosol.toolbox.desktop.app.DesktopAppGraph
+import com.landosol.toolbox.desktop.app.UserLogLine
 import com.landosol.toolbox.desktop.app.UserLogKind
 import com.landosol.toolbox.desktop.app.adapters.storage.DesktopGoal
 import com.landosol.toolbox.desktop.app.adapters.storage.DesktopPreferences
@@ -64,8 +65,6 @@ class GraphControlService(
     private val encoded = HashMap<String, Pair<Any?, JsonElement>>()
     private var historyRevision = 0L
     private var logRevision = 0L
-    private var lastLogsForKeyFilter: List<com.landosol.toolbox.desktop.app.UserLogLine>? = null
-    private var cachedKeyLogs: List<com.landosol.toolbox.desktop.app.UserLogLine> = emptyList()
     private inline fun <reified T> cachedModel(name: String, source: T) = cached(name, source) { model(source) }
     private fun cached(name: String, source: Any?, encode: () -> JsonElement): JsonElement {
         encoded[name]?.let { if (it.first === source || it.first == source) return it.second }
@@ -101,16 +100,8 @@ class GraphControlService(
             starting = graph.taskStarting.value, stopping = graph.taskStopping.value || stopping.get())
         val records = graph.ux.history.records.value
         val logs = graph.log.lines.value
-        val keyLogs = if (logs === lastLogsForKeyFilter) {
-            cachedKeyLogs
-        } else {
-            logs.filter { it.kind != UserLogKind.NORMAL }.also {
-                lastLogsForKeyFilter = logs
-                cachedKeyLogs = it
-            }
-        }
         val historyJson = cached("history", records) { historyRevision++; model(records.takeLast(50)) }
-        val logsJson = cached("logs", logs) { logRevision++; model(logs.takeLast(50)) }
+        val logsJson = cached("logs", logs) { logRevision++; model(logs.snapshotTail(50)) }
         val preview = if (includePreview) previewDocument() else JsonNull
         buildJsonObject {
             put("version", ControlSnapshot.VERSION)
@@ -141,7 +132,7 @@ class GraphControlService(
             put("historyRevision", historyRevision)
             put("historyTotal", graph.ux.history.records.value.size)
             put("logs", logsJson)
-            put("keyLogs", cached("keyLogs", keyLogs) { model(keyLogs) })
+            put("keyLogs", cached("keyLogs", logs) { cachedModel("keyTail", logs.snapshotTail(100, keyOnly = true)) })
             put("logRevision", logRevision)
             put("logTotal", graph.log.lines.value.size)
             put("dataDirectory", graph.dataDirectory.toString())
@@ -752,4 +743,19 @@ class GraphControlService(
         val DATA_ROLE_FORBIDDEN = setOf(ControlOps.START, ControlOps.STOP, ControlOps.PAUSE, ControlOps.PREVIEW,
             ControlOps.DEVICE_CONNECT, ControlOps.DEVICE_DISCONNECT, ControlOps.DEVICE_TEST, ControlOps.CAPTURE_STOP)
     }
+}
+
+// At most 64 Ki UTF-16 units per tail, even before JSON escaping.
+internal fun List<UserLogLine>.snapshotTail(limit: Int, keyOnly: Boolean = false): List<UserLogLine> {
+    val tail = ArrayList<UserLogLine>(limit)
+    var chars = 0
+    for (line in asReversed()) {
+        if (keyOnly && line.kind == UserLogKind.NORMAL) continue
+        chars += line.text.length
+        if (chars > 64 * 1024) break
+        tail.add(line)
+        if (tail.size == limit) break
+    }
+    tail.reverse()
+    return tail
 }

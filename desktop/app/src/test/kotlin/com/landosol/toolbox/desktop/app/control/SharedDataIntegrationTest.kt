@@ -233,6 +233,24 @@ class SharedDataIntegrationTest {
         } finally { graph.shutdown() }
     }
 
+    @Test fun pendingHistoryKeepsLatestVersionOfEachRecordAndNoticesHaveABoundedTail() = runBlocking {
+        val shared = SyntheticSharedData()
+        val graph = DesktopAppGraph(directory.root.toPath(), suppliedDevice = UiTestNoIoDevice(),
+            startupUpdates = false, sharedData = shared)
+        try {
+            val first = DesktopRunRecord("first", System.currentTimeMillis(), "a", "task", "goal")
+            graph.runHistory.put(first)
+            graph.runHistory.put(first.copy(id = "second"))
+            graph.runHistory.put(first.copy(result = "完成"))
+            graph.bindSharedRuntime("session", "device")
+            graph.flushSharedRecords()
+            assertEquals(setOf("first", "second"), shared.records.map { it.id }.toSet())
+            assertEquals("完成", shared.records.single { it.id == "first" }.result)
+            repeat(40) { graph.addNotice("notice $it") }
+            assertEquals((8 until 40).map { "notice $it" }, graph.notices.value)
+        } finally { graph.shutdown() }
+    }
+
     private class SyntheticSharedData : SharedDataAccess {
         override val authorityId = "synthetic-authority"
         var currentStrategy = LabyrinthStrategySettings(playerWeight = 63)

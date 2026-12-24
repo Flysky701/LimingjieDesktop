@@ -35,6 +35,14 @@ class GameClientLaunchGateTest {
     }
 
     @Test
+    fun `unreadable foreground never dispatches a launch but a confirmed launcher does`() {
+        for (unknown in listOf(null, "", " ")) {
+            assertEquals(GameLaunchDecision.BLOCKED, GameClientLaunchGate.decide("game", unknown))
+        }
+        assertEquals(GameLaunchDecision.LAUNCH_GAME, GameClientLaunchGate.decide("game", "com.android.launcher"))
+    }
+
+    @Test
     fun `missing target blocks without launching even if a game is foreground`() {
         val decision = GameClientLaunchGate.decide(null, "com.bilibili.priconne")
 

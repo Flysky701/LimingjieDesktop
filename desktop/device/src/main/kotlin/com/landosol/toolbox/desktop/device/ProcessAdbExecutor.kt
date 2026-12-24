@@ -5,6 +5,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import java.io.InputStream
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -103,8 +104,8 @@ class ProcessAdbExecutor(
         try {
             withTimeout(timeoutMillis) {
                 coroutineScope {
-                    val stdout = async(Dispatchers.IO) { process.inputStream.use { it.readBytes() } }
-                    val stderr = async(Dispatchers.IO) { process.errorStream.use { it.readBytes().toString(Charsets.UTF_8).replace("\r\n", "\n") } }
+                    val stdout = async(Dispatchers.IO) { process.inputStream.use { it.readBounded(if (screenshot) 64 shl 20 else 4 shl 20, "stdout") } }
+                    val stderr = async(Dispatchers.IO) { process.errorStream.use { it.readBounded(256 shl 10, "stderr").toString(Charsets.UTF_8).replace("\r\n", "\n") } }
                     try {
                         val exited = runInterruptible(Dispatchers.IO) { process.waitFor(timeoutMillis, TimeUnit.MILLISECONDS) }
                         if (!exited) { terminate(process); return@coroutineScope AdbResult.Failure(AdbFailureKind.Timeout, "adb 命令超时（${timeoutMillis}ms）") }
@@ -123,6 +124,12 @@ class ProcessAdbExecutor(
         } catch (cancelled: CancellationException) { terminate(process); throw cancelled }
         catch (error: IOException) { AdbResult.Failure(AdbFailureKind.LaunchFailed, "adb 数据读取失败：${error.message}") }
         finally { active.remove(process); terminate(process) }
+    }
+
+    private fun InputStream.readBounded(limit: Int, stream: String): ByteArray {
+        val bytes = readNBytes(limit)
+        if (bytes.size == limit && read() != -1) throw IOException("adb $stream 超出 $limit 字节上限")
+        return bytes
     }
 
     /** For MaaTouch's persistent channel only; caller owns both output readers and must release it. */

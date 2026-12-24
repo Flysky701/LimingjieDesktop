@@ -44,9 +44,10 @@ class DesktopCaptureService(
     private val deferFrame: (CapturePixels) -> Boolean = { false },
     /** Controls only the UI copy; recognition must continue while the preview is hidden. */
     private val previewEnabled: () -> Boolean = { true },
-    private val captureSuspended: () -> Boolean = { false },
+    private val captureSuspended: () -> Boolean = { !previewEnabled() && CaptureFrameBus.currentOwner() == null },
     private val dispatchSuspended: () -> Boolean = { false },
     private val targetIntervalMillis: () -> Long = { 300L },
+    private val awaitDemand: suspend () -> Unit = { delay(50) },
 ) : AutoCloseable {
     private val dispatcher = Executors.newSingleThreadExecutor { Thread(it, "desktop-capture").apply { isDaemon = true } }.asCoroutineDispatcher()
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -68,7 +69,9 @@ class DesktopCaptureService(
             try {
                 while (isActive) {
                     if (captureSize != null && captureSuspended()) {
-                        delay(300)
+                        blackSince = null
+                        lastPreview = Long.MIN_VALUE
+                        awaitDemand()
                         continue
                     }
                     val started = System.nanoTime()
@@ -100,7 +103,7 @@ class DesktopCaptureService(
                                 preview(frame.copy(pixels = frame.pixels.copyOf()))
                                 lastPreview = frame.timestampMillis
                             }
-                            if (!dispatchSuspended()) {
+                            if (!dispatchSuspended() && CaptureFrameBus.currentOwner() != null) {
                                 val conversionStarted = System.nanoTime()
                                 val bitmap = frame.recognitionBitmap()
                                 val conversionMillis = (System.nanoTime() - conversionStarted) / 1_000_000

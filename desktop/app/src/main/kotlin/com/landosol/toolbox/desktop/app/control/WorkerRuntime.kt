@@ -5,7 +5,7 @@ import com.landosol.toolbox.core.logging.LogRedactor
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -30,7 +30,29 @@ internal suspend fun runWorkerTransport(
     val selected = AtomicBoolean(true)
     val previewVisible = AtomicBoolean(false)
     val lastMessage = AtomicLong(System.nanoTime())
-    val requests = ConcurrentHashMap<String, CompletableDeferred<JsonObject>>()
+    val requests = mutableMapOf<String, CompletableDeferred<JsonObject>>()
+    val completed = linkedMapOf<String, Int>()
+    var completedBytes = 0
+    // Includes duplicate waiters and replies still being written to the socket.
+    val slots = Semaphore(32)
+    fun finishRequest(id: String, op: String, reply: JsonObject, completion: CompletableDeferred<JsonObject>) {
+        val bytes = if (op == ControlOps.LOG_LOAD || op == ControlOps.HISTORY_LOAD) null
+            else reply.toString().toByteArray(Charsets.UTF_8).size
+        synchronized(requests) {
+            if (bytes == null || bytes > 1024 * 1024) {
+                requests.remove(id)
+            } else {
+                completed[id] = bytes
+                completedBytes += bytes
+                while (completed.size > 256 || completedBytes > 1024 * 1024) {
+                    val oldest = completed.keys.first()
+                    completedBytes -= completed.remove(oldest)!!
+                    requests.remove(oldest)
+                }
+            }
+            completion.complete(reply)
+        }
+    }
     fun stop(reason: String) {
         if (closing.compareAndSet(false, true)) {
             try { domain.revokeActions(reason) }
@@ -78,25 +100,37 @@ internal suspend fun runWorkerTransport(
                         "request" -> {
                             val requestId = message.wireString("requestId") ?: continue
                             val op = message.wireString("op") ?: continue
-                            val completion = CompletableDeferred<JsonObject>()
-                            val existing = requests.putIfAbsent(requestId, completion)
-                            if (existing != null) {
-                                work.launch { runCatching { wire.write(existing.await()) } }
-                                continue
-                            }
-                            // Only completed entries are evicted; active operations stay deduplicated.
-                            if (requests.size > 256) requests.entries.firstOrNull { it.value.isCompleted }?.let { requests.remove(it.key, it.value) }
                             if (op == "worker.shutdown") {
                                 val reply = wireMessage("reply", profileId, runId) { put("requestId", requestId); put("result", buildJsonObject { put("accepted", true) }) }
-                                completion.complete(reply)
                                 wire.write(reply)
                                 stop("控制实例已关闭")
-                            } else work.launch {
+                                continue
+                            }
+                            val completion = CompletableDeferred<JsonObject>()
+                            if (!slots.tryAcquire()) {
+                                wire.write(wireMessage("reply", profileId, runId) {
+                                    put("requestId", requestId)
+                                    put("error", "正在处理的控制请求过多，请稍后重试")
+                                })
+                                continue
+                            }
+                            val existing = synchronized(requests) { requests.putIfAbsent(requestId, completion) }
+                            if (existing != null) {
+                                work.launch {
+                                    try { wire.write(existing.await()) }
+                                    catch (cancelled: CancellationException) { throw cancelled }
+                                    catch (failure: Exception) { stop("总控连接已断开") }
+                                    finally { slots.release() }
+                                }
+                                continue
+                            }
+                            work.launch {
                                 val reply = try {
                                     check(!closing.get()) { "控制连接已结束" }
                                     val result = domain.execute(op, message.wireObject("args"))
                                     wireMessage("reply", profileId, runId) { put("requestId", requestId); put("result", result) }
                                 } catch (cancelled: CancellationException) {
+                                    synchronized(requests) { requests.remove(requestId, completion) }
                                     completion.cancel(cancelled)
                                     throw cancelled
                                 } catch (fatal: VirtualMachineError) {
@@ -109,9 +143,9 @@ internal suspend fun runWorkerTransport(
                                         put("error", LogRedactor.redact(failure.message ?: "操作失败"))
                                     }
                                 }
-                                completion.complete(reply)
+                                finishRequest(requestId, op, reply, completion)
                                 runCatching { wire.write(reply) }.onFailure { stop("总控连接已断开") }
-                            }
+                            }.invokeOnCompletion { slots.release() }
                         }
                     }
                 }

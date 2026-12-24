@@ -21,6 +21,7 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryRedundancyKind
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryRedundancyObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEventOcrDiagnostics
+import com.landosol.toolbox.protocol.bilibili.GameServer
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
@@ -115,6 +116,19 @@ class GameSessionResetWorkflowTest {
         frameHeight = 1080,
     )
 
+    private fun verificationFrame() = frame(LabyrinthEntryPageState.UNKNOWN).copy(
+        entryRedundancy = LabyrinthEntryRedundancyObservation(
+            kind = LabyrinthEntryRedundancyKind.MANUAL_VERIFICATION,
+            label = "检测到登录验证界面",
+            signature = "manual-verification",
+        ),
+    )
+
+    private class LoginForeground(private val server: GameServer, var observed: String) : GameClientPresenceObserver {
+        override suspend fun isGameForeground() = observed == server.packageName
+        override suspend fun observeForeground() = GameClientForegroundObservation(isGameForeground(), server.packageName, observed)
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     private fun TestScope.expiryWorkflow(
         backend: FakeBackend,
@@ -142,6 +156,36 @@ class GameSessionResetWorkflowTest {
             onBlocked = onBlocked,
             debugLog = debugLog,
         )
+    }
+
+    @Test
+    fun `entry OCR diagnostics omit pending pre-title and manual login text`() = runTest {
+        val planner = LabyrinthEntryActionPlanner()
+        val session = expiryWorkflow(FakeBackend(), planner)
+        val result = frame(LabyrinthEntryPageState.UNKNOWN).copy(entryRedundancy = LabyrinthEntryRedundancyObservation(
+            kind = LabyrinthEntryRedundancyKind.NO_ACTIONABLE_BUTTON, label = "未找到按钮", ocrSummary = "492817",
+        ))
+        val extract = GameSessionResetWorkflow::class.java
+            .getDeclaredMethod("extractDiagnosticOcrSnippet", LabyrinthEntryFrameResult::class.java)
+            .apply { isAccessible = true }
+        try {
+            session.start()
+            assertEquals(GameSessionResetStage.PENDING, session.state.value.stage)
+            assertNull(extract.invoke(session, result))
+            session.stop()
+
+            val started = session.start(clientHardClosed = true) as GameSessionResetStartResult.Started
+            testScheduler.runCurrent()
+            assertEquals(GameSessionResetStage.WAITING_LOGIN, session.state.value.stage)
+            assertNull(extract.invoke(session, result))
+
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.TITLE_WAITING_TAP), planner)
+            testScheduler.runCurrent()
+            assertEquals("492817", extract.invoke(session, result))
+            invokeObservation(session, started.sessionId, verificationFrame(), planner)
+            testScheduler.runCurrent()
+            assertNull(extract.invoke(session, result))
+        } finally { session.stop() }
     }
 
     @Test
@@ -875,12 +919,17 @@ class GameSessionResetWorkflowTest {
     @OptIn(ExperimentalCoroutinesApi::class)
     fun `waiting login relaunches client every 60s up to max attempts while unobserved and stops once observed`() = runTest {
         val backend = FakeBackend(kind = ClientTerminationKind.FORCE_STOP)
+        var foreground = false
         val logs = mutableListOf<String>()
         val planner = LabyrinthEntryActionPlanner(LabyrinthEntryActionPlannerConfig(stableFrames = 1))
         val session = expiryWorkflow(
             backend = backend,
             planner = planner,
             debugLog = logs::add,
+            presence = object : GameClientPresenceObserver {
+                override suspend fun isGameForeground() = foreground
+                override suspend fun observeForeground() = GameClientForegroundObservation(foreground, "game", if (foreground) "game" else "launcher")
+            },
         )
         try {
             val started = session.start(clientHardClosed = true) as GameSessionResetStartResult.Started
@@ -896,14 +945,107 @@ class GameSessionResetWorkflowTest {
             assertEquals(2, backend.relaunchCalls)
             assertTrue(logs.any { it.startsWith("login-relaunch attempt=1") })
 
-            // Once a foreground game frame is observed, further 60s intervals must not relaunch again.
+            // A foreground interval resets the timer. A later loss starts a fresh 60-second wait.
+            foreground = true
             invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.TITLE_WAITING_TAP), planner)
             testScheduler.runCurrent()
-            testScheduler.advanceTimeBy(70_000L)
+            testScheduler.advanceTimeBy(40_000L)
             assertEquals(2, backend.relaunchCalls)
+            foreground = false
+            testScheduler.advanceTimeBy(59_000L)
+            assertEquals(2, backend.relaunchCalls)
+            testScheduler.advanceTimeBy(4_000L)
+            assertEquals(3, backend.relaunchCalls)
+            testScheduler.advanceTimeBy(20_000L)
+            val timeout = session.state.value.message.orEmpty()
+            assertTrue(timeout, "超时" in timeout && "WAITING_LOGIN" in timeout && "launcher" in timeout)
         } finally {
             session.stop()
         }
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun `foreign verification frames keep the original deadline and allow relaunch from pending`() = runTest {
+        val backend = FakeBackend()
+        val planner = LabyrinthEntryActionPlanner()
+        // Xiaomi Account is an authenticator for a different server.
+        val presence = LoginForeground(GameServer.CN_HUAWEI, "com.xiaomi.account")
+        val session = expiryWorkflow(backend, planner, presence)
+        try {
+            val started = session.start() as GameSessionResetStartResult.Started
+            for (time in listOf(1_000L, 30_000L, 90_000L, 150_000L, 179_000L)) {
+                testScheduler.advanceTimeBy(time - testScheduler.currentTime)
+                invokeObservation(session, started.sessionId, verificationFrame(), planner)
+                testScheduler.runCurrent()
+                assertEquals("等待公主连结回到前台", session.state.value.message)
+                assertEquals(0, session.state.value.actionCount)
+            }
+            assertEquals(3, backend.relaunchCalls)
+            testScheduler.advanceTimeBy(1_250L)
+            assertEquals(GameSessionResetStage.FAILED, session.state.value.stage)
+            assertTrue(session.state.value.message.orEmpty().contains("超时"))
+        } finally { session.stop() }
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun `polling resumes bounded login recovery when the authenticator loses foreground without another frame`() = runTest {
+        val backend = FakeBackend()
+        val planner = LabyrinthEntryActionPlanner()
+        val presence = LoginForeground(GameServer.CN_XIAOMI, "com.xiaomi.account")
+        val session = expiryWorkflow(backend, planner, presence)
+        try {
+            val started = session.start(clientHardClosed = true) as GameSessionResetStartResult.Started
+            testScheduler.runCurrent()
+            invokeObservation(session, started.sessionId, verificationFrame(), planner)
+            testScheduler.runCurrent()
+            testScheduler.advanceTimeBy(65_000L)
+            assertEquals("请在模拟器完成验证，完成后会自动继续", session.state.value.message)
+            assertEquals(1, backend.relaunchCalls)
+
+            presence.observed = "com.android.launcher"
+            testScheduler.advanceTimeBy(3_000L)
+            assertEquals("等待公主连结回到前台", session.state.value.message)
+            testScheduler.advanceTimeBy(60_000L)
+            assertEquals(2, backend.relaunchCalls)
+            testScheduler.advanceUntilIdle()
+            assertEquals(GameSessionResetStage.FAILED, session.state.value.stage)
+            assertTrue(session.state.value.message.orEmpty().contains("超时"))
+        } finally { session.stop() }
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun `cold start holds manual login without taps then recovers a post-title disconnect`() = runTest {
+        val backend = FakeBackend(kind = ClientTerminationKind.SESSION_EXPIRY)
+        val planner = LabyrinthEntryActionPlanner(LabyrinthEntryActionPlannerConfig(stableFrames = 1))
+        val server = GameServer.CN_XIAOMI
+        val presence = LoginForeground(server, server.packageName)
+        val session = expiryWorkflow(backend, planner, presence)
+        try {
+            val started = session.start(clientHardClosed = true) as GameSessionResetStartResult.Started
+            testScheduler.runCurrent()
+            val unknown = frame(LabyrinthEntryPageState.UNKNOWN)
+            for (foreground in listOf(server.packageName, "com.xiaomi.account")) {
+                presence.observed = foreground
+                invokeObservation(session, started.sessionId, verificationFrame(), planner)
+                testScheduler.runCurrent()
+                assertEquals("请在模拟器完成验证，完成后会自动继续", session.state.value.message)
+                assertEquals(0, session.state.value.actionCount)
+            }
+            presence.observed = server.packageName
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.TITLE_WAITING_TAP), planner)
+            testScheduler.runCurrent()
+            assertTrue(session.state.value.actionCount > 0)
+            repeat(2) {
+                invokeObservation(session, started.sessionId, unknown, planner, SessionBlockKind.RECONNECT_PROMPTED)
+                testScheduler.runCurrent()
+                testScheduler.advanceTimeBy(1000)
+            }
+            assertEquals(1, backend.terminateCalls)
+            assertEquals(GameSessionResetStage.WAITING_LOGIN, session.state.value.stage)
+        } finally { session.stop() }
     }
 
     @Test

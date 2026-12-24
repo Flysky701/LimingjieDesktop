@@ -315,6 +315,8 @@ class RouteSearchOfficialDpTest {
             assertEquals(6, route.nodes.count { it.blockType == Node.EX_BATTLE })
             assertTrue(201L in route.blockIds && 211L !in route.blockIds)
             val split = map.map { if (it.blockId == 104L) it.copy(nextBlockIds = listOf(211)) else it }
+            val lowerDifficulty = LabyrinthOpeningRouteMatcher().search(7, split, difficulty = 4, policy = p)
+            assertTrue("Difficulty 4 accepts this five-EX clear: $lowerDifficulty", lowerDifficulty is RouteSearchResult.Found)
             val rejected = search(split, p) as RouteSearchResult.Rejected
             assertFalse(rejected.fatal)
             assertTrue(rejected.message, rejected.message.contains("5"))

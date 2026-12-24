@@ -56,6 +56,15 @@ import java.util.zip.ZipFile
 class GraphControlServiceTest {
     @get:Rule val directory = TemporaryFolder()
 
+    @Test fun keySnapshotTailBoundsEscapedLogTextAndKeepsLatestEntriesInOrder() {
+        val logs = List(200) { index -> UserLogLine("time", "$index" + "\u0001".repeat(4092),
+            false, if (index % 2 == 0) UserLogKind.NORMAL else UserLogKind.KEY) }
+        val keys = logs.snapshotTail(100, keyOnly = true)
+        assertTrue(keys.sumOf { it.text.length } <= 64 * 1024)
+        assertEquals(logs.filter { it.kind == UserLogKind.KEY }.takeLast(keys.size), keys)
+        assertEquals(logs.last(), keys.last())
+    }
+
     @Test fun battleAssessmentRoundTripsAndDecodesOlderSnapshots() {
         val old = BattleModelAssessment(BattleConfidenceTier.SAFE, .9, .6, .8, 12, adopted = true)
         val legacy = Json.parseToJsonElement(

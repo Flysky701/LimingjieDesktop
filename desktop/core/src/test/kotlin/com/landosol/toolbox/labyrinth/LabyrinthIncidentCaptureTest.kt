@@ -142,6 +142,7 @@ class LabyrinthIncidentCaptureTest {
             presence = FixedGameClientPresenceObserver(foreground = true),
             totalTimeoutMillis = 500L,
             incidentCapture = { reason, frame, state, _, _ ->
+                assertTrue(frame.argbPixels == null)
                 captured += CapturedIncident(
                     reason = reason,
                     bitmapRecycledAtCapture = frame.bitmap.isRecycled,
@@ -155,7 +156,7 @@ class LabyrinthIncidentCaptureTest {
             val started = workflow.start(clientHardClosed = true)
             assertTrue(started is GameSessionResetStartResult.Started)
             delay(50L)
-            CaptureFrameBus.dispatch(CapturedFrame(bitmap = NativeBitmap.create(6, 4), timestampMillis = 2_000L, frameSequence = 1L))
+            CaptureFrameBus.dispatch(CapturedFrame(bitmap = NativeBitmap.create(6, 4), timestampMillis = 2_000L, frameSequence = 1L, argbPixels = IntArray(24)))
             val finalState = withTimeout(5_000L) {
                 workflow.state.first { !it.running }
             }

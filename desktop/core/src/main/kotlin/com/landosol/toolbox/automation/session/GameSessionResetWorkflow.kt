@@ -251,6 +251,39 @@ class GameSessionResetWorkflow(
     @Volatile
     private var clientObserved = false
 
+    @Volatile private var lastForeground: GameClientForegroundObservation? = null
+    @Volatile private var lastFocusedAt = Long.MIN_VALUE
+    @Volatile private var lastForegroundAt = Long.MIN_VALUE
+    @Volatile private var manualVerification = false
+
+    private fun isManualVerificationForeground(foreground: GameClientForegroundObservation): Boolean =
+        foreground.isGameForeground || (foreground.observedPackage != null &&
+            foreground.observedPackage in ChannelSdkTraits.externalVerificationPackages(foreground.expectedPackage))
+
+    private fun clearManualVerification(entryPlanner: LabyrinthEntryActionPlanner, now: Long) {
+        if (manualVerification) {
+            manualVerification = false
+            synchronized(entryPlannerLock) { entryPlanner.start(now) }
+        }
+    }
+
+    private fun noteForeground(observation: GameClientForegroundObservation) {
+        val now = activeClock()
+        if (observation.isGameForeground) lastFocusedAt = now
+        lastForeground = observation
+        lastForegroundAt = now
+    }
+
+    private fun resetTimeout(): Nothing {
+        val observation = lastForeground
+        val foreground = observation?.observedPackage ?: when (observation?.isGameForeground) {
+            true -> "游戏在前台"
+            false -> "未确认游戏在前台"
+            null -> "尚未取得状态"
+        }
+        error("会话重置超时（阶段 $stage，前台 $foreground）")
+    }
+
     /**
      * Frames observed before this time belong to a channel SDK login dialog that the accessibility
      * poll has just seen. The entry planner must not tap through it: 2026-10-05 九游 debug bundle,
@@ -296,7 +329,9 @@ class GameSessionResetWorkflow(
     /** Whether pre-home entry redundancy OCR should inspect [result] on the capture thread. */
     fun isEntryRedundancyOcrEligible(result: LabyrinthEntryFrameResult): Boolean {
         if (activeSessionId == null || _state.value.paused) return false
-        if (stage !in ENTRY_REDUNDANCY_RESET_STAGES) return false
+        if (stage != GameSessionResetStage.PENDING && stage !in ENTRY_REDUNDANCY_RESET_STAGES) return false
+        if ((manualVerification || coldStartGate?.titleSeen == false || stage == GameSessionResetStage.PENDING) &&
+            result.observation.state in setOf(LabyrinthEntryPageState.UNKNOWN, LabyrinthEntryPageState.TITLE_WAITING_TAP)) return true
         val planner = activeEntryPlanner ?: return false
         return synchronized(entryPlannerLock) {
             planner.isEntryRedundancyOcrEligible(result.observation.state, activeClock())
@@ -329,7 +364,7 @@ class GameSessionResetWorkflow(
 
     private fun isExpiryReconnect(block: SessionBlockKind): Boolean =
         backend.kind == ClientTerminationKind.SESSION_EXPIRY &&
-            coldStartGate == null &&
+            coldStartGate?.titleSeen != false &&
             block == SessionBlockKind.RECONNECT_PROMPTED
 
     private val GameSessionResetStage.isFailure: Boolean
@@ -368,7 +403,7 @@ class GameSessionResetWorkflow(
         clientHardClosed: Boolean,
     ): GameSessionResetStartResult {
         if (!captureActive()) {
-            return blockedStart("请先在权限中心开启屏幕捕获")
+            return blockedStart("请先连接模拟器并开启画面预览")
         }
         if (!backend.isSupported()) {
             return blockedStart("当前设备没有可用的客户端终止策略")
@@ -422,6 +457,10 @@ class GameSessionResetWorkflow(
         reconnectPromptSince = null
         lastObservedPage = LabyrinthEntryPageState.UNKNOWN
         clientObserved = false
+        lastForeground = null
+        lastFocusedAt = Long.MIN_VALUE
+        lastForegroundAt = Long.MIN_VALUE
+        manualVerification = false
         channelPromptVisibleUntil = Long.MIN_VALUE
         lastChannelPromptPollAt = Long.MIN_VALUE
         channelPrompts?.reset()
@@ -445,7 +484,7 @@ class GameSessionResetWorkflow(
                     this@GameSessionResetWorkflow.setPaused(paused)
 
                 override suspend fun stop(): Boolean =
-                    this@GameSessionResetWorkflow.stop("通知栏停止")
+                    this@GameSessionResetWorkflow.stop("用户停止会话重置")
             },
         )
         if (!attached) {
@@ -456,7 +495,7 @@ class GameSessionResetWorkflow(
             observationEpoch++
             (inFlight.getAndSet(null) as? Job)?.cancel()
             sessionManager.stop(session.id)
-            return blockedStart("任务控制通知不可用或已有任务占用，请检查通知权限与频道")
+            return blockedStart("运行控制台正由其他任务使用，请先停止该任务")
         }
         resetFlowJob?.cancel()
         resetFlowJob = actionScope.launch {
@@ -557,7 +596,7 @@ class GameSessionResetWorkflow(
             awaitUnpaused(sessionId)
             val pendingExpiryPopup = isExpiryReconnect(_state.value.lastBlock) ||
                 (backend.kind == ClientTerminationKind.SESSION_EXPIRY && dateChangePendingAtStart)
-            val skipTermination = clientHardClosed || channelPrompt != null ||
+            val skipTermination = clientHardClosed || manualVerification || channelPrompt != null ||
                 (!pendingExpiryPopup && gameSessionResetSkipsTermination(observedPage, clientObserved))
             debugLog(
                 "peek page=$observedPage clientObserved=$clientObserved hardClosed=$clientHardClosed " +
@@ -575,7 +614,7 @@ class GameSessionResetWorkflow(
                 )
                 // Nothing was terminated, so the client may simply not be running. Ask the
                 // backend to bring it up; the entry planner drives everything after that.
-                if (clientHardClosed || !clientObserved) {
+                if (clientHardClosed || (!clientObserved && !manualVerification)) {
                     awaitUnpaused(sessionId)
                     transitionTo(sessionId, GameSessionResetStage.RELAUNCHING, "启动公主连结")
                     val relaunch = backend.relaunchClient()
@@ -604,7 +643,7 @@ class GameSessionResetWorkflow(
             synchronized(entryPlannerLock) { entryPlanner.start(activeClock()) }
             downloadDeadlineExtensionMillis = 0L
             lastDownloadExtensionAt = Long.MIN_VALUE
-            transitionTo(sessionId, GameSessionResetStage.WAITING_LOGIN, "等待登录完成")
+            transitionTo(sessionId, GameSessionResetStage.WAITING_LOGIN, if (manualVerification) MANUAL_LOGIN_PROMPT else "等待登录完成")
             awaitStageReached(sessionId, GameSessionResetStage.READY_FOR_NEXT_ROUND, entryPlanner)
             awaitUnpaused(sessionId)
             if (activeSessionId != sessionId) return
@@ -688,7 +727,7 @@ class GameSessionResetWorkflow(
     private fun throwIfResetFailed() {
         val current = _state.value
         when (current.stage) {
-            GameSessionResetStage.SESSION_BLOCKED -> error("会话被阻塞：${current.lastBlock}")
+            GameSessionResetStage.SESSION_BLOCKED -> error(current.message ?: "会话被阻塞：${current.lastBlock}")
             GameSessionResetStage.FAILED -> error(current.message?.takeIf(String::isNotBlank) ?: "会话重置失败")
             else -> Unit
         }
@@ -700,7 +739,7 @@ class GameSessionResetWorkflow(
         }
         if (activeSessionId != sessionId) error("会话重置已被停止")
         throwIfResetFailed()
-        if (activeClock() >= activeDeadlineMillis) error("会话重置超时")
+        if (activeClock() >= activeDeadlineMillis) resetTimeout()
     }
 
     /** Waits for one frame recognised with the client in the foreground. */
@@ -717,12 +756,12 @@ class GameSessionResetWorkflow(
                 continue
             }
             // A captured expiry or date-change popup is evidence enough while the foreground cache catches up.
-            if (clientObserved || isExpiryReconnect(current.lastBlock) || dateChangePendingAtStart) return clientObserved
+            if (manualVerification || clientObserved || isExpiryReconnect(current.lastBlock) || dateChangePendingAtStart) return clientObserved
             if (activeClock() >= deadline) break
             kotlinx.coroutines.delay(FRAME_POLL_MILLIS)
         }
         if (activeSessionId != sessionId) error("会话重置已被停止")
-        if (!clientObserved && activeClock() >= activeDeadlineMillis) error("会话重置超时")
+        if (!clientObserved && activeClock() >= activeDeadlineMillis) resetTimeout()
         return clientObserved
     }
 
@@ -739,12 +778,12 @@ class GameSessionResetWorkflow(
                 continue
             }
             val page = lastObservedPage
-            if (page != LabyrinthEntryPageState.UNKNOWN || isExpiryReconnect(current.lastBlock) || dateChangePendingAtStart) return page
+            if (manualVerification || page != LabyrinthEntryPageState.UNKNOWN || isExpiryReconnect(current.lastBlock) || dateChangePendingAtStart) return page
             if (activeClock() >= deadline) break
             kotlinx.coroutines.delay(FRAME_POLL_MILLIS)
         }
         if (activeSessionId != sessionId) error("会话重置已被停止")
-        if (lastObservedPage == LabyrinthEntryPageState.UNKNOWN && activeClock() >= activeDeadlineMillis) error("会话重置超时")
+        if (lastObservedPage == LabyrinthEntryPageState.UNKNOWN && activeClock() >= activeDeadlineMillis) resetTimeout()
         return lastObservedPage
     }
 
@@ -755,7 +794,9 @@ class GameSessionResetWorkflow(
     ) {
         // 识别帧回调驱动推进；此处等待目标阶段被 onFrame 转换到达
         var relaunchAttempts = 0
-        var lastRelaunchAt = activeClock()
+        var unfocusedSince: Long? = null
+        // Give frame processing the first observation. Poll independently if frames stop arriving.
+        var nextPresencePoll = activeClock() + PRESENCE_POLL_MILLIS
         while (activeSessionId == sessionId && stage != target) {
             throwIfResetFailed()
             if (_state.value.paused) {
@@ -765,12 +806,12 @@ class GameSessionResetWorkflow(
             }
             extendDeadlineWhileDownloading(entryPlanner)
             if (activeClock() >= activeDeadlineMillis) {
-                error("会话重置超时")
+                resetTimeout()
             }
             if (!captureActive()) {
                 // Without frames nothing can reach the target; report why instead of idling until
                 // the total timeout (for example a rotation that outlasted the capture grace).
-                error(CaptureStateRegistry.lastStopReason() ?: "屏幕捕获已停止，请重新授权")
+                error(CaptureStateRegistry.lastStopReason() ?: "屏幕捕获已停止，请检查设备连接并重新开启画面预览")
             }
             if (reconnectRecoveryRequested) {
                 terminateClient(sessionId)
@@ -780,20 +821,40 @@ class GameSessionResetWorkflow(
                 downloadDeadlineExtensionMillis = 0L
                 lastDownloadExtensionAt = Long.MIN_VALUE
                 transitionTo(sessionId, GameSessionResetStage.WAITING_LOGIN, "已从失效弹窗返回标题，等待重新登录")
-                relaunchAttempts = 0
-                lastRelaunchAt = activeClock()
+                unfocusedSince = null
                 continue
             }
-            // 冷启动可能被系统丢弃（低配模拟器常见）：登录阶段长时间看不到游戏前台时按 60s 间隔重发启动命令。
-            if (stage == GameSessionResetStage.WAITING_LOGIN && !clientObserved &&
-                relaunchAttempts < MAX_LOGIN_RELAUNCH_ATTEMPTS &&
-                activeClock() - lastRelaunchAt >= LOGIN_RELAUNCH_INTERVAL_MILLIS
-            ) {
-                relaunchAttempts++
-                lastRelaunchAt = activeClock()
-                setMessage("游戏未回到前台，重新发送启动命令（第${relaunchAttempts}次）")
-                val relaunch = backend.relaunchClient()
-                debugLog("login-relaunch attempt=$relaunchAttempts result=$relaunch")
+            val now = activeClock()
+            if (stage in EXPIRY_RECOVERY_STAGES) {
+                // A portrait launcher can stop delivering game frames entirely.
+                if (now >= nextPresencePoll && (lastForegroundAt == Long.MIN_VALUE || now - lastForegroundAt >= PRESENCE_POLL_MILLIS)) {
+                    nextPresencePoll = now + PRESENCE_POLL_MILLIS
+                    val epoch = observationEpoch
+                    val foreground = presence.observeForeground()
+                    if (!observationIsCurrent(sessionId, epoch)) continue
+                    noteForeground(foreground)
+                }
+                val foreground = lastForeground
+                if (foreground?.isGameForeground == true ||
+                    (manualVerification && foreground?.let(::isManualVerificationForeground) == true)
+                ) {
+                    unfocusedSince = null
+                } else {
+                    if (manualVerification) {
+                        clearManualVerification(entryPlanner, now)
+                        setMessage("等待公主连结回到前台")
+                    }
+                    val since = unfocusedSince?.takeIf { it > lastFocusedAt } ?: now.also { unfocusedSince = it }
+                    if (now - since >= LOGIN_RELAUNCH_INTERVAL_MILLIS && relaunchAttempts < MAX_LOGIN_RELAUNCH_ATTEMPTS) {
+                        relaunchAttempts++
+                        unfocusedSince = now
+                        setMessage("游戏未回到前台，重新请求启动（第${relaunchAttempts}次）")
+                        val relaunch = backend.relaunchClient()
+                        debugLog("login-relaunch attempt=$relaunchAttempts result=$relaunch")
+                    }
+                }
+            } else {
+                unfocusedSince = null
             }
             pollChannelPrompts(sessionId)
             kotlinx.coroutines.delay(FRAME_POLL_MILLIS)
@@ -810,7 +871,7 @@ class GameSessionResetWorkflow(
      */
     private suspend fun pollChannelPrompts(sessionId: AutomationSessionId) {
         val assistant = channelPrompts ?: return
-        if (stage != GameSessionResetStage.WAITING_LOGIN || _state.value.paused) return
+        if (manualVerification || stage != GameSessionResetStage.WAITING_LOGIN || _state.value.paused) return
         val now = activeClock()
         if (lastChannelPromptPollAt != Long.MIN_VALUE && now - lastChannelPromptPollAt < CHANNEL_PROMPT_POLL_MILLIS) return
         val operation = Any()
@@ -914,6 +975,31 @@ class GameSessionResetWorkflow(
         val observationJob = actionScope.launch(start = CoroutineStart.LAZY) {
             if (!observationIsCurrent(sessionId, epoch)) return@launch
             if (stage.isFailure) return@launch
+            val redundancy = result.entryRedundancy
+            if (stage != GameSessionResetStage.TERMINATING && redundancy?.kind == LabyrinthEntryRedundancyKind.MANUAL_VERIFICATION) {
+                val foreground = presence.observeForeground()
+                if (!observationIsCurrent(sessionId, epoch) || stage.isFailure || stage == GameSessionResetStage.READY_FOR_NEXT_ROUND ||
+                    stage == GameSessionResetStage.TERMINATING || reconnectRecoveryRequested
+                ) return@launch
+                noteForeground(foreground)
+                if (!isManualVerificationForeground(foreground)) {
+                    clearManualVerification(entryPlanner, observedAt)
+                    setMessage("等待公主连结回到前台")
+                    return@launch
+                }
+                manualVerification = true
+                navigationPageSince = null
+                reconnectPromptSince = null
+                activeDeadlineMillis = maxOf(activeDeadlineMillis, observedAt + totalTimeoutMillis)
+                setMessage(MANUAL_LOGIN_PROMPT)
+                overlayCoordinator.update(sessionId, buildOverlayPresentation(sessionId))
+                return@launch
+            }
+            if (manualVerification) {
+                // An OCR read is asynchronous. An unclassified frame alone cannot clear the prompt.
+                if (redundancy == null && result.observation.state == LabyrinthEntryPageState.UNKNOWN) return@launch
+                clearManualVerification(entryPlanner, observedAt)
+            }
             if (activeClock() < channelPromptVisibleUntil) {
                 navigationPageSince = null
                 reconnectPromptSince = null
@@ -945,6 +1031,7 @@ class GameSessionResetWorkflow(
                     val foreground = presence.observeForeground()
                     if (!observationIsCurrent(sessionId, epoch)) return@launch
                     if (stage.isFailure || stage == GameSessionResetStage.TERMINATING || reconnectRecoveryRequested) return@launch
+                    noteForeground(foreground)
                     if (!foreground.isGameForeground) {
                         val now = activeClock()
                         val last = foregroundWaitLoggedAt
@@ -1113,6 +1200,7 @@ class GameSessionResetWorkflow(
             val foreground = presence.observeForeground()
             if (!observationIsCurrent(sessionId, epoch)) return@launch
             if (stage.isFailure || stage == GameSessionResetStage.TERMINATING || reconnectRecoveryRequested) return@launch
+            noteForeground(foreground)
             if (!foreground.isGameForeground) {
                 navigationPageSince = null
                 val now = activeClock()
@@ -1403,9 +1491,11 @@ class GameSessionResetWorkflow(
     }
 
     private fun extractDiagnosticOcrSnippet(result: LabyrinthEntryFrameResult): String? {
+        if (result.entryRedundancy?.kind == LabyrinthEntryRedundancyKind.MANUAL_VERIFICATION) return null
+        val omitEntrySummary = stage == GameSessionResetStage.PENDING || coldStartGate?.titleSeen == false || manualVerification
         val raw = result.shopRefreshDialog?.text?.takeIf(String::isNotBlank)
             ?: result.eventOcrDiagnostics?.rawText?.takeIf(String::isNotBlank)
-            ?: result.entryRedundancy?.ocrSummary?.takeIf(String::isNotBlank)
+            ?: result.entryRedundancy?.ocrSummary?.takeUnless { omitEntrySummary }?.takeIf(String::isNotBlank)
             ?: return null
         val collapsed = raw.replace(WHITESPACE_REGEX, " ").trim()
         if (collapsed.isEmpty()) return null
@@ -1511,7 +1601,7 @@ class GameSessionResetWorkflow(
         if (incidentCapture == null || frame.bitmap.isRecycled) return
         val copy = runCatching {
             val pixels = frame.bitmap.copyToPixelImage()
-            frame.copy(bitmap = NativeBitmap.fromOwnedPixels(pixels.pixels, pixels.width, pixels.height))
+            frame.copy(bitmap = NativeBitmap.fromOwnedPixels(pixels.pixels, pixels.width, pixels.height), argbPixels = null)
         }.getOrNull() ?: return
         var stored = false
         val previous = synchronized(lastFrameLock) {
@@ -1562,6 +1652,7 @@ class GameSessionResetWorkflow(
         const val LOG_TAG = "LabyrinthReset"
         const val OWNER = "game-session-reset"
         const val FRAME_POLL_MILLIS = 250L
+        const val PRESENCE_POLL_MILLIS = 2_000L
         const val FOREGROUND_WAIT_LOG_MILLIS = 5_000L
         const val STALL_DIAG_LOG_MILLIS = 15_000L
         const val PRE_ANNOUNCEMENT_ACTION_LOG_STEP = 5
@@ -1590,6 +1681,7 @@ const val CLIENT_PRESENCE_TIMEOUT_MILLIS = 20_000L
         const val DATE_CHANGE_CONFIRM_INTERVAL_MILLIS = 1_500L
         const val MAX_DATE_CHANGE_CONFIRM_ATTEMPTS = 6
         const val MAX_DATE_CHANGE_RECOVERIES = 2
+        const val MANUAL_LOGIN_PROMPT = "请在模拟器完成验证，完成后会自动继续"
         val ENTRY_REDUNDANCY_RESET_STAGES = setOf(
             GameSessionResetStage.WAITING_LOGIN,
             GameSessionResetStage.NAVIGATING_HOME,

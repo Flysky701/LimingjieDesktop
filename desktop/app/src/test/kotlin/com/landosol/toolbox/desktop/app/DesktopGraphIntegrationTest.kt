@@ -1,7 +1,9 @@
 package com.landosol.toolbox.desktop.app
 
 import com.landosol.toolbox.automation.*
+import com.landosol.toolbox.automation.session.GameClientRelaunchResult
 import com.landosol.toolbox.automation.capture.CaptureFrameBus
+import com.landosol.toolbox.automation.capture.CaptureFrameRegistrationResult
 import com.landosol.toolbox.automation.capture.CaptureRotationPolicy
 import com.landosol.toolbox.automation.capture.CaptureStateRegistry
 import com.landosol.toolbox.core.logging.AppLogger
@@ -21,6 +23,7 @@ import com.landosol.toolbox.protocol.bilibili.GameServer
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -41,6 +44,77 @@ import javax.imageio.ImageIO
 /** Only device I/O is substituted. OCR, classifiers, templates, Room and application wiring are real. */
 class DesktopGraphIntegrationTest {
     @get:Rule val directory = TemporaryFolder()
+
+    @Test fun launchWaitsForWindowFocusAndDispatchesOnlyWhenNeeded() = runTest {
+        val target = GameServer.CN_BILIBILI.packageName
+        val fake = FixtureDevice(1280, 720, IntArray(1280 * 720))
+        val readings = ArrayDeque<String?>()
+        val device = object : DeviceService by fake {
+            override suspend fun queryForeground() = readings.removeFirst()
+        }
+        DesktopAppGraph(directory.root.toPath(), suppliedDevice = device, startupUpdates = false).use { graph ->
+            fake.reconnect()
+            graph.resolutionGuard.checkForStart()
+
+            readings.addAll(listOf(null, " ", "com.android.launcher"))
+            assertTrue(graph.requestGameLaunch(target))
+            assertEquals(listOf("launch:$target"), fake.processEvents)
+
+            readings.addAll(listOf(null, target))
+            assertTrue(graph.requestGameLaunch(target))
+            assertEquals(listOf("launch:$target"), fake.processEvents)
+
+            readings.addAll(List(13) { null })
+            assertFalse(graph.requestGameLaunch(target))
+            assertTrue(readings.isEmpty())
+            assertEquals(listOf("launch:$target"), fake.processEvents)
+
+            readings.add(null)
+            val pending = async(start = CoroutineStart.UNDISPATCHED) { graph.requestGameLaunch(target) }
+            assertTrue(readings.isEmpty())
+            pending.cancelAndJoin()
+            assertTrue(pending.isCancelled)
+            assertEquals(listOf("launch:$target"), fake.processEvents)
+        }
+    }
+
+    @Test fun resetRelaunchRechecksForegroundAfterPauseAndAbortsOnStop() = runTest {
+        val target = GameServer.CN_BILIBILI.packageName
+        val fake = FixtureDevice(1280, 720, IntArray(1280 * 720))
+        DesktopAppGraph(directory.root.toPath(), suppliedDevice = fake, startupUpdates = false).use { graph ->
+            graph.connectDevice("fixture-only")
+            graph.resolutionGuard.checkForStart()
+            val manager = graph.automationSessionManager
+            val session = (manager.start(AutomationMode.SESSION_RESET, false) as AutomationSessionStartResult.Started).session
+            suspend fun pauseDuringSettle(): Deferred<GameClientRelaunchResult> {
+                fake.foreground = null
+                val launches = fake.processEvents.size
+                val pending = async(start = CoroutineStart.UNDISPATCHED) { graph.relaunchResetClient() }
+                assertTrue(manager.setPaused(session.id, true))
+                fake.foreground = "com.android.launcher"
+                testScheduler.advanceTimeBy(1_000L)
+                assertTrue(pending.isActive)
+                assertEquals(launches, fake.processEvents.size)
+                return pending
+            }
+
+            val openedManually = pauseDuringSettle()
+            fake.foreground = target
+            assertTrue(manager.setPaused(session.id, false))
+            assertEquals(GameClientRelaunchResult.LAUNCH_REQUESTED, openedManually.await())
+            assertTrue(fake.processEvents.isEmpty())
+
+            val resumed = pauseDuringSettle()
+            assertTrue(manager.setPaused(session.id, false))
+            assertEquals(GameClientRelaunchResult.LAUNCH_REQUESTED, resumed.await())
+            assertEquals(listOf("launch:$target"), fake.processEvents)
+
+            val stopped = pauseDuringSettle()
+            assertTrue(manager.stop(session.id))
+            assertEquals(GameClientRelaunchResult.LAUNCH_UNAVAILABLE, stopped.await())
+            assertEquals(listOf("launch:$target"), fake.processEvents)
+        }
+    }
 
     @Test fun closingGraphRemovesOnlyItsRotationPolicy() {
         CaptureRotationPolicy.register { true }.use {
@@ -225,7 +299,18 @@ class DesktopGraphIntegrationTest {
             .first { Files.exists(it.resolve("desktop/core/src/test/resources/shop/exit_confirmation.png")) }
         val original = ImageIO.read(root.resolve("desktop/core/src/test/resources/shop/exit_confirmation.png").toFile())
         val fixture = java.awt.image.BufferedImage(1280,720,java.awt.image.BufferedImage.TYPE_INT_RGB).apply {
-            createGraphics().apply { drawImage(original,0,0,1280,720,null);dispose() }
+            createGraphics().apply {
+                drawImage(original, 0, 0, width, height, null)
+                // The 480-pixel-wide thumbnail has seven-pixel glyphs. Restore its original exit
+                // sentence at device resolution so the real OCR can verify the action.
+                color = java.awt.Color(getRGB(530, 296))
+                fillRect(526, 283, 232, 45)
+                font = java.awt.Font("Microsoft YaHei", java.awt.Font.PLAIN, 26)
+                color = java.awt.Color.DARK_GRAY
+                setRenderingHint(java.awt.RenderingHints.KEY_TEXT_ANTIALIASING, java.awt.RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+                drawString("将退出商店。", 566, 321)
+                dispose()
+            }
         }
         val fake = FixtureDevice(fixture.width, fixture.height, fixture.getRGB(0, 0, fixture.width, fixture.height, null, 0, fixture.width))
         val data = directory.root.toPath().resolve("reroll")
@@ -253,7 +338,15 @@ class DesktopGraphIntegrationTest {
             withTimeout(5000) { graph.labyrinthController.uiState.first { it.selectedAccount?.id == accountId } }
             withTimeout(30_000) { graph.startRecognition(dryRun = false).join() }
             assertTrue(graph.log.text(), graph.labyrinthEntryRecognitionSession.state.value.running)
-            withTimeout(15_000) { while (fake.actions.isEmpty()) delay(20) }
+            val acted = withTimeoutOrNull(15_000) {
+                while (fake.actions.isEmpty()) delay(20)
+                true
+            }
+            if (acted != true) {
+                val reads = AppLogger.snapshot().decodeToString().lineSequence()
+                    .filter { "LabyrinthShopRefresh" in it }.take(5).joinToString("\n")
+                fail("${graph.labyrinthEntryRecognitionSession.state.value.message}\n$reads")
+            }
             // The capture stream still stops inconsistent frame geometry, without an action-time screenshot.
             fake.nextSize = 1920 to 1080
             withTimeout(5000) { while (graph.busy || CaptureStateRegistry.isActive()) delay(10) }
@@ -310,9 +403,21 @@ class DesktopGraphIntegrationTest {
             delay(650)
             assertEquals(reSuspendedCount, fake.captures.get())
 
+            // A direct consumer has no overlay transition to notify the graph.
+            val delivered = CompletableDeferred<Unit>()
+            val registration = CaptureFrameBus.register("hidden-consumer") { frame ->
+                frame.bitmap.recycle()
+                delivered.complete(Unit)
+            } as CaptureFrameRegistrationResult.Registered
+            try {
+                withTimeout(1500) { delivered.await() }
+            } finally {
+                CaptureFrameBus.unregister(registration.lease)
+            }
+            val afterConsumer = fake.captures.get()
             // Transitioning out of REROLLING resumes capture automatically even while preview is hidden.
             batchState.value = baseCheckpoint.copy(stage = com.landosol.toolbox.labyrinth.batch.LabyrinthBatchStage.INVALIDATING_OLD_CLIENT_SESSION)
-            withTimeout(3_000) { while (fake.captures.get() == reSuspendedCount) delay(20) }
+            withTimeout(3_000) { while (fake.captures.get() == afterConsumer) delay(20) }
         } finally {
             withTimeout(15_000) { graph.shutdown() }
         }
@@ -395,7 +500,7 @@ class DesktopGraphIntegrationTest {
                     assertTrue(mode,businessCalls >= if(mode=="reuse-stale") 2 else 1)
                     assertEquals(mode,if(mode=="absent") 0 else 1,fake.processEvents.count { it=="stop:$pkg" })
                     val businessIndex=fake.processEvents.indexOfFirst { it.startsWith("business:") }
-                    assertEquals(mode,if(mode=="absent") listOf("query:$pkg") else listOf("query:$pkg","stop:$pkg","query:$pkg"),fake.processEvents.take(businessIndex))
+                    assertEquals(mode,if(mode=="absent") listOf("query:$pkg") else listOf("query:$pkg","stop:$pkg"),fake.processEvents.take(businessIndex))
                 }
                 assertNotNull("failed startup must revoke actions",graph.resolutionGuard.actionRejection())
                 assertEquals(0,fake.acceptedActions.get())
@@ -415,7 +520,7 @@ class DesktopGraphIntegrationTest {
         }
         val pixels = fixture.getRGB(0, 0, fixture.width, fixture.height, null, 0, fixture.width)
         // The fake keeps showing the in-game page after launch, as a surviving process would.
-        val fake = FixtureDevice(fixture.width, fixture.height, pixels).apply { packageRunning = true }
+        val fake = FixtureDevice(fixture.width, fixture.height, pixels).apply { packageRunning = true; staleForegroundAfterStop = true }
         val graph = DesktopAppGraph(directory.root.toPath().resolve("batch-cold-start"), suppliedDevice = fake, startupUpdates = false)
         try {
             val server = GameServer.CN_BILIBILI
@@ -608,7 +713,9 @@ class DesktopGraphIntegrationTest {
         override val state = MutableStateFlow<DeviceConnectionState>(DeviceConnectionState.Disconnected)
         var onLost: (String) -> Unit = {}
         @Volatile var foreground: String? = GameServer.CN_BILIBILI.packageName
-        override val foregroundPackage get() = foreground
+        var staleForegroundAfterStop = false
+        override val foregroundPackage get() = if (staleForegroundAfterStop && processEvents.any { it.startsWith("stop:") })
+            GameServer.CN_BILIBILI.packageName else foreground
         val captures = AtomicInteger()
         @Volatile var nextSize: Pair<Int,Int>? = null
         val acceptedActions = AtomicInteger()
@@ -642,7 +749,7 @@ class DesktopGraphIntegrationTest {
         override suspend fun back(expectedPackage: String) = action(expectedPackage).also { if (it is TouchResult.Completed) actions += AutomationAction.Back }
         override suspend fun home(): Boolean {
             lifecycleActions.incrementAndGet()
-            foreground = null
+            foreground = "com.android.launcher"
             return true
         }
         override suspend fun launch(packageName: String): Boolean {

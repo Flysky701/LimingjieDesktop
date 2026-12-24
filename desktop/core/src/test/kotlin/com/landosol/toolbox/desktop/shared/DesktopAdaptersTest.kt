@@ -21,6 +21,29 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DesktopAdaptersTest {
+    @Test fun collapsedIdleServiceStopsAcquiringUntilPreviewOrConsumerNeedsFrames() = runBlocking {
+        val visible = java.util.concurrent.atomic.AtomicBoolean(false)
+        val captures = java.util.concurrent.atomic.AtomicInteger()
+        val preview = CompletableDeferred<Unit>()
+        val frame = CompletableDeferred<Unit>()
+        val service = DesktopCaptureService(source = {
+            captures.incrementAndGet()
+            CapturePixels(16, 9, IntArray(144), System.currentTimeMillis())
+        }, preview = { preview.complete(Unit) }, previewEnabled = visible::get, targetIntervalMillis = { 50 })
+        try {
+            service.start()
+            val idleCount = captures.get()
+            delay(400)
+            assertEquals(idleCount, captures.get())
+            val lease = (CaptureFrameBus.register("idle-test") { it.bitmap.recycle(); frame.complete(Unit) }
+                as CaptureFrameRegistrationResult.Registered).lease
+            try { withTimeout(1000) { frame.await() } } finally { CaptureFrameBus.unregister(lease) }
+            assertFalse(preview.isCompleted)
+            visible.set(true)
+            withTimeout(1000) { preview.await() }
+        } finally { service.stopAndJoin("done"); service.close() }
+    }
+
     @Test fun hiddenPreviewSkipsItsCopyWhileRecognitionKeepsReceivingFrames() = runBlocking {
         val enabled = java.util.concurrent.atomic.AtomicBoolean(false)
         val frames = java.util.concurrent.atomic.AtomicInteger()

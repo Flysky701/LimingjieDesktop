@@ -19,7 +19,7 @@ data class LabyrinthShopRefreshDialog(
 
 /** Whole title + body text, deliberately excluding the blue generic button and wallet bar. */
 object LabyrinthShopRefreshDialogText {
-    private val errorPromptText = Regex("错误提示|通信错误|重新连接|返回标题")
+    private val errorPromptText = Regex("错误提示|通信错误|重新连接|返回标题|(?<![0-9])6002(?![0-9])|连接中断|回到标题界面")
     private val dateChangePromptText = Regex("日期变更|日期已变更")
     private val namedFee = Regex("(?:所需|消耗|花费|费用|需要|使用|支付|扣除|耗费)(?:为|是|:|：)?(?:阿尔法)?(?:金币)?([0-9][0-9,]*)")
 

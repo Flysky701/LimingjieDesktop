@@ -5,7 +5,6 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
@@ -31,7 +30,18 @@ class SharedSupervisorModel(
 ) : RunSessionSupervisor {
     private val mutex = Mutex()
     private val discoveryMutex = Mutex()
-    private val deviceLocks = ConcurrentHashMap<String, Mutex>()
+    private class DeviceLock(val mutex: Mutex = Mutex(), var users: Int = 0)
+    private val deviceLocks = mutableMapOf<String, DeviceLock>()
+
+    private suspend inline fun <T> withDeviceMutex(id: String, action: (Mutex) -> T): T {
+        val entry = synchronized(deviceLocks) { deviceLocks.getOrPut(id) { DeviceLock() }.also { it.users++ } }
+        try {
+            return action(entry.mutex)
+        } finally {
+            synchronized(deviceLocks) { if (--entry.users == 0) deviceLocks.remove(id) }
+        }
+    }
+
     private val known = linkedMapOf<String, RuntimeDeviceTarget>()
     private val configurations = mutableMapOf<String, RememberedRunConfiguration>()
     private val watchers = mutableMapOf<String, Job>()
@@ -91,7 +101,8 @@ class SharedSupervisorModel(
             val active = sessions.value.map { it.deviceId }.toSet()
             known.keys.removeAll(missing - active)
             known.replaceAll { _, value -> value.copy(connectionState = "offline") }
-            discovered.forEach(::rememberDevice)
+            val survivingIds = discovered.mapTo(hashSetOf()) { it.deviceId }
+            discovered.forEach { rememberDevice(it, survivingIds) }
             publishDevices()
             saveMetadata()
         }
@@ -102,7 +113,7 @@ class SharedSupervisorModel(
         val target = inventory.resolve(serial.trim())
         require(target.bootId != null && target.connectionState == "device") { "无法确认设备身份，请刷新后重试" }
         retireReplacedSessions(listOf(target))
-        return deviceLocks.computeIfAbsent(target.deviceId) { Mutex() }.withLock {
+        return withDeviceMutex(target.deviceId) { it.withLock {
             var created = false
             var restoreBinding: Long? = null
             val item = mutex.withLock {
@@ -152,7 +163,7 @@ class SharedSupervisorModel(
                 }
             }
             item.id
-        }
+        } }
     }
 
     override suspend fun bindAccount(sessionId: String, accountId: Long?) = withSession(sessionId) { item ->
@@ -197,13 +208,13 @@ class SharedSupervisorModel(
 
     private suspend fun withSession(id: String, action: suspend (DeviceControlSession) -> Unit) {
         val original = mutex.withLock { sessions.value.firstOrNull { it.id == id } } ?: return
-        deviceLocks.computeIfAbsent(original.deviceId) { Mutex() }.withLock {
+        withDeviceMutex(original.deviceId) { it.withLock {
             val current = mutex.withLock {
                 check(!closing) { "总控正在退出" }
                 sessions.value.firstOrNull { it.link.workerRunId == original.link.workerRunId }
             } ?: return@withLock
             action(current)
-        }
+        } }
     }
 
     private suspend fun remove(item: DeviceControlSession) {
@@ -254,30 +265,31 @@ class SharedSupervisorModel(
     private suspend fun retireMissingSessions(missing: Set<String>) {
         val candidates = mutex.withLock { sessions.value.filter { it.deviceId in missing } }
         candidates.forEach { item ->
-            val deviceLock = deviceLocks.computeIfAbsent(item.deviceId) { Mutex() }
-            // Do not wait behind a connection and then discard the session it just established.
-            if (!deviceLock.tryLock()) {
-                reportError("${item.name} 正在处理设备操作，记录暂时保留，请稍后重新检测。")
-                return@forEach
-            }
-            try {
-                val current = mutex.withLock {
-                    check(!closing) { "总控正在退出" }
-                    sessions.value.firstOrNull { it.link.workerRunId == item.link.workerRunId }
-                } ?: return@forEach
-                val snapshot = ControlSnapshot(current.link.snapshots.value)
-                val phase = (snapshot.section("console")["device"] as? JsonObject)?.wireString("_type")
-                if (current.id in dirty.value || snapshot.busy || current.link.connection.value == WorkerConnectionStatus.STARTING ||
-                    phase in setOf("Connecting", "Verifying", "Reconnecting")) {
-                    reportError("${current.name} 本次未检测到；请先结束运行或连接、保存或取消修改，再重新检测以移除记录。")
+            withDeviceMutex(item.deviceId) { deviceLock ->
+                // Do not wait behind a connection and then discard the session it just established.
+                if (!deviceLock.tryLock()) {
+                    reportError("${item.name} 正在处理设备操作，记录暂时保留，请稍后重新检测。")
                     return@forEach
                 }
-                // The worker checks task admission again before disconnecting, including a concurrent start.
-                if (current.link.connection.value == WorkerConnectionStatus.CONNECTED) current.link.request(ControlOps.DEVICE_DISCONNECT)
-                remove(current)
-            } catch (cancelled: CancellationException) { throw cancelled }
-            catch (failure: Exception) { reportError("${item.name} 的记录暂未移除：${failure.message}") }
-            finally { deviceLock.unlock() }
+                try {
+                    val current = mutex.withLock {
+                        check(!closing) { "总控正在退出" }
+                        sessions.value.firstOrNull { it.link.workerRunId == item.link.workerRunId }
+                    } ?: return@forEach
+                    val snapshot = ControlSnapshot(current.link.snapshots.value)
+                    val phase = (snapshot.section("console")["device"] as? JsonObject)?.wireString("_type")
+                    if (current.id in dirty.value || snapshot.busy || current.link.connection.value == WorkerConnectionStatus.STARTING ||
+                        phase in setOf("Connecting", "Verifying", "Reconnecting")) {
+                        reportError("${current.name} 本次未检测到；请先结束运行或连接、保存或取消修改，再重新检测以移除记录。")
+                        return@forEach
+                    }
+                    // The worker checks task admission again before disconnecting, including a concurrent start.
+                    if (current.link.connection.value == WorkerConnectionStatus.CONNECTED) current.link.request(ControlOps.DEVICE_DISCONNECT)
+                    remove(current)
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (failure: Exception) { reportError("${item.name} 的记录暂未移除：${failure.message}") }
+                finally { deviceLock.unlock() }
+            }
         }
     }
 
@@ -302,15 +314,26 @@ class SharedSupervisorModel(
         } }
     }
 
-    private fun rememberDevice(target: RuntimeDeviceTarget) {
+    private fun rememberDevice(target: RuntimeDeviceTarget, survivingIds: Set<String> = emptySet()) {
         val previous = known[target.deviceId]
-        // Drop stale offline address rows only when no session still owns their previous boot.
-        known.entries.removeAll { (id, value) -> id != target.deviceId &&
-            value.aliases.any { it in target.aliases } && sessions.value.none { it.deviceId == id } }
+        val iterator = known.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            val (id, value) = entry
+            if (id == target.deviceId || value.aliases.none { it in target.aliases }) continue
+            if (id in survivingIds) {
+                entry.setValue(value.copy(aliases = value.aliases - target.aliases))
+            } else if (sessions.value.none { it.deviceId == id }) {
+                if (target.bootId != null) configurations.remove(id)
+                iterator.remove()
+            }
+        }
         known[target.deviceId] = target.copy(aliases = target.aliases + previous?.aliases.orEmpty())
     }
 
     private fun publishDevices() {
+        configurations.entries.removeAll { (id, config) -> known[id]?.bootId?.let { it != config.bootId } == true }
+
         mutableDevices.value = known.values.map { device ->
             val item = sessions.value.firstOrNull { it.deviceId == device.deviceId }
             val snapshot = item?.let { ControlSnapshot(it.link.snapshots.value) }

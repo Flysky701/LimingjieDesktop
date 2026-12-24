@@ -142,7 +142,7 @@ internal class CaptureTransientRotationGate(
             return CaptureRotationDecision.Deliver
         }
         val stopReason = "屏幕尺寸从${captureWidth}x${captureHeight}变为${displayWidth}x${displayHeight}，" +
-            "为避免投影画面缩在角落，请保持游戏当前方向并重新授权屏幕捕获"
+            "请将模拟器恢复为原横屏尺寸，再开启画面预览"
         val rotatedOnly = displayWidth == captureHeight && displayHeight == captureWidth
         if (!rotatedOnly || !tolerateRotation) return CaptureRotationDecision.Stop(stopReason)
         if (suspendedSince == Long.MIN_VALUE) {

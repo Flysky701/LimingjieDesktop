@@ -87,10 +87,69 @@ class WorkerTransportTest {
                     var replies = 0
                     while (replies < 2) if (peer.read().wireString("kind") == "reply") replies++
                     assertEquals(1, count.get())
+                    // Read-only loads may be reissued after their reply, while mutations stay deduplicated.
+                    for (op in listOf(ControlOps.LOG_LOAD, ControlOps.HISTORY_LOAD)) {
+                        val load = wireMessage("request", "profile", "run") { put("requestId", op); put("op", op) }
+                        repeat(2) {
+                            peer.write(load)
+                            while (peer.read().wireString("kind") != "reply") Unit
+                        }
+                    }
+                    peer.write(command)
+                    while (peer.read().wireString("kind") != "reply") Unit
+                    assertEquals(5, count.get())
                 }
             } finally { peer.close() }
             withTimeout(5_000) { worker.await() }
             assertTrue(revoked.get()); assertTrue(stopped.get())
+        }
+    }
+
+    @Test fun `worker bounds pending requests and the total size of completed replies`() = runBlocking {
+        val release = CompletableDeferred<Unit>()
+        val calls = AtomicInteger()
+        val domain = object : WorkerDomain {
+            override suspend fun snapshot(includePreview: Boolean) = JsonObject(emptyMap())
+            override suspend fun execute(op: String, args: JsonObject): JsonObject {
+                if (op == "wait") release.await()
+                return buildJsonObject {
+                    put("call", calls.incrementAndGet())
+                    if (op == "large") put("payload", "a".repeat(600 * 1024))
+                }
+            }
+            override fun revokeActions(reason: String) = Unit
+            override suspend fun shutdown() = Unit
+        }
+        ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { server ->
+            val worker = async(Dispatchers.IO) { runWorkerTransport(server.localPort, "fixture", "p", "r", domain) }
+            try {
+                withContext(Dispatchers.IO) {
+                    WorkerWire(server.accept().apply { soTimeout = 5000 }).use { peer ->
+                        peer.read()
+                        peer.write(wireMessage("hello.ok", "p", "r"))
+                        fun send(id: String, op: String) = peer.write(wireMessage("request", "p", "r") {
+                            put("requestId", id); put("op", op)
+                        })
+                        fun reply(): JsonObject {
+                            while (true) {
+                                val msg = peer.read()
+                                if (msg.wireString("kind") == "reply") return msg
+                            }
+                        }
+                        repeat(33) { send(it.toString(), "wait") }
+                        val overflow = reply()
+                        assertEquals("32", overflow.wireString("requestId"))
+                        assertNotNull(overflow.wireString("error"))
+                        release.complete(Unit)
+                        repeat(32) { assertNull(reply().wireString("error")) }
+                        for (id in listOf("a", "b", "a")) {
+                            send(id, "large")
+                            assertEquals(id, reply().wireString("requestId"))
+                        }
+                        assertEquals(35, calls.get())
+                    }
+                }
+            } finally { release.complete(Unit); withTimeout(5000) { worker.await() } }
         }
     }
 

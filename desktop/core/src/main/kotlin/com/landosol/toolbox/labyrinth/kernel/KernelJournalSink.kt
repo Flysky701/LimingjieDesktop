@@ -83,7 +83,7 @@ class KernelJournalSink(
             "Unexpected journal file link"
         }
         val snapshot = if (eventsFile.exists() || snapshotFile.exists()) {
-            KernelJournalReader.verifyAndLoad(dir).snapshot.also {
+            KernelJournalReader.verifyEach(dir) {}.also {
                 require(it.traceId == safeTrace) { "Journal traceId mismatch" }
             }
         } else KernelJournalSnapshot(traceId = safeTrace, revision = 0, eventCount = 0, lastEventSeq = 0, updatedAtMillis = 0)
@@ -188,6 +188,12 @@ class KernelJournalSink(
 
 object KernelJournalReader {
     fun verifyAndLoad(sessionDir: File): LoadedKernelJournal {
+        val events = mutableListOf<KernelEvent>()
+        return LoadedKernelJournal(verifyEach(sessionDir, events::add), events)
+    }
+
+    /** The callback sees a provisional prefix until the complete journal has been validated. */
+    fun verifyEach(sessionDir: File, visit: (KernelEvent) -> Unit): KernelJournalSnapshot {
         require(sessionDir.isDirectory) { "Missing journal directory: " + sessionDir }
         val snapshotFile = sessionDir.resolve("snapshot.json")
         val eventsFile = sessionDir.resolve("events.ndjson")
@@ -199,27 +205,32 @@ object KernelJournalReader {
         require(snapshot.traceId.isNotBlank()) { "Blank snapshot traceId" }
         require(snapshot.eventCount >= 0 && snapshot.revision == snapshot.eventCount) { "Invalid revision/eventCount" }
 
-        val bytes = eventsFile.readBytes()
-        require(bytes.isEmpty() || bytes.last() == 0x0A.toByte()) { "events.ndjson is missing its final newline" }
         var previousSeq = 0L
-        val events = mutableListOf<KernelEvent>()
-        val lines = if (bytes.isEmpty()) emptySequence() else
-            bytes.decodeToString(endIndex = bytes.size - 1, throwOnInvalidSequence = true).splitToSequence('\n')
-        for (line in lines) {
-            val number = events.size + 1
-            require(line.isNotBlank()) { "Blank journal line " + number }
-            val event = try {
-                journalJson.decodeFromString<KernelEvent>(line)
-            } catch (failure: IllegalArgumentException) {
-                throw IllegalArgumentException("Invalid event JSON at line " + number, failure)
+        var number = 0L
+        eventsFile.inputStream().use { input ->
+            val channel = input.channel
+            if (channel.size() > 0) {
+                channel.position(channel.size() - 1)
+                require(input.read() == 10) { "events.ndjson is missing its final newline" }
+                channel.position(0)
             }
-            require(event.traceId == snapshot.traceId) { "Mismatched traceId at line " + number }
-            require(event.eventSeq > previousSeq) { "Non-increasing eventSeq at line " + number }
-            previousSeq = event.eventSeq
-            events.add(event)
+            val reader = java.io.InputStreamReader(input, Charsets.UTF_8.newDecoder()).buffered()
+            reader.forEachLine { line ->
+                number++
+                require(line.isNotBlank()) { "Blank journal line " + number }
+                val event = try {
+                    journalJson.decodeFromString<KernelEvent>(line)
+                } catch (failure: IllegalArgumentException) {
+                    throw IllegalArgumentException("Invalid event JSON at line " + number, failure)
+                }
+                require(event.traceId == snapshot.traceId) { "Mismatched traceId at line " + number }
+                require(event.eventSeq > previousSeq) { "Non-increasing eventSeq at line " + number }
+                previousSeq = event.eventSeq
+                visit(event)
+            }
         }
-        require(events.size.toLong() == snapshot.eventCount) { "Journal eventCount mismatch" }
-        require(events.isEmpty() || previousSeq == snapshot.lastEventSeq) { "Journal lastEventSeq mismatch" }
-        return LoadedKernelJournal(snapshot, events)
+        require(number == snapshot.eventCount) { "Journal eventCount mismatch" }
+        require(number == 0L || previousSeq == snapshot.lastEventSeq) { "Journal lastEventSeq mismatch" }
+        return snapshot
     }
 }

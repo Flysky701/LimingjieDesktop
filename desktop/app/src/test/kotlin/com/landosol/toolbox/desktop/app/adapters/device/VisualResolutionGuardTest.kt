@@ -110,6 +110,28 @@ class VisualResolutionGuardTest {
         assertTrue(ResolutionGuardedDevice(fake,guard).tap(1f,2f,"game") is TouchResult.Rejected)
     }
 
+    @Test fun `verified portrait launches once and blocks coordinates until landscape returns`() = runBlocking {
+        for ((width, height) in listOf(720 to 1280, 1080 to 1920)) {
+            val fake = FakeDevice(width, height)
+            val ready = (fake.state.value as DeviceConnectionState.Ready).device
+            val pkg = InstalledPackage("game", "1", 1, "", "")
+            fake.state.value = DeviceConnectionState.Ready(ready.copy(identity = ready.identity.copy(packages = mapOf("game" to pkg))))
+            val guard = VisualResolutionGuard(fake)
+            val actions = ResolutionGuardedDevice(fake, guard)
+            assertTrue(runCatching { guard.checkForStart("unknown") }.isFailure)
+            guard.checkForStart("game") { target ->
+                assertEquals("game", target)
+                assertTrue(actions.tap(1f, 2f, target) is TouchResult.Rejected)
+                assertTrue(actions.swipe(1f, 2f, 3f, 4f, 100, 0, target) is TouchResult.Rejected)
+                fake.width = height
+                fake.height = width
+                fake.launch(target)
+            }
+            assertEquals(1, fake.actions)
+            assertEquals(TouchResult.Completed, actions.tap(1f, 2f, "game"))
+        }
+    }
+
     private class FakeDevice(var width:Int,var height:Int):DeviceService {
         val identity=DeviceIdentity("fake","fake","fake","12",31,emptyList(),"",1080,1920,emptyMap(),0)
         override val state=MutableStateFlow<DeviceConnectionState>(DeviceConnectionState.Ready(DeviceReady("fake","fake",1080,1920,emptyList(),CaptureMode.Raw,true,true,identity)))

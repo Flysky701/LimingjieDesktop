@@ -17,11 +17,10 @@ class ProcessAdbExecutorTest {
     @get:Rule val folder = TemporaryFolder()
     private val adb by lazy { AdbTestProcesses(folder.root.toPath()) }
 
-    @Test fun drains64MbStdoutAnd8MbStderrConcurrentlyWithoutChangingBinary() = runBlocking {
+    @Test fun oversizedOutputFailsAndReleasesTheProcess() = runBlocking {
         ProcessAdbExecutor("fake", AdbProcessFactory { adb.start("large") }).use { runner ->
-            val result = runner.execute(listOf("exec-out", "screencap"), timeoutMillis = 15_000, screenshot = true) as AdbResult.Success
-            assertEquals(64 * 1024 * 1024, result.stdout.size); assertEquals(8 * 1024 * 1024, result.stderr.length)
-            assertEquals(42.toByte(), result.stdout.first()); assertEquals(42.toByte(), result.stdout.last())
+            val result = runner.execute(listOf("exec-out", "screencap"), timeoutMillis = 15_000, screenshot = true)
+            assertTrue((result as AdbResult.Failure).detail.contains("字节上限"))
         }
     }
     @Test fun timeoutKillsParentAndDescendant() = runBlocking {

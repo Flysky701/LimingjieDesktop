@@ -138,6 +138,15 @@ object ChannelLoginPromptRules {
  * flow was actually observed to need it; every other server keeps upstream's behaviour.
  */
 object ChannelSdkTraits {
+    fun externalVerificationPackages(expectedGamePackage: String?): Set<String> = when (expectedGamePackage) {
+        GameServer.CN_XIAOMI.packageName -> setOf("com.xiaomi.account", "com.xiaomi.gamecenter.sdk.service")
+        GameServer.CN_HUAWEI.packageName -> setOf("com.huawei.hwid", "com.huawei.hms")
+        GameServer.CN_VIVO.packageName -> setOf("com.bbk.account", "com.vivo.sdkplugin")
+        GameServer.CN_OPPO.packageName -> setOf("com.heytap.usercenter", "com.nearme.gamecenter")
+        GameServer.CN_TENCENT.packageName -> setOf("com.tencent.mobileqq", "com.tencent.mm")
+        else -> emptySet()
+    }
+
     /**
      * The SDK login page turns the display portrait for a few seconds (vivo UnionActivity, 4399
      * 账号授权). 九游 is included because its testers ran with this tolerance on.

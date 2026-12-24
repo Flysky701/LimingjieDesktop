@@ -7,6 +7,28 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RunConsolePresenterTest {
+    @Test fun rerollFailureShowsTheActualReason() {
+        for (reason in listOf("已完成 20 次尝试，未找到目标路线", "路线求解超出预算", "请完成验证码", "登录失败")) {
+            assertEquals(reason, explainStop(LabyrinthBatchHaltReason.REROLL_FAILED, reason).reason)
+        }
+        val solver = explainStop(LabyrinthBatchHaltReason.REROLL_FAILED, "官方高分路线规划状态超过安全上限（nodes=12000）")
+        assertTrue("路线求解超出预算" in solver.reason)
+        assertEquals("Strategies", solver.destination)
+    }
+
+    @Test fun importantLogsAreBoundedByCountAndTextSizeAndSnapshotsRemainImmutable() {
+        val log = UserLog()
+        val kinds = listOf(UserLogKind.KEY, UserLogKind.WARNING, UserLogKind.ERROR)
+        repeat(3000) { log.add("entry $it", kind = kinds[it % kinds.size]) }
+        val saved = log.lines.value
+        assertEquals(2500, saved.size)
+        val longText = "字".repeat(5000)
+        repeat(150) { log.add("$it $longText", kind = kinds[it % kinds.size]) }
+        assertTrue(log.lines.value.sumOf { it.text.length } <= 512 * 1024)
+        assertTrue(log.lines.value.last().text.length <= 4096)
+        assertEquals("entry 2999", saved.last().text)
+    }
+
     @Test fun pendingDraftCanCancelOrApproveNavigation(){val guard=NavigationGuard();var called=0;var pending:(()->Unit)?=null;guard.intercept={pending=it};guard.request{called++};assertEquals(0,called);pending=null;assertEquals(0,called);guard.request{called++};pending!!();assertEquals(1,called)}
     @Test fun idleAndBusyAndMissingFieldsHaveExplicitGates(){
         val idle=RunConsoleState();assertEquals("尚未选择账号",startMissing(DesktopTask.BATCH,idle,true,true))

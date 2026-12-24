@@ -131,7 +131,54 @@ class SharedSupervisorModelTest {
             assertEquals(WorkerConnectionStatus.CLOSED, f.workers.first().connection.value)
             assertNull(f.model.sessions.value.single().boundAccountId)
             assertFalse(f.workers.last().operations.contains(ControlOps.ACCOUNT_SELECT))
+            val saved = Json.parseToJsonElement(Files.readString(f.root.resolve("device-sessions.json"))).jsonObject
+            assertEquals(listOf("new-boot"), saved.getValue("configurations").jsonArray.map { it.jsonObject.getValue("deviceId").jsonPrimitive.content })
+
         } finally { f.close() }
+    }
+
+    @Test fun reusedAliasKeepsTheOtherOnlineDevicesSavedSessionAndBinding() = runBlocking {
+        val f = Fixture()
+        try {
+            val a = f.targets.single()
+            val remainingAlias = a.aliases.single { it != a.serial }
+            val id = f.model.connectDevice(a.serial)
+            f.model.bindAccount(id, 42)
+            f.model.disconnectDevice(id)
+
+            f.targets[0] = a.copy(deviceId = "device-b", aliases = setOf(a.serial), bootId = UUID.randomUUID().toString())
+            f.targets += a.copy(serial = remainingAlias, aliases = setOf(remainingAlias))
+            f.model.refreshDevices(true)
+
+            assertEquals(setOf(remainingAlias), f.model.devices.value.single { it.id == a.deviceId }.aliases)
+            assertEquals(setOf(a.serial), f.model.devices.value.single { it.id == "device-b" }.aliases)
+            assertEquals(id, f.model.connectDevice(remainingAlias))
+            assertEquals(42L, f.model.sessions.value.single().boundAccountId)
+            assertEquals(42L, f.workers.last().bound)
+        } finally { f.close() }
+    }
+
+    @Test fun missingIdleDeviceReusesSessionAndBindingAfterApplicationRestore() = runBlocking {
+        val first = Fixture()
+        val device = first.targets.single()
+        val id = try {
+            val sessionId = first.model.connectDevice(device.serial)
+            first.model.bindAccount(sessionId, 42)
+            first.targets.clear()
+            first.model.refreshDevices(true)
+            assertEquals(WorkerConnectionStatus.CLOSED, first.workers.single().connection.value)
+            assertTrue(first.model.sessions.value.isEmpty())
+            sessionId
+        } finally { first.close() }
+
+        val restored = Fixture(first.root)
+        try {
+            restored.model.restore()
+            restored.model.refreshDevices(true)
+            assertEquals(id, restored.model.connectDevice(device.serial))
+            assertEquals(42L, restored.model.sessions.value.single().boundAccountId)
+            assertEquals(42L, restored.workers.single().bound)
+        } finally { restored.close() }
     }
 
     @Test fun shutdownDuringConnectCleansPublishedWorker() = runBlocking {

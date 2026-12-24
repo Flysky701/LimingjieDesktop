@@ -32,20 +32,22 @@ internal class DesktopReplayExportService(
     internal data class ExportableReplayBatch(
         val episodes: List<LabyrinthReplayEpisodeJson>,
         val battleSamples: Int,
+        private val episodeCount: Int = episodes.size,
     ) {
-        val stats get() = Stats(episodes.size, battleSamples)
+        val stats get() = Stats(episodeCount, battleSamples)
     }
 
-    private suspend fun collectReplayBatch(): ExportableReplayBatch = withContext(Dispatchers.IO) {
+    private suspend fun collectReplayBatch(statsOnly: Boolean = false): ExportableReplayBatch = withContext(Dispatchers.IO) {
         val localRoutes = routeDao().getRecent(ROUTE_LIMIT).map { StoredRouteRow(it.createdAt, it.routeJson) }
         aggregateReplayBatch(
             localRoutes = localRoutes,
             localJournalDir = dataDirectory.resolve("kernel-journals"),
             sessionsDirectory = sessionsDirectory,
+            statsOnly = statsOnly,
         )
     }
 
-    suspend fun replayStats(): Stats = collectReplayBatch().stats
+    suspend fun replayStats(): Stats = collectReplayBatch(statsOnly = true).stats
 
     suspend fun exportReplays(target: Path): Stats = collectReplayBatch().let { batch ->
         withContext(Dispatchers.IO) {
@@ -63,6 +65,7 @@ internal class DesktopReplayExportService(
             localRoutes: List<StoredRouteRow>,
             localJournalDir: Path,
             sessionsDirectory: Path? = null,
+            statsOnly: Boolean = false,
         ): ExportableReplayBatch {
             val routeJson = Json { ignoreUnknownKeys = true }
             val allRows = ArrayList<StoredRouteRow>(localRoutes.size)
@@ -112,6 +115,7 @@ internal class DesktopReplayExportService(
                     byEnterId[parsed.enterId] = RouteEntry(minOf(existing.createdAt, row.createdAt), latestAt, latestRoute)
                 }
             }
+            if (byEnterId.isEmpty()) return ExportableReplayBatch(emptyList(), 0)
             val routesAsc = byEnterId.values.sortedBy { it.createdAt }
             val routesByKey = routesAsc.associateBy { LabyrinthReplayExporter.runKey(it.route.enterId) }
             val eventsByEnterId = mutableMapOf<Long, MutableList<KernelEvent>>()
@@ -121,24 +125,34 @@ internal class DesktopReplayExportService(
                 val journalDir = journalPath.toFile()
                 if (!journalDir.isDirectory) continue
                 journalDir.listFiles().orEmpty().filter { it.isDirectory }.forEach { sessionDir ->
-                    val loaded = runCatching {
-                        KernelJournalReader.verifyAndLoad(sessionDir)
-                    }.getOrNull() ?: return@forEach
-                    loaded.events.forEach eventLoop@{ event ->
-                        if (!seenEvents.add(event.traceId to event.eventSeq)) return@eventLoop
-                        val key = when (val payload = event.payload) {
-                            is RunLedgerPayload -> payload.replayRunKey
-                            is BattleSamplePayload -> payload.replayRunKey
-                            else -> return@eventLoop
+                    val keys = mutableListOf<Pair<String, Long>>()
+                    val matchedEvents = mutableListOf<Pair<Long, KernelEvent>>()
+                    var samples = 0
+                    try {
+                        KernelJournalReader.verifyEach(sessionDir) { event ->
+                            val payload = event.payload
+                            val key = when (payload) {
+                                is BattleSamplePayload -> payload.replayRunKey
+                                is RunLedgerPayload -> if (statsOnly) return@verifyEach else payload.replayRunKey
+                                else -> return@verifyEach
+                            }
+                            val matched = (if (key != null) routesByKey[key]
+                                else routesAsc.lastOrNull { it.createdAt <= event.timestampMillis }) ?: return@verifyEach
+                            val id = event.traceId to event.eventSeq
+                            if (id in seenEvents) return@verifyEach
+                            keys.add(id)
+                            if (payload is BattleSamplePayload) samples++
+                            if (!statsOnly) matchedEvents.add(matched.route.enterId to event)
                         }
-                        val matched = if (key != null) routesByKey[key] else routesAsc.lastOrNull { it.createdAt <= event.timestampMillis }
-                        if (matched != null) {
-                            eventsByEnterId.getOrPut(matched.route.enterId) { mutableListOf() }.add(event)
-                            if (event.payload is BattleSamplePayload) totalSamples++
-                        }
-                    }
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { return@forEach }
+                    // A corrupt suffix invalidates the whole session, including its deduplication keys.
+                    seenEvents.addAll(keys)
+                    totalSamples += samples
+                    for ((id, event) in matchedEvents) eventsByEnterId.getOrPut(id) { mutableListOf() }.add(event)
                 }
             }
+            if (statsOnly) return ExportableReplayBatch(emptyList(), totalSamples, routesAsc.size)
             val episodes = routesAsc.map { entry ->
                 LabyrinthReplayExporter.fromJournalEvents(
                     entry.route,

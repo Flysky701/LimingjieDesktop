@@ -11,6 +11,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 private const val MAX_NORMAL_ENTRIES = 2000
+private const val MAX_ENTRIES = 2500
+private const val MAX_LOG_CHARS = 512 * 1024
+private const val MAX_LINE_CHARS = 4096
+private val logTime = DateTimeFormatter.ofPattern("HH:mm:ss")
 
 @Serializable
 enum class UserLogKind(val label: String) { KEY("关键"), NORMAL("普通"), WARNING("警告"), ERROR("错误") }
@@ -18,6 +22,8 @@ enum class UserLogKind(val label: String) { KEY("关键"), NORMAL("普通"), WAR
 data class UserLogLine(val time: String, val text: String, val error: Boolean, val kind: UserLogKind = if(error) UserLogKind.ERROR else UserLogKind.NORMAL, val repeats: Int = 1)
 class UserLog(private val traceId: () -> String? = AppLogger::currentTraceId) {
     private val entries = MutableStateFlow<List<UserLogLine>>(emptyList())
+    private val buffer = ArrayDeque<UserLogLine>()
+    private var retainedChars = 0
     private var normalEntries = 0
     val lines = entries.asStateFlow()
     fun add(
@@ -41,24 +47,31 @@ class UserLog(private val traceId: () -> String? = AppLogger::currentTraceId) {
 
     @Synchronized
     private fun append(safe: String, error: Boolean, kind: UserLogKind) {
-        val current = entries.value
-        val previous = current.lastOrNull()
-        if (previous?.text == safe && previous.kind == kind) {
-            entries.value = current.dropLast(1) + previous.copy(repeats = previous.repeats + 1)
-            return
-        }
-        val line = UserLogLine(LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm:ss")), safe, error || kind == UserLogKind.ERROR, kind)
-        if (kind == UserLogKind.NORMAL && normalEntries == MAX_NORMAL_ENTRIES) {
-            val retained = current.toMutableList()
-            retained.removeAt(retained.indexOfFirst { it.kind == UserLogKind.NORMAL })
-            retained.add(line)
-            entries.value = retained
+        val text = safe.take(MAX_LINE_CHARS)
+        val previous = buffer.lastOrNull()
+        if (previous?.text == text && previous.kind == kind) {
+            buffer[buffer.lastIndex] = previous.copy(repeats = previous.repeats + 1)
         } else {
+            if (kind == UserLogKind.NORMAL && normalEntries == MAX_NORMAL_ENTRIES) {
+                removeAt(buffer.indexOfFirst { it.kind == UserLogKind.NORMAL })
+            }
+            while (buffer.size >= MAX_ENTRIES || retainedChars + text.length > MAX_LOG_CHARS) removeAt(0)
+            buffer.add(UserLogLine(LocalTime.now().format(logTime), text, error || kind == UserLogKind.ERROR, kind))
+            retainedChars += text.length
             if (kind == UserLogKind.NORMAL) normalEntries++
-            entries.value = current + line
         }
+        entries.value = buffer.toList()
     }
+
+    private fun removeAt(index: Int) {
+        val removed = buffer.removeAt(index)
+        retainedChars -= removed.text.length
+        if (removed.kind == UserLogKind.NORMAL) normalEntries--
+    }
+
     @Synchronized fun clear() {
+        buffer.clear()
+        retainedChars = 0
         normalEntries = 0
         entries.value = emptyList()
     }

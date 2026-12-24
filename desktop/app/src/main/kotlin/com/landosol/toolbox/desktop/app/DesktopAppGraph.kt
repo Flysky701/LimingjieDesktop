@@ -45,7 +45,9 @@ import com.landosol.toolbox.account.AccountRepository
 import com.landosol.toolbox.account.AccountViewModel
 import com.landosol.toolbox.account.SelectedAccountServer
 import com.landosol.toolbox.automation.AutomationAction
+import com.landosol.toolbox.automation.AutomationMode
 import com.landosol.toolbox.automation.AutomationSessionManager
+import com.landosol.toolbox.automation.GameLaunchDecision
 import com.landosol.toolbox.automation.GameClientLaunchGate
 import com.landosol.toolbox.automation.GameClientResolution
 import com.landosol.toolbox.automation.GameClientResolver
@@ -137,7 +139,7 @@ class DesktopAppGraph(
     val ux by lazy { com.landosol.toolbox.desktop.app.ui.DesktopUxController(this) }
     private val noticeState = MutableStateFlow<List<String>>(emptyList())
     val notices = noticeState.asStateFlow()
-    fun addNotice(message: String) { noticeState.update { it + message }; log.add(message, true) }
+    fun addNotice(message: String) { noticeState.update { it.takeLast(31) + message.take(4096) }; log.add(message, true) }
     fun dismissNotices() { noticeState.value = emptyList() }
     val logsDirectory: Path = if (dataOnly) {
         val runTabsLogs = dataDirectory.resolveSibling(dataDirectory.fileName.toString() + "-run-tabs").resolve("logs")
@@ -200,32 +202,39 @@ class DesktopAppGraph(
     )
 
     private val sharedIdentity = MutableStateFlow<Pair<String, String>?>(null)
-    private data class SharedHistoryEvent(val record: DesktopRunRecord? = null, val flush: CompletableDeferred<Unit>? = null, val scoreOnly: Boolean = false)
-    private val sharedHistoryEvents = Channel<SharedHistoryEvent>(Channel.UNLIMITED)
+    private val sharedHistoryEvents = Channel<Unit>(Channel.CONFLATED)
+    private val pendingRecords = linkedMapOf<String, Pair<DesktopRunRecord, Boolean>>()
+    private val historySync = Mutex()
     private val sharedHistoryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sharedHistoryForwarder by lazy {
         sharedHistoryScope.launch {
-            val origin = sharedIdentity.filterNotNull().first()
-            for (event in sharedHistoryEvents) {
-                try {
-                    event.record?.let { sharedData?.putRecord(origin.first, origin.second, it.accountId, it) }
-                    event.flush?.complete(Unit)
-                } catch (cancelled: CancellationException) { throw cancelled }
-                catch (failure: Exception) {
-                    log.add("运行记录尚未同步，已保留本地任务日志：${failure.message}", true)
-                    event.flush?.completeExceptionally(failure)
-                    if (!event.scoreOnly) stopAll("共享数据连接失败，已停止当前设备任务")
-                }
+            sharedIdentity.filterNotNull().first()
+            for (signal in sharedHistoryEvents) {
+                try { flushSharedRecords() }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { /* The flush reported the failure; retry on the next update. */ }
             }
         }
     }
+
+    private fun queueSharedRecord(record: DesktopRunRecord, scoreOnly: Boolean) {
+        if (sharedData == null) return
+        synchronized(pendingRecords) {
+            val previous = pendingRecords.remove(record.id)
+            pendingRecords[record.id] = record to (scoreOnly && previous?.second != false)
+            // Mirror the local history's 5000-record retention while disconnected.
+            if (pendingRecords.size > 5000) pendingRecords.remove(pendingRecords.keys.first())
+        }
+        sharedHistoryEvents.trySend(Unit)
+    }
+
     val runHistory by lazy {
         RunHistoryStore(dataDirectory, ::addNotice, decorate = { record ->
             if (sharedData == null) record else record.copy(deviceId = record.deviceId ?: sharedIdentity.value?.first,
                 deviceName = record.deviceName ?: sharedIdentity.value?.second,
                 accountId = record.accountId ?: labyrinthController.uiState.value.selectedAccount?.id)
-        }, onRecord = { record -> if (sharedData != null) sharedHistoryEvents.trySend(SharedHistoryEvent(record = record)) },
-            onScoreRecord = { record -> if (sharedData != null) sharedHistoryEvents.trySend(SharedHistoryEvent(record = record, scoreOnly = true)) })
+        }, onRecord = { queueSharedRecord(it, scoreOnly = false) },
+            onScoreRecord = { queueSharedRecord(it, scoreOnly = true) })
     }
     private val strategyRevisionState = MutableStateFlow<Long?>(null)
     val strategyRevision = strategyRevisionState.asStateFlow()
@@ -249,10 +258,25 @@ class DesktopAppGraph(
     }
 
     suspend fun flushSharedRecords() {
-        if (sharedData == null || sharedIdentity.value == null) return
-        val done = CompletableDeferred<Unit>()
-        sharedHistoryEvents.send(SharedHistoryEvent(flush = done))
-        done.await()
+        val shared = sharedData ?: return
+        val origin = sharedIdentity.value ?: return
+        historySync.withLock {
+            val batch = synchronized(pendingRecords) { pendingRecords.values.toList() }
+            for (pending in batch) {
+                val (record, scoreOnly) = pending
+                try {
+                    shared.putRecord(origin.first, origin.second, record.accountId, record)
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (failure: Exception) {
+                    log.add("运行记录尚未同步，已保留本地任务日志：${failure.message}", true)
+                    if (!scoreOnly) stopAll("共享数据连接失败，已停止当前设备任务")
+                    throw failure
+                }
+                synchronized(pendingRecords) {
+                    if (pendingRecords[record.id] === pending) pendingRecords.remove(record.id)
+                }
+            }
+        }
     }
 
     /** Install a single shared account projection; credentials and SDK sessions are RAM-only. */
@@ -310,7 +334,8 @@ class DesktopAppGraph(
     val deviceConnection = DeviceConnectionActions(device, { settings.state.value.adbPath }, { log.add(it, true) })
     private val previewState = MutableStateFlow<CapturePixels?>(null)
     private val previewLock = Any()
-    @Volatile private var previewRequested = true
+    private val previewDemand = MutableStateFlow(true)
+    private val previewRequested get() = previewDemand.value
     @Volatile private var lastCapturedFrameMillis = 0L
     @Volatile private var lastObservedPageState: com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState? = null
     val preview = previewState.asStateFlow()
@@ -323,7 +348,7 @@ class DesktopAppGraph(
     }
 
     private fun adaptiveCaptureIntervalMillis(): Long {
-        if (com.landosol.toolbox.automation.capture.CaptureFrameBus.currentOwner() == null) {
+        if (CaptureFrameBus.currentOwner() == null) {
             lastObservedPageState = null
             return 350L
         }
@@ -346,6 +371,17 @@ class DesktopAppGraph(
         return if (isFastCaptureActive()) 100L else 250L
     }
 
+    private fun needsCapture(): Boolean {
+        if (previewRequested) return true
+        if (automationOverlayCoordinator.state.value?.paused == true) return false
+        if (CaptureFrameBus.currentOwner() != null) return true
+        return when (labyrinthBatchController.state.value?.stage) {
+            com.landosol.toolbox.labyrinth.batch.LabyrinthBatchStage.INVALIDATING_OLD_CLIENT_SESSION,
+            com.landosol.toolbox.labyrinth.batch.LabyrinthBatchStage.RUNNING_LABYRINTH -> true
+            else -> false
+        }
+    }
+
     val captureService = DesktopCaptureService(
         source = { device.capture().let {
             lastCapturedFrameMillis = it.timestampMillis
@@ -356,19 +392,24 @@ class DesktopAppGraph(
         onWarning = { log.add(it, true) }, onLost = { stopAll(it) },
         deferFrame = { resolutionGuard.deferTransitionFrame(it.width, it.height) },
         previewEnabled = { previewRequested },
-        captureSuspended = {
-            !previewRequested && (
-                automationOverlayCoordinator.state.value?.paused == true ||
-                    (labyrinthBatchController.state.value?.stage ==
-                        com.landosol.toolbox.labyrinth.batch.LabyrinthBatchStage.REROLLING &&
-                        com.landosol.toolbox.automation.capture.CaptureFrameBus.currentOwner() == null)
-                )
-        },
+        captureSuspended = { !needsCapture() },
         dispatchSuspended = { automationOverlayCoordinator.state.value?.paused == true },
         targetIntervalMillis = ::adaptiveCaptureIntervalMillis,
+        awaitDemand = {
+            // Direct frame consumers can register without an overlay or batch state change.
+            val owner = flow {
+                while (true) {
+                    emit(CaptureFrameBus.currentOwner())
+                    delay(100)
+                }
+            }.distinctUntilChanged()
+            combine(previewDemand, automationOverlayCoordinator.state, labyrinthBatchController.state, owner) { _, _, _, _ ->
+                needsCapture()
+            }.first { it }
+        },
     )
     fun setPreviewRequested(requested: Boolean) = synchronized(previewLock) {
-        previewRequested = requested
+        previewDemand.value = requested
         if (!requested) previewState.value = null
     }
     private val accountViewModel = lazy { AccountViewModel(accountRepository) }
@@ -540,7 +581,10 @@ class DesktopAppGraph(
             labyrinthController.uiState
                 .mapNotNull { it.progress ?: it.message }
                 .distinctUntilChanged()
-                .collect { log.add(it) }
+                .collect { message ->
+                    val kind = if ("已保留当前开局" in message && "刷到" in message) UserLogKind.KEY else UserLogKind.NORMAL
+                    log.add(message, kind = kind)
+                }
         }
         autoRunScope.launch {
             automationOverlayCoordinator.state
@@ -955,18 +999,7 @@ class DesktopAppGraph(
             actionScope = recognitionScope,
             gameLauncher = gameLauncher@{
                 val target = gamePackageName ?: return@gameLauncher false
-                // 目标游戏包已在前台时绝不重发启动 Intent：
-                // 重发会拉起 SplashActivity → PCR 自身弹出 PermissionActivity →
-                // MainActivity 被 stop、Surface 消失 → 黑屏。
-                val foregroundActivity = device.foregroundPackage
-                val decision = GameClientLaunchGate.decide(
-                    targetPackage = target,
-                    foregroundPackage = device.foregroundPackage,
-                )
-                AppLogger.i(APP_LOG_TAG, "游戏启动决策：$decision 前台Activity=$foregroundActivity")
-                GameClientLaunchGate.execute(decision) {
-                    runBlocking(Dispatchers.IO) { actionDevice.launch(target) }
-                }
+                requestGameLaunch(target)
             },
             fastCaptureActive = ::isFastCaptureActive,
         ).also { diagnosticsRecorder.attachKernelEventSource(it.kernelRuntime.log) }
@@ -1101,7 +1134,7 @@ class DesktopAppGraph(
             return "${server.displayName}刷开局前需要先大退游戏，但设备未连接或触控不可用"
         }
         if (!isBatch) {
-            try { resolutionGuard.checkForStart() }
+            try { checkVisualStart(targetPackage) }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) { return failure.message ?: "截图尺寸检查失败，请到设备页重新检查" }
         }
@@ -1118,12 +1151,74 @@ class DesktopAppGraph(
         }
     }
 
-    private fun coldStartChannelClientAfterReroll(accountId: Long) {
+    internal suspend fun requestGameLaunch(
+        target: String,
+        launcher: DeviceService = actionDevice,
+        beforeLaunch: (suspend () -> Boolean)? = null,
+    ): Boolean {
+        var foreground = device.queryForeground()
+        // Window focus can briefly disappear after force-stop or during a launcher transition.
+        var retries = 0
+        while (foreground.isNullOrBlank() && retries < 12) {
+            if (beforeLaunch?.invoke() == false) return false
+            delay(250L)
+            foreground = device.queryForeground()
+            retries++
+        }
+        val decision = GameClientLaunchGate.decide(target, foreground)
+        currentCoroutineContext().ensureActive()
+        if (beforeLaunch?.invoke() == false) return false
+        return when (decision) {
+            GameLaunchDecision.ALREADY_FOREGROUND -> {
+                log.add("已确认游戏在前台：$target")
+                true
+            }
+            GameLaunchDecision.BLOCKED -> {
+                log.add("无法确认模拟器前台应用，启动请求暂缓", true)
+                false
+            }
+            GameLaunchDecision.LAUNCH_GAME -> launcher.launch(target).also { sent ->
+                log.add(if (sent) "已发送游戏启动命令，等待游戏回到前台" else "游戏启动命令发送失败", !sent)
+            }
+        }
+    }
+
+    internal suspend fun relaunchResetClient(): GameClientRelaunchResult {
+        val manager = automationSessionManager
+        val sessionId = manager.currentSnapshot()?.takeIf { it.mode == AutomationMode.SESSION_RESET }?.id
+            ?: return GameClientRelaunchResult.LAUNCH_UNAVAILABLE
+        while (true) {
+            val session = manager.currentSnapshot()?.takeIf { it.id == sessionId }
+                ?: return GameClientRelaunchResult.LAUNCH_UNAVAILABLE
+            if (session.paused) {
+                delay(250L)
+                continue
+            }
+            val target = gamePackageName ?: return GameClientRelaunchResult.LAUNCH_UNAVAILABLE
+            var pausedDuringCheck = false
+            val launched = requestGameLaunch(target) {
+                val current = manager.currentSnapshot()
+                if (current?.id != sessionId) return@requestGameLaunch false
+                pausedDuringCheck = current.paused
+                !pausedDuringCheck
+            }
+            if (pausedDuringCheck) continue
+            return if (launched) GameClientRelaunchResult.LAUNCH_REQUESTED else GameClientRelaunchResult.LAUNCH_UNAVAILABLE
+        }
+    }
+
+    private suspend fun checkVisualStart(target: String?, beforeLaunch: suspend () -> Unit = {}) {
+        resolutionGuard.checkForStart(target) {
+            beforeLaunch()
+            requestGameLaunch(it, launcher = device)
+        }
+    }
+
+    private suspend fun coldStartChannelClientAfterReroll(accountId: Long) {
         val target = gamePackageName
         if (!consumeGameClientHardClosed(accountId, target) || target == null) return
-        autoRunScope.launch {
-            if (actionDevice.launch(target)) log.add("刷开局结束，已启动游戏") else log.add("刷开局结束后启动游戏失败", true)
-        }
+        // The controller publishes the reroll result separately, including exhaustion or cancellation.
+        requestGameLaunch(target)
     }
 
     private fun consumeGameClientHardClosed(accountId: Long?, packageName: String?): Boolean {
@@ -1203,18 +1298,7 @@ class DesktopAppGraph(
             sessionManager = automationSessionManager,
             backend = CompositeSessionResetBackend(
                 terminator = terminator,
-                relauncher = Relauncher {
-                    while (true) {
-                        val session = automationSessionManager.current()
-                            ?.takeIf { it.mode == com.landosol.toolbox.automation.AutomationMode.SESSION_RESET }
-                            ?: return@Relauncher GameClientRelaunchResult.LAUNCH_UNAVAILABLE
-                        if (!session.paused) break
-                        kotlinx.coroutines.delay(250L)
-                    }
-                    val target = gamePackageName
-                        ?: return@Relauncher GameClientRelaunchResult.LAUNCH_UNAVAILABLE
-                    if (actionDevice.launch(target)) GameClientRelaunchResult.LAUNCH_REQUESTED else GameClientRelaunchResult.LAUNCH_UNAVAILABLE
-                },
+                relauncher = Relauncher(::relaunchResetClient),
             ),
             captureActive = CaptureStateRegistry::isActive,
             processorFactory = {
@@ -1225,7 +1309,7 @@ class DesktopAppGraph(
                 val processor = DesktopLabyrinthEntryFrameProcessor.create(
                     context,
                     nodeScanRequested = { false },
-                    readSessionExpiryDialog = { gameSessionResetWorkflow.state.value.stage == GameSessionResetStage.TERMINATING },
+                    readSessionExpiryDialog = { gameSessionResetWorkflow.state.value.running },
                     allowEntryRedundancyOcr = gameSessionResetWorkflow::isEntryRedundancyOcrEligible,
                     entryActionGeneration = gameSessionResetWorkflow::entryActionGeneration,
                 )
@@ -1236,7 +1320,11 @@ class DesktopAppGraph(
                 processFrame
             },
             blockClassifier = { result ->
-                if (
+                if (result.shopRefreshDialog?.isErrorPrompt == true &&
+                    result.entryRedundancy?.kind != com.landosol.toolbox.labyrinth.vision.LabyrinthEntryRedundancyKind.DOWNLOAD_RETRY_PROMPT
+                ) {
+                    SessionBlockKind.RECONNECT_PROMPTED
+                } else if (
                     result.entryRedundancy?.kind ==
                         com.landosol.toolbox.labyrinth.vision.LabyrinthEntryRedundancyKind.DOWNLOAD_RETRY_PROMPT &&
                     result.observation.anchorScores[EntryAnchorId.SESSION_RETURN_TITLE] < 0.45
@@ -1467,7 +1555,14 @@ class DesktopAppGraph(
         startingState.value = true
         autoRunJob = autoRunScope.launch {
           try {
-            resolutionGuard.checkForStart()
+            suspend fun verifyBatchClient() {
+                val selectedPackage = accountRepository.loadLoginMaterial(id).server.packageName
+                check(labyrinthController.uiState.value.selectedAccount?.id == id &&
+                    frozenPackage == selectedPackage && gamePackageName == selectedPackage) {
+                    "账号服务器与游戏客户端尚未同步，请重新启动批量任务"
+                }
+            }
+            checkVisualStart(frozenPackage, ::verifyBatchClient)
             captureService.start()
             // Only a checked startup can consume the one-shot opening or clear task state.
             resolutionGuard.actionRejection()?.let { error(it) }
@@ -1475,13 +1570,9 @@ class DesktopAppGraph(
             check(goals.all { goal -> com.landosol.toolbox.labyrinth.LabyrinthRerollOptions.guilds.any { it.guildId == goal.guildId } }) { "请选择有效公会" }
             check(ui.selectedDifficulty in ui.availableDifficulties) { "请选择已解锁的有效难度" }
             check((ui.maxAttempts.toIntOrNull() ?: 0) in 1..com.landosol.toolbox.labyrinth.LabyrinthRerollOptions.MAX_ATTEMPTS) { "最大尝试次数无效" }
-            // The account row is authoritative; selectedServer may lag behind the selected UI account.
-            val targetPackage = accountRepository.loadLoginMaterial(id).server.packageName
+            verifyBatchClient()
+            val targetPackage = frozenPackage
             resolutionGuard.beforeClientReset()?.let { error(it) }
-            check(labyrinthController.uiState.value.selectedAccount?.id == id &&
-                frozenPackage == targetPackage && gamePackageName == targetPackage) {
-                "账号服务器与游戏客户端尚未同步，请重新启动批量任务"
-            }
             val wasRunning = prepareBatchClient(actionDevice, targetPackage)
             currentCoroutineContext().ensureActive()
             resolutionGuard.beforeClientReset()?.let { error(it) }
@@ -1605,7 +1696,7 @@ class DesktopAppGraph(
         try {
             check(device.state.value is DeviceConnectionState.Ready) { "请先在设备页连接模拟器" }
             check((device.state.value as? DeviceConnectionState.Ready)?.device?.awake == true) { "模拟器屏幕正在休眠，请先手动唤醒，再启动任务" }
-            if (!dryRun) resolutionGuard.checkForStart()
+            if (!dryRun) checkVisualStart(gamePackageName)
             (device.state.value as? DeviceConnectionState.Ready)?.device?.let(::persistIdentity)
             check(gameClientResolution is GameClientResolution.Available) { "无法确定游戏客户端，请检查账号服务器与模拟器中安装的客户端" }
             check(ocr.status.value is OcrEngineStatus.Ready) { "OCR 尚未就绪，请查看设置与环境" }

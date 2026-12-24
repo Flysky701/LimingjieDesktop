@@ -35,7 +35,11 @@ internal fun CoroutineScope.monitorWindowsMemory(
         if (snapshot != null) {
             val details = "可用提交 ${snapshot.availPageFileBytes / mib} MiB，" +
                 "提交上限 ${snapshot.totalPageFileBytes / mib} MiB，" +
-                "可用物理内存 ${snapshot.availPhysicalBytes / mib} MiB"
+                "可用物理内存 ${snapshot.availPhysicalBytes / mib} MiB" +
+                listOfNotNull(snapshot.privateBytes?.let { "进程专用内存 ${it / mib} MiB" },
+                    snapshot.handleCount?.let { "句柄 $it" },
+                    snapshot.directBufferBytes?.let { "JVM 直接缓冲区 ${it / mib} MiB" })
+                    .joinToString("") { "，$it" }
             if (!loggedSnapshot) {
                 AppLogger.i(process, "Windows 内存快照：$details")
                 loggedSnapshot = true

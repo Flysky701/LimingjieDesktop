@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.asStateFlow
 @Serializable
 data class VisualResolutionStatus(val width: Int? = null, val height: Int? = null, val message: String) {
     val supported: Boolean get() = (width == 1920 && height == 1080) || (width == 1280 && height == 720)
+    val supportedPortrait: Boolean get() = (width == 1080 && height == 1920) || (width == 720 && height == 1280)
     val dimensionsLabel: String get() = if (width == null || height == null) "画面尺寸待检查" else "$width×$height"
 }
 
@@ -24,15 +25,34 @@ class VisualResolutionGuard(private val device: DeviceService) {
     val status = mutableStatus.asStateFlow()
 
     /** Called before any task startup changes or business/network work. Always obtains a new frame. */
-    suspend fun checkForStart() {
+    suspend fun checkForStart(
+        packageName: String? = null,
+        launchFromPortrait: suspend (String) -> Boolean = device::launch,
+    ) {
         val ticket = synchronized(lock) { armed = false; clientTransition = false; transitionPortrait = false; ++generation }
-        val frame = device.capture()
+        suspend fun measure(): VisualResolutionStatus {
+            val frame = device.capture()
+            return synchronized(lock) {
+                check(ticket == generation) { "检查已取消，请重新启动任务" }
+                statusFor(frame.width, frame.height).also { mutableStatus.value = it }
+            }
+        }
+        var result = measure()
+        val ready = (device.state.value as? DeviceConnectionState.Ready)?.device
+        if (result.supportedPortrait && packageName != null && ready?.identity?.packages?.containsKey(packageName) == true) {
+            check(launchFromPortrait(packageName)) { "无法从竖屏启动游戏，请检查模拟器前台和游戏客户端" }
+            val portrait = result
+            kotlinx.coroutines.withTimeoutOrNull(30_000) {
+                while (result == portrait) {
+                    kotlinx.coroutines.delay(250)
+                    result = measure()
+                }
+            }
+        }
         synchronized(lock) {
             check(ticket == generation) { "检查已取消，请重新启动任务" }
-            val result = statusFor(frame.width, frame.height)
-            mutableStatus.value = result
-            armed = result.supported
             check(result.supported) { result.message }
+            armed = true
         }
     }
 
@@ -90,9 +110,10 @@ class VisualResolutionGuard(private val device: DeviceService) {
     }
 
     fun deferTransitionFrame(width: Int, height: Int): Boolean = synchronized(lock) {
-        if (!armed || !clientTransition) return false
+        if (!armed) return false
         val checked = status.value
-        transitionPortrait = width == checked.height && height == checked.width
+        transitionPortrait = width != checked.width || height != checked.height
+        if (!clientTransition || (transitionPortrait && (width != checked.height || height != checked.width))) return false
         if (width == checked.width && height == checked.height && landscapeDeadline != Long.MAX_VALUE) {
             clientTransition = false
         }

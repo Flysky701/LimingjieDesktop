@@ -7,6 +7,7 @@ import com.landosol.toolbox.desktop.app.adapters.storage.*
 import com.landosol.toolbox.desktop.device.DeviceConnectionState
 import com.landosol.toolbox.desktop.device.EMULATOR_RESOLUTION_HINT
 import com.landosol.toolbox.desktop.ocr.OcrEngineStatus
+import com.landosol.toolbox.protocol.bilibili.GameServer
 import com.landosol.toolbox.labyrinth.*
 import com.landosol.toolbox.labyrinth.batch.*
 import com.landosol.toolbox.automation.overlay.AutomationOverlayPresentation
@@ -50,10 +51,15 @@ fun explainStop(halt:LabyrinthBatchHaltReason?,raw:String):StopExplanation {
         )
         rules.firstOrNull{raw.contains(it[0])}?.let{return StopExplanation(it[1],it[1],it[2],it[3],it[4],raw)}
     }
+    val routeFailure = "尝试" in raw || "预算" in raw || ("路线" in raw && "上限" in raw)
     val info=when(halt) {
         LabyrinthBatchHaltReason.CAPTURE_LOST -> listOf("画面连接中断","无法继续获取模拟器画面。","保持模拟器运行，重新连接后再检查。","Devices","检查设备")
         LabyrinthBatchHaltReason.ACCESSIBILITY_LOST -> listOf("触控或前台条件不满足","当前无法安全操作游戏。","请将游戏切回前台，并在设备页确认触控状态。","Devices","检查设备")
-        LabyrinthBatchHaltReason.REROLL_FAILED -> listOf("刷开局未完成","网络刷取步骤停止。","检查账号、验证码和网络，再核对完整配置。","Accounts","检查账号")
+        LabyrinthBatchHaltReason.REROLL_FAILED -> listOf("刷开局未完成",
+            if ("路线" in raw && "超过安全上限" in raw) "路线求解超出预算，已保留当前开局。" else raw.ifBlank { "未收到刷取结果。" },
+            if (routeFailure) "请核对刷取次数和路线筛选条件。" else "请核对账号登录状态和验证提示。",
+            if (routeFailure) "Strategies" else "Accounts",
+            if (routeFailure) "检查策略" else "检查账号")
         LabyrinthBatchHaltReason.REUSABLE_OPENING_VALIDATION_FAILED -> listOf("首轮开局需要重新读取","此前读取的开局未通过再次验证。","重新读取当前开局并核对目标。","Run","返回运行台")
         LabyrinthBatchHaltReason.CLIENT_INVALIDATION_FAILED -> listOf("重置游戏会话未完成","客户端尚未回到可继续执行的状态。","检查模拟器游戏页面，准备好后再开始。","Devices","检查设备")
         LabyrinthBatchHaltReason.RUN_START_FAILED -> listOf("本次执行未能启动","画面执行的前置条件未满足。","检查设备、触控、模型和游戏前台状态。","Settings","查看环境")
@@ -77,7 +83,12 @@ fun startMissing(task:DesktopTask,state:RunConsoleState,ocrReady:Boolean,hasGoal
         val device=(state.device as? DeviceConnectionState.Ready)?.device ?: return "模拟器未连接"
         if(!device.awake) return "模拟器屏幕正在休眠"
         if(task!=DesktopTask.RECOGNIZE && !device.touchReady) return "触控未就绪"
-        if(task!=DesktopTask.RECOGNIZE && resolution!=null && !resolution.supported) return resolution.message
+        val selectedAccount = state.task.selectedAccount
+        val launchablePortrait = resolution?.supportedPortrait == true && GameServer.entries.count { server ->
+            server.packageName in device.identity.packages &&
+                (selectedAccount == null || selectedAccount.serverName == server.displayName)
+        } == 1
+        if(task!=DesktopTask.RECOGNIZE && resolution!=null && !resolution.supported && !launchablePortrait) return resolution.message
         if(!ocrReady) return "识别模型尚未就绪"
     }
     if(task==DesktopTask.BATCH && !hasGoals) return "尚未配置公会目标"

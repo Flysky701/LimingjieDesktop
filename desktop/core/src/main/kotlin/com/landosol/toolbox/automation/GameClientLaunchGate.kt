@@ -11,7 +11,7 @@ enum class GameLaunchDecision { ALREADY_FOREGROUND, LAUNCH_GAME, BLOCKED }
  */
 object GameClientLaunchGate {
     fun decide(targetPackage: String?, foregroundPackage: String?): GameLaunchDecision {
-        if (targetPackage == null) return GameLaunchDecision.BLOCKED
+        if (targetPackage.isNullOrBlank() || foregroundPackage.isNullOrBlank()) return GameLaunchDecision.BLOCKED
         if (foregroundPackage == targetPackage) {
             return GameLaunchDecision.ALREADY_FOREGROUND
         }

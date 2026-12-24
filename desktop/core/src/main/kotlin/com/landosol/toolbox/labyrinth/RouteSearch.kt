@@ -375,7 +375,7 @@ class LabyrinthOpeningRouteMatcher(
         if (areas.isEmpty() || !areas.containsAll(policy.requiredAreas)) return RouteSearchResult.NoRoute
         // The production layout has the five official floor lengths. Small partial fixtures can
         // exercise the same screen when they explicitly supply six candidate map EX encounters.
-        val screenSix = current == null && areas == (1..5).toList() &&
+        val screenSix = difficulty == 5 && current == null && areas == (1..5).toList() &&
             (nodes.count { it.blockType == LabyrinthNodeTypes.EX_BATTLE } >= 6 || areas.all { area ->
                 nodes.any { it.area == area && it.column >= requireNotNull(policy.lastColumn(area)) }
             })

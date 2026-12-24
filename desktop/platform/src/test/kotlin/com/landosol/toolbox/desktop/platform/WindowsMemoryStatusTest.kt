@@ -17,6 +17,10 @@ class WindowsMemoryStatusTest {
             assertTrue(snapshot.totalPageFileBytes > 0)
             assertTrue(snapshot.availPageFileBytes in 0..snapshot.totalPageFileBytes)
             assertTrue(snapshot.availPhysicalBytes >= 0)
+            assertTrue(requireNotNull(snapshot.privateBytes) > 0)
+            assertTrue(requireNotNull(snapshot.handleCount) > 0)
+            assertTrue(requireNotNull(snapshot.directBufferBytes) >= 0)
+            assertNull(WindowsMemoryStatus.snapshot(-1)?.privateBytes)
         } else {
             assertNull(snapshot)
         }
