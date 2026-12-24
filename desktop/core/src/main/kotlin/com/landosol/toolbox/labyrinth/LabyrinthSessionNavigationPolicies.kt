@@ -874,11 +874,56 @@ internal fun labyrinthPostBossStageOnPage(
  */
 internal fun labyrinthChestResultFallbackTap(): LabyrinthFallbackTap = LabyrinthFallbackTap.BOTTOM_CENTER
 
+/** 每日 5 点自然更新弹出的「日期变更」弹窗识别结果。 */
+internal data class LabyrinthDateChangePopupObservation(
+    val titleScore: Double,
+    val confirmRect: EntryPixelRect?,
+    val confirmScore: Double,
+)
+
+/**
+ * 识别每日 5 点更新触发的「日期变更」弹窗。
+ * 标题使用四字专用模板（非通用蓝条），因此可安全优先于特别装备/移动确认/商店等底层画面。
+ */
+internal fun labyrinthDateChangePopupObservation(
+    result: LabyrinthEntryFrameResult,
+): LabyrinthDateChangePopupObservation? {
+    val dateChangeTitleScore =
+        result.observation.anchorScores[EntryAnchorId.SESSION_DATE_CHANGE_TITLE]
+    val ocrDateChange = result.shopRefreshDialog?.isDateChangePrompt == true
+    if (dateChangeTitleScore < SESSION_DATE_CHANGE_TITLE_MIN_SCORE && !ocrDateChange) {
+        return null
+    }
+    val confirmMatch = result.anchorMatches[EntryAnchorId.SESSION_DATE_CHANGE_CONFIRM]
+        ?.takeIf { it.score >= SESSION_DATE_CHANGE_CONFIRM_MIN_SCORE }
+    return LabyrinthDateChangePopupObservation(
+        titleScore = dateChangeTitleScore,
+        confirmRect = confirmMatch?.rect,
+        confirmScore = confirmMatch?.score ?: 0.0,
+    )
+}
+
+/**
+ * 路线执行阶段（entryPhaseComplete == true）若稳定回到游戏开始页或外层入口导航页，
+ * 说明游戏已因每日 5 点更新或会话断开等原因退回开始流程，可直接重启入口规划器并复用游戏开始流程。
+ * 明确排除加载页（切节点/进战也会短暂出现）及空闲黎明界主页（最终结算终态由结算域接管，且中途严禁误点出发）。
+ */
+internal fun labyrinthPostEntryReturnedToStartFlow(
+    pageState: LabyrinthEntryPageState,
+): Boolean = pageState in setOf(
+    LabyrinthEntryPageState.TITLE_WAITING_TAP,
+    LabyrinthEntryPageState.HOME_ANNOUNCEMENT,
+    LabyrinthEntryPageState.HOME,
+    LabyrinthEntryPageState.ADVENTURE,
+    LabyrinthEntryPageState.DAWN_REALM_HOME_ACTIVE,
+)
+
 /** A session popup always takes priority over the normal page classifier and route actions. */
 internal data class LabyrinthSessionBlockObservation(
     val kind: SessionBlockKind,
     val returnTitleRect: EntryPixelRect?,
     val actionLabel: String = "返回标题",
+    val isDateChange: Boolean = false,
 ) {
     val blocksNormalActions: Boolean get() = kind != SessionBlockKind.NONE
 }
@@ -887,6 +932,16 @@ internal fun labyrinthSessionBlockObservation(
     result: LabyrinthEntryFrameResult,
     classifier: SessionBlockClassifier = SessionBlockClassifier(),
 ): LabyrinthSessionBlockObservation {
+    // 每日 5 点自然更新弹出的「日期变更」使用四字专用标题模板，优先于底层一切业务弹窗，
+    // 避免正好覆盖在特别装备、移动确认或普通确认弹窗上时被下层特征截胡。
+    labyrinthDateChangePopupObservation(result)?.let { dateChange ->
+        return LabyrinthSessionBlockObservation(
+            kind = SessionBlockKind.RELOGIN_REQUIRED,
+            returnTitleRect = dateChange.confirmRect,
+            actionLabel = "确认",
+            isDateChange = true,
+        )
+    }
     // 「特别装备」的两个弹窗是本特性的新 chrome，却与这里「故意做宽」的蓝标题模板同壳：
     // 一旦某帧把它读成会话失效，自动化会去点「返回标题」并把整局丢掉。
     // 窄排除：只在观测确实给出弹窗 stage（≥0.70 的模板证据）时生效；stage 为 null 时——包括
@@ -904,17 +959,14 @@ internal fun labyrinthSessionBlockObservation(
     if (labyrinthGenericConfirmDialogRect(result) != null) {
         return LabyrinthSessionBlockObservation(SessionBlockKind.NONE, returnTitleRect = null)
     }
-    val dateChangeTitleScore =
-        result.observation.anchorScores[EntryAnchorId.SESSION_DATE_CHANGE_TITLE]
-    if (dateChangeTitleScore >= SESSION_DATE_CHANGE_TITLE_MIN_SCORE) {
-        val confirmRect = result.anchorMatches[EntryAnchorId.SESSION_DATE_CHANGE_CONFIRM]
-            ?.takeIf { it.score >= SESSION_DATE_CHANGE_CONFIRM_MIN_SCORE }
-            ?.rect
-        return LabyrinthSessionBlockObservation(
-            kind = SessionBlockKind.RELOGIN_REQUIRED,
-            returnTitleRect = confirmRect,
-            actionLabel = "确认",
-        )
+    // A pre-home download/network retry dialog can carry the 「错误提示」 title without a 「返回标题」
+    // button. Yield only when OCR positively identified DOWNLOAD_RETRY_PROMPT and 返回标题 is absent.
+    if (
+        result.entryRedundancy?.kind ==
+            com.landosol.toolbox.labyrinth.vision.LabyrinthEntryRedundancyKind.DOWNLOAD_RETRY_PROMPT &&
+        result.observation.anchorScores[EntryAnchorId.SESSION_RETURN_TITLE] < SESSION_RETURN_TITLE_MIN_SCORE
+    ) {
+        return LabyrinthSessionBlockObservation(SessionBlockKind.NONE, returnTitleRect = null)
     }
     // The shop's own dialogs (purchase confirmation / purchase complete / exit confirmation)
     // reuse the blue title bar the broad reconnect template was cut from, and a transition frame

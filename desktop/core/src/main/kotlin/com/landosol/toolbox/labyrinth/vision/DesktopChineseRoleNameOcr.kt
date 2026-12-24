@@ -4,6 +4,7 @@ import com.landosol.toolbox.desktop.shared.readSeriesColumn
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import com.landosol.toolbox.desktop.shared.DesktopBindings
+import com.landosol.toolbox.desktop.shared.OcrRecognizedBox
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -80,6 +81,18 @@ internal object DesktopChineseRoleNameOcr {
         DesktopBindings.services.ocr.submitDirectLine(bitmap.width, bitmap.height, pixels) { result ->
             callbacks.launch {
                 callback(result?.trim())
+                fireWakeup(wakeup)
+            }
+        }
+    }
+
+    fun readBoxesAsync(bitmap: NativeBitmap, callback: (List<OcrRecognizedBox>?) -> Unit) {
+        val pixels = IntArray(bitmap.width * bitmap.height)
+        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+        val wakeup = captureWakeup()
+        DesktopBindings.services.ocr.submitBoxes(bitmap.width, bitmap.height, pixels) { result ->
+            callbacks.launch {
+                callback(result)
                 fireWakeup(wakeup)
             }
         }

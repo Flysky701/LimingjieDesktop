@@ -3,10 +3,25 @@ package com.landosol.toolbox.desktop.shared
 import com.landosol.toolbox.protocol.bilibili.CaptchaChallenge
 import kotlinx.serialization.Serializable
 
+@Serializable
+data class OcrRecognizedBox(
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+    val text: String,
+    val confidence: Float,
+) {
+    val width: Int get() = right - left
+    val height: Int get() = bottom - top
+}
+
 fun interface OcrPort {
     fun submit(width: Int, height: Int, pixels: IntArray, onResult: (String?) -> Unit)
     fun submitDirectLine(width: Int, height: Int, pixels: IntArray, onResult: (String?) -> Unit) =
         submit(width, height, pixels, onResult)
+    fun submitBoxes(width: Int, height: Int, pixels: IntArray, onResult: (List<OcrRecognizedBox>?) -> Unit) =
+        onResult(null)
 }
 interface SecretProtector {
     fun protect(plaintext: ByteArray, entropy: ByteArray): ByteArray

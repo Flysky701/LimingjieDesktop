@@ -428,6 +428,8 @@ data class LabyrinthEntryFrameResult(
     val shopRefreshDialog: LabyrinthShopRefreshDialog? = null,
     /** Exact request context, attached by the session after recognition; diagnostic only. */
     val initial1088RefinementContext: com.landosol.toolbox.labyrinth.LabyrinthInitial1088RefinementContext? = null,
+    /** Pre-home entry redundancy OCR observation (download prompts, popups, cutscenes); null outside entry. */
+    val entryRedundancy: LabyrinthEntryRedundancyObservation? = null,
 )
 
 /** Keeps the dialog's IPC shape alongside the frame serializer. */

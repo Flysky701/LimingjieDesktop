@@ -19,6 +19,9 @@ import com.landosol.toolbox.labyrinth.kernel.strategy.ContextualBattleValueEstim
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeSession
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes as Node
 import com.landosol.toolbox.labyrinth.node.NodeTemplateSet
+import com.landosol.toolbox.labyrinth.vision.EntryAnchorId
+import com.landosol.toolbox.labyrinth.vision.EntryAnchorMatch
+import com.landosol.toolbox.labyrinth.vision.EntryPixelRect
 import com.landosol.toolbox.labyrinth.vision.LabyrinthArenaEvent
 import com.landosol.toolbox.labyrinth.vision.LabyrinthAnchorScores
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryFrameResult
@@ -1094,6 +1097,309 @@ class LabyrinthEntryRecognitionSessionTest {
             ),
         )
         assertEquals(live, labyrinthBattlePlanningRoster(live, remembered))
+    }
+
+    @Test fun `mid run date change popup clears transient state and reuses game start flow to resume route`() = runTest {
+        val manager = AutomationSessionManager()
+        var now = 10_000L
+        val taps = mutableListOf<com.landosol.toolbox.automation.AutomationAction>()
+        val startNode = LabyrinthMapNode(1, 1, 1, 10101L, Node.START, null, listOf(10201L), false)
+        val battleNode = LabyrinthMapNode(1, 2, 1, 10201L, Node.NORMAL_BATTLE, null, listOf(10301L), false)
+        val nextNode = LabyrinthMapNode(1, 3, 1, 10301L, Node.NORMAL_BATTLE, null, emptyList(), true)
+        val route = LabyrinthRouteJson(
+            enterId = 500, guildId = 1, difficulty = 1, attempt = 1, rerollUntilFound = false,
+            perfectStart = false, thirdBlockChoice = "", area3BossIds = emptyList(), area5BossIds = emptyList(),
+            nodes = listOf(startNode, battleNode, nextNode).map { it.toLabyrinthNodeJson() },
+            allNodes = listOf(startNode, battleNode, nextNode).map { it.toLabyrinthNodeJson() },
+        )
+        val session = LabyrinthEntryRecognitionSession(
+            sessionManager = manager,
+            captureActive = { true },
+            captureStop = {},
+            processorFactory = { { error("offline fixture") } },
+            actionExecutor = SessionBoundActionExecutor(manager) { action ->
+                taps += action
+                AutomationBackendResult.Completed
+            },
+            actionPlannerFactory = {
+                LabyrinthEntryActionPlanner(
+                    LabyrinthEntryActionPlannerConfig(
+                        stableFrames = 1,
+                        pageActionIntervalMillis = 1L,
+                        titleTapIntervalMillis = 1L,
+                        dawnRealmActionIntervalMillis = 1L,
+                    ),
+                )
+            },
+            routeLoader = { route },
+            nodeTemplateLoader = { NodeTemplateSet(emptyMap()) },
+            routeExecutionGate = { LabyrinthExecutionGateResult.Allowed(route, "offline fixture") },
+            actionScope = this,
+            clock = { now },
+        )
+        fun field(name: String) = session.javaClass.getDeclaredField(name).apply { isAccessible = true }
+        val processFrameResult = session.javaClass.declaredMethods.single {
+            it.name.substringBefore('-') == "processFrameResult"
+        }.apply { isAccessible = true }
+        fun frame(
+            state: LabyrinthEntryPageState,
+            anchors: Map<String, EntryAnchorMatch> = emptyMap(),
+            extraScores: Map<String, Double> = emptyMap(),
+        ) = LabyrinthEntryFrameResult(
+            observation = LabyrinthEntryPageObservation(
+                state = state,
+                confidence = if (state == LabyrinthEntryPageState.UNKNOWN) 0.0 else 0.95,
+                stateScores = if (state == LabyrinthEntryPageState.UNKNOWN) emptyMap() else mapOf(state to 0.95),
+                anchorScores = LabyrinthAnchorScores(anchors.mapValues { it.value.score } + extraScores),
+            ),
+            matchedFeatures = emptyList(),
+            elapsedMillis = 1L,
+            anchorMatches = anchors,
+            frameWidth = 1920,
+            frameHeight = 1080,
+        )
+        suspend fun feed(result: LabyrinthEntryFrameResult, stepMillis: Long = 250L) {
+            now += stepMillis
+            val sid = manager.current()!!.id.value
+            kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Any?> { cont ->
+                processFrameResult.invoke(session, sid, result, 1920, 1080, now, cont)
+            }
+            testScheduler.runCurrent()
+        }
+        try {
+            assertTrue(session.startAutomation(1L) is LabyrinthEntryRecognitionStartResult.Started)
+            val nodeSession = LabyrinthNodeSession().apply {
+                initialize(listOf(startNode, battleNode, nextNode), listOf(startNode, battleNode, nextNode), NodeTemplateSet(emptyMap()))
+                afterClick(battleNode.blockId)
+            }
+            field("nodeSession").set(session, nodeSession)
+            field("entryPhaseComplete").setBoolean(session, true)
+            field("specialEquipmentFlowStage").set(session, LabyrinthSpecialEquipmentFlowStage.AWAIT_MAIN_DIALOG)
+            field("relicChoiceCommitted").setBoolean(session, true)
+            field("postBossStage").set(session, LabyrinthPostBossStage.NONE)
+
+            val confirmRect = EntryPixelRect(750, 690, 415, 102)
+            val dateChange = frame(
+                LabyrinthEntryPageState.BATTLE_RESULT,
+                anchors = mapOf(EntryAnchorId.SESSION_DATE_CHANGE_CONFIRM to EntryAnchorMatch(0.92, confirmRect)),
+                extraScores = mapOf(EntryAnchorId.SESSION_DATE_CHANGE_TITLE to 0.95),
+            )
+            feed(dateChange)
+            assertEquals(0, taps.size)
+            feed(dateChange)
+            assertEquals(1, taps.size)
+            assertFalse("entry phase must reopen for game-start flow", field("entryPhaseComplete").getBoolean(session))
+            assertEquals(LabyrinthSpecialEquipmentFlowStage.INACTIVE, field("specialEquipmentFlowStage").get(session))
+            assertFalse(field("relicChoiceCommitted").getBoolean(session))
+            assertTrue(field("reentryRequiresActiveRun").getBoolean(session))
+
+            // Game returns to TITLE -> HOME -> ADVENTURE -> DAWN_REALM_HOME_ACTIVE -> NODE_SELECTION.
+            feed(frame(LabyrinthEntryPageState.TITLE_WAITING_TAP))
+            assertEquals(2, taps.size)
+            feed(frame(LabyrinthEntryPageState.HOME))
+            assertEquals(3, taps.size)
+            feed(frame(LabyrinthEntryPageState.ADVENTURE))
+            assertEquals(4, taps.size)
+            feed(frame(LabyrinthEntryPageState.DAWN_REALM_HOME_ACTIVE))
+            assertEquals(5, taps.size)
+            feed(frame(LabyrinthEntryPageState.NODE_SELECTION))
+            assertTrue("route execution must resume cleanly after relogin", field("entryPhaseComplete").getBoolean(session))
+            assertFalse(field("reentryRequiresActiveRun").getBoolean(session))
+            assertEquals(LabyrinthEntryRecognitionStatus.RUNNING, session.state.value.status)
+        } finally {
+            session.stop()
+        }
+    }
+
+    @Test fun `mid run directly observing title switches back to start flow and idle dawn home never taps fresh start`() = runTest {
+        val manager = AutomationSessionManager()
+        var now = 20_000L
+        val taps = mutableListOf<com.landosol.toolbox.automation.AutomationAction>()
+        val events = mutableListOf<LabyrinthRunTerminalEvent>()
+        val startNode = LabyrinthMapNode(1, 1, 1, 10101L, Node.START, null, listOf(10201L), false)
+        val battleNode = LabyrinthMapNode(1, 2, 1, 10201L, Node.NORMAL_BATTLE, null, emptyList(), true)
+        val route = LabyrinthRouteJson(
+            enterId = 501, guildId = 1, difficulty = 1, attempt = 1, rerollUntilFound = false,
+            perfectStart = false, thirdBlockChoice = "", area3BossIds = emptyList(), area5BossIds = emptyList(),
+            nodes = listOf(startNode, battleNode).map { it.toLabyrinthNodeJson() },
+            allNodes = listOf(startNode, battleNode).map { it.toLabyrinthNodeJson() },
+        )
+        val session = LabyrinthEntryRecognitionSession(
+            sessionManager = manager,
+            captureActive = { true },
+            captureStop = {},
+            processorFactory = { { error("offline fixture") } },
+            actionExecutor = SessionBoundActionExecutor(manager) { action ->
+                taps += action
+                AutomationBackendResult.Completed
+            },
+            actionPlannerFactory = {
+                LabyrinthEntryActionPlanner(
+                    LabyrinthEntryActionPlannerConfig(
+                        stableFrames = 1,
+                        pageActionIntervalMillis = 1L,
+                        titleTapIntervalMillis = 1L,
+                        dawnRealmActionIntervalMillis = 1L,
+                    ),
+                )
+            },
+            routeLoader = { route },
+            nodeTemplateLoader = { NodeTemplateSet(emptyMap()) },
+            routeExecutionGate = { LabyrinthExecutionGateResult.Allowed(route, "offline fixture") },
+            runTerminalListener = { events += it },
+            actionScope = this,
+            clock = { now },
+        )
+        fun field(name: String) = session.javaClass.getDeclaredField(name).apply { isAccessible = true }
+        val processFrameResult = session.javaClass.declaredMethods.single {
+            it.name.substringBefore('-') == "processFrameResult"
+        }.apply { isAccessible = true }
+        fun frame(state: LabyrinthEntryPageState) = LabyrinthEntryFrameResult(
+            observation = LabyrinthEntryPageObservation(
+                state = state,
+                confidence = 0.95,
+                stateScores = mapOf(state to 0.95),
+                anchorScores = LabyrinthAnchorScores(emptyMap()),
+            ),
+            matchedFeatures = emptyList(),
+            elapsedMillis = 1L,
+            frameWidth = 1920,
+            frameHeight = 1080,
+        )
+        suspend fun feed(state: LabyrinthEntryPageState, stepMillis: Long = 250L) {
+            now += stepMillis
+            val sid = manager.current()!!.id.value
+            kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Any?> { cont ->
+                processFrameResult.invoke(session, sid, frame(state), 1920, 1080, now, cont)
+            }
+            testScheduler.runCurrent()
+        }
+        try {
+            assertTrue(session.startAutomation(1L, "run-5am") is LabyrinthEntryRecognitionStartResult.Started)
+            val nodeSession = LabyrinthNodeSession().apply {
+                initialize(listOf(startNode, battleNode), listOf(startNode, battleNode), NodeTemplateSet(emptyMap()))
+                afterClick(battleNode.blockId)
+            }
+            field("nodeSession").set(session, nodeSession)
+            field("entryPhaseComplete").setBoolean(session, true)
+            field("postBossStage").set(session, LabyrinthPostBossStage.SCORE_RESULT)
+
+            // Two stable TITLE frames switch back to entry planner without waiting 120s.
+            feed(LabyrinthEntryPageState.TITLE_WAITING_TAP)
+            assertTrue(field("entryPhaseComplete").getBoolean(session))
+            feed(LabyrinthEntryPageState.TITLE_WAITING_TAP)
+            assertFalse(field("entryPhaseComplete").getBoolean(session))
+            assertTrue(field("reentryInterruptedInFinalSettlement").getBoolean(session))
+
+            // Entry planner walks TITLE -> HOME -> ADVENTURE -> DAWN_REALM_HOME_IDLE.
+            feed(LabyrinthEntryPageState.TITLE_WAITING_TAP)
+            feed(LabyrinthEntryPageState.HOME)
+            feed(LabyrinthEntryPageState.ADVENTURE)
+            val tapsBeforeIdle = taps.size
+            assertEquals(3, tapsBeforeIdle)
+            feed(LabyrinthEntryPageState.DAWN_REALM_HOME_IDLE)
+            testScheduler.advanceUntilIdle()
+
+            // Must complete the cleared run without tapping "出发" on DAWN_REALM_HOME_IDLE.
+            assertEquals(tapsBeforeIdle, taps.size)
+            assertTrue(events.singleOrNull() is LabyrinthRunTerminalEvent.Cleared)
+        } finally {
+            session.stop()
+        }
+    }
+
+    @Test fun `mid run non settlement reentry stops safely on idle dawn home without tapping fresh start`() = runTest {
+        val manager = AutomationSessionManager()
+        var now = 30_000L
+        val taps = mutableListOf<com.landosol.toolbox.automation.AutomationAction>()
+        val events = mutableListOf<LabyrinthRunTerminalEvent>()
+        val startNode = LabyrinthMapNode(1, 1, 1, 10101L, Node.START, null, listOf(10201L), false)
+        val battleNode = LabyrinthMapNode(1, 2, 1, 10201L, Node.NORMAL_BATTLE, null, emptyList(), true)
+        val route = LabyrinthRouteJson(
+            enterId = 502, guildId = 1, difficulty = 1, attempt = 1, rerollUntilFound = false,
+            perfectStart = false, thirdBlockChoice = "", area3BossIds = emptyList(), area5BossIds = emptyList(),
+            nodes = listOf(startNode, battleNode).map { it.toLabyrinthNodeJson() },
+            allNodes = listOf(startNode, battleNode).map { it.toLabyrinthNodeJson() },
+        )
+        val session = LabyrinthEntryRecognitionSession(
+            sessionManager = manager,
+            captureActive = { true },
+            captureStop = {},
+            processorFactory = { { error("offline fixture") } },
+            actionExecutor = SessionBoundActionExecutor(manager) { action ->
+                taps += action
+                AutomationBackendResult.Completed
+            },
+            actionPlannerFactory = {
+                LabyrinthEntryActionPlanner(
+                    LabyrinthEntryActionPlannerConfig(
+                        stableFrames = 1,
+                        pageActionIntervalMillis = 1L,
+                        titleTapIntervalMillis = 1L,
+                        dawnRealmActionIntervalMillis = 1L,
+                    ),
+                )
+            },
+            routeLoader = { route },
+            nodeTemplateLoader = { NodeTemplateSet(emptyMap()) },
+            routeExecutionGate = { LabyrinthExecutionGateResult.Allowed(route, "offline fixture") },
+            runTerminalListener = { events += it },
+            actionScope = this,
+            clock = { now },
+        )
+        fun field(name: String) = session.javaClass.getDeclaredField(name).apply { isAccessible = true }
+        val processFrameResult = session.javaClass.declaredMethods.single {
+            it.name.substringBefore('-') == "processFrameResult"
+        }.apply { isAccessible = true }
+        fun frame(state: LabyrinthEntryPageState) = LabyrinthEntryFrameResult(
+            observation = LabyrinthEntryPageObservation(
+                state = state,
+                confidence = 0.95,
+                stateScores = mapOf(state to 0.95),
+                anchorScores = LabyrinthAnchorScores(emptyMap()),
+            ),
+            matchedFeatures = emptyList(),
+            elapsedMillis = 1L,
+            frameWidth = 1920,
+            frameHeight = 1080,
+        )
+        suspend fun feed(state: LabyrinthEntryPageState, stepMillis: Long = 250L) {
+            now += stepMillis
+            val sid = manager.current()!!.id.value
+            kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Any?> { cont ->
+                processFrameResult.invoke(session, sid, frame(state), 1920, 1080, now, cont)
+            }
+            testScheduler.runCurrent()
+        }
+        try {
+            assertTrue(session.startAutomation(1L, "run-5am-gone") is LabyrinthEntryRecognitionStartResult.Started)
+            val nodeSession = LabyrinthNodeSession().apply {
+                initialize(listOf(startNode, battleNode), listOf(startNode, battleNode), NodeTemplateSet(emptyMap()))
+                afterClick(battleNode.blockId)
+            }
+            field("nodeSession").set(session, nodeSession)
+            field("entryPhaseComplete").setBoolean(session, true)
+            field("postBossStage").set(session, LabyrinthPostBossStage.NONE)
+
+            feed(LabyrinthEntryPageState.TITLE_WAITING_TAP)
+            feed(LabyrinthEntryPageState.TITLE_WAITING_TAP)
+            assertFalse(field("entryPhaseComplete").getBoolean(session))
+
+            feed(LabyrinthEntryPageState.TITLE_WAITING_TAP)
+            feed(LabyrinthEntryPageState.HOME)
+            feed(LabyrinthEntryPageState.ADVENTURE)
+            val tapsBeforeIdle = taps.size
+            assertEquals(3, tapsBeforeIdle)
+            feed(LabyrinthEntryPageState.DAWN_REALM_HOME_IDLE)
+            testScheduler.advanceUntilIdle()
+
+            // Must stop safely without tapping "出发" and without falsely marking the run cleared.
+            assertEquals(tapsBeforeIdle, taps.size)
+            assertTrue(events.singleOrNull() is LabyrinthRunTerminalEvent.FatalUnknown)
+            assertTrue(session.state.value.message.orEmpty().contains("黎明界处于出发页"))
+        } finally {
+            session.stop()
+        }
     }
 
     private suspend fun settle() = withContext(Dispatchers.Default) { delay(200L) }

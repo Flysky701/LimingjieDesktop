@@ -27,6 +27,8 @@ class SessionExpiryFrameTracker {
     @Volatile
     private var errorPromptTextDetected: Boolean = false
     @Volatile
+    private var dateChangePromptTextDetected: Boolean = false
+    @Volatile
     private var width: Int = 0
     @Volatile
     private var height: Int = 0
@@ -40,6 +42,7 @@ class SessionExpiryFrameTracker {
         battleEndConfirmationPoint = result.battleEndConfirmation?.advanceButtonRect?.let(::centre)
         nodeMoveConfirmationPoint = result.nodeMoveConfirmation?.confirmButtonRect?.let(::centre)
         errorPromptTextDetected = result.shopRefreshDialog?.isErrorPrompt == true
+        dateChangePromptTextDetected = result.shopRefreshDialog?.isDateChangePrompt == true
     }
 
     fun reset() {
@@ -50,6 +53,7 @@ class SessionExpiryFrameTracker {
         battleEndConfirmationPoint = null
         nodeMoveConfirmationPoint = null
         errorPromptTextDetected = false
+        dateChangePromptTextDetected = false
         width = 0
         height = 0
     }
@@ -102,20 +106,37 @@ class SessionExpiryFrameTracker {
 
     val frameSize: Pair<Int, Int> get() = width to height
 
+    /** 每日 5 点自然更新弹出的「日期变更」弹窗是否可见。 */
+    val dateChangePopupVisible: Boolean
+        get() = dateChangePromptTextDetected ||
+            (scores[EntryAnchorId.SESSION_DATE_CHANGE_TITLE] ?: 0.0) >= DATE_CHANGE_TITLE_MIN_SCORE
+
     private val explicitSessionErrorPopup: Boolean
         get() = errorPromptTextDetected ||
+            dateChangePopupVisible ||
             (scores[EntryAnchorId.SESSION_RETURN_TITLE] ?: 0.0) >= ANCHOR_ACTION_MIN_SCORE
 
     /**
-     * 「错误提示」弹窗出现：标题条锚点达到置信度门槛，或 OCR 读到错误提示文案。
+     * 「错误提示」或「日期变更」弹窗出现：标题条锚点达到置信度门槛，或 OCR 读到对应提示文案。
      *
      * 「结束确认」和地图上的双按钮确认框也可能命中蓝色标题条。
      * 弹窗使背景变暗时，确认框仍可识别，而底层页面可能被判为 UNKNOWN。
      */
     val popupVisible: Boolean
-        get() = battleEndConfirmationPoint == null &&
-            (nodeMoveConfirmationPoint == null || explicitSessionErrorPopup) &&
-            ((scores[EntryAnchorId.SESSION_ERROR_TITLE] ?: 0.0) >= POPUP_MIN_SCORE || errorPromptTextDetected)
+        get() = dateChangePopupVisible ||
+            (
+                battleEndConfirmationPoint == null &&
+                    (nodeMoveConfirmationPoint == null || explicitSessionErrorPopup) &&
+                    ((scores[EntryAnchorId.SESSION_ERROR_TITLE] ?: 0.0) >= POPUP_MIN_SCORE || errorPromptTextDetected)
+                )
+
+    /** 弹窗确认按钮的帧空间中心点：日期变更弹窗优先用「确认」，否则用「返回标题」。 */
+    val sessionConfirmAnchorPoint: ScreenPoint?
+        get() = if (dateChangePopupVisible) {
+            anchorCenter(EntryAnchorId.SESSION_DATE_CHANGE_CONFIRM, DATE_CHANGE_CONFIRM_MIN_SCORE)
+        } else {
+            anchorCenter(EntryAnchorId.SESSION_RETURN_TITLE)
+        }
 
     /** 已回到标题页（点击屏幕开始游戏） */
     val titleReached: Boolean
@@ -143,6 +164,8 @@ class SessionExpiryFrameTracker {
     private companion object {
         const val POPUP_MIN_SCORE = 0.55
         const val ANCHOR_ACTION_MIN_SCORE = 0.45
+        const val DATE_CHANGE_TITLE_MIN_SCORE = 0.72
+        const val DATE_CHANGE_CONFIRM_MIN_SCORE = 0.55
         /** Trigger taps are unconditional network actions; demand a clearly matched template. */
         const val TRIGGER_MIN_SCORE = 0.70
     }

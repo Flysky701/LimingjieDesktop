@@ -1668,6 +1668,11 @@ class LabyrinthEntryRecognitionSession(
     private var sessionReturnTitleAttempts = 0
     @Volatile
     private var lastSessionReturnTitleActionAt = Long.MIN_VALUE
+    private var returnedToStartPage: LabyrinthEntryPageState? = null
+    private var returnedToStartPageFrames: Int = 0
+    private var returnedToStartPageSince: Long = Long.MIN_VALUE
+    private var reentryRequiresActiveRun: Boolean = false
+    private var reentryInterruptedInFinalSettlement: Boolean = false
 
     suspend fun start(
         dryRun: Boolean = true, accountId: Long? = null, runId: String? = null,
@@ -2281,6 +2286,17 @@ class LabyrinthEntryRecognitionSession(
 
     fun isShopRefreshPending(): Boolean = shopDomain.refreshOwnsWallet()
 
+    fun isEntryRedundancyOcrEligible(result: LabyrinthEntryFrameResult): Boolean {
+        if (_state.value.dryRun || entryPhaseComplete || activeSessionId == null || _state.value.paused) return false
+        return synchronized(actionPlannerLock) {
+            actionPlanner?.isEntryRedundancyOcrEligible(result.observation.state, clock()) == true
+        }
+    }
+
+    fun entryActionGeneration(): Long = synchronized(actionPlannerLock) {
+        actionPlanner?.actionGeneration() ?: 0L
+    }
+
     private fun balancedRequestCurrent(request: LabyrinthBalancedVisionContext.RequestSnapshot): Boolean =
         request.lifecycleEpoch == lifecycleEpoch.get() && request.sceneEpoch == balancedSceneEpoch &&
             request.finalBossOnly == (nodeSession?.directFinalBossTarget() != null) &&
@@ -2759,6 +2775,7 @@ class LabyrinthEntryRecognitionSession(
                 dryRun = current.dryRun,
             )
         ) {
+            resetReturnedToStartTracking()
             nodeActionEvidence.invalidate()
             resetPendingNodeClickStability()
             nodeConflictRecovery.reset()
@@ -2768,6 +2785,11 @@ class LabyrinthEntryRecognitionSession(
             rewardTail.revokeFrameAction("session_blocked")
             shopDomain.revoke("session_blocked")
             settlementDomain.invalidateTap("session_blocked")
+            return
+        }
+        if (!current.dryRun && entryPhaseComplete &&
+            handlePostEntryReturnedToStartFlow(sessionId, pageState, timestampMillis)
+        ) {
             return
         }
         if (pageState == LabyrinthEntryPageState.NODE_SELECTION || skipRoleRewardJoinedRecognition &&
@@ -2787,6 +2809,8 @@ class LabyrinthEntryRecognitionSession(
             // Do not let the opening invitation planner interpret that CHARACTER_JOINED page.
             entryPhaseComplete = true
             existingRunResumeHandoffArmed = false
+            reentryRequiresActiveRun = false
+            reentryInterruptedInFinalSettlement = false
             roleRewardBatchActive = true
             if (pageState == LabyrinthEntryPageState.CHARACTER_JOINED) {
                 roleRewardJoinedSequenceStarted = true
@@ -3238,7 +3262,8 @@ class LabyrinthEntryRecognitionSession(
             return
         }
         mirrorSessionRecovery()
-        traceAction("会话失效：$actionLabel")
+        val actionTag = if (evaluation.isDateChange) "每日更新：$actionLabel" else "会话失效：$actionLabel"
+        traceAction(actionTag)
         val tap = AutomationAction.Tap(ScreenPoint(rect.left + rect.width / 2f, rect.top + rect.height / 2f))
         launchKernelInput(permit, onSuppressed = {
             if (recoveryDomain.recordReturnTitleReceipt(dispatch, AutomationActionResult.Paused, suppressed = true) != null) {
@@ -3256,8 +3281,12 @@ class LabyrinthEntryRecognitionSession(
                         val current = _state.value
                         _state.value = current.copy(
                             actionCount = current.actionCount + 1,
-                            lastActionLabel = "会话失效：$actionLabel",
-                            message = "已点击$actionLabel，等待标题页后重新登录",
+                            lastActionLabel = actionTag,
+                            message = if (evaluation.isDateChange) {
+                                "已点击每日更新（日期变更）$actionLabel，等待回到开始页面复用启动流程"
+                            } else {
+                                "已点击$actionLabel，等待标题页后重新登录"
+                            },
                         )
                         overlayCoordinator.update(sessionId, buildOverlayPresentation(sessionId))
                     }
@@ -3283,10 +3312,67 @@ class LabyrinthEntryRecognitionSession(
         relicStackLedger.cancel(relicId)
     }
 
+    private fun resetReturnedToStartTracking() {
+        returnedToStartPage = null
+        returnedToStartPageFrames = 0
+        returnedToStartPageSince = Long.MIN_VALUE
+    }
+
+    /**
+     * 路线执行期间（例如 5 点日更弹窗后已回到标题页，或弹窗在识别前已被关闭）若稳定观测到游戏回到
+     * 开始页或外层导航页，自动重启入口流程并复用 [LabyrinthEntryActionPlanner] 重新进入当前对局。
+     */
+    private fun handlePostEntryReturnedToStartFlow(
+        sessionId: AutomationSessionId,
+        pageState: LabyrinthEntryPageState,
+        timestampMillis: Long,
+    ): Boolean {
+        if (!labyrinthPostEntryReturnedToStartFlow(pageState)) {
+            resetReturnedToStartTracking()
+            return false
+        }
+        if (returnedToStartPage != pageState) {
+            returnedToStartPage = pageState
+            returnedToStartPageFrames = 1
+            returnedToStartPageSince = timestampMillis
+        } else {
+            returnedToStartPageFrames++
+        }
+        val elapsed = (timestampMillis - returnedToStartPageSince).coerceAtLeast(0L)
+        if (
+            returnedToStartPageFrames < RETURNED_TO_START_FLOW_STABLE_FRAMES ||
+            elapsed < LABYRINTH_ADB_FRAME_INTERVAL_MILLIS
+        ) {
+            publishSessionRecoveryMessage(
+                sessionId,
+                "检测到游戏回到开始/入口页面（${pageState.name}），正在确认后复用启动流程",
+            )
+            return true
+        }
+        nodeLog("post-entry-returned-to-start-flow page=${pageState.name} frames=$returnedToStartPageFrames；重启入口流程")
+        restartEntryNavigationAfterSessionError()
+        publishSessionRecoveryMessage(
+            sessionId,
+            "检测到游戏回到开始/入口页面（${pageState.name}），已切回游戏开始流程重新进入",
+        )
+        return true
+    }
+
     /** Restart login/entry navigation while retaining any already-loaded route progress. */
     private fun restartEntryNavigationAfterSessionError() {
+        val wasInFinalSettlement = postBossStage != LabyrinthPostBossStage.NONE || reentryInterruptedInFinalSettlement
+        val wasPastOpening = reentryRequiresActiveRun ||
+            wasInFinalSettlement ||
+            labyrinthRouteHasPassedOpening(
+                nodeSession?.getState(),
+                hasNodeTransition = pendingNodeTransition != null || activeNodeType != null,
+            )
+        reentryInterruptedInFinalSettlement = wasInFinalSettlement
+        reentryRequiresActiveRun = wasPastOpening
+        resetReturnedToStartTracking()
         resetKernelRoute("entry_navigation_restarted")
         kernelBundle.resetForEntryRestart()
+        mirrorSettlementProgress()
         lastPublishedShopPathBTarget = null
         invalidateEventPermission("entry_navigation_restarted")
         nodeActionEvidence.reset()
@@ -3295,6 +3381,19 @@ class LabyrinthEntryRecognitionSession(
         nodeConflictRecovery.reset()
         resetBattleWait()
         resetExEncounter()
+        resetSpecialEquipmentRound()
+        resetBattleTeamExecutionTracking()
+        pendingBattleTeamAction = null
+        bossSwitchRecoveryPending = false
+        battleTeamActionUnconfirmedAttempts = 0
+        battleTeamActionStopReason = null
+        battleTeamPageStallSince = Long.MIN_VALUE
+        battleTeamForegroundPausedAt = Long.MIN_VALUE
+        bossEditorTeamIndex = null
+        pendingBossTeamAdvance = null
+        bossEditorBlocked = false
+        bossEditorPreparationStage = LabyrinthBossEditorPreparationStage.INACTIVE
+        preparedBossFirstTeamIds = emptyList()
         pendingLedgerUnit = null
         pendingLedgerChoice = null
         ledgerPurchase = null
@@ -3303,6 +3402,18 @@ class LabyrinthEntryRecognitionSession(
         shadowBattleRecorder.reset()
         plannedShopImprintIsChoice = null
         plannedShopImprintIsFestival = null
+        pendingRelicSelection = null
+        relicChoiceCommitted = false
+        relicChoiceCommittedAt = Long.MIN_VALUE
+        relicChoiceCommitAttempts = 0
+        relicDetailHoldSince = Long.MIN_VALUE
+        nodeMoveConfirmationInFlightBlockId = null
+        confirmedNodeEntryReceipt = null
+        resetEventChoiceCommit()
+        eventFreeRoleBlockedSince = Long.MIN_VALUE
+        pendingEventFreeRoleConfirmIds = emptyList()
+        freeRoleJoinedAccountedIds = emptySet()
+        joinedPopup.reset()
         entryPhaseComplete = false
         resetPendingNodeClickStability()
         resetStrongRouteTargetBinding()
@@ -3343,6 +3454,12 @@ class LabyrinthEntryRecognitionSession(
         lastBattleTeamRecommendationKey = null
         lastBattleTeamRecommendationLog = null
         lastBattleTeamSelectionPlanLog = null
+        if (balancedMode) {
+            balancedSceneEpoch++
+            balancedPositivePage = null
+            balancedPendingPositivePage = null
+            invalidateBalancedPlanning()
+        }
         _state.value = _state.value.copy(
             combatContext = null,
             battleTeamRecommendation = null,
@@ -3355,6 +3472,7 @@ class LabyrinthEntryRecognitionSession(
     }
 
     private fun createActionPlanner(): LabyrinthEntryActionPlanner = actionPlannerFactory().also { planner ->
+        planner.setAllowFreshDawnStart(!reentryRequiresActiveRun)
         planner.configureOpeningRoster(
             guildId = validatedRoute?.guildId,
             openingRosters = configuredOpeningRosters,
@@ -5720,6 +5838,7 @@ class LabyrinthEntryRecognitionSession(
                 anchorMatches = result.anchorMatches,
                 openingCharacterMatches = result.openingCharacterMatches,
                 openingCharacterSelection = result.openingCharacterSelection,
+                entryRedundancy = result.entryRedundancy,
             )
         }
         when (decision) {
@@ -5740,7 +5859,20 @@ class LabyrinthEntryRecognitionSession(
                 dispatchAction(sessionId, decision)
             }
             is LabyrinthEntryActionDecision.Complete ->
-                if (!nodeExecutionConfigured() && labyrinthCompletionWaitsWithoutRoute(decision.state)) {
+                if (decision.state == LabyrinthEntryPageState.DAWN_REALM_HOME_IDLE && reentryRequiresActiveRun) {
+                    val settled = reentryInterruptedInFinalSettlement
+                    reentryRequiresActiveRun = false
+                    reentryInterruptedInFinalSettlement = false
+                    if (settled) {
+                        nodeLog("reentry-after-final-settlement observed idle dawn home; completing cleared run")
+                        markRunCleared(sessionId)
+                    } else {
+                        finishFromPlanner(
+                            sessionId,
+                            "重新登录后原对局已不在进行中（黎明界处于出发页），已停止以免误开新局",
+                        )
+                    }
+                } else if (!nodeExecutionConfigured() && labyrinthCompletionWaitsWithoutRoute(decision.state)) {
                     // The run-clear settlement chain is owned by route execution. Without a
                     // configured route there is nobody to drive it, but stopping on the score
                     // page abandons a finished run mid-settlement. Stay put and say so.
@@ -5754,6 +5886,8 @@ class LabyrinthEntryRecognitionSession(
                         allowInitial1088GeometryRefinement(), timestampMillis)
                     entryPhaseComplete = true
                     existingRunResumeHandoffArmed = false
+                    reentryRequiresActiveRun = false
+                    reentryInterruptedInFinalSettlement = false
                     _state.value = _state.value.copy(
                         message = if (decision.state == LabyrinthEntryPageState.NODE_SELECTION) {
                             "入口流程完成，开始按已保存路线执行"
@@ -10458,6 +10592,9 @@ class LabyrinthEntryRecognitionSession(
                 scoreTargetStatus = if (preserveScoreTargetStatus) current.scoreTargetStatus else null,
             )
         }
+        resetReturnedToStartTracking()
+        reentryRequiresActiveRun = false
+        reentryInterruptedInFinalSettlement = false
         resetSessionRecoveryTracking()
     }
 
@@ -12860,6 +12997,7 @@ class LabyrinthEntryRecognitionSession(
         const val POST_ENTRY_SELECTION_MIN_SCORE = 0.45
         const val POST_ENTRY_ANCHOR_MIN_SCORE = 0.45
         const val SESSION_BLOCK_STABLE_FRAMES = 2
+        const val RETURNED_TO_START_FLOW_STABLE_FRAMES = 2
         const val SESSION_RETURN_TITLE_ACTION_INTERVAL_MILLIS = 1_500L
         const val EVENT_FREE_ROLE_INVITE_DISABLED_MIN_SCORE = 0.72
         const val MAX_SESSION_RETURN_TITLE_ATTEMPTS = 6

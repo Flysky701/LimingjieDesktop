@@ -7,11 +7,14 @@ import com.landosol.toolbox.automation.PixelSize
 import com.landosol.toolbox.automation.ScreenPoint
 import com.landosol.toolbox.labyrinth.vision.EntryAnchorId
 import com.landosol.toolbox.labyrinth.vision.EntryAnchorMatch
+import com.landosol.toolbox.labyrinth.vision.EntryPixelRect
 import com.landosol.toolbox.labyrinth.vision.LabyrinthAnchorScores
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleCharacterMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleTeamObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleTeamRecognitionState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
+import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryRedundancyKind
+import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryRedundancyObservation
 
 data class LabyrinthEntryActionPlannerConfig(
     val stableFrames: Int = 2,
@@ -26,12 +29,26 @@ data class LabyrinthEntryActionPlannerConfig(
     val dawnRealmActionIntervalMillis: Long = 8_000L,
     val preAnnouncementClickIntervalMillis: Long = 900L,
     val maxPageActionAttempts: Int = 3,
+    /** 每日 5 点自然更新后登录常连续弹出多条活动/系统公告，允许更宽的连续关闭上限。 */
+    val maxAnnouncementCloseAttempts: Int = maxOf(maxPageActionAttempts, 8),
     /**
      * Aligned with [preAnnouncementTimeoutMillis] / [preAnnouncementClickIntervalMillis] so slow
      * pre-home loading does not exhaust click count at ~27s before the 45s timeout budget.
      */
     val maxPreAnnouncementClicks: Int = 50,
     val preAnnouncementTimeoutMillis: Long = 45_000L,
+    /** Interval between OCR-guided pre-home redundancy clicks (download/popup/cutscene). */
+    val entryRedundancyActionIntervalMillis: Long = 1_200L,
+    /** Same OCR button target repeat limit before suppressing it as unresponsive. */
+    val maxSameRedundancyTargetAttempts: Int = 4,
+    /** Total OCR-guided pre-home redundancy clicks allowed before reaching Adventure. */
+    val maxEntryRedundancyActions: Int = 30,
+    /** Continuous UNKNOWN + NO_ACTIONABLE_BUTTON wait after announcement/home before fallback tap. */
+    val postAnnouncementFallbackDelayMillis: Long = 4_000L,
+    /** Stall ceiling when an active download shows no progress change. */
+    val downloadStallTimeoutMillis: Long = 120_000L,
+    /** Cumulative download wait ceiling excluded from [totalTimeoutMillis]. */
+    val maxDownloadTotalMillis: Long = 600_000L,
     val characterSelectionClickIntervalMillis: Long = 2_000L,
     val openingSelectionFeedbackTimeoutMillis: Long = 3_000L,
     /** Stable roster frames that must agree the tapped card is still unselected before stopping. */
@@ -60,8 +77,15 @@ data class LabyrinthEntryActionPlannerConfig(
         require(dawnRealmActionIntervalMillis > 0)
         require(preAnnouncementClickIntervalMillis > 0)
         require(maxPageActionAttempts > 0)
+        require(maxAnnouncementCloseAttempts >= maxPageActionAttempts)
         require(maxPreAnnouncementClicks > 0)
         require(preAnnouncementTimeoutMillis > 0)
+        require(entryRedundancyActionIntervalMillis > 0)
+        require(maxSameRedundancyTargetAttempts > 0)
+        require(maxEntryRedundancyActions > 0)
+        require(postAnnouncementFallbackDelayMillis >= 0)
+        require(downloadStallTimeoutMillis > 0)
+        require(maxDownloadTotalMillis >= downloadStallTimeoutMillis)
         require(preAnnouncementLoadingTimeoutMillis >= preAnnouncementTimeoutMillis)
         require(characterSelectionClickIntervalMillis > 0)
         require(openingSelectionFeedbackTimeoutMillis > 0)
@@ -84,6 +108,10 @@ data class LabyrinthEntryActionPlannerConfig(
 enum class LabyrinthEntryActionKind {
     TITLE_CONTINUE,
     PRE_ANNOUNCEMENT_CONTINUE,
+    CONFIRM_DATA_DOWNLOAD,
+    DISMISS_PRE_HOME_DIALOG,
+    SKIP_PRE_HOME_CUTSCENE,
+    OPEN_ADVENTURE_FROM_REDUNDANCY,
     CLOSE_ANNOUNCEMENT,
     OPEN_ADVENTURE,
     OPEN_DAWN_REALM,
@@ -120,6 +148,22 @@ class LabyrinthEntryActionPlanner(
     private var preAnnouncementArmed = false
     private var preAnnouncementStartedAt = Long.MIN_VALUE
     private var preAnnouncementLoadingSince = Long.MIN_VALUE
+    private var preHomeRedundancyArmed = true
+    private var entryRedundancyActions = 0
+    private var entryActionGeneration = 0L
+    private var lastConsumedRedundancyEvidenceId = 0L
+    private var lastRedundancyTargetKey: String? = null
+    private var sameRedundancyTargetAttempts = 0
+    private val suppressedRedundancyTargetKeys = linkedSetOf<String>()
+    private val downloadNoVoiceTappedSignatures = linkedSetOf<String>()
+    private var lastDangerousBlockLabel: String? = null
+    private var downloadWaitActive = false
+    private var downloadLastTickAt = Long.MIN_VALUE
+    private var downloadLastProgressAt = Long.MIN_VALUE
+    private var lastDownloadProgressText: String? = null
+    private var accumulatedDownloadWaitMillis = 0L
+    private var postAnnouncementUnknownSince = Long.MIN_VALUE
+    private var fallbackTapCount = 0
     private var lastState: LabyrinthEntryPageState? = null
     private var stableFrameCount = 0
     private var attemptsForState = 0
@@ -135,6 +179,7 @@ class LabyrinthEntryActionPlanner(
     private var openingRosterCompleted = false
     private var resumedExistingRun = false
     private var preLabyrinthObserved = false
+    private var allowFreshDawnStart = true
     private var openingRosterPolicy: LabyrinthOpeningRosterPolicy? = null
     private val selectedOpeningCharacterIds = linkedSetOf<String>()
     private var pendingOpeningCharacterId: String? = null
@@ -155,6 +200,22 @@ class LabyrinthEntryActionPlanner(
         preAnnouncementArmed = false
         preAnnouncementStartedAt = Long.MIN_VALUE
         preAnnouncementLoadingSince = Long.MIN_VALUE
+        preHomeRedundancyArmed = true
+        entryRedundancyActions = 0
+        entryActionGeneration = 0L
+        lastConsumedRedundancyEvidenceId = 0L
+        lastRedundancyTargetKey = null
+        sameRedundancyTargetAttempts = 0
+        suppressedRedundancyTargetKeys.clear()
+        downloadNoVoiceTappedSignatures.clear()
+        lastDangerousBlockLabel = null
+        downloadWaitActive = false
+        downloadLastTickAt = Long.MIN_VALUE
+        downloadLastProgressAt = Long.MIN_VALUE
+        lastDownloadProgressText = null
+        accumulatedDownloadWaitMillis = 0L
+        postAnnouncementUnknownSince = Long.MIN_VALUE
+        fallbackTapCount = 0
         lastState = null
         lastNonUnknownState = null
         stableFrameCount = 0
@@ -179,6 +240,10 @@ class LabyrinthEntryActionPlanner(
         pendingOpeningStableFramesSeen = 0
         openingRosterScrollAttempts = 0
         openingRosterBottomMissFrames = 0
+    }
+
+    fun setAllowFreshDawnStart(allowed: Boolean) {
+        allowFreshDawnStart = allowed
     }
 
     fun configureOpeningRoster(
@@ -210,6 +275,38 @@ class LabyrinthEntryActionPlanner(
 
     fun pendingInitialCharacterId(): String? = pendingOpeningCharacterId
 
+    fun isDownloadInProgress(): Boolean = downloadWaitActive
+
+    fun lastActionTimestampMillis(): Long = lastActionAt
+
+    fun actionGeneration(): Long = entryActionGeneration
+
+    fun isEntryRedundancyActive(): Boolean = preHomeRedundancyArmed && !characterAcquisitionActive
+
+    /**
+     * Whether full-frame pre-home OCR inspection is worthwhile on [state] right now.
+     *
+     * Keeps the happy path free of OCR: normal Title / Announcement / Home frames never submit
+     * OCR unless a click did not advance them, and once Adventure / Labyrinth is reached this
+     * returns false permanently for the session.
+     */
+    fun isEntryRedundancyOcrEligible(state: LabyrinthEntryPageState, nowMillis: Long): Boolean {
+        if (!preHomeRedundancyArmed || characterAcquisitionActive) return false
+        return when (state) {
+            LabyrinthEntryPageState.UNKNOWN -> true
+            LabyrinthEntryPageState.GAME_LOADING_PROGRESS,
+            LabyrinthEntryPageState.PRE_HOME_DATA_LOADING,
+            -> downloadWaitActive ||
+                (preAnnouncementLoadingSince != Long.MIN_VALUE &&
+                    (nowMillis - preAnnouncementLoadingSince).coerceAtLeast(0L) >= LOADING_OCR_INSPECT_DELAY_MILLIS)
+            LabyrinthEntryPageState.TITLE_WAITING_TAP,
+            LabyrinthEntryPageState.HOME_ANNOUNCEMENT,
+            LabyrinthEntryPageState.HOME,
+            -> lastNonUnknownState == state && attemptsForState >= 1
+            else -> false
+        }
+    }
+
     fun decide(
         state: LabyrinthEntryPageState,
         frameWidth: Int,
@@ -219,6 +316,7 @@ class LabyrinthEntryActionPlanner(
         anchorMatches: Map<String, EntryAnchorMatch> = emptyMap(),
         openingCharacterMatches: List<LabyrinthBattleCharacterMatch> = emptyList(),
         openingCharacterSelection: LabyrinthBattleTeamObservation? = null,
+        entryRedundancy: LabyrinthEntryRedundancyObservation? = null,
     ): LabyrinthEntryActionDecision {
         if (startedAt == Long.MIN_VALUE) start(nowMillis)
         // 人工选人不应消耗入口总超时；选满后由程序确认邀请并继续角色获得流程。
@@ -233,14 +331,34 @@ class LabyrinthEntryActionPlanner(
         if (state in PRE_LABYRINTH_STATES) {
             preLabyrinthObserved = true
         }
+        if (preHomeRedundancyArmed && entryRedundancy?.kind in PRE_LABYRINTH_REDUNDANCY_KINDS) {
+            preLabyrinthObserved = true
+            preAnnouncementArmed = true
+        }
         if (state == LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION) {
             openingRosterStarted = true
         }
-        if (nowMillis - startedAt > config.totalTimeoutMillis) {
-            return LabyrinthEntryActionDecision.Stop("入口流程超过总超时")
-        }
+
         val previousState = lastState
         observe(state, nowMillis)
+
+        // Active game data downloads pause the normal 120s entry ceiling, bounded by stall and
+        // cumulative download caps so slow updates do not abort healthy logins.
+        if (preHomeRedundancyArmed &&
+            !characterAcquisitionActive &&
+            state in ENTRY_REDUNDANCY_HOST_STATES &&
+            entryRedundancy?.kind == LabyrinthEntryRedundancyKind.DOWNLOAD_IN_PROGRESS
+        ) {
+            return handleActiveDownloadWait(entryRedundancy, nowMillis)
+        } else {
+            finishActiveDownloadWaitIfNeeded()
+        }
+
+        val effectiveElapsed = (nowMillis - startedAt - accumulatedDownloadWaitMillis).coerceAtLeast(0L)
+        if (effectiveElapsed > config.totalTimeoutMillis) {
+            val blockSuffix = lastDangerousBlockLabel?.let { "（最近阻塞：$it）" }.orEmpty()
+            return LabyrinthEntryActionDecision.Stop("入口流程超过总超时$blockSuffix")
+        }
         if (
             state == LabyrinthEntryPageState.NODE_SELECTION &&
             !openingRosterStarted &&
@@ -260,6 +378,18 @@ class LabyrinthEntryActionPlanner(
         // announcement flash before a daily/login overlay cannot strand the flow in permanent Wait.
         if (state in POST_PRE_ANNOUNCEMENT_STATES && stableFrameCount >= config.stableFrames) {
             clearPreAnnouncementTracking()
+        }
+        // Permanently disarm OCR pre-home redundancy once Adventure or any Labyrinth page is stable.
+        if (state in LABYRINTH_DISARM_REDUNDANCY_STATES && stableFrameCount >= config.stableFrames) {
+            disarmPreHomeRedundancy()
+        }
+        if (state != LabyrinthEntryPageState.UNKNOWN) {
+            postAnnouncementUnknownSince = Long.MIN_VALUE
+        }
+        if (preHomeRedundancyArmed && entryRedundancy != null && state != LabyrinthEntryPageState.UNKNOWN) {
+            planOverlayRedundancyOnKnownPage(state, entryRedundancy, nowMillis, frameWidth, frameHeight)?.let {
+                return it
+            }
         }
         return when (state) {
             LabyrinthEntryPageState.TITLE_WAITING_TAP -> planPageAction(
@@ -286,7 +416,7 @@ class LabyrinthEntryActionPlanner(
 
             LabyrinthEntryPageState.UNKNOWN -> {
                 preAnnouncementLoadingSince = Long.MIN_VALUE
-                planPreAnnouncementClick(nowMillis, frameWidth, frameHeight)
+                planUnknownPreHome(entryRedundancy, nowMillis, frameWidth, frameHeight)
             }
 
             LabyrinthEntryPageState.HOME_ANNOUNCEMENT -> {
@@ -297,6 +427,7 @@ class LabyrinthEntryActionPlanner(
                     LabyrinthEntryActionKind.CLOSE_ANNOUNCEMENT,
                     "关闭主页公告",
                     ANNOUNCEMENT_CLOSE,
+                    maxAttempts = config.maxAnnouncementCloseAttempts,
                     anchorMatches = anchorMatches,
                     anchorIds = listOf(EntryAnchorId.ANNOUNCEMENT_CLOSE),
                 )
@@ -324,17 +455,28 @@ class LabyrinthEntryActionPlanner(
                 anchorIds = listOf(EntryAnchorId.LABYRINTH_ENTRY),
             )
 
-            LabyrinthEntryPageState.DAWN_REALM_HOME_IDLE -> planPageAction(
-                nowMillis,
-                frameWidth,
-                frameHeight,
-                LabyrinthEntryActionKind.START_DAWN_REALM,
-                "点击出发",
-                DAWN_REALM_START,
-                config.dawnRealmActionIntervalMillis,
-                anchorMatches = anchorMatches,
-                anchorIds = listOf(EntryAnchorId.DAWN_START, EntryAnchorId.DAWN_START_STANDARD),
-            )
+            LabyrinthEntryPageState.DAWN_REALM_HOME_IDLE -> if (!allowFreshDawnStart) {
+                if (stableFrameCount < config.stableFrames) {
+                    LabyrinthEntryActionDecision.Wait("等待黎明界主页稳定")
+                } else {
+                    LabyrinthEntryActionDecision.Complete(
+                        state,
+                        "重新登录后黎明界处于出发页（当前无进行中的挑战），交由会话层安全收口",
+                    )
+                }
+            } else {
+                planPageAction(
+                    nowMillis,
+                    frameWidth,
+                    frameHeight,
+                    LabyrinthEntryActionKind.START_DAWN_REALM,
+                    "点击出发",
+                    DAWN_REALM_START,
+                    config.dawnRealmActionIntervalMillis,
+                    anchorMatches = anchorMatches,
+                    anchorIds = listOf(EntryAnchorId.DAWN_START, EntryAnchorId.DAWN_START_STANDARD),
+                )
+            }
 
             LabyrinthEntryPageState.DAWN_REALM_HOME_ACTIVE -> planPageAction(
                 nowMillis,
@@ -811,6 +953,7 @@ class LabyrinthEntryActionPlanner(
         label: String,
         referencePoint: ScreenPoint,
         actionIntervalMillis: Long = config.pageActionIntervalMillis,
+        maxAttempts: Int = config.maxPageActionAttempts,
         anchorMatches: Map<String, EntryAnchorMatch> = emptyMap(),
         anchorIds: List<String> = emptyList(),
     ): LabyrinthEntryActionDecision {
@@ -820,7 +963,7 @@ class LabyrinthEntryActionPlanner(
         if (!intervalElapsed(nowMillis, actionIntervalMillis)) {
             return LabyrinthEntryActionDecision.Wait("等待动作间隔")
         }
-        if (attemptsForState >= config.maxPageActionAttempts) {
+        if (attemptsForState >= maxAttempts) {
             return LabyrinthEntryActionDecision.Stop("${lastState?.name} 动作连续失败")
         }
         val action = mapAnchorTap(anchorMatches, anchorIds)
@@ -828,6 +971,7 @@ class LabyrinthEntryActionPlanner(
             ?: return LabyrinthEntryActionDecision.Stop("动作坐标无法映射到当前画面")
         attemptsForState++
         lastActionAt = nowMillis
+        entryActionGeneration++
         return LabyrinthEntryActionDecision.Execute(kind, label, action)
     }
 
@@ -854,6 +998,232 @@ class LabyrinthEntryActionPlanner(
         preAnnouncementStartedAt = Long.MIN_VALUE
         preAnnouncementLoadingSince = Long.MIN_VALUE
         preAnnouncementClicks = 0
+        fallbackTapCount = 0
+    }
+
+    private fun disarmPreHomeRedundancy() {
+        preHomeRedundancyArmed = false
+        finishActiveDownloadWaitIfNeeded()
+        lastDangerousBlockLabel = null
+        postAnnouncementUnknownSince = Long.MIN_VALUE
+    }
+
+    private fun handleActiveDownloadWait(
+        observation: LabyrinthEntryRedundancyObservation,
+        nowMillis: Long,
+    ): LabyrinthEntryActionDecision {
+        lastDangerousBlockLabel = null
+        if (!downloadWaitActive) {
+            downloadWaitActive = true
+            downloadLastTickAt = nowMillis
+            downloadLastProgressAt = nowMillis
+            lastDownloadProgressText = observation.progressText
+        } else {
+            val delta = (nowMillis - downloadLastTickAt).coerceAtLeast(0L)
+            accumulatedDownloadWaitMillis += delta
+            downloadLastTickAt = nowMillis
+            if (observation.progressText != null && observation.progressText != lastDownloadProgressText) {
+                lastDownloadProgressText = observation.progressText
+                downloadLastProgressAt = nowMillis
+            }
+        }
+        if (accumulatedDownloadWaitMillis > config.maxDownloadTotalMillis) {
+            return LabyrinthEntryActionDecision.Stop(
+                "游戏数据下载总耗时超过上限（${config.maxDownloadTotalMillis / 1000}秒）",
+            )
+        }
+        if (nowMillis - downloadLastProgressAt > config.downloadStallTimeoutMillis) {
+            val progressSuffix = lastDownloadProgressText?.let { "（最近进度：$it）" }.orEmpty()
+            return LabyrinthEntryActionDecision.Stop("游戏数据下载进度停滞超时$progressSuffix")
+        }
+        return LabyrinthEntryActionDecision.Wait(observation.label)
+    }
+
+    private fun finishActiveDownloadWaitIfNeeded() {
+        if (!downloadWaitActive) return
+        downloadWaitActive = false
+        downloadLastTickAt = Long.MIN_VALUE
+        downloadLastProgressAt = Long.MIN_VALUE
+        lastDownloadProgressText = null
+        preAnnouncementLoadingSince = Long.MIN_VALUE
+        preAnnouncementStartedAt = Long.MIN_VALUE
+    }
+
+    private fun planOverlayRedundancyOnKnownPage(
+        state: LabyrinthEntryPageState,
+        observation: LabyrinthEntryRedundancyObservation,
+        nowMillis: Long,
+        frameWidth: Int,
+        frameHeight: Int,
+    ): LabyrinthEntryActionDecision? {
+        val kind = observation.kind
+        val canIntercept = when (state) {
+            LabyrinthEntryPageState.TITLE_WAITING_TAP ->
+                kind in ALWAYS_INTERCEPT_OVERLAY_KINDS ||
+                    (attemptsForState >= 1 && kind in ATTEMPT_GATED_OVERLAY_KINDS)
+            LabyrinthEntryPageState.GAME_LOADING_PROGRESS,
+            LabyrinthEntryPageState.PRE_HOME_DATA_LOADING,
+            -> kind in ALWAYS_INTERCEPT_OVERLAY_KINDS
+            LabyrinthEntryPageState.HOME_ANNOUNCEMENT,
+            LabyrinthEntryPageState.HOME,
+            -> attemptsForState >= 1 &&
+                (kind in ALWAYS_INTERCEPT_OVERLAY_KINDS || kind in ATTEMPT_GATED_OVERLAY_KINDS)
+            else -> false
+        }
+        if (!canIntercept) return null
+        return planEntryRedundancyAction(
+            observation = observation,
+            nowMillis = nowMillis,
+            frameWidth = frameWidth,
+            frameHeight = frameHeight,
+            resetPageAttemptsOnExecute = true,
+        )
+    }
+
+    private fun planUnknownPreHome(
+        observation: LabyrinthEntryRedundancyObservation?,
+        nowMillis: Long,
+        frameWidth: Int,
+        frameHeight: Int,
+    ): LabyrinthEntryActionDecision {
+        if (!preHomeRedundancyArmed || observation == null) {
+            return planPreAnnouncementClick(nowMillis, frameWidth, frameHeight)
+        }
+        if (observation.kind == LabyrinthEntryRedundancyKind.NO_ACTIONABLE_BUTTON) {
+            lastDangerousBlockLabel = null
+            if (preAnnouncementArmed) {
+                return planPreAnnouncementClick(nowMillis, frameWidth, frameHeight)
+            }
+            if (!preLabyrinthObserved) {
+                return LabyrinthEntryActionDecision.Wait("未知页面禁止启动点击")
+            }
+            if (postAnnouncementUnknownSince == Long.MIN_VALUE) {
+                postAnnouncementUnknownSince = nowMillis
+            }
+            if (nowMillis - postAnnouncementUnknownSince < config.postAnnouncementFallbackDelayMillis) {
+                return LabyrinthEntryActionDecision.Wait("等待主页前过渡画面恢复")
+            }
+            return planPreAnnouncementClick(nowMillis, frameWidth, frameHeight, allowWhenUnarmed = true)
+        }
+        postAnnouncementUnknownSince = Long.MIN_VALUE
+        return planEntryRedundancyAction(
+            observation = observation,
+            nowMillis = nowMillis,
+            frameWidth = frameWidth,
+            frameHeight = frameHeight,
+            resetPageAttemptsOnExecute = false,
+        ) ?: if (preAnnouncementArmed) {
+            planPreAnnouncementClick(nowMillis, frameWidth, frameHeight)
+        } else {
+            LabyrinthEntryActionDecision.Wait("已跳过无响应冗余按钮，等待画面变化")
+        }
+    }
+
+    private fun planEntryRedundancyAction(
+        observation: LabyrinthEntryRedundancyObservation,
+        nowMillis: Long,
+        frameWidth: Int,
+        frameHeight: Int,
+        resetPageAttemptsOnExecute: Boolean,
+    ): LabyrinthEntryActionDecision? {
+        if (observation.kind == LabyrinthEntryRedundancyKind.BLOCKED_DANGEROUS) {
+            lastDangerousBlockLabel = observation.label
+            return LabyrinthEntryActionDecision.Wait("${observation.label}，已暂停自动点击")
+        }
+        lastDangerousBlockLabel = null
+        if (observation.requiresPreLabyrinthContext && !preLabyrinthObserved) {
+            return LabyrinthEntryActionDecision.Wait("尚未确认处于登录启动流程，暂不执行冗余点击")
+        }
+        if (observation.evidenceId != 0L && observation.evidenceId <= lastConsumedRedundancyEvidenceId) {
+            return LabyrinthEntryActionDecision.Wait("等待点击后的新画面识别")
+        }
+        if (observation.evidenceId == 0L &&
+            observation.capturedAtMillis != Long.MIN_VALUE &&
+            lastActionAt != Long.MIN_VALUE &&
+            observation.capturedAtMillis <= lastActionAt
+        ) {
+            return LabyrinthEntryActionDecision.Wait("等待点击后的新画面识别")
+        }
+
+        val useSecondaryDownloadConfirm =
+            observation.kind == LabyrinthEntryRedundancyKind.DOWNLOAD_PROMPT &&
+                observation.secondaryTargetRect != null &&
+                observation.signature in downloadNoVoiceTappedSignatures
+        val rect: EntryPixelRect = (if (useSecondaryDownloadConfirm) {
+            observation.secondaryTargetRect
+        } else {
+            observation.targetRect
+        }) ?: return null
+        val targetText = (if (useSecondaryDownloadConfirm) {
+            observation.secondaryTargetText
+        } else {
+            observation.targetText
+        }).orEmpty()
+        val label = if (useSecondaryDownloadConfirm) {
+            "数据下载弹窗：已选无语音，点击「$targetText」确认"
+        } else {
+            observation.label
+        }
+
+        val targetKey = "${observation.kind.name}:$targetText:${rect.left / 32}:${rect.top / 32}"
+        if (targetKey in suppressedRedundancyTargetKeys) {
+            return null
+        }
+        if (entryRedundancyActions >= config.maxEntryRedundancyActions) {
+            return LabyrinthEntryActionDecision.Stop("进入主页前冗余处理达到次数上限（最近：$label）")
+        }
+        if (stableFrameCount < config.stableFrames) {
+            return LabyrinthEntryActionDecision.Wait("等待冗余弹窗画面稳定")
+        }
+        if (!intervalElapsed(nowMillis, config.entryRedundancyActionIntervalMillis)) {
+            return LabyrinthEntryActionDecision.Wait("等待冗余弹窗点击间隔")
+        }
+        val centerX = rect.left + rect.width / 2f
+        val centerY = rect.top + rect.height / 2f
+        if (centerX < 0f || centerY < 0f || centerX >= frameWidth || centerY >= frameHeight) {
+            return LabyrinthEntryActionDecision.Wait("冗余按钮坐标超出当前画面，等待重新识别")
+        }
+
+        if (lastRedundancyTargetKey == targetKey) {
+            sameRedundancyTargetAttempts++
+        } else {
+            lastRedundancyTargetKey = targetKey
+            sameRedundancyTargetAttempts = 1
+        }
+        if (sameRedundancyTargetAttempts >= config.maxSameRedundancyTargetAttempts) {
+            suppressedRedundancyTargetKeys += targetKey
+        }
+        if (observation.kind == LabyrinthEntryRedundancyKind.DOWNLOAD_PROMPT &&
+            observation.secondaryTargetRect != null &&
+            !useSecondaryDownloadConfirm
+        ) {
+            downloadNoVoiceTappedSignatures += observation.signature
+        }
+        entryRedundancyActions++
+        entryActionGeneration++
+        if (observation.evidenceId != 0L) {
+            lastConsumedRedundancyEvidenceId = observation.evidenceId
+        }
+        lastActionAt = nowMillis
+        if (resetPageAttemptsOnExecute) {
+            attemptsForState = 0
+        }
+        val actionKind = when (observation.kind) {
+            LabyrinthEntryRedundancyKind.DOWNLOAD_PROMPT,
+            LabyrinthEntryRedundancyKind.DOWNLOAD_RETRY_PROMPT,
+            -> LabyrinthEntryActionKind.CONFIRM_DATA_DOWNLOAD
+            LabyrinthEntryRedundancyKind.STORY_SKIP_CONFIRM,
+            LabyrinthEntryRedundancyKind.STORY_SKIP_ACTION,
+            -> LabyrinthEntryActionKind.SKIP_PRE_HOME_CUTSCENE
+            LabyrinthEntryRedundancyKind.BOTTOM_NAV_ADVENTURE ->
+                LabyrinthEntryActionKind.OPEN_ADVENTURE_FROM_REDUNDANCY
+            else -> LabyrinthEntryActionKind.DISMISS_PRE_HOME_DIALOG
+        }
+        return LabyrinthEntryActionDecision.Execute(
+            kind = actionKind,
+            label = label,
+            action = AutomationAction.Tap(ScreenPoint(centerX, centerY)),
+        )
     }
 
     private fun planPreAnnouncementLoading(
@@ -876,8 +1246,9 @@ class LabyrinthEntryActionPlanner(
         nowMillis: Long,
         frameWidth: Int,
         frameHeight: Int,
+        allowWhenUnarmed: Boolean = false,
     ): LabyrinthEntryActionDecision {
-        if (!preAnnouncementArmed) {
+        if (!preAnnouncementArmed && !allowWhenUnarmed) {
             return LabyrinthEntryActionDecision.Wait("未知页面禁止启动点击")
         }
         if (stableFrameCount < config.stableFrames) {
@@ -895,13 +1266,20 @@ class LabyrinthEntryActionPlanner(
         if (!intervalElapsed(nowMillis, config.preAnnouncementClickIntervalMillis)) {
             return LabyrinthEntryActionDecision.Wait("等待公告前点击间隔")
         }
-        val action = mapTap(PRE_ANNOUNCEMENT_CONTINUE, frameWidth, frameHeight)
+        val referencePoint = if (fallbackTapCount > 0 && fallbackTapCount % 4 == 3) {
+            PRE_HOME_OUTSIDE_DISMISS
+        } else {
+            PRE_ANNOUNCEMENT_CONTINUE
+        }
+        val action = mapTap(referencePoint, frameWidth, frameHeight)
             ?: return LabyrinthEntryActionDecision.Stop("公告前点击坐标无法映射")
         preAnnouncementClicks++
+        fallbackTapCount++
+        entryActionGeneration++
         lastActionAt = nowMillis
         return LabyrinthEntryActionDecision.Execute(
             LabyrinthEntryActionKind.PRE_ANNOUNCEMENT_CONTINUE,
-            "推进公告前画面",
+            if (referencePoint == PRE_HOME_OUTSIDE_DISMISS) "尝试点击弹窗外缘推进主页前画面" else "推进公告前画面",
             action,
         )
     }
@@ -934,6 +1312,8 @@ class LabyrinthEntryActionPlanner(
     private companion object {
         val TITLE_CONTINUE = ScreenPoint(950f, 950f)
         val PRE_ANNOUNCEMENT_CONTINUE = ScreenPoint(950f, 930f)
+        /** Left edge outside centered modals, away from Android's system back-swipe margin. */
+        val PRE_HOME_OUTSIDE_DISMISS = ScreenPoint(36f, 540f)
         val ANNOUNCEMENT_CLOSE = ScreenPoint(955f, 960f)
         val HOME_ADVENTURE = ScreenPoint(1070f, 1030f)
         val ADVENTURE_DAWN_REALM = ScreenPoint(1735f, 805f)
@@ -948,6 +1328,7 @@ class LabyrinthEntryActionPlanner(
         const val REQUIRED_INITIAL_CHARACTERS = 3
         const val OPENING_SCROLL_DURATION_MILLIS = 360L
         const val OPENING_SCROLL_BOTTOM_POSITION = 0.95
+        const val LOADING_OCR_INSPECT_DELAY_MILLIS = 2_500L
         val DEFAULT_CHARACTER_CANDIDATES = listOf(
             ScreenPoint(220f, 430f),
             ScreenPoint(430f, 430f),
@@ -973,6 +1354,32 @@ class LabyrinthEntryActionPlanner(
             LabyrinthEntryPageState.DAWN_REALM_HOME_ACTIVE,
             LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION,
             LabyrinthEntryPageState.NODE_SELECTION,
+        )
+        val ENTRY_REDUNDANCY_HOST_STATES = setOf(
+            LabyrinthEntryPageState.UNKNOWN,
+            LabyrinthEntryPageState.TITLE_WAITING_TAP,
+            LabyrinthEntryPageState.GAME_LOADING_PROGRESS,
+            LabyrinthEntryPageState.PRE_HOME_DATA_LOADING,
+            LabyrinthEntryPageState.HOME_ANNOUNCEMENT,
+            LabyrinthEntryPageState.HOME,
+        )
+        val LABYRINTH_DISARM_REDUNDANCY_STATES =
+            LabyrinthEntryPageState.entries.toSet() - ENTRY_REDUNDANCY_HOST_STATES
+        val PRE_LABYRINTH_REDUNDANCY_KINDS = setOf(
+            LabyrinthEntryRedundancyKind.DOWNLOAD_PROMPT,
+            LabyrinthEntryRedundancyKind.DOWNLOAD_IN_PROGRESS,
+            LabyrinthEntryRedundancyKind.DOWNLOAD_RETRY_PROMPT,
+            LabyrinthEntryRedundancyKind.LANDOSOL_CUP,
+        )
+        val ALWAYS_INTERCEPT_OVERLAY_KINDS = setOf(
+            LabyrinthEntryRedundancyKind.DOWNLOAD_PROMPT,
+            LabyrinthEntryRedundancyKind.DOWNLOAD_RETRY_PROMPT,
+            LabyrinthEntryRedundancyKind.BLOCKED_DANGEROUS,
+        )
+        val ATTEMPT_GATED_OVERLAY_KINDS = setOf(
+            LabyrinthEntryRedundancyKind.STORY_SKIP_CONFIRM,
+            LabyrinthEntryRedundancyKind.LANDOSOL_CUP,
+            LabyrinthEntryRedundancyKind.SAFE_DIALOG_DISMISS,
         )
     }
 }

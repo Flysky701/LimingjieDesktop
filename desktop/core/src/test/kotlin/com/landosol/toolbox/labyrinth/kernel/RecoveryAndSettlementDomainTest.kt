@@ -115,6 +115,23 @@ class RecoveryAndSettlementDomainTest {
         assertTrue(expired.blocked)
         assertTrue(expired.decision is KernelDecision.Wait)
         assertEquals(1, recovery.returnTitleStableFrames)
+
+        // Daily 5 AM date-change popup uses a dedicated title template and must never be suppressed by shop transitions.
+        val confirmRect = EntryPixelRect(750, 690, 415, 102)
+        val dateChange = frame(
+            page = Page.UNKNOWN,
+            matches = mapOf(EntryAnchorId.SESSION_DATE_CHANGE_CONFIRM to EntryAnchorMatch(0.92, confirmRect)),
+            scores = mapOf(EntryAnchorId.SESSION_DATE_CHANGE_TITLE to 0.94),
+        )
+        val first = evaluateBlock(dateChange, 4_100, Page.SHOP_PURCHASE_COMPLETE, LabyrinthNodeTypes.SHOP, 3_500)
+        assertTrue(first.blocked)
+        assertTrue(first.isDateChange)
+        assertEquals("确认", first.actionLabel)
+        val second = evaluateBlock(dateChange, 4_400, Page.SHOP_PURCHASE_COMPLETE, LabyrinthNodeTypes.SHOP, 3_500)
+        assertTrue(second.blocked)
+        assertTrue(second.isDateChange)
+        assertTrue(second.decision is KernelDecision.Act)
+        assertEquals(confirmRect, second.tapRect)
     }
 
     @Test

@@ -288,6 +288,43 @@ class OnnxOcrEngineTest {
         }
     }
 
+    @Test fun `submitBoxes returns text bounding boxes on real screenshot and honors stub backend`() {
+        val stubBackend = object : StubBackend() {
+            override fun recognizeTextBoxes(image: OcrImage, shrinkAfter: Boolean): List<OcrTextBox> =
+                listOf(OcrTextBox(10, 20, 90, 60, "确认", 0.98f))
+        }
+        OnnxOcrEngine({ stubBackend }, { _, _ -> }).use { engine ->
+            val future = CompletableFuture<List<OcrTextBox>?>()
+            engine.submitBoxes(100, 80, IntArray(100 * 80) { it }) { future.complete(it) }
+            val boxes = future.get(5, TimeUnit.SECONDS)
+            assertEquals(1, boxes?.size)
+            assertEquals("确认", boxes?.single()?.text)
+            assertEquals(10, boxes?.single()?.left)
+        }
+
+        val screenshot = ImageIO.read(File("../core/src/test/resources/labyrinth/run-clear-20260917/t0.5.jpg"))
+        val crop = screenshot.getSubimage(730, 195, 460, 105)
+        OnnxOcrEngine().use { engine ->
+            val boxesFuture = CompletableFuture<List<OcrTextBox>?>()
+            engine.submitBoxes(
+                crop.width,
+                crop.height,
+                crop.getRGB(0, 0, crop.width, crop.height, null, 0, crop.width),
+            ) { boxesFuture.complete(it) }
+            val boxes = boxesFuture.get(45, TimeUnit.SECONDS)
+            assertNotNull(boxes)
+            assertTrue("expected non-empty OCR boxes, got $boxes", boxes!!.isNotEmpty())
+            assertTrue(
+                "expected score digits in boxes=$boxes",
+                boxes.any { it.text.replace(",", "").replace("，", "").contains("46000") && it.width > 0 && it.height > 0 },
+            )
+
+            val blankFuture = CompletableFuture<List<OcrTextBox>?>()
+            engine.submitBoxes(160, 48, IntArray(160 * 48) { -1 }) { blankFuture.complete(it) }
+            assertEquals(emptyList<OcrTextBox>(), blankFuture.get(10, TimeUnit.SECONDS))
+        }
+    }
+
     private fun result(engine: OcrEngine): String? {
         val future = CompletableFuture<String?>()
         engine.submit(1, 1, intArrayOf(-1)) { future.complete(it) }

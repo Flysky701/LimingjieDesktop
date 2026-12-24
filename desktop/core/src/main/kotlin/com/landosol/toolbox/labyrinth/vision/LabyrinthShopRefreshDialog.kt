@@ -11,14 +11,16 @@ data class LabyrinthShopRefreshDialog(
     val evidenceId: Long? = null,
     val capturedAtMillis: Long = Long.MIN_VALUE,
     val isErrorPrompt: Boolean = false,
+    val isDateChangePrompt: Boolean = false,
 ) {
     fun authorizesRefresh(expectedFee: Int): Boolean = kind == LabyrinthShopRefreshDialogKind.REFRESH &&
-        !isErrorPrompt && confirmed && fee == expectedFee && expectedFee in setOf(300, 600)
+        !isErrorPrompt && !isDateChangePrompt && confirmed && fee == expectedFee && expectedFee in setOf(300, 600)
 }
 
 /** Whole title + body text, deliberately excluding the blue generic button and wallet bar. */
 object LabyrinthShopRefreshDialogText {
     private val errorPromptText = Regex("错误提示|通信错误|重新连接|返回标题")
+    private val dateChangePromptText = Regex("日期变更|日期已变更")
     private val namedFee = Regex("(?:所需|消耗|花费|费用|需要|使用|支付|扣除|耗费)(?:为|是|:|：)?(?:阿尔法)?(?:金币)?([0-9][0-9,]*)")
 
     private fun namedFees(value: String) = namedFee.findAll(value)
@@ -27,6 +29,7 @@ object LabyrinthShopRefreshDialogText {
     fun parse(text: String?, confirmations: Int = 1): LabyrinthShopRefreshDialog {
         val value = normalize(text)
         val isErrorPrompt = errorPromptText.containsMatchIn(value)
+        val isDateChangePrompt = dateChangePromptText.containsMatchIn(value)
         // EXIT wins even when the message also mentions refreshing. Never reuse the old visual
         // EXIT_CONFIRMATION label to decide this: the refresh modal has the same generic structure.
         val exit = Regex("(?:关闭|离开|退出|结束)(?:此|该|当前|这家|这个)?的?商店|商店(?:关闭|退出)|结束购物").containsMatchIn(value)
@@ -35,9 +38,14 @@ object LabyrinthShopRefreshDialogText {
             confirmed = confirmations >= 2,
             text = text,
             isErrorPrompt = isErrorPrompt,
+            isDateChangePrompt = isDateChangePrompt,
         )
         if (!value.contains("更新") && !value.contains("刷新")) {
-            return LabyrinthShopRefreshDialog(text = text, isErrorPrompt = isErrorPrompt)
+            return LabyrinthShopRefreshDialog(
+                text = text,
+                isErrorPrompt = isErrorPrompt,
+                isDateChangePrompt = isDateChangePrompt,
+            )
         }
 
         // A named fee is stronger than another amount (e.g. 持有余额) in the same modal. If there
@@ -52,6 +60,7 @@ object LabyrinthShopRefreshDialogText {
             confirmed = confirmations >= 2 && fee != null,
             text = text,
             isErrorPrompt = isErrorPrompt,
+            isDateChangePrompt = isDateChangePrompt,
         )
     }
 

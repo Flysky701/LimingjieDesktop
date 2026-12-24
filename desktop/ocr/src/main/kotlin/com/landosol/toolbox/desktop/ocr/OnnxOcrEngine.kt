@@ -51,13 +51,27 @@ class OnnxOcrEngine internal constructor(
         submit(width, height, pixels, OcrMode.AUTO_DETECT, onResult)
 
     override fun submit(width: Int, height: Int, pixels: IntArray, mode: OcrMode, onResult: (String?) -> Unit) {
+        enqueue(width, height, pixels, RequestKind.Text(mode, onResult)) { complete(onResult, null) }
+    }
+
+    override fun submitBoxes(width: Int, height: Int, pixels: IntArray, onResult: (List<OcrTextBox>?) -> Unit) {
+        enqueue(width, height, pixels, RequestKind.Boxes(onResult)) { complete(onResult, null) }
+    }
+
+    private fun enqueue(
+        width: Int,
+        height: Int,
+        pixels: IntArray,
+        kind: RequestKind,
+        onInvalid: () -> Unit,
+    ) {
         submittedCount.incrementAndGet()
         if (width <= 0 || height <= 0 || width.toLong() * height != pixels.size.toLong()) {
             nullFailureCount.incrementAndGet()
-            complete(onResult, null)
+            onInvalid()
             return
         }
-        val request = Request(OcrImage(width, height, pixels), mode, onResult)
+        val request = Request(OcrImage(width, height, pixels), kind)
         val accepted = synchronized(lifecycle) {
             if (closed || state.value is OcrEngineStatus.Failed) false
             else {
@@ -79,7 +93,7 @@ class OnnxOcrEngine internal constructor(
                 }
             }
         }
-        if (!accepted) request.finish(null)
+        if (!accepted) request.finishNull()
     }
 
     private fun startWorker() {
@@ -100,23 +114,33 @@ class OnnxOcrEngine internal constructor(
             }
             while (!closed) {
                 val request = queue.take()
-                if (closed) request.finish(null)
+                if (closed) request.finishNull()
                 else {
                     try {
-                        val result = backend.recognize(request.image, request.mode, shrinkAfter = queue.isEmpty()).trim()
-                        consecutiveFailureCount.set(0)
-                        request.finish(if (closed) null else result)
+                        val shrinkAfter = queue.isEmpty()
+                        when (val kind = request.kind) {
+                            is RequestKind.Text -> {
+                                val result = backend.recognize(request.image, kind.mode, shrinkAfter = shrinkAfter).trim()
+                                consecutiveFailureCount.set(0)
+                                request.finishText(if (closed) null else result)
+                            }
+                            is RequestKind.Boxes -> {
+                                val result = backend.recognizeTextBoxes(request.image, shrinkAfter = shrinkAfter)
+                                consecutiveFailureCount.set(0)
+                                request.finishBoxes(if (closed) null else result)
+                            }
+                        }
                     } catch (error: InterruptedException) {
-                        request.finish(null)
+                        request.finishNull()
                         if (!closed) throw error
                     } catch (error: LinkageError) {
                         nullFailureCount.incrementAndGet()
-                        request.finish(null)
+                        request.finishNull()
                         if (!closed) throw error
                     } catch (error: Exception) {
                         nullFailureCount.incrementAndGet()
                         val failures = consecutiveFailureCount.incrementAndGet()
-                        request.finish(null)
+                        request.finishNull()
                         if (!closed) {
                             if (failures >= maxConsecutiveFailures) throw error
                             warn("OCR 单次推理异常（连续第 $failures 次），保持引擎存活", error)
@@ -133,7 +157,7 @@ class OnnxOcrEngine internal constructor(
         } finally {
             val pending = mutableListOf<Request>()
             synchronized(lifecycle) { queue.drainTo(pending) }
-            pending.forEach { it.finish(null) }
+            pending.forEach { it.finishNull() }
             try { backend?.close() } catch (error: Exception) { warn("OCR 模型释放失败", error) }
         }
     }
@@ -156,26 +180,49 @@ class OnnxOcrEngine internal constructor(
             if (started) worker.interrupt()
             started && Thread.currentThread() !== worker
         }
-        pending.forEach { it.finish(null) }
+        pending.forEach { it.finishNull() }
         if (mustJoin) {
             try { worker.join(5_000) } catch (error: InterruptedException) { Thread.currentThread().interrupt() }
             if (worker.isAlive) warn("OCR 正在结束当前原生推理，模型将在推理结束后释放", null)
         }
     }
 
-    private fun complete(callback: (String?) -> Unit, value: String?) {
+    private fun <T> complete(callback: (T?) -> Unit, value: T?) {
         // A faulty consumer must not kill the OCR worker or abandon other accepted requests.
         try { callback(value) } catch (error: Exception) { warn("OCR 结果回调失败", error) }
     }
 
-    private inner class Request(val image: OcrImage, val mode: OcrMode, val callback: (String?) -> Unit) {
+    private sealed interface RequestKind {
+        class Text(val mode: OcrMode, val callback: (String?) -> Unit) : RequestKind
+        class Boxes(val callback: (List<OcrTextBox>?) -> Unit) : RequestKind
+    }
+
+    private inner class Request(val image: OcrImage, val kind: RequestKind) {
         private val completed = AtomicBoolean()
         val pixelBytes = image.pixels.size.toLong() * Int.SIZE_BYTES
         var reserved = false // protected by lifecycle, including completion on the worker
-        fun finish(value: String?) {
-            if (completed.compareAndSet(false, true)) {
-                synchronized(lifecycle) { if (reserved) { pendingBytes -= pixelBytes; reserved = false } }
-                complete(callback, value)
+
+        private fun claim(): Boolean {
+            if (!completed.compareAndSet(false, true)) return false
+            synchronized(lifecycle) { if (reserved) { pendingBytes -= pixelBytes; reserved = false } }
+            return true
+        }
+
+        fun finishText(value: String?) {
+            if (!claim()) return
+            complete((kind as RequestKind.Text).callback, value)
+        }
+
+        fun finishBoxes(value: List<OcrTextBox>?) {
+            if (!claim()) return
+            complete((kind as RequestKind.Boxes).callback, value)
+        }
+
+        fun finishNull() {
+            if (!claim()) return
+            when (kind) {
+                is RequestKind.Text -> complete(kind.callback, null)
+                is RequestKind.Boxes -> complete(kind.callback, null)
             }
         }
     }
@@ -188,5 +235,6 @@ class OnnxOcrEngine internal constructor(
 internal interface OcrBackend : AutoCloseable {
     fun recognize(image: OcrImage): String
     fun recognize(image: OcrImage, mode: OcrMode, shrinkAfter: Boolean): String = recognize(image)
+    fun recognizeTextBoxes(image: OcrImage, shrinkAfter: Boolean): List<OcrTextBox> = emptyList()
     fun warmUp()
 }

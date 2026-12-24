@@ -256,6 +256,7 @@ class DesktopLabyrinthEntryFrameProcessor private constructor(
     private val mapHudResolver: LabyrinthMapHudResolver,
     private val relicDetailResolver: LabyrinthRelicDetailResolver,
     private val relicRewardResolver: LabyrinthRelicRewardResolver,
+    private val entryRedundancyResolver: LabyrinthEntryRedundancyResolver,
     private val skipJoinedCharacters: () -> Boolean,
     private val readResultScore: Boolean,
     private val relicEvidenceVersion: () -> Long,
@@ -322,7 +323,8 @@ class DesktopLabyrinthEntryFrameProcessor private constructor(
             mapHudResolver.clear()
             detailResolved
         }
-        val resolved = if (readResultScore) resultScoreResolver.resolve(frame.bitmap, hudResolved) else hudResolved
+        val entryResolved = entryRedundancyResolver.resolve(frame.bitmap, hudResolved, frame.timestampMillis)
+        val resolved = if (readResultScore) resultScoreResolver.resolve(frame.bitmap, entryResolved) else entryResolved
         val finished = System.nanoTime()
         return resolved.copy(
             characterDetailConfirmRect = characterDetailResolver.confirmRect(frame.bitmap, resolved),
@@ -373,6 +375,8 @@ class DesktopLabyrinthEntryFrameProcessor private constructor(
             allowUnknownDifficultyExOcr: () -> Boolean = { true },
             readSessionExpiryDialog: () -> Boolean = { false },
             isShopRefreshPending: () -> Boolean = { false },
+            allowEntryRedundancyOcr: (LabyrinthEntryFrameResult) -> Boolean = { false },
+            entryActionGeneration: () -> Long = { 0L },
         ): DesktopLabyrinthEntryFrameProcessor {
             val entryTemplates = LabyrinthEntryTemplateLoader(context).load()
             val preScaledTemplates = captureFrameSize()?.let { (width, height) ->
@@ -435,6 +439,10 @@ class DesktopLabyrinthEntryFrameProcessor private constructor(
                 mapHudResolver = LabyrinthMapHudResolver(),
                 relicDetailResolver = LabyrinthRelicDetailResolver(),
                 relicRewardResolver = LabyrinthRelicRewardResolver(LabyrinthRelicRewardRecognizer(relicTemplates)),
+                entryRedundancyResolver = LabyrinthEntryRedundancyResolver(
+                    shouldInspect = allowEntryRedundancyOcr,
+                    entryActionGeneration = entryActionGeneration,
+                ),
                 skipJoinedCharacters = skipJoinedCharacters,
                 readResultScore = readResultScore,
                 relicEvidenceVersion = relicEvidenceVersion,

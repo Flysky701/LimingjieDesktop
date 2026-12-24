@@ -38,6 +38,7 @@ data class RecoveryEvaluation(
     val kind: SessionBlockKind,
     val event: KernelEvent? = null,
     val permit: KernelActionPermit.Token? = null,
+    val isDateChange: Boolean = false,
 )
 
 class RecoveryDomainModule(private val runtime: KernelRuntime) : KernelDomainModule {
@@ -136,7 +137,8 @@ class RecoveryDomainModule(private val runtime: KernelRuntime) : KernelDomainMod
             revoke("channel_prompt")
             return@synchronized RecoveryEvaluation(true, KernelDecision.Wait(reason), null, null, lastBlockKind, event)
         }
-        val shopTransition = labyrinthShopTransitionSuppressesSessionBlock(
+        val block = labyrinthSessionBlockObservation(result, classifier)
+        val shopTransition = !block.isDateChange && labyrinthShopTransitionSuppressesSessionBlock(
             pageState = page,
             previousPageState = lastObservedPage,
             activeNodeType = activeNodeType,
@@ -146,7 +148,6 @@ class RecoveryDomainModule(private val runtime: KernelRuntime) : KernelDomainMod
         if (shopTransition) {
             return@synchronized unblocked(page, "shop_transition", "商店过渡中，忽略会话阻断误报", cause)
         }
-        val block = labyrinthSessionBlockObservation(result, classifier)
         if (!block.blocksNormalActions) {
             return@synchronized unblocked(page, "session_block_cleared", "未检测到会话阻断", cause)
         }
@@ -160,13 +161,14 @@ class RecoveryDomainModule(private val runtime: KernelRuntime) : KernelDomainMod
         if (rect == null) returnTitleStableSince = Long.MIN_VALUE
         else if (returnTitleStableSince == Long.MIN_VALUE) returnTitleStableSince = timestampMillis
         val label = block.actionLabel
+        val promptSubject = if (block.isDateChange) "每日更新（日期变更）弹窗" else "账号会话失效"
         val decision: KernelDecision = when {
-            dryRun -> KernelDecision.Wait("检测到账号会话失效；只读模式不会点击$label")
+            dryRun -> KernelDecision.Wait("检测到${promptSubject}；只读模式不会点击$label")
             block.kind == SessionBlockKind.UNKNOWN_PROMPT -> KernelDecision.Wait("检测到未知会话弹窗，已暂停普通点击")
-            rect == null -> KernelDecision.Wait("检测到账号会话失效，等待识别“${label}”按钮")
+            rect == null -> KernelDecision.Wait("检测到${promptSubject}，等待识别“${label}”按钮")
             returnTitleStableFrames < SESSION_BLOCK_STABLE_FRAMES ||
                 timestampMillis - returnTitleStableSince < LABYRINTH_ADB_FRAME_INTERVAL_MILLIS ->
-                KernelDecision.Wait("检测到账号会话失效，正在确认“${label}”按钮")
+                KernelDecision.Wait("检测到${promptSubject}，正在确认“${label}”按钮")
             returnTitleAttempts >= MAX_SESSION_RETURN_TITLE_ATTEMPTS -> {
                 val reason = "${label}多次无响应，请手动点击；自动会话仍保持运行"
                 KernelDecision.NeedEvidence(KernelError("return_title_attempt_limit", KernelErrorCategory.EVIDENCE, id), reason)
@@ -177,7 +179,12 @@ class RecoveryDomainModule(private val runtime: KernelRuntime) : KernelDomainMod
             lastReturnTitleActionAt != Long.MIN_VALUE && timestampMillis - lastReturnTitleActionAt < cooldownMillis ->
                 KernelDecision.Wait("等待“${label}”点击冷却")
             timestampMillis < 0 -> KernelDecision.Wait("等待有效帧时间")
-            else -> KernelDecision.Act(RETURN_TITLE, label, rect = rect, reason = "会话弹窗抢占普通点击")
+            else -> KernelDecision.Act(
+                RETURN_TITLE,
+                label,
+                rect = rect,
+                reason = if (block.isDateChange) "每日更新（日期变更）弹窗抢占普通点击" else "会话弹窗抢占普通点击",
+            )
         }
         val reasonCode: String
         val summary: String
@@ -200,10 +207,10 @@ class RecoveryDomainModule(private val runtime: KernelRuntime) : KernelDomainMod
         val target = (decision as? KernelDecision.Act)?.rect
         if (target == null) {
             revoke(reasonCode)
-            return@synchronized RecoveryEvaluation(true, decision, null, label, block.kind, event)
+            return@synchronized RecoveryEvaluation(true, decision, null, label, block.kind, event, isDateChange = block.isDateChange)
         }
         val token = actionPermit.issue(RecoveryActionKey(block.kind, label, target), timestampMillis, reasonCode)
-        RecoveryEvaluation(true, decision, target, label, block.kind, lastEvent, token).also { proposal = it }
+        RecoveryEvaluation(true, decision, target, label, block.kind, lastEvent, token, isDateChange = block.isDateChange).also { proposal = it }
     }
 
     /** Consume the current frame's authorization when the caller accepts the dispatch. */

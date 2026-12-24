@@ -79,6 +79,21 @@ internal class OnnxBackend(
 
     override fun recognize(image: OcrImage): String = recognize(image, OcrMode.AUTO_DETECT, shrinkAfter = true)
 
+    override fun recognizeTextBoxes(image: OcrImage, shrinkAfter: Boolean): List<OcrTextBox> {
+        val nonSolid = image.pixels.any { (it and 0xffffff) != (image.pixels[0] and 0xffffff) }
+        if (!nonSolid) return emptyList()
+        return recognizeBoxes(image, shrinkAfter = shrinkAfter).map { item ->
+            OcrTextBox(
+                left = item.box.left,
+                top = item.box.top,
+                right = item.box.right,
+                bottom = item.box.bottom,
+                text = item.text,
+                confidence = item.confidence,
+            )
+        }
+    }
+
     override fun recognize(image: OcrImage, mode: OcrMode, shrinkAfter: Boolean): String {
         val nonSolid = image.pixels.any { (it and 0xffffff) != (image.pixels[0] and 0xffffff) }
         if (!nonSolid) return ""

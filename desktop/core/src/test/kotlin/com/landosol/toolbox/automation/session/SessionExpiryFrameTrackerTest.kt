@@ -313,4 +313,36 @@ class SessionExpiryFrameTrackerTest {
         assertNull(tracker.anchorCenter(errorTitle.first))
         assertNull(tracker.sessionInvalidationTrigger)
     }
+
+    @Test
+    fun `date change popup exposes confirm anchor and ocr fallback`() {
+        val tracker = SessionExpiryFrameTracker()
+        val dateTitle = EntryAnchorId.SESSION_DATE_CHANGE_TITLE to
+            EntryAnchorMatch(score = 0.94, rect = EntryPixelRect(790, 258, 340, 70))
+        val dateConfirm = EntryAnchorId.SESSION_DATE_CHANGE_CONFIRM to
+            EntryAnchorMatch(score = 0.91, rect = EntryPixelRect(750, 690, 415, 102))
+        val returnTitle = EntryAnchorId.SESSION_RETURN_TITLE to
+            EntryAnchorMatch(score = 0.88, rect = EntryPixelRect(756, 692, 410, 94))
+
+        tracker.record(result(LabyrinthEntryPageState.UNKNOWN, anchors = mapOf(dateTitle, dateConfirm)))
+        assertEquals(true, tracker.dateChangePopupVisible)
+        assertEquals(true, tracker.popupVisible)
+        assertEquals(ScreenPoint(957.5f, 741f), tracker.sessionConfirmAnchorPoint)
+
+        // OCR date-change fallback without template score.
+        val dialog = LabyrinthShopRefreshDialogText.parseRegions("日期变更\n日期已变更。", 1, null, 0)
+        tracker.record(result(LabyrinthEntryPageState.UNKNOWN, anchors = mapOf(dateConfirm)).copy(shopRefreshDialog = dialog))
+        assertEquals(true, dialog.isDateChangePrompt)
+        assertEquals(true, tracker.dateChangePopupVisible)
+        assertEquals(true, tracker.popupVisible)
+        assertEquals(ScreenPoint(957.5f, 741f), tracker.sessionConfirmAnchorPoint)
+
+        // Normal expiry popup continues to use SESSION_RETURN_TITLE.
+        val errorTitle = EntryAnchorId.SESSION_ERROR_TITLE to
+            EntryAnchorMatch(score = 0.90, rect = EntryPixelRect(859, 272, 200, 44))
+        tracker.record(result(LabyrinthEntryPageState.UNKNOWN, anchors = mapOf(errorTitle, returnTitle)))
+        assertEquals(false, tracker.dateChangePopupVisible)
+        assertEquals(true, tracker.popupVisible)
+        assertEquals(ScreenPoint(961f, 739f), tracker.sessionConfirmAnchorPoint)
+    }
 }

@@ -12,10 +12,14 @@ import com.landosol.toolbox.labyrinth.LabyrinthAutoRunWorkflow
 import com.landosol.toolbox.labyrinth.LabyrinthEntryActionPlanner
 import com.landosol.toolbox.labyrinth.LabyrinthEntryActionPlannerConfig
 import com.landosol.toolbox.labyrinth.vision.EntryAnchorId
+import com.landosol.toolbox.labyrinth.vision.EntryAnchorMatch
+import com.landosol.toolbox.labyrinth.vision.EntryPixelRect
 import com.landosol.toolbox.labyrinth.vision.LabyrinthAnchorScores
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryFrameResult
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
+import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryRedundancyKind
+import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryRedundancyObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEventOcrDiagnostics
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -897,6 +901,295 @@ class GameSessionResetWorkflowTest {
             testScheduler.runCurrent()
             testScheduler.advanceTimeBy(70_000L)
             assertEquals(2, backend.relaunchCalls)
+        } finally {
+            session.stop()
+        }
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun `cold start date change popup after title confirms and reuses game start flow to dawn realm`() = runTest {
+        val backend = FakeBackend(kind = ClientTerminationKind.SESSION_EXPIRY)
+        val planner = LabyrinthEntryActionPlanner(
+            LabyrinthEntryActionPlannerConfig(
+                stableFrames = 1,
+                pageActionIntervalMillis = 1L,
+                titleTapIntervalMillis = 1L,
+            ),
+        )
+        val taps = mutableListOf<com.landosol.toolbox.automation.AutomationAction>()
+        val manager = AutomationSessionManager()
+        val session = GameSessionResetWorkflow(
+            sessionManager = manager,
+            backend = backend,
+            captureActive = { true },
+            processorFactory = { { error("unused") } },
+            blockClassifier = { SessionBlockKind.NONE },
+            presence = FixedGameClientPresenceObserver(foreground = true),
+            clock = { testScheduler.currentTime },
+            actionScope = this,
+            actionExecutor = SessionBoundActionExecutor(manager) { action ->
+                taps += action
+                AutomationBackendResult.Completed
+            },
+            entryActionPlannerFactory = { planner },
+            debugLog = {},
+        )
+        val confirmRect = EntryPixelRect(750, 690, 415, 102)
+        val dateChangeFrame = LabyrinthEntryFrameResult(
+            observation = LabyrinthEntryPageObservation(
+                state = LabyrinthEntryPageState.UNKNOWN,
+                confidence = 0.0,
+                stateScores = emptyMap(),
+                anchorScores = LabyrinthAnchorScores(
+                    mapOf(
+                        EntryAnchorId.SESSION_DATE_CHANGE_TITLE to 0.94,
+                        EntryAnchorId.SESSION_DATE_CHANGE_CONFIRM to 0.92,
+                    ),
+                ),
+            ),
+            matchedFeatures = emptyList(),
+            elapsedMillis = 1L,
+            anchorMatches = mapOf(
+                EntryAnchorId.SESSION_DATE_CHANGE_CONFIRM to EntryAnchorMatch(0.92, confirmRect),
+            ),
+            frameWidth = 1920,
+            frameHeight = 1080,
+        )
+
+        try {
+            val started = session.start(clientHardClosed = true) as GameSessionResetStartResult.Started
+            testScheduler.runCurrent()
+            assertEquals(GameSessionResetStage.WAITING_LOGIN, session.state.value.stage)
+
+            // Cold start confirms TITLE and enters HOME.
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.TITLE_WAITING_TAP), planner)
+            testScheduler.runCurrent()
+            testScheduler.advanceTimeBy(250L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.HOME), planner)
+            testScheduler.runCurrent()
+            assertEquals(GameSessionResetStage.NAVIGATING_HOME, session.state.value.stage)
+            assertEquals(2, taps.size)
+
+            // 5:00 AM daily reset popup appears over HOME: wait for stability, then confirm and return to WAITING_LOGIN.
+            testScheduler.advanceTimeBy(100L)
+            invokeObservation(session, started.sessionId, dateChangeFrame, planner)
+            testScheduler.runCurrent()
+            assertEquals(2, taps.size)
+            testScheduler.advanceTimeBy(250L)
+            invokeObservation(session, started.sessionId, dateChangeFrame, planner)
+            testScheduler.runCurrent()
+            assertEquals(3, taps.size)
+            val confirmTap = taps.last() as com.landosol.toolbox.automation.AutomationAction.Tap
+            assertEquals(957.5f, confirmTap.point.x, 0.01f)
+            assertEquals(741f, confirmTap.point.y, 0.01f)
+            assertEquals(GameSessionResetStage.WAITING_LOGIN, session.state.value.stage)
+
+            // After confirmation, game returns to TITLE -> HOME -> ADVENTURE -> DAWN_REALM_HOME_IDLE.
+            testScheduler.advanceTimeBy(250L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.TITLE_WAITING_TAP), planner)
+            testScheduler.runCurrent()
+            assertEquals(4, taps.size)
+            testScheduler.advanceTimeBy(250L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.HOME), planner)
+            testScheduler.runCurrent()
+            testScheduler.advanceTimeBy(250L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.ADVENTURE), planner)
+            testScheduler.runCurrent()
+            testScheduler.advanceTimeBy(250L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.DAWN_REALM_HOME_IDLE), planner)
+            testScheduler.runCurrent()
+            testScheduler.advanceTimeBy(250L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.DAWN_REALM_HOME_IDLE), planner)
+            testScheduler.advanceUntilIdle()
+
+            assertEquals(GameSessionResetStatus.STOPPED, session.state.value.status)
+            assertEquals(GameSessionResetStage.READY_FOR_NEXT_ROUND, session.state.value.stage)
+            assertEquals(SessionBlockKind.NONE, session.state.value.lastBlock)
+        } finally {
+            session.stop()
+        }
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun `cold start date change popup before title still fails as surviving process`() = runTest {
+        val backend = FakeBackend(kind = ClientTerminationKind.SESSION_EXPIRY)
+        val planner = LabyrinthEntryActionPlanner(LabyrinthEntryActionPlannerConfig(stableFrames = 1))
+        val session = expiryWorkflow(backend, planner)
+        val confirmRect = EntryPixelRect(750, 690, 415, 102)
+        val dateChangeFrame = LabyrinthEntryFrameResult(
+            observation = LabyrinthEntryPageObservation(
+                state = LabyrinthEntryPageState.UNKNOWN,
+                confidence = 0.0,
+                stateScores = emptyMap(),
+                anchorScores = LabyrinthAnchorScores(
+                    mapOf(
+                        EntryAnchorId.SESSION_DATE_CHANGE_TITLE to 0.94,
+                        EntryAnchorId.SESSION_DATE_CHANGE_CONFIRM to 0.92,
+                    ),
+                ),
+            ),
+            matchedFeatures = emptyList(),
+            elapsedMillis = 1L,
+            anchorMatches = mapOf(
+                EntryAnchorId.SESSION_DATE_CHANGE_CONFIRM to EntryAnchorMatch(0.92, confirmRect),
+            ),
+            frameWidth = 1920,
+            frameHeight = 1080,
+        )
+        try {
+            val started = session.start(clientHardClosed = true) as GameSessionResetStartResult.Started
+            testScheduler.runCurrent()
+            invokeObservation(session, started.sessionId, dateChangeFrame, planner)
+            testScheduler.advanceUntilIdle()
+
+            assertEquals(GameSessionResetStatus.ERROR, session.state.value.status)
+            assertEquals(GameSessionResetStage.FAILED, session.state.value.stage)
+            assertTrue(session.state.value.message.orEmpty().contains("大退未生效"))
+        } finally {
+            session.stop()
+        }
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun `returning directly to title from navigating home resets planner and completes reset`() = runTest {
+        val backend = FakeBackend(kind = ClientTerminationKind.SESSION_EXPIRY)
+        val planner = LabyrinthEntryActionPlanner(
+            LabyrinthEntryActionPlannerConfig(
+                stableFrames = 1,
+                pageActionIntervalMillis = 1L,
+                titleTapIntervalMillis = 1L,
+                preAnnouncementTimeoutMillis = 5_000L,
+                characterAcquisitionTimeoutMillis = 5_000L,
+                totalTimeoutMillis = 10_000L,
+            ),
+        )
+        val actionCount = AtomicInteger()
+        val session = expiryWorkflow(backend, planner, onAction = { actionCount.incrementAndGet() })
+        try {
+            val started = session.start(clientHardClosed = true) as GameSessionResetStartResult.Started
+            testScheduler.runCurrent()
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.TITLE_WAITING_TAP), planner)
+            testScheduler.runCurrent()
+            testScheduler.advanceTimeBy(250L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.HOME), planner)
+            testScheduler.runCurrent()
+            assertEquals(GameSessionResetStage.NAVIGATING_HOME, session.state.value.stage)
+
+            // Game jumps straight back to TITLE_WAITING_TAP after 8s; resetting planner refreshes its budget.
+            testScheduler.advanceTimeBy(8_000L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.TITLE_WAITING_TAP), planner)
+            testScheduler.runCurrent()
+            testScheduler.advanceTimeBy(250L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.TITLE_WAITING_TAP), planner)
+            testScheduler.runCurrent()
+            assertEquals(GameSessionResetStage.WAITING_LOGIN, session.state.value.stage)
+            assertEquals(3, actionCount.get())
+
+            testScheduler.advanceTimeBy(3_000L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.DAWN_REALM_HOME_IDLE), planner)
+            testScheduler.runCurrent()
+            testScheduler.advanceTimeBy(250L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.DAWN_REALM_HOME_IDLE), planner)
+            testScheduler.advanceUntilIdle()
+
+            assertEquals(GameSessionResetStatus.STOPPED, session.state.value.status)
+            assertEquals(GameSessionResetStage.READY_FOR_NEXT_ROUND, session.state.value.stage)
+        } finally {
+            session.stop()
+        }
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun `cold start download prompt and long download progress extend reset deadline cleanly`() = runTest {
+        val backend = FakeBackend(kind = ClientTerminationKind.FORCE_STOP)
+        val planner = LabyrinthEntryActionPlanner(
+            LabyrinthEntryActionPlannerConfig(
+                stableFrames = 1,
+                pageActionIntervalMillis = 1L,
+                titleTapIntervalMillis = 1L,
+                entryRedundancyActionIntervalMillis = 100L,
+                preAnnouncementTimeoutMillis = 5_000L,
+                preAnnouncementLoadingTimeoutMillis = 10_000L,
+                characterAcquisitionTimeoutMillis = 5_000L,
+                totalTimeoutMillis = 20_000L,
+                downloadStallTimeoutMillis = 30_000L,
+                maxDownloadTotalMillis = 120_000L,
+            ),
+        )
+        val actionCount = AtomicInteger()
+        val manager = AutomationSessionManager()
+        val session = GameSessionResetWorkflow(
+            sessionManager = manager,
+            backend = backend,
+            captureActive = { true },
+            processorFactory = { { error("unused") } },
+            blockClassifier = { error("unused") },
+            presence = FixedGameClientPresenceObserver(foreground = true),
+            clock = { testScheduler.currentTime },
+            actionScope = this,
+            actionExecutor = SessionBoundActionExecutor(manager) {
+                actionCount.incrementAndGet()
+                AutomationBackendResult.Completed
+            },
+            entryActionPlannerFactory = { planner },
+            totalTimeoutMillis = 20_000L,
+        )
+        try {
+            val started = session.start(clientHardClosed = true) as GameSessionResetStartResult.Started
+            testScheduler.runCurrent()
+            // Confirm cold start on title screen and tap title.
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.TITLE_WAITING_TAP), planner)
+            testScheduler.runCurrent()
+            assertEquals(1, actionCount.get())
+
+            // Data download dialog appears -> clicks no-voice / confirm.
+            testScheduler.advanceTimeBy(500L)
+            val downloadPromptFrame = frame(LabyrinthEntryPageState.UNKNOWN).copy(
+                entryRedundancy = LabyrinthEntryRedundancyObservation(
+                    kind = LabyrinthEntryRedundancyKind.DOWNLOAD_PROMPT,
+                    label = "数据下载弹窗：优先选择「无语音」",
+                    targetRect = EntryPixelRect(1100, 520, 180, 60),
+                    targetText = "无语音",
+                    capturedAtMillis = testScheduler.currentTime,
+                    evidenceId = 1L,
+                ),
+            )
+            invokeObservation(session, started.sessionId, downloadPromptFrame, planner)
+            testScheduler.runCurrent()
+            assertEquals(2, actionCount.get())
+
+            // Download lasts 35s (beyond the 20s reset totalTimeoutMillis!) while making progress.
+            var evidence = 2L
+            for (pct in listOf("10%", "30%", "55%", "80%", "99%")) {
+                testScheduler.advanceTimeBy(7_000L)
+                val progressFrame = frame(LabyrinthEntryPageState.GAME_LOADING_PROGRESS).copy(
+                    entryRedundancy = LabyrinthEntryRedundancyObservation(
+                        kind = LabyrinthEntryRedundancyKind.DOWNLOAD_IN_PROGRESS,
+                        label = "正在下载游戏数据（$pct）",
+                        progressText = pct,
+                        capturedAtMillis = testScheduler.currentTime,
+                        evidenceId = evidence++,
+                    ),
+                )
+                invokeObservation(session, started.sessionId, progressFrame, planner)
+                testScheduler.runCurrent()
+                assertTrue("session should remain running during download at $pct", session.state.value.running)
+            }
+
+            // Download completes and reaches Dawn Realm home -> READY_FOR_NEXT_ROUND!
+            testScheduler.advanceTimeBy(1_000L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.DAWN_REALM_HOME_IDLE), planner)
+            testScheduler.runCurrent()
+            testScheduler.advanceTimeBy(300L)
+            invokeObservation(session, started.sessionId, frame(LabyrinthEntryPageState.DAWN_REALM_HOME_IDLE), planner)
+            testScheduler.advanceUntilIdle()
+
+            assertEquals(GameSessionResetStatus.STOPPED, session.state.value.status)
+            assertEquals(GameSessionResetStage.READY_FOR_NEXT_ROUND, session.state.value.stage)
         } finally {
             session.stop()
         }

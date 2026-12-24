@@ -423,6 +423,25 @@ class DesktopAppGraph(
             ocr.submit(width, height, pixels, OcrMode.AUTO_DETECT, onResult)
         override fun submitDirectLine(width: Int, height: Int, pixels: IntArray, onResult: (String?) -> Unit) =
             ocr.submit(width, height, pixels, OcrMode.SINGLE_LINE_DIRECT, onResult)
+        override fun submitBoxes(
+            width: Int,
+            height: Int,
+            pixels: IntArray,
+            onResult: (List<com.landosol.toolbox.desktop.shared.OcrRecognizedBox>?) -> Unit,
+        ) = ocr.submitBoxes(width, height, pixels) { boxes ->
+            onResult(
+                boxes?.map { box ->
+                    com.landosol.toolbox.desktop.shared.OcrRecognizedBox(
+                        left = box.left,
+                        top = box.top,
+                        right = box.right,
+                        bottom = box.bottom,
+                        text = box.text,
+                        confidence = box.confidence,
+                    )
+                },
+            )
+        }
     }
     private val installedServices = DesktopServices(ocrPort, WindowsSecretProtector(), identityStore, captchaHost, AppLogger::snapshot)
     init {
@@ -860,6 +879,8 @@ class DesktopAppGraph(
                     },
                     allowUnknownDifficultyExOcr = { labyrinthEntryRecognitionSession.isActiveCombatContextEx() },
                     isShopRefreshPending = labyrinthEntryRecognitionSession::isShopRefreshPending,
+                    allowEntryRedundancyOcr = labyrinthEntryRecognitionSession::isEntryRedundancyOcrEligible,
+                    entryActionGeneration = labyrinthEntryRecognitionSession::entryActionGeneration,
                 )::processDesktopFrame
             },
             fastProcessorFactory = {
@@ -1165,7 +1186,7 @@ class DesktopAppGraph(
             synchronizedWithoutExpiry = { frameTracker.clientSynchronizedWithoutExpiry },
             frameSize = { frameTracker.frameSize },
             available = ::actionsAvailable,
-            returnTitleAnchorPoint = { frameTracker.anchorCenter(EntryAnchorId.SESSION_RETURN_TITLE) },
+            returnTitleAnchorPoint = { frameTracker.sessionConfirmAnchorPoint },
             trace = { step -> AppLogger.d("LabyrinthReset", "trigger-terminator $step") },
             isPaused = {
                 automationSessionManager.current()?.let {
@@ -1205,6 +1226,8 @@ class DesktopAppGraph(
                     context,
                     nodeScanRequested = { false },
                     readSessionExpiryDialog = { gameSessionResetWorkflow.state.value.stage == GameSessionResetStage.TERMINATING },
+                    allowEntryRedundancyOcr = gameSessionResetWorkflow::isEntryRedundancyOcrEligible,
+                    entryActionGeneration = gameSessionResetWorkflow::entryActionGeneration,
                 )
                 val processFrame: (CapturedFrame) -> LabyrinthEntryFrameResult = { frame ->
                     frameTracker.trackFrame(frame.bitmap.width, frame.bitmap.height)
@@ -1213,10 +1236,18 @@ class DesktopAppGraph(
                 processFrame
             },
             blockClassifier = { result ->
-                SessionBlockClassifier().classify(
-                    scores = result.observation.anchorScores.toSessionBlockScores(),
-                    pageTitleScore = result.observation.stateScores[LabyrinthEntryPageState.TITLE_WAITING_TAP] ?: 0.0,
-                )
+                if (
+                    result.entryRedundancy?.kind ==
+                        com.landosol.toolbox.labyrinth.vision.LabyrinthEntryRedundancyKind.DOWNLOAD_RETRY_PROMPT &&
+                    result.observation.anchorScores[EntryAnchorId.SESSION_RETURN_TITLE] < 0.45
+                ) {
+                    SessionBlockKind.NONE
+                } else {
+                    SessionBlockClassifier().classify(
+                        scores = result.observation.anchorScores.toSessionBlockScores(),
+                        pageTitleScore = result.observation.stateScores[LabyrinthEntryPageState.TITLE_WAITING_TAP] ?: 0.0,
+                    )
+                }
             },
             overlayCoordinator = automationOverlayCoordinator,
             presence = presence,

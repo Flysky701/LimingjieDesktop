@@ -16,7 +16,10 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleScrollbarObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleTeamObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleTeamRecognitionState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
+import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryRedundancyKind
+import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryRedundancyObservation
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -1021,6 +1024,267 @@ class LabyrinthEntryActionPlannerTest {
         assertTrue(decide(planner, LabyrinthEntryPageState.HOME_ANNOUNCEMENT, 80L) is LabyrinthEntryActionDecision.Execute)
         assertTrue(decide(planner, LabyrinthEntryPageState.UNKNOWN, 90L) is LabyrinthEntryActionDecision.Wait)
         assertTrue(decide(planner, LabyrinthEntryPageState.UNKNOWN, 100L) is LabyrinthEntryActionDecision.Wait)
+    }
+
+    @Test
+    fun `daily reset multi-announcement stack closes up to configured announcement limit`() {
+        val planner = LabyrinthEntryActionPlanner(
+            LabyrinthEntryActionPlannerConfig(
+                stableFrames = 1,
+                pageActionIntervalMillis = 1L,
+                maxPageActionAttempts = 3,
+            ),
+        )
+        planner.start(0L)
+
+        repeat(8) { index ->
+            val decision = decide(planner, LabyrinthEntryPageState.HOME_ANNOUNCEMENT, index.toLong())
+            assertTrue("announcement #$index should close", decision is LabyrinthEntryActionDecision.Execute)
+            assertEquals(
+                LabyrinthEntryActionKind.CLOSE_ANNOUNCEMENT,
+                (decision as LabyrinthEntryActionDecision.Execute).kind,
+            )
+        }
+        val stop = decide(planner, LabyrinthEntryPageState.HOME_ANNOUNCEMENT, 10L)
+        assertTrue(stop is LabyrinthEntryActionDecision.Stop)
+    }
+
+    @Test
+    fun `reentry planner never taps fresh start on idle dawn home while still resuming active run`() {
+        val planner = LabyrinthEntryActionPlanner(
+            LabyrinthEntryActionPlannerConfig(stableFrames = 2, dawnRealmActionIntervalMillis = 1L),
+        )
+        planner.setAllowFreshDawnStart(false)
+        planner.start(0L)
+
+        assertTrue(decide(planner, LabyrinthEntryPageState.DAWN_REALM_HOME_IDLE, 0L) is LabyrinthEntryActionDecision.Wait)
+        val idleDecision = decide(planner, LabyrinthEntryPageState.DAWN_REALM_HOME_IDLE, 10L)
+        assertTrue(idleDecision is LabyrinthEntryActionDecision.Complete)
+        assertEquals(
+            LabyrinthEntryPageState.DAWN_REALM_HOME_IDLE,
+            (idleDecision as LabyrinthEntryActionDecision.Complete).state,
+        )
+
+        planner.start(100L)
+        assertTrue(decide(planner, LabyrinthEntryPageState.DAWN_REALM_HOME_ACTIVE, 100L) is LabyrinthEntryActionDecision.Wait)
+        val activeDecision = decide(planner, LabyrinthEntryPageState.DAWN_REALM_HOME_ACTIVE, 110L)
+        assertTrue(activeDecision is LabyrinthEntryActionDecision.Execute)
+        assertEquals(
+            LabyrinthEntryActionKind.RESUME_DAWN_REALM,
+            (activeDecision as LabyrinthEntryActionDecision.Execute).kind,
+        )
+    }
+
+    @Test
+    fun `download prompt selects no-voice first, rejects stale OCR, then clicks secondary confirm`() {
+        val planner = LabyrinthEntryActionPlanner(
+            LabyrinthEntryActionPlannerConfig(
+                stableFrames = 1,
+                entryRedundancyActionIntervalMillis = 100L,
+            ),
+        )
+        planner.start(0L)
+        val downloadPrompt = LabyrinthEntryRedundancyObservation(
+            kind = LabyrinthEntryRedundancyKind.DOWNLOAD_PROMPT,
+            label = "数据下载弹窗：优先选择「无语音」",
+            targetRect = EntryPixelRect(1100, 520, 180, 60),
+            targetText = "无语音",
+            secondaryTargetRect = EntryPixelRect(1060, 710, 250, 70),
+            secondaryTargetText = "确认",
+            signature = "download:无语音:确认",
+            capturedAtMillis = 1_000L,
+            evidenceId = 1L,
+        )
+
+        val first = planner.decide(
+            state = LabyrinthEntryPageState.UNKNOWN,
+            frameWidth = 1920,
+            frameHeight = 1080,
+            nowMillis = 1_000L,
+            entryRedundancy = downloadPrompt,
+        ) as LabyrinthEntryActionDecision.Execute
+        assertEquals(LabyrinthEntryActionKind.CONFIRM_DATA_DOWNLOAD, first.kind)
+        assertEquals(AutomationAction.Tap(ScreenPoint(1190f, 550f)), first.action)
+
+        // Same stale evidenceId must not fire a second click.
+        val stale = planner.decide(
+            state = LabyrinthEntryPageState.UNKNOWN,
+            frameWidth = 1920,
+            frameHeight = 1080,
+            nowMillis = 1_200L,
+            entryRedundancy = downloadPrompt,
+        )
+        assertTrue(stale is LabyrinthEntryActionDecision.Wait)
+
+        // Fresh OCR with same dialog signature now advances to secondary confirm button.
+        val second = planner.decide(
+            state = LabyrinthEntryPageState.UNKNOWN,
+            frameWidth = 1920,
+            frameHeight = 1080,
+            nowMillis = 1_600L,
+            entryRedundancy = downloadPrompt.copy(capturedAtMillis = 1_500L, evidenceId = 2L),
+        ) as LabyrinthEntryActionDecision.Execute
+        assertEquals(LabyrinthEntryActionKind.CONFIRM_DATA_DOWNLOAD, second.kind)
+        assertEquals(AutomationAction.Tap(ScreenPoint(1185f, 745f)), second.action)
+    }
+
+    @Test
+    fun `active download pauses total entry timeout while progressing and stops on stall or ceiling`() {
+        val planner = LabyrinthEntryActionPlanner(
+            LabyrinthEntryActionPlannerConfig(
+                stableFrames = 1,
+                pageActionIntervalMillis = 1L,
+                preAnnouncementTimeoutMillis = 10_000L,
+                preAnnouncementLoadingTimeoutMillis = 20_000L,
+                characterAcquisitionTimeoutMillis = 10_000L,
+                totalTimeoutMillis = 30_000L,
+                downloadStallTimeoutMillis = 25_000L,
+                maxDownloadTotalMillis = 90_000L,
+            ),
+        )
+        planner.start(0L)
+        assertTrue(decide(planner, LabyrinthEntryPageState.TITLE_WAITING_TAP, 1_000L) is LabyrinthEntryActionDecision.Execute)
+
+        // 70 seconds of active downloading exceeds the 30s totalTimeoutMillis, yet succeeds while progress moves.
+        val progressTimes = listOf(10_000L to "10%", 30_000L to "35%", 50_000L to "65%", 70_000L to "95%", 80_000L to "99%")
+        for ((now, pct) in progressTimes) {
+            val wait = planner.decide(
+                state = LabyrinthEntryPageState.GAME_LOADING_PROGRESS,
+                frameWidth = 1920,
+                frameHeight = 1080,
+                nowMillis = now,
+                entryRedundancy = LabyrinthEntryRedundancyObservation(
+                    kind = LabyrinthEntryRedundancyKind.DOWNLOAD_IN_PROGRESS,
+                    label = "正在下载游戏数据（$pct）",
+                    progressText = pct,
+                    capturedAtMillis = now,
+                    evidenceId = now,
+                ),
+            )
+            assertTrue("expected Wait at $now ($pct), got $wait", wait is LabyrinthEntryActionDecision.Wait)
+            assertTrue(planner.isDownloadInProgress())
+        }
+
+        // Download finishes at t=81s -> HOME still proceeds because download time was excluded!
+        val home = decide(planner, LabyrinthEntryPageState.HOME, 81_000L)
+        assertFalse(planner.isDownloadInProgress())
+        assertTrue(home is LabyrinthEntryActionDecision.Execute)
+        assertEquals(LabyrinthEntryActionKind.OPEN_ADVENTURE, (home as LabyrinthEntryActionDecision.Execute).kind)
+
+        // Separate run: stalled download stops when downloadStallTimeoutMillis expires.
+        planner.start(0L)
+        val stalled = LabyrinthEntryRedundancyObservation(
+            kind = LabyrinthEntryRedundancyKind.DOWNLOAD_IN_PROGRESS,
+            label = "正在下载游戏数据（12%）",
+            progressText = "12%",
+        )
+        assertTrue(planner.decide(LabyrinthEntryPageState.UNKNOWN, 1920, 1080, 1_000L, entryRedundancy = stalled) is LabyrinthEntryActionDecision.Wait)
+        assertTrue(planner.decide(LabyrinthEntryPageState.UNKNOWN, 1920, 1080, 20_000L, entryRedundancy = stalled) is LabyrinthEntryActionDecision.Wait)
+        val stop = planner.decide(LabyrinthEntryPageState.UNKNOWN, 1920, 1080, 27_000L, entryRedundancy = stalled)
+        assertTrue(stop is LabyrinthEntryActionDecision.Stop)
+        assertTrue((stop as LabyrinthEntryActionDecision.Stop).reason.contains("停滞"))
+    }
+
+    @Test
+    fun `delayed popups after announcement and modals over home are dismissed, then disarmed on adventure`() {
+        val planner = LabyrinthEntryActionPlanner(
+            LabyrinthEntryActionPlannerConfig(
+                stableFrames = 1,
+                pageActionIntervalMillis = 100L,
+                entryRedundancyActionIntervalMillis = 100L,
+                maxPageActionAttempts = 3,
+            ),
+        )
+        planner.start(0L)
+        assertTrue(decide(planner, LabyrinthEntryPageState.TITLE_WAITING_TAP, 100L) is LabyrinthEntryActionDecision.Execute)
+        assertTrue(decide(planner, LabyrinthEntryPageState.HOME_ANNOUNCEMENT, 300L) is LabyrinthEntryActionDecision.Execute)
+
+        // Even though blind preAnnouncementArmed cleared on HOME_ANNOUNCEMENT, OCR-confirmed popup still closes!
+        val delayedPopup = LabyrinthEntryRedundancyObservation(
+            kind = LabyrinthEntryRedundancyKind.SAFE_DIALOG_DISMISS,
+            label = "主页前弹窗：点击「关闭」",
+            targetRect = EntryPixelRect(820, 910, 280, 75),
+            targetText = "关闭",
+            capturedAtMillis = 500L,
+            evidenceId = 1L,
+        )
+        val dismissDelayed = planner.decide(
+            state = LabyrinthEntryPageState.UNKNOWN,
+            frameWidth = 1920,
+            frameHeight = 1080,
+            nowMillis = 500L,
+            entryRedundancy = delayedPopup,
+        ) as LabyrinthEntryActionDecision.Execute
+        assertEquals(LabyrinthEntryActionKind.DISMISS_PRE_HOME_DIALOG, dismissDelayed.kind)
+
+        // On HOME, 1st attempt clicks Adventure normally (OCR not yet eligible).
+        assertFalse(planner.isEntryRedundancyOcrEligible(LabyrinthEntryPageState.HOME, 700L))
+        val homeTap = decide(planner, LabyrinthEntryPageState.HOME, 700L) as LabyrinthEntryActionDecision.Execute
+        assertEquals(LabyrinthEntryActionKind.OPEN_ADVENTURE, homeTap.kind)
+
+        // If HOME stayed on screen (attemptsForState >= 1), OCR becomes eligible and dismisses a modal over HOME.
+        assertTrue(planner.isEntryRedundancyOcrEligible(LabyrinthEntryPageState.HOME, 900L))
+        val modalOverHome = delayedPopup.copy(capturedAtMillis = 900L, evidenceId = 2L)
+        val dismissModal = planner.decide(
+            state = LabyrinthEntryPageState.HOME,
+            frameWidth = 1920,
+            frameHeight = 1080,
+            nowMillis = 900L,
+            entryRedundancy = modalOverHome,
+        ) as LabyrinthEntryActionDecision.Execute
+        assertEquals(LabyrinthEntryActionKind.DISMISS_PRE_HOME_DIALOG, dismissModal.kind)
+
+        // Reaching ADVENTURE permanently disarms entry redundancy for this session.
+        val adventure = decide(planner, LabyrinthEntryPageState.ADVENTURE, 1_100L)
+        assertTrue(adventure is LabyrinthEntryActionDecision.Execute)
+        assertFalse(planner.isEntryRedundancyActive())
+        assertFalse(planner.isEntryRedundancyOcrEligible(LabyrinthEntryPageState.UNKNOWN, 1_200L))
+        val ignoredAfterDisarm = planner.decide(
+            state = LabyrinthEntryPageState.UNKNOWN,
+            frameWidth = 1920,
+            frameHeight = 1080,
+            nowMillis = 1_300L,
+            entryRedundancy = delayedPopup.copy(capturedAtMillis = 1_300L, evidenceId = 3L),
+        )
+        assertTrue(ignoredAfterDisarm is LabyrinthEntryActionDecision.Wait)
+    }
+
+    @Test
+    fun `ghost button circuit breaker suppresses unresponsive target and dangerous screen never clicks`() {
+        val planner = LabyrinthEntryActionPlanner(
+            LabyrinthEntryActionPlannerConfig(
+                stableFrames = 1,
+                pageActionIntervalMillis = 100L,
+                entryRedundancyActionIntervalMillis = 100L,
+                maxSameRedundancyTargetAttempts = 2,
+            ),
+        )
+        planner.start(0L)
+        assertTrue(decide(planner, LabyrinthEntryPageState.TITLE_WAITING_TAP, 100L) is LabyrinthEntryActionDecision.Execute)
+        // Stabilize HOME_ANNOUNCEMENT so blind pre-announcement fallback is disarmed, isolating circuit breaker.
+        assertTrue(decide(planner, LabyrinthEntryPageState.HOME_ANNOUNCEMENT, 300L) is LabyrinthEntryActionDecision.Execute)
+
+        val ghost = LabyrinthEntryRedundancyObservation(
+            kind = LabyrinthEntryRedundancyKind.SAFE_DIALOG_DISMISS,
+            label = "主页前弹窗：点击「关闭」",
+            targetRect = EntryPixelRect(820, 910, 280, 75),
+            targetText = "关闭",
+        )
+        assertTrue(planner.decide(LabyrinthEntryPageState.UNKNOWN, 1920, 1080, 500L, entryRedundancy = ghost.copy(evidenceId = 1L)) is LabyrinthEntryActionDecision.Execute)
+        assertTrue(planner.decide(LabyrinthEntryPageState.UNKNOWN, 1920, 1080, 700L, entryRedundancy = ghost.copy(evidenceId = 2L)) is LabyrinthEntryActionDecision.Execute)
+        // 3rd sight of same unresponsive button is suppressed.
+        val suppressed = planner.decide(LabyrinthEntryPageState.UNKNOWN, 1920, 1080, 900L, entryRedundancy = ghost.copy(evidenceId = 3L))
+        assertTrue(suppressed is LabyrinthEntryActionDecision.Wait)
+
+        // Dangerous screen always waits without clicking.
+        val dangerous = LabyrinthEntryRedundancyObservation(
+            kind = LabyrinthEntryRedundancyKind.BLOCKED_DANGEROUS,
+            label = "检测到需人工确认界面（撤退）",
+            evidenceId = 4L,
+        )
+        val blocked = planner.decide(LabyrinthEntryPageState.UNKNOWN, 1920, 1080, 1_100L, entryRedundancy = dangerous)
+        assertTrue(blocked is LabyrinthEntryActionDecision.Wait)
+        assertTrue((blocked as LabyrinthEntryActionDecision.Wait).reason.contains("撤退"))
     }
 
     private fun decide(

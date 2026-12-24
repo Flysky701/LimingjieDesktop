@@ -26,6 +26,19 @@ data class OcrEngineTelemetry(
     val consecutiveFailures: Int = 0,
 )
 
+@Serializable
+data class OcrTextBox(
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+    val text: String,
+    val confidence: Float,
+) {
+    val width: Int get() = right - left
+    val height: Int get() = bottom - top
+}
+
 enum class OcrMode {
     AUTO_DETECT,
     SINGLE_LINE_DIRECT,
@@ -36,6 +49,11 @@ interface OcrEngine : AutoCloseable {
     fun submit(width: Int, height: Int, pixels: IntArray, onResult: (String?) -> Unit)
     fun submit(width: Int, height: Int, pixels: IntArray, mode: OcrMode, onResult: (String?) -> Unit) =
         submit(width, height, pixels, onResult)
+    fun submitBoxes(width: Int, height: Int, pixels: IntArray, onResult: (List<OcrTextBox>?) -> Unit) {
+        submit(width, height, pixels, OcrMode.AUTO_DETECT) { text ->
+            onResult(text?.let { emptyList() })
+        }
+    }
     val status: StateFlow<OcrEngineStatus>
     fun telemetry(): OcrEngineTelemetry = OcrEngineTelemetry()
     fun warmUp()

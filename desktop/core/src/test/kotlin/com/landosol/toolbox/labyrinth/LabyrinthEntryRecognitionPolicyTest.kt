@@ -16,6 +16,8 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryFrameResult
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthNodeMoveConfirmationObservation
+import com.landosol.toolbox.labyrinth.vision.LabyrinthSpecialEquipmentObservation
+import com.landosol.toolbox.labyrinth.vision.LabyrinthSpecialEquipmentStage
 import com.landosol.toolbox.labyrinth.vision.NODE_SEARCH_MODE_DEFERRED
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -754,6 +756,70 @@ class LabyrinthEntryRecognitionPolicyTest {
         assertEquals(SessionBlockKind.RELOGIN_REQUIRED, block.kind)
         assertEquals(confirmRect, block.returnTitleRect)
         assertEquals("确认", block.actionLabel)
+        assertTrue(block.isDateChange)
+    }
+
+    @Test
+    fun `date change popup wins over underlying move confirmation and special equipment modal`() {
+        val confirmRect = EntryPixelRect(left = 750, top = 690, width = 415, height = 102)
+        val result = frameResult(
+            errorScore = 0.0,
+            returnScore = 0.0,
+            returnRect = confirmRect,
+        ).copy(
+            observation = LabyrinthEntryPageObservation(
+                state = LabyrinthEntryPageState.NODE_SELECTION,
+                confidence = 0.85,
+                stateScores = mapOf(LabyrinthEntryPageState.NODE_SELECTION to 0.85),
+                anchorScores = LabyrinthAnchorScores(
+                    mapOf(
+                        EntryAnchorId.SESSION_DATE_CHANGE_TITLE to 0.93,
+                        EntryAnchorId.SESSION_DATE_CHANGE_CONFIRM to 0.91,
+                    ),
+                ),
+            ),
+            anchorMatches = mapOf(
+                EntryAnchorId.SESSION_DATE_CHANGE_CONFIRM to EntryAnchorMatch(0.91, confirmRect),
+            ),
+            nodeMoveConfirmation = LabyrinthNodeMoveConfirmationObservation(
+                confidence = 0.90,
+                confirmButtonRect = EntryPixelRect(975, 690, 415, 105),
+                cancelButtonRect = EntryPixelRect(545, 690, 415, 105),
+            ),
+            specialEquipment = LabyrinthSpecialEquipmentObservation(
+                stage = LabyrinthSpecialEquipmentStage.MAIN_DIALOG,
+                confidence = 0.90,
+            ),
+        )
+
+        val block = labyrinthSessionBlockObservation(result)
+
+        assertEquals(SessionBlockKind.RELOGIN_REQUIRED, block.kind)
+        assertEquals(confirmRect, block.returnTitleRect)
+        assertEquals("确认", block.actionLabel)
+        assertTrue(block.isDateChange)
+    }
+
+    @Test
+    fun `post entry returned to start flow matches only outer entry pages`() {
+        for (page in listOf(
+            LabyrinthEntryPageState.TITLE_WAITING_TAP,
+            LabyrinthEntryPageState.HOME_ANNOUNCEMENT,
+            LabyrinthEntryPageState.HOME,
+            LabyrinthEntryPageState.ADVENTURE,
+            LabyrinthEntryPageState.DAWN_REALM_HOME_ACTIVE,
+        )) {
+            assertTrue(page.name, labyrinthPostEntryReturnedToStartFlow(page))
+        }
+        for (page in listOf(
+            LabyrinthEntryPageState.DAWN_REALM_HOME_IDLE,
+            LabyrinthEntryPageState.GAME_LOADING_PROGRESS,
+            LabyrinthEntryPageState.PRE_HOME_DATA_LOADING,
+            LabyrinthEntryPageState.NODE_SELECTION,
+            LabyrinthEntryPageState.UNKNOWN,
+        )) {
+            assertFalse(page.name, labyrinthPostEntryReturnedToStartFlow(page))
+        }
     }
 
     @Test
