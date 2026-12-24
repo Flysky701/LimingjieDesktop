@@ -99,7 +99,9 @@ internal class LabyrinthCharacterGridDetector {
         val snappedColumns = columns.map { band -> snapColumn(frame, viewport, rows, band, cardSize) }
         val radius = max(2, (cardSize * EDGE_SEARCH_RADIUS_RATIO).roundToInt())
         val viewportBottom = viewport.top + viewport.height
+        val snappedRows = mutableListOf<Band>()
         val diagnostics = rows.map { row ->
+            val previousSnapped = snappedRows.lastOrNull()
             val clippedTop = row.start < viewport.top
             val clippedBottom = row.endExclusive > viewportBottom
             val candidates = if (clippedTop) {
@@ -119,7 +121,7 @@ internal class LabyrinthCharacterGridDetector {
                     )
                 }
             } else {
-                (row.start - radius..row.start + radius).map { candidateTop ->
+                rowTopSnapCandidates(row, viewport, cardSize, radius, previousSnapped, rowPitch).map { candidateTop ->
                     val boundary = horizontalLeadingBoundaryScore(frame, candidateTop, viewport, snappedColumns)
                     val alignment = rowAlignmentScore(
                         frame,
@@ -135,9 +137,11 @@ internal class LabyrinthCharacterGridDetector {
                     )
                 }
             }
+            val snapped = snapRow(frame, viewport, snappedColumns, row, cardSize, previousSnapped, rowPitch)
+            snappedRows += snapped
             LabyrinthGridRowDiagnostic(
                 approximate = row.toDiagnostic(),
-                snapped = snapRow(frame, viewport, snappedColumns, row, cardSize).toDiagnostic(),
+                snapped = snapped.toDiagnostic(),
                 topCandidates = candidates.sortedByDescending { it.totalScore }.take(8),
             )
         }
@@ -208,9 +212,7 @@ internal class LabyrinthCharacterGridDetector {
         val snappedColumns = columns.map { band ->
             snapColumn(frame, viewport, rows, band, cardSize)
         }
-        val snappedRows = rows.map { row ->
-            snapRow(frame, viewport, snappedColumns, row, cardSize)
-        }
+        val snappedRows = snapRows(frame, viewport, snappedColumns, rows, cardSize, rowPitch)
 
         return snappedRows.flatMapIndexed { rowIndex, row ->
             snappedColumns.mapIndexedNotNull { columnIndex, column ->
@@ -481,12 +483,57 @@ internal class LabyrinthCharacterGridDetector {
         return Band(left, left + cardSize)
     }
 
+    private fun snapRows(
+        frame: PixelImage,
+        viewport: EntryPixelRect,
+        columns: List<Band>,
+        rows: List<Band>,
+        cardSize: Int,
+        rowPitch: Int,
+    ): List<Band> {
+        val snapped = mutableListOf<Band>()
+        rows.forEach { row ->
+            snapped += snapRow(frame, viewport, columns, row, cardSize, snapped.lastOrNull(), rowPitch)
+        }
+        return snapped
+    }
+
+    private fun rowTopSnapCandidates(
+        approximate: Band,
+        viewport: EntryPixelRect,
+        cardSize: Int,
+        radius: Int,
+        previousSnapped: Band?,
+        rowPitch: Int,
+    ): List<Int> {
+        val base = (approximate.start - radius..approximate.start + radius).toMutableList()
+        if (previousSnapped != null && rowPitch > 0) {
+            val expectedTop = previousSnapped.start + rowPitch
+            val overlapTolerance = max(2, (cardSize * ROW_OVERLAP_TOLERANCE_RATIO).roundToInt())
+            val minPitchCandidate = previousSnapped.endExclusive - overlapTolerance - INSIDE_EDGE_OFFSET
+            // If a sparse or badged row started late in raw projection, still evaluate the
+            // pitch-predicted border without intruding into the preceding row's lower chrome.
+            if (expectedTop >= viewport.top &&
+                rowsOverlapBeyondTolerance(Band(expectedTop, expectedTop + cardSize), approximate, overlapTolerance)
+            ) {
+                val pitchRadius = max(4, (cardSize * PITCH_SNAP_RADIUS_RATIO).roundToInt())
+                val start = max(expectedTop - pitchRadius, minPitchCandidate)
+                for (candidate in start..expectedTop + pitchRadius) {
+                    base += candidate
+                }
+            }
+        }
+        return base.distinct().sorted()
+    }
+
     private fun snapRow(
         frame: PixelImage,
         viewport: EntryPixelRect,
         columns: List<Band>,
         approximate: Band,
         cardSize: Int,
+        previousSnapped: Band? = null,
+        rowPitch: Int = 0,
     ): Band {
         val viewportBottom = viewport.top + viewport.height
         val clippedTop = approximate.start < viewport.top
@@ -510,7 +557,10 @@ internal class LabyrinthCharacterGridDetector {
                 bottom - cardSize
             }
 
-            clippedBottom -> strongestCoordinate(approximate.start, radius) { candidateTop ->
+            clippedBottom -> strongestCoordinate(
+                approximate.start,
+                rowTopSnapCandidates(approximate, viewport, cardSize, radius, previousSnapped, rowPitch),
+            ) { candidateTop ->
                 horizontalLeadingBoundaryScore(frame, candidateTop, viewport, columns) +
                     rowAlignmentScore(
                         frame = frame,
@@ -520,7 +570,10 @@ internal class LabyrinthCharacterGridDetector {
                     ) * ROW_ALIGNMENT_WEIGHT
             } + INSIDE_EDGE_OFFSET
 
-            else -> strongestCoordinate(approximate.start, radius) { candidateTop ->
+            else -> strongestCoordinate(
+                approximate.start,
+                rowTopSnapCandidates(approximate, viewport, cardSize, radius, previousSnapped, rowPitch),
+            ) { candidateTop ->
                 horizontalLeadingBoundaryScore(frame, candidateTop, viewport, columns) +
                     rowAlignmentScore(
                         frame = frame,
@@ -697,8 +750,14 @@ internal class LabyrinthCharacterGridDetector {
         expected: Int,
         radius: Int,
         score: (Int) -> Double,
+    ): Int = strongestCoordinate(expected, (expected - radius..expected + radius).toList(), score)
+
+    private fun strongestCoordinate(
+        expected: Int,
+        coordinates: List<Int>,
+        score: (Int) -> Double,
     ): Int {
-        val candidates = (expected - radius..expected + radius).map { coordinate ->
+        val candidates = coordinates.map { coordinate ->
             coordinate to score(coordinate)
         }
         val best = candidates.maxByOrNull { (_, value) -> value } ?: return expected
@@ -832,7 +891,11 @@ internal class LabyrinthCharacterGridDetector {
         const val ROW_SUPPORT_COLUMNS = 2
         const val EDGE_SUPPORT_ROWS = 2
         const val EDGE_SUPPORT_COLUMNS = 2
-        const val BASELINE_PERCENTILE = 0.10
+        // Three opening rows fill ~92.2% of the 606px viewport (only ~7.8% white inter-row gap).
+        // The old 0.10 percentile landed inside card content whenever selection dimming darkened
+        // bright portraits, shooting the threshold up to ~0.92 and chopping badge-bearing rows.
+        // 0.05 stays inside the real inter-row white gaps without merging tightly spaced rows.
+        const val BASELINE_PERCENTILE = 0.05
         const val PEAK_PERCENTILE = 0.90
         const val PROJECTION_THRESHOLD_RATIO = 0.45
         const val MIN_PROJECTION_CONTRAST = 0.06
@@ -849,6 +912,7 @@ internal class LabyrinthCharacterGridDetector {
         const val MIN_VISIBLE_CARD_RATIO = 0.68
         const val COLUMN_EDGE_SEARCH_RADIUS_RATIO = 0.10
         const val EDGE_SEARCH_RADIUS_RATIO = 0.30
+        const val PITCH_SNAP_RADIUS_RATIO = 0.12
         const val OUTSIDE_EDGE_OFFSET = 1
         const val INSIDE_EDGE_OFFSET = 2
         const val EDGE_SAMPLE_STEP = 3

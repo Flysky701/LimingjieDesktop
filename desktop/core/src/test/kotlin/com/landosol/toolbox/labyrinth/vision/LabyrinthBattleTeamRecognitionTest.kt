@@ -660,6 +660,261 @@ class LabyrinthBattleTeamRecognitionTest {
         assertEquals("the unknown role must not become a trusted already-owned look-alike", expected, actual)
     }
 
+    @Test
+    fun `dense three row opening keeps clipped selected bottom row instead of losing it to baseline drift`() {
+        val frame = openingFrameWithThumb(
+            top = 367,
+            bottomExclusive = 826,
+            rowTops = intArrayOf(282, 494, 706),
+            rowColumnCounts = intArrayOf(8, 8, 2),
+        )
+        // Dim Row 2 Col 4 and Row 3 Col 2 with white ordinal badges, leaving <10% white gap across
+        // the 606px opening viewport (Issue #21: 1080p clipped row 3 雪菲(夏日) vanished).
+        fun selectOpeningCard(left: Int, top: Int, height: Int) {
+            fillRect(frame, left, top, CARD_SIZE, height, 0xff5a3254.toInt())
+            fillCircle(frame, left + 162, top + 39, 35, 0xfff2f2f2.toInt())
+            fillRect(frame, left + 158, top + 24, 8, 31, 0xff668ac0.toInt())
+        }
+        selectOpeningCard(AVAILABLE_SLOT_X[3], 494, CARD_SIZE)
+        selectOpeningCard(AVAILABLE_SLOT_X[1], 706, 169)
+
+        val observed = LabyrinthBattleTeamRecognizer(requiredStableFrames = 1)
+            .recognizeOpening(frame).visibleCharacters
+
+        assertEquals("all 18 opening cards must stay visible: ${observed.map { it.slotId }}", 18, observed.size)
+        val row3Col2 = observed.single { it.slotId == "available_row_3_2" }
+        assertTrue("row3Col2=$row3Col2", row3Col2.selected)
+        assertTrue("row3Col2 rect=${row3Col2.screenRect}", row3Col2.screenRect.top in 704..708)
+        assertTrue("row3Col2 height=${row3Col2.screenRect.height}", row3Col2.screenRect.height in 167..171)
+    }
+
+    @Test
+    fun `selected opening card retains lower portrait band to distinguish similar characters`() {
+        // Two templates identical in the upper 74% and distinct only in the lower band (y >= 0.74,
+        // middle X away from bottom-left star and right-edge masks). Selecting an opening card only
+        // dims and adds the top-right ordinal badge; masking the whole bottom band broke 720p 1075.
+        fun makePortrait(lowerVariant: Boolean) = PixelImage(128, 128, IntArray(128 * 128) { index ->
+            val x = index % 128
+            val y = index / 128
+            val inLowerDistinguishingBand = y in 86..108 && x in 46..98
+            val red = if (inLowerDistinguishingBand && lowerVariant) 40 + ((x * 5 + y * 13) % 80)
+                else 80 + (((x / 10) * 37 + (y / 10) * 19) % 140)
+            val green = if (inLowerDistinguishingBand && lowerVariant) 180 + ((x * 7 + y * 3) % 60)
+                else 60 + (((x / 10) * 13 + (y / 10) * 47) % 140)
+            val blue = if (inLowerDistinguishingBand && lowerVariant) 190 + ((x * 11 + y * 5) % 55)
+                else 70 + (((x / 10) * 53 + (y / 10) * 7) % 140)
+            (0xff shl 24) or (red shl 16) or (green shl 8) or blue
+        })
+        val target = makePortrait(lowerVariant = true)
+        val rival = makePortrait(lowerVariant = false)
+        val frame = openingFrameWithThumb(367, 826, intArrayOf(282), rowColumnCounts = intArrayOf(2))
+        val left = AVAILABLE_SLOT_X[0]
+        val top = 282
+        val size = CARD_SIZE - 2
+        repeat(size) { y ->
+            repeat(size) { x ->
+                val c = target[(x * 127.0 / (size - 1)).roundToInt(), (y * 127.0 / (size - 1)).roundToInt()]
+                val r = ((c ushr 16 and 0xff) * 0.58).roundToInt()
+                val g = ((c ushr 8 and 0xff) * 0.61).roundToInt()
+                val b = ((c and 0xff) * 0.67).roundToInt()
+                frame.pixels[(top + y) * frame.width + left + 2 + x] = (0xff shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+        fillCircle(frame, left + 162, top + 39, 35, 0xfff2f2f2.toInt())
+        fillRect(frame, left + 158, top + 24, 8, 31, 0xff668ac0.toInt())
+
+        val recognizer = LabyrinthBattleTeamRecognizer(
+            templates = listOf(
+                LabyrinthBattleCharacterTemplate("1075", "贪吃佩可(夏日)", "61", target),
+                LabyrinthBattleCharacterTemplate("1226", "优衣(夏日)", "11", rival),
+            ),
+            requiredStableFrames = 1,
+        )
+        val card = recognizer.recognizeOpening(frame).visibleCharacters.single { it.slotId == "available_row_1_1" }
+        assertTrue("card=$card", card.selected && card.trusted)
+        assertEquals("1075", card.characterId)
+    }
+
+    @Test
+    fun `unmoved opening viewport preserves prior identity when selected badge ties rival margin`() {
+        // Templates differ only in the top-right badge area: clearly distinguishable before
+        // selection, tied once the white ordinal badge masks that corner.
+        fun makePortrait(topRightVariant: Boolean) = PixelImage(128, 128, IntArray(128 * 128) { index ->
+            val x = index % 128
+            val y = index / 128
+            val inTopRight = x >= 76 && y in 20..52
+            val red = if (inTopRight && topRightVariant) 235 else 60 + (((x / 10) * 37 + (y / 10) * 19) % 150)
+            val green = if (inTopRight && topRightVariant) 55 else 60 + (((x / 10) * 13 + (y / 10) * 47) % 150)
+            val blue = if (inTopRight && topRightVariant) 60 else 60 + (((x / 10) * 53 + (y / 10) * 7) % 150)
+            (0xff shl 24) or (red shl 16) or (green shl 8) or blue
+        })
+        val picked = makePortrait(topRightVariant = true)
+        val lookalike = makePortrait(topRightVariant = false)
+        // Make lookalike slightly closer once the top-right is masked so it ranks #1 by a tiny margin.
+        val rivalImage = lookalike.copy(pixels = lookalike.pixels.copyOf())
+        val frame = openingFrameWithThumb(367, 826, intArrayOf(282), rowColumnCounts = intArrayOf(2))
+        val left = AVAILABLE_SLOT_X[0]
+        val top = 282
+        val size = CARD_SIZE - 2
+        repeat(size) { y ->
+            repeat(size) { x ->
+                frame.pixels[(top + y) * frame.width + left + 2 + x] =
+                    picked[(x * 127.0 / (size - 1)).roundToInt(), (y * 127.0 / (size - 1)).roundToInt()]
+            }
+        }
+        val recognizer = LabyrinthBattleTeamRecognizer(
+            templates = listOf(
+                LabyrinthBattleCharacterTemplate("1226", "优衣(夏日)", "11", rivalImage),
+                LabyrinthBattleCharacterTemplate("1075", "贪吃佩可(夏日)", "61", picked),
+            ),
+            requiredStableFrames = 1,
+        )
+        val before = recognizer.recognizeOpening(frame).visibleCharacters.single { it.slotId == "available_row_1_1" }
+        assertTrue("before=$before", before.trusted && !before.selected && before.characterId == "1075")
+
+        // Dim and add the ordinal badge on the exact same unmoved viewport; now rivalImage ranks #1
+        // in the template list tie with 1075 right behind it inside minCharacterMargin.
+        repeat(size) { y ->
+            repeat(size) { x ->
+                val c = frame[left + 2 + x, top + y]
+                val r = ((c ushr 16 and 0xff) * 0.58).roundToInt()
+                val g = ((c ushr 8 and 0xff) * 0.61).roundToInt()
+                val b = ((c and 0xff) * 0.67).roundToInt()
+                frame.pixels[(top + y) * frame.width + left + 2 + x] = (0xff shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+        fillCircle(frame, left + 162, top + 39, 35, 0xfff2f2f2.toInt())
+        fillRect(frame, left + 158, top + 24, 8, 31, 0xff668ac0.toInt())
+
+        val after = recognizer.recognizeOpening(frame).visibleCharacters.single { it.slotId == "available_row_1_1" }
+        assertTrue("after=$after", after.selected && after.trusted)
+        assertEquals("1075", after.characterId)
+    }
+
+    @Test
+    fun `real opening refines shifted non-1088 candidates while free picker stays unrefined`() {
+        // High-frequency portrait whose correlation drops when shifted by 2px so unrefined matching
+        // fails the rival margin against a blurred rival, while bounded real-opening refinement
+        // recovers the exact identity (Issue #20: non-1088 opening targets like 1011).
+        fun crispPortrait(seed: Int) = PixelImage(128, 128, IntArray(128 * 128) { index ->
+            val x = index % 128
+            val y = index / 128
+            val stripe = ((x / 4 + seed) % 2) * 140
+            val band = ((y / 4 + seed * 3) % 2) * 120
+            val red = (40 + stripe + (x * 3 + y * 5 + seed * 37) % 70).coerceAtMost(255)
+            val green = (40 + band + (x * 7 + y * 2 + seed * 53) % 70).coerceAtMost(255)
+            val blue = (40 + (stripe xor band) % 140 + (x + y + seed * 19) % 70).coerceAtMost(255)
+            (0xff shl 24) or (red shl 16) or (green shl 8) or blue
+        })
+        val rino = crispPortrait(1)
+        // Build a rival that matches a 2px-shifted view closely enough to steal the margin on the
+        // initial crop, but loses cleanly once refinement aligns the 2px shift.
+        val shiftedRival = PixelImage(128, 128, IntArray(128 * 128) { index ->
+            val x = (index % 128 + 2).coerceAtMost(127)
+            val y = (index / 128 + 2).coerceAtMost(127)
+            val c = rino[x, y]
+            val r = (((c ushr 16 and 0xff) * 3 + 128) / 4)
+            val g = (((c ushr 8 and 0xff) * 3 + 128) / 4)
+            val b = (((c and 0xff) * 3 + 128) / 4)
+            (0xff shl 24) or (r shl 16) or (g shl 8) or b
+        })
+        val frame = openingFrameWithThumb(367, 826, intArrayOf(282), rowColumnCounts = intArrayOf(2))
+        val left = AVAILABLE_SLOT_X[0]
+        val top = 282
+        val size = CARD_SIZE - 2
+        // Place the portrait shifted +2px right and +2px down inside the card border.
+        repeat(size) { y ->
+            repeat(size) { x ->
+                val sx = ((x - 2).coerceIn(0, size - 1) * 127.0 / (size - 1)).roundToInt()
+                val sy = ((y - 2).coerceIn(0, size - 1) * 127.0 / (size - 1)).roundToInt()
+                frame.pixels[(top + y) * frame.width + left + 2 + x] = rino[sx, sy]
+            }
+        }
+        val recognizer = LabyrinthBattleTeamRecognizer(
+            templates = listOf(
+                LabyrinthBattleCharacterTemplate("1011", "璃乃", "61", rino),
+                LabyrinthBattleCharacterTemplate("1392", "美穗", "11", shiftedRival),
+            ),
+            requiredStableFrames = 1,
+        )
+        val freePicker = recognizer.recognizeOpening(frame, allowInitial1088GeometryRefinement = false)
+            .visibleCharacters.single { it.slotId == "available_row_1_1" }
+        assertTrue("freePicker should not run opening geometry refinement: $freePicker", !freePicker.trusted)
+
+        val realOpening = recognizer.recognizeOpening(frame, allowInitial1088GeometryRefinement = true)
+            .visibleCharacters.single { it.slotId == "available_row_1_1" }
+        assertTrue("realOpening should recover 1011 via bounded refinement: $realOpening", realOpening.trusted)
+        assertEquals("1011", realOpening.characterId)
+    }
+
+    @Test
+    fun `stationary opening viewport preserves sub-floor dimmed card unless attribute contradicts`() {
+        fun portrait(seed: Int) = PixelImage(128, 128, IntArray(128 * 128) { index ->
+            val x = index % 128 / 10
+            val y = index / 128 / 10
+            val r = 45 + (x * 37 + y * 19 + seed * 53) % 160
+            val g = 45 + (x * 13 + y * 47 + seed * 29) % 160
+            val b = 45 + (x * 53 + y * 7 + seed * 41) % 160
+            (0xff shl 24) or (r shl 16) or (g shl 8) or b
+        })
+        val anchorPortrait = portrait(1)
+        val pickedPortrait = portrait(2)
+        val frame = openingFrameWithThumb(367, 826, intArrayOf(282), rowColumnCounts = intArrayOf(2))
+        val size = CARD_SIZE - 2
+        fun paintSlot(columnIndex: Int, image: PixelImage, badgeColor: Int) {
+            val left = AVAILABLE_SLOT_X[columnIndex]
+            val top = 282
+            repeat(size) { y ->
+                repeat(size) { x ->
+                    val sx = (x * 127.0 / (size - 1)).roundToInt()
+                    val sy = (y * 127.0 / (size - 1)).roundToInt()
+                    frame.pixels[(top + y) * frame.width + left + 2 + x] = image[sx, sy]
+                }
+            }
+            fillRect(frame, left + 152, top + 148, 36, 40, badgeColor)
+        }
+        // Slot 1 is a stationary anchor (WATER); Slot 2 is picked (LIGHT, e.g., 1088 6★).
+        paintSlot(0, anchorPortrait, 0xff2080f0.toInt())
+        paintSlot(1, pickedPortrait, 0xfff0c820.toInt())
+        val recognizer = LabyrinthBattleTeamRecognizer(
+            templates = listOf(
+                LabyrinthBattleCharacterTemplate("1089", "怜(新年)", "31", anchorPortrait, LabyrinthCharacterAttribute.WATER),
+                LabyrinthBattleCharacterTemplate("1088", "优衣(新年)", "61", pickedPortrait, LabyrinthCharacterAttribute.LIGHT),
+            ),
+            requiredStableFrames = 1,
+        )
+        val initial = recognizer.recognizeOpening(frame).visibleCharacters
+        assertEquals(listOf("1089", "1088"), initial.map { it.characterId })
+
+        // Flatten Slot 2's portrait contrast below 0.35 (while keeping enough card chroma so grid
+        // detection still sees a card) and overlay the white ordinal badge while keeping its LIGHT
+        // badge and Slot 1 untouched.
+        val slot2Left = AVAILABLE_SLOT_X[1]
+        val slot2Top = 282
+        fillRect(frame, slot2Left + 2, slot2Top, size, size, 0xff6e3866.toInt())
+        fillRect(frame, slot2Left + 152, slot2Top + 148, 36, 40, 0xfff0c820.toInt())
+        fillCircle(frame, slot2Left + 162, slot2Top + 39, 35, 0xfff2f2f2.toInt())
+        fillRect(frame, slot2Left + 158, slot2Top + 24, 8, 31, 0xff668ac0.toInt())
+
+        val preserved = recognizer.recognizeOpening(frame).visibleCharacters.single { it.slotId == "available_row_1_2" }
+        assertTrue("sub-floor dimmed card on stationary viewport should preserve identity: $preserved", preserved.selected && preserved.trusted)
+        assertEquals("1088", preserved.characterId)
+
+        // Reset and repeat with a contradicting DARK attribute badge on Slot 2: must NOT reuse.
+        recognizer.reset()
+        paintSlot(0, anchorPortrait, 0xff2080f0.toInt())
+        paintSlot(1, pickedPortrait, 0xfff0c820.toInt())
+        assertEquals(listOf("1089", "1088"), recognizer.recognizeOpening(frame).visibleCharacters.map { it.characterId })
+        fillRect(frame, slot2Left + 2, slot2Top, size, size, 0xff6e3866.toInt())
+        fillRect(frame, slot2Left + 152, slot2Top + 148, 36, 40, 0xff8020d8.toInt())
+        fillCircle(frame, slot2Left + 162, slot2Top + 39, 35, 0xfff2f2f2.toInt())
+        fillRect(frame, slot2Left + 158, slot2Top + 24, 8, 31, 0xff668ac0.toInt())
+
+        val rejected = recognizer.recognizeOpening(frame).visibleCharacters.single { it.slotId == "available_row_1_2" }
+        assertTrue("contradicting attribute badge must block identity reuse: $rejected", rejected.selected && !rejected.trusted)
+        assertEquals(null, rejected.characterId)
+    }
+
     private fun assertRowGeometry(
         matches: List<LabyrinthBattleCharacterMatch>,
         row: Int,

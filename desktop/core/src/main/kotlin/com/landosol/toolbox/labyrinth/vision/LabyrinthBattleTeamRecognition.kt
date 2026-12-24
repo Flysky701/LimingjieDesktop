@@ -295,10 +295,14 @@ class LabyrinthBattleTeamRecognizer(
         if (signature == openingStableSignature) {
             openingPendingSignature = null
             openingPendingStableFrames = 0
+            val observedVisible = observeVisibleSlots(frame, layout, openingCard = true, cached.visibleCharacters)
             val refreshed = cached.copy(
                 currentFilter = layout.currentFilter,
                 filters = layout.filters,
-                visibleCharacters = observeVisibleSlots(frame, layout, openingCard = true, cached.visibleCharacters),
+                visibleCharacters = preserveSelectedOpeningIdentities(
+                    previous = cached.visibleCharacters,
+                    current = observedVisible,
+                ),
                 scrollbar = layout.scrollbar,
                 recognitionState = LabyrinthBattleTeamRecognitionState.STABLE,
                 viewportRevision = openingViewportRevision,
@@ -468,13 +472,8 @@ class LabyrinthBattleTeamRecognizer(
         signature: Long,
     ): LabyrinthBattleTeamObservation {
         openingViewportRevision = openingViewportRevision.coerceAtLeast(1L)
-        val reusableMatches = openingStableObservation
-            ?.takeIf { previous -> sameOpeningViewport(previous, layout) }
-            ?.visibleCharacters
-            ?.associateBy(LabyrinthBattleCharacterMatch::slotId)
-            .orEmpty()
-        val visibleCharacters = layout.visibleSlots.mapNotNull { slot ->
-            val observed = observeSlot(
+        val observedVisible = layout.visibleSlots.mapNotNull { slot ->
+            observeSlot(
                 frame = frame,
                 slot = slot,
                 selected = false,
@@ -483,29 +482,15 @@ class LabyrinthBattleTeamRecognizer(
                 viewport = OPENING_LAYOUT_PROFILE.viewport,
                 allowInitial1088GeometryRefinement = openingGeometryRefinementMode,
             )
-            val previous = reusableMatches[slot.id]
-            if (observed?.selected == true && !observed.trusted && previous?.trusted == true &&
-                previous.characterId != null && previous.screenRect == observed.screenRect &&
-                observed.suspectedCharacterId == previous.characterId &&
-                (observed.characterId == null || observed.characterId == previous.characterId) &&
-                observed.confidence >= minCharacterConfidence
-            ) {
-                observed.copy(
-                    characterId = previous.characterId,
-                    displayName = previous.displayName,
-                    iconVariant = previous.iconVariant,
-                    confidence = previous.confidence,
-                    trusted = true,
-                    rivalMargin = previous.rivalMargin,
-                    suspectedCharacterId = previous.suspectedCharacterId,
-                    suspectedDisplayName = previous.suspectedDisplayName,
-                    detectedAttribute = previous.detectedAttribute ?: observed.detectedAttribute,
-                    initial1088RefinementEvidence = previous.initial1088RefinementEvidence?.copy(cacheHit = true),
-                )
-            } else {
-                observed
-            }
         }
+        val previousVisible = openingStableObservation
+            ?.takeIf { previous -> sameOpeningViewport(previous, layout, observedVisible) }
+            ?.visibleCharacters
+            .orEmpty()
+        val visibleCharacters = preserveSelectedOpeningIdentities(
+            previous = previousVisible,
+            current = observedVisible,
+        )
         val observation = LabyrinthBattleTeamObservation(
             currentFilter = layout.currentFilter,
             filters = layout.filters,
@@ -522,13 +507,103 @@ class LabyrinthBattleTeamRecognizer(
         return observation
     }
 
+    private fun preserveSelectedOpeningIdentities(
+        previous: List<LabyrinthBattleCharacterMatch>,
+        current: List<LabyrinthBattleCharacterMatch>,
+    ): List<LabyrinthBattleCharacterMatch> {
+        if (previous.isEmpty() || current.isEmpty()) return current
+        val previousBySlot = previous.associateBy(LabyrinthBattleCharacterMatch::slotId)
+        // If any slot on this viewport became a trusted different character, the list content
+        // changed underneath us and prior slot identities must not be carried over.
+        var confirmedTrustedSlots = 0
+        val anyTrustedSlotReplaced = current.any { observed ->
+            val prev = previousBySlot[observed.slotId] ?: return@any false
+            if (observed.trusted && observed.characterId != null &&
+                prev.trusted && prev.characterId != null
+            ) {
+                if (observed.characterId == prev.characterId) {
+                    confirmedTrustedSlots++
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+        }
+        if (anyTrustedSlotReplaced) return current
+        val stationaryRosterProven = confirmedTrustedSlots > 0
+        return current.map { observed ->
+            val prev = previousBySlot[observed.slotId]
+            if (
+                observed.selected && !observed.trusted &&
+                prev?.trusted == true && prev.characterId != null &&
+                openingRectsNearlyEqual(prev.screenRect, observed.screenRect) &&
+                openingAttributesCompatible(prev.detectedAttribute, observed.detectedAttribute) &&
+                hasSelectedOpeningIdentitySupport(observed, prev, stationaryRosterProven)
+            ) {
+                observed.copy(
+                    characterId = prev.characterId,
+                    displayName = prev.displayName,
+                    iconVariant = prev.iconVariant,
+                    confidence = prev.confidence,
+                    trusted = true,
+                    rivalMargin = prev.rivalMargin,
+                    suspectedCharacterId = prev.suspectedCharacterId,
+                    suspectedDisplayName = prev.suspectedDisplayName,
+                    detectedAttribute = prev.detectedAttribute ?: observed.detectedAttribute,
+                    initial1088RefinementEvidence = prev.initial1088RefinementEvidence?.copy(cacheHit = true),
+                )
+            } else {
+                observed
+            }
+        }
+    }
+
+    private fun openingAttributesCompatible(
+        previous: LabyrinthCharacterAttribute?,
+        current: LabyrinthCharacterAttribute?,
+    ): Boolean = previous == null || current == null || previous == current
+
+    private fun hasSelectedOpeningIdentitySupport(
+        observed: LabyrinthBattleCharacterMatch,
+        previous: LabyrinthBattleCharacterMatch,
+        stationaryRosterProven: Boolean,
+    ): Boolean {
+        val previousCharacterId = previous.characterId ?: return false
+        if (observed.characterId != null && observed.characterId != previousCharacterId) return false
+        if (observed.suspectedCharacterId == previousCharacterId && observed.confidence >= minCharacterConfidence) {
+            return true
+        }
+        val candidate = observed.iconCandidates.firstOrNull { it.characterId == previousCharacterId }
+        if (candidate != null &&
+            candidate.confidence >= minCharacterConfidence &&
+            observed.confidence - candidate.confidence < minCharacterMargin
+        ) {
+            return true
+        }
+        // When other trusted cards on the same viewport confirm no scroll occurred, dimming plus
+        // the top-right ordinal badge can push a low-contrast portrait (e.g., 1088 6★ or 1339 1★)
+        // below the global confidence floor so no rival clears it either.
+        return stationaryRosterProven &&
+            !previous.selected &&
+            observed.confidence < minCharacterConfidence
+    }
+
+    private fun openingRectsNearlyEqual(first: EntryPixelRect, second: EntryPixelRect): Boolean =
+        abs(first.left - second.left) <= OPENING_SELECTED_RECT_TOLERANCE &&
+            abs(first.top - second.top) <= OPENING_SELECTED_RECT_TOLERANCE &&
+            abs(first.width - second.width) <= OPENING_SELECTED_RECT_TOLERANCE &&
+            abs(first.height - second.height) <= OPENING_SELECTED_RECT_TOLERANCE
+
     private fun sameOpeningViewport(
         previous: LabyrinthBattleTeamObservation,
         current: BattleTeamLayout,
+        observed: List<LabyrinthBattleCharacterMatch>,
     ): Boolean = previous.currentFilter == current.currentFilter &&
         abs(previous.scrollbar.position - current.scrollbar.position) <= OPENING_CACHE_SCROLL_TOLERANCE &&
         previous.visibleCharacters.map(LabyrinthBattleCharacterMatch::slotId).toSet() ==
-        current.visibleSlots.map(Slot::id).toSet()
+        observed.map(LabyrinthBattleCharacterMatch::slotId).toSet()
 
     private fun waitingForOpeningStability(layout: BattleTeamLayout): LabyrinthBattleTeamObservation =
         LabyrinthBattleTeamObservation(
@@ -1130,11 +1205,10 @@ class LabyrinthBattleTeamRecognizer(
             // Available/opening cards carry a purple select marker and rank/star chrome in
             // the lower-left corner. Matching that UI against clean character-icon templates
             // suppresses the real artwork signal, especially for seasonal variants of the
-            // same base character.
+            // same base character. Opening selection itself only dims the card and adds the
+            // upper-right ordinal badge; the bottom edge does not change on selection, so do
+            // not discard the entire lower 26% of the portrait on selected cards.
             ignoreBottomLeft = openingCard,
-            // Selection also replaces the rank/star strip with a plus button and progress
-            // dots across the complete lower edge. None of those pixels identify the role.
-            ignoreBottomBand = openingSelected,
             // Opening-selector cards use the same square artwork geometry as battle-team
             // cards. At the default stop the trailing row crosses the lower viewport edge,
             // while at the true bottom the leading row crosses the upper edge. Mask pixels
@@ -1191,7 +1265,6 @@ class LabyrinthBattleTeamRecognizer(
                     ignoreTopLeft = topRow || selected,
                     ignoreTopRight = openingSelected,
                     ignoreBottomLeft = openingCard,
-                    ignoreBottomBand = openingSelected,
                     minYRatio = if (openingCard && slot.allowTopClip) {
                         ((visibleScreenRect.top - screenRect.top).toDouble() / screenRect.height).coerceIn(0.0, 1.0)
                     } else 0.0,
@@ -1211,23 +1284,34 @@ class LabyrinthBattleTeamRecognizer(
             }
         }
         val beforeRefinement = character
-        // Keep battle-editor recovery unchanged. Only a failed, fully visible suspected 1088
-        // pays for recovery in a route-confirmed real opening; event/shop pickers remain excluded.
+        // Keep battle-editor recovery unchanged. On a route-confirmed real opening, allow bounded
+        // 1-3px geometry calibration for any untrusted fully-visible card (not only 1088) while
+        // keeping event/shop free pickers excluded and keeping global confidence/margin gates intact.
+        val screenFullyVisible = visibleScreenRect == screenRect
+        val recognitionFullyVisible = visibleRecognitionRect == recognitionRect
+        val fitsViewport = openingRecoveryFitsViewport(frame, iconRect, viewport)
         val refineInitial1088 = labyrinthShouldRefineInitial1088Card(
             allowed = openingCard && allowInitial1088GeometryRefinement,
             trusted = character.trusted,
             suspectedCharacterId = character.suspectedCharacterId,
-            screenFullyVisible = visibleScreenRect == screenRect,
-            recognitionFullyVisible = visibleRecognitionRect == recognitionRect,
+            screenFullyVisible = screenFullyVisible,
+            recognitionFullyVisible = recognitionFullyVisible,
             candidates = character.candidates,
-        ) && openingRecoveryFitsViewport(frame, iconRect, viewport)
+        ) && fitsViewport
+        val refineRealOpeningCard = openingCard &&
+            allowInitial1088GeometryRefinement &&
+            !character.trusted &&
+            screenFullyVisible &&
+            recognitionFullyVisible &&
+            fitsViewport
+        val executeOpeningRefinement = refineInitial1088 || refineRealOpeningCard
         // Observe only the existing opening recovery; do not add crops or scoring calls.
-        val refinementCrops = if (refineInitial1088) {
+        val refinementCrops = if (executeOpeningRefinement) {
             mutableListOf(iconRect to beforeRefinement)
         } else {
             null
         }
-        if (!character.trusted && (!openingCard || refineInitial1088)) {
+        if (!character.trusted && (!openingCard || executeOpeningRefinement)) {
             character = iconMatcher.refineMemberGeometry(
                 frame = frame,
                 iconRect = iconRect,
@@ -1251,7 +1335,7 @@ class LabyrinthBattleTeamRecognizer(
                 !allowInitial1088GeometryRefinement -> LabyrinthInitial1088RefinementOutcome.BLOCKED_PERMISSION
                 visibleScreenRect != screenRect || visibleRecognitionRect != recognitionRect ->
                     LabyrinthInitial1088RefinementOutcome.BLOCKED_CLIPPED
-                !refineInitial1088 -> LabyrinthInitial1088RefinementOutcome.BLOCKED_VIEWPORT
+                !executeOpeningRefinement -> LabyrinthInitial1088RefinementOutcome.BLOCKED_VIEWPORT
                 character.trusted -> LabyrinthInitial1088RefinementOutcome.EXECUTED_TRUSTED
                 else -> LabyrinthInitial1088RefinementOutcome.EXECUTED_UNTRUSTED
             }
@@ -1915,6 +1999,7 @@ class LabyrinthBattleTeamRecognizer(
         const val OPENING_CARD_MIN_VISIBLE_RATIO = 0.70
         const val OPENING_SELECTED_MARKER_MIN_SCORE = 0.72
         const val OPENING_CACHE_SCROLL_TOLERANCE = 0.02
+        const val OPENING_SELECTED_RECT_TOLERANCE = 4
         const val OPENING_MARKER_REQUIRED_HEIGHT_RATIO = 0.42
         const val OPENING_MARKER_CENTER_X_RATIO = 0.83
         const val OPENING_MARKER_CENTER_Y_RATIO = 0.20
