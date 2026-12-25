@@ -6,29 +6,37 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Published GitHub release tag to mirror
-        required: true
+        description: Published GitHub release tag to mirror (leave empty to backfill recent releases)
+        required: false
         type: string
+  schedule:
+    # 02:30 Asia/Shanghai: off-peak cross-border window to catch up any failed daytime uploads.
+    - cron: '30 18 * * *'
 
 permissions:
   contents: read
 
 concurrency:
-  group: gitee-release-${{ inputs.tag || github.event.release.tag_name }}
+  group: gitee-release-mirror
   cancel-in-progress: false
 
 jobs:
   mirror:
     if: github.repository == 'Flysky701/LimingjieDesktop'
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: ${{ github.event.repository.default_branch || 'main' }}
           persist-credentials: false
           sparse-checkout: .github/scripts
-      - name: Mirror the published release
+      - name: Enable TCP BBR
+        run: |
+          sudo modprobe tcp_bbr || true
+          sudo sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr || true
+          sysctl net.core.default_qdisc net.ipv4.tcp_congestion_control || true
+      - name: Mirror published releases
         env:
           RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
           GITHUB_TOKEN: ${{ github.token }}
