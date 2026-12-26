@@ -481,6 +481,16 @@ class LabyrinthEntryRecognitionSession(
         }
     }
     private val shadowBattleRecorder = LabyrinthShadowBattleRecorder()
+    private var replayPlan: Pair<LabyrinthBattleTeamRecommendation, ReplaySelection>? = null
+    private var startedSelection: ReplaySelection? = null
+    private var failedReceipt: String? = null
+    private var finalHudUnits: Int? = null
+    private var finalHudRelics: Int? = null
+
+    private fun recordFollowUp(action: FailureAction) {
+        failedReceipt?.let { alphaRupeeLedger.recordFailureAction(it, action) }
+        failedReceipt = null
+    }
     @Volatile private var plannedShopImprintIsChoice: Boolean? = null
     @Volatile private var plannedShopImprintIsFestival: Boolean? = null
     private data class ActiveFrameContext(
@@ -2126,7 +2136,9 @@ class LabyrinthEntryRecognitionSession(
                     externalRunScoreProvider?.invoke(currentRunId, sessionId)
                 val now = clock()
                 val endKey = sessionEndKey()
-                alphaRupeeLedger.recordEnd(endKey, end, now, score)
+                val cleared = pendingTerminalOutcome == LabyrinthRunTerminalOutcome.CLEARED
+                alphaRupeeLedger.recordEnd(endKey, end, now, score,
+                    finalHudUnits.takeIf { cleared }, finalHudRelics.takeIf { cleared })
                 val root = ledgerDirectory
                 val key = ledgerRunKey
                 recentLedgerEnds[recordId] = ClosedLedgerEnd(key, endKey, key?.let(::ledgerCheckpoint), root, kernelRuntime.traceId)
@@ -5062,6 +5074,11 @@ class LabyrinthEntryRecognitionSession(
         val early = if (!startingSession && ledgerRunKey == null && key != null) alphaRupeeLedger.entries else emptyList()
         alphaRupeeLedger.reset()
         ledgerNode = null
+        finalHudUnits = null
+        finalHudRelics = null
+        failedReceipt = null
+        startedSelection = null
+        replayPlan = null
         ledgerRunKey = key
         ledgerAccountId = activeRunAccountId
         val file = key?.let(::ledgerCheckpoint)
@@ -5121,9 +5138,13 @@ class LabyrinthEntryRecognitionSession(
             alphaRupeeLedger.entries.lastOrNull { it.blockId == node.blockId && it.kind == LedgerKind.EVENT_CHOICE }?.txKey
                 ?: "event:${node.blockId}" else null
         val key = alphaRupeeLedger.encounterKey(node.blockId, event)
-        alphaRupeeLedger.commit(LedgerEntry("$key:attempt:${sample.sampleId}", LedgerKind.BATTLE_ATTEMPT, now,
+        val tx = "$key:attempt:${sample.sampleId}"
+        val recorded = alphaRupeeLedger.commit(LedgerEntry(tx, LedgerKind.BATTLE_ATTEMPT, now,
             node.blockId, node.area, encounterKey = key, itemId = sample.sampleId, outcome = code.toString(),
-            winningTeamIndex = sample.teamIndex?.takeIf { sample.submittedTeams.size == 1 }, gameRemainingSec = sample.gameRemainingSec))
+            winningTeamIndex = sample.teamIndex?.takeIf { sample.submittedTeams.size == 1 },
+            gameRemainingSec = sample.gameRemainingSec, selection = startedSelection))
+        failedReceipt = tx.takeIf { recorded && code != 0 }
+        startedSelection = null
     }
 
     private fun recordBattleVictory(now: Long, kind: LabyrinthCombatKind?, bossClear: Boolean = false) {
@@ -5626,6 +5647,9 @@ class LabyrinthEntryRecognitionSession(
                         plannedBossModelTeams = plannedBossModelAssessment?.plannedTeams.orEmpty()
                     }
                 }
+                replayPlan = recommendation.replaySelection(
+                    eligibleCharacterIds, unresponsiveIds, usedCharacterIds, requestedFrontlineMode, retryNumber,
+                )?.let { recommendation to it }
                 _state.value = current.copy(
                     battleTeamRecommendation = recommendation,
                     battleTeamRecommendationUnavailableReason = null,
@@ -6065,6 +6089,7 @@ class LabyrinthEntryRecognitionSession(
             if (activeSessionId == sessionId && !_state.value.paused && !manualPauseRequested.get()) {
                 // The next run reuses this projection; only the run ends here.
                 pendingTerminalOutcome = LabyrinthRunTerminalOutcome.FAILED_MAX_RETRY
+                recordFollowUp(FailureAction.REQUEST_REROLL)
                 val stopped = stop("$reason；正在切换到刷开局", releaseCapture = false)
                 if (stopped && accountId != null) {
                     val started = runCatching { rerollRequester?.invoke(accountId) == true }.getOrDefault(false)
@@ -6526,6 +6551,14 @@ class LabyrinthEntryRecognitionSession(
         val hud = result.mapHudObservation ?: return
         val blockId = nodeState.currentNodeId ?: currentLedgerNode()?.blockId
         var stateChanged = false
+        // A prior map observation is not evidence of the final inventory.
+        if (nodeState.isComplete && !_state.value.dryRun && alphaRupeeLedger.entries.any {
+                it.kind == LedgerKind.BATTLE_WIN && it.blockId == blockId && it.battleKind == LabyrinthCombatKind.BOSS &&
+                    it.area == nodeState.currentArea && it.timestampMillis < timestampMillis
+            }) {
+            if (hud.unitCountConfirmed) finalHudUnits = hud.unitCount?.takeIf { it in 1..99 }
+            if (hud.relicCountConfirmed) finalHudRelics = hud.relicCount?.takeIf { it in 0..99 }
+        }
         if (hud.unitCountConfirmed || hud.relicCountConfirmed) {
             val beforeCounts = alphaRupeeLedger.confirmedCounts()
             alphaRupeeLedger.onMapHudCountsObserved(
@@ -9389,6 +9422,7 @@ class LabyrinthEntryRecognitionSession(
         val tabSwitch = labyrinthIsBossTabSwitch(step.kind)
         if (tabSwitch && pendingBattleTeamAction != null) { traceReject("boss-tab-awaiting-ack"); return }
         val currentResult = _state.value.lastResult
+        val selectionAtDispatch = replayPlan?.takeIf { it.first === _state.value.battleTeamRecommendation }?.second
         val membershipBefore = battleTeamMembership
         val sourceIndex = currentResult?.battleTeamSelection?.bossTeamIndex ?: bossEditorTeamIndex
         val expectedIndex = labyrinthBossTabTarget(step.kind, step.key, sourceIndex)
@@ -9507,6 +9541,8 @@ class LabyrinthEntryRecognitionSession(
                     }
                     if (step.kind == LabyrinthBattleTeamExecutionKind.START_BATTLE) {
                         awaitingRetryBattleAfterFailure = false
+                        failedReceipt = null
+                        startedSelection = null
                         if (step.confirmedTeamIds.isNotEmpty()) {
                             synchronized(currentBattleTeamSignatures) {
                                 currentBattleTeamSignatures += labyrinthBattleTeamSignature(step.confirmedTeamIds)
@@ -9557,6 +9593,8 @@ class LabyrinthEntryRecognitionSession(
                             )
                             if (battleContext != null && submitted.indices.all { submitted[it].size == teams[it].size }) {
                                 val teamIndex = if (sequential) combatContext?.teamIndex ?: 1 else submitted.size
+                                // Preserve both actions even if submission differs from the recommendation.
+                                startedSelection = selectionAtDispatch?.takeIf { submitted.size == 1 }
                                 shadowBattleRecorder.beginAttempt(
                                     context = battleContext,
                                     teamUnitIds = teamUnitIds,
@@ -9847,6 +9885,9 @@ class LabyrinthEntryRecognitionSession(
     }
 
     private fun resetBattleRetryTracking() {
+        replayPlan = null
+        startedSelection = null
+        failedReceipt = null
         resetBattleTeamMembershipTracking()
         clearPlannedBossModelTeams()
         battleFormationState.reset()
@@ -10293,6 +10334,7 @@ class LabyrinthEntryRecognitionSession(
                             if (!awaitingRetryBattleAfterFailure) {
                                 val switchToMulti = pendingSingleBossFallbackToMulti
                                 val retry = battleDomain.commitHostRetry(switchToMulti, kernelRouteCause)
+                                recordFollowUp(if (switchToMulti) FailureAction.RETRY_MULTI else FailureAction.RETRY)
                                 synchronized(failedBattleTeamSignatures) {
                                     failedBattleTeamSignatures.clear()
                                     failedBattleTeamSignatures += retry.failedTeamSignatures

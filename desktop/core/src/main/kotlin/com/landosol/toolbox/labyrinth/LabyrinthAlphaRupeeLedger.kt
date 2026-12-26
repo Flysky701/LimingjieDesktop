@@ -12,6 +12,9 @@ import com.landosol.toolbox.labyrinth.kernel.planning.ShopItemKind
 import com.landosol.toolbox.labyrinth.kernel.planning.ShopDiscountModel
 import com.landosol.toolbox.labyrinth.kernel.planning.defaultEventTree
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes
+import com.landosol.toolbox.labyrinth.kernel.strategy.BattleModelDecisionStatus
+import com.landosol.toolbox.labyrinth.kernel.strategy.labyrinthCharacterIdToUnitId
+import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -29,7 +32,37 @@ data class LedgerShelfItem(
     val choicePool: Set<String> = emptySet(), val princessFestival: Boolean = false,
 )
 
+@Serializable
+enum class FailureAction { RETRY, RETRY_MULTI, REQUEST_REROLL }
+
+/** Only catalog IDs and closed decision codes. Never serialize recommendation text or trace detail. */
+@Serializable
+data class ReplaySelection(
+    val eligibleUnitIds: List<Int>,
+    val unavailableUnitIds: List<Int>,
+    val committedUnitIds: List<Int>,
+    val recommendedUnitIds: List<Int>,
+    val requestedFormation: LabyrinthFrontlineSurvivalMode,
+    val effectiveFormation: LabyrinthFrontlineSurvivalMode?,
+    val formationFallback: LabyrinthBattleFormationFallbackReason?,
+    val modelStatus: BattleModelDecisionStatus?,
+    val retryCount: Int,
+)
+
+internal fun LabyrinthBattleTeamRecommendation.replaySelection(
+    eligible: List<String>, unavailable: Collection<String>, committed: Collection<String>,
+    requested: LabyrinthFrontlineSurvivalMode, retries: Int,
+): ReplaySelection? {
+    fun ids(raw: Collection<String>): List<Int>? = raw.map { labyrinthCharacterIdToUnitId(it) ?: return null }
+    return ReplaySelection(
+        ids(eligible) ?: return null, ids(unavailable)?.sorted() ?: return null,
+        ids(committed)?.sorted() ?: return null, ids(members.map { it.characterId }) ?: return null,
+        requested, formationMode, formationFallbackReason, modelTrace?.status, retries,
+    )
+}
+
 /** A balance anchor's reconciliationDelta is measured against the preceding projected baseline. */
+@OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Serializable
 data class LedgerEntry(
     val txKey: String,
@@ -69,6 +102,10 @@ data class LedgerEntry(
     val resolvedFromTxKeys: Set<String> = emptySet(),
     val hudUnitCount: Int? = null,
     val hudRelicCount: Int? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val selection: ReplaySelection? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val afterFailure: FailureAction? = null,
 )
 
 data class WalletEvidence(
@@ -157,10 +194,24 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
     }
 
     @Synchronized
-    fun recordEnd(txKey: String, outcome: String?, now: Long, score: Long?): Boolean {
-        val prior = book[txKey] ?: return commit(LedgerEntry(txKey, LedgerKind.END, now, outcome = outcome, settledScore = score))
+    fun recordFailureAction(txKey: String, action: FailureAction) {
+        val attempt = book[txKey] ?: return
+        if (attempt.kind != LedgerKind.BATTLE_ATTEMPT || attempt.outcome !in setOf("1", "2") ||
+            attempt.afterFailure != null) return
+        // Metadata only. Preserve the receipt's position and all economic projections.
+        val updated = attempt.copy(afterFailure = action)
+        book[txKey] = updated
+        onEntry(updated)
+    }
+
+    @Synchronized
+    fun recordEnd(txKey: String, outcome: String?, now: Long, score: Long?,
+                  finalUnits: Int? = null, finalRelics: Int? = null): Boolean {
+        val prior = book[txKey] ?: return commit(LedgerEntry(txKey, LedgerKind.END, now, outcome = outcome,
+            settledScore = score, hudUnitCount = finalUnits, hudRelicCount = finalRelics))
         if (prior.kind != LedgerKind.END) return false
-        val updated = prior.copy(outcome = outcome ?: prior.outcome, settledScore = score ?: prior.settledScore)
+        val updated = prior.copy(outcome = outcome ?: prior.outcome, settledScore = score ?: prior.settledScore,
+            hudUnitCount = finalUnits ?: prior.hudUnitCount, hudRelicCount = finalRelics ?: prior.hudRelicCount)
         return updated != prior && revise(updated.copy(timestampMillis = now))
     }
 

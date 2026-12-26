@@ -67,6 +67,8 @@ data class LabyrinthReplayEpisodeJson(
     @SerialName("battle_team_attempts") val battleTeamAttempts: List<ReplayBattleTeamAttempt> = emptyList(),
     @SerialName("end_reason") val endReason: String? = null,
     @SerialName("settled_score") val settledScore: Long? = null,
+    @SerialName("final_unit_count") val finalUnitCount: Int? = null,
+    @SerialName("final_relic_count") val finalRelicCount: Int? = null,
 )
 
 object LabyrinthReplayExporter {
@@ -91,6 +93,35 @@ object LabyrinthReplayExporter {
 
     fun extractBattleSamples(journal: LoadedKernelJournal): List<ShadowBattleSample> =
         journal.events.mapNotNull { (it.payload as? BattleSamplePayload)?.exportSample() }
+
+    private fun openingGold(nodes: List<LabyrinthNodeJson>, entries: List<LedgerEntry>): Int? {
+        val opening = entries.firstOrNull { it.kind == LedgerKind.OPENING } ?: return null
+        val explicit = opening.takeUnless { it.uncertain || it.balanceUncertain }?.balanceAfter
+        if (opening !== entries.first()) return explicit
+        val start = nodes.singleOrNull { it.area == 1 && it.column == 1 &&
+            it.blockType == com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes.START } ?: return explicit
+        var balance = explicit
+        var time = opening.timestampMillis
+        for (entry in entries.drop(1)) {
+            if (entry.goldDelta != null) break
+            when (entry.kind) {
+                LedgerKind.UNIT, LedgerKind.RELIC -> if (!entry.initial) break
+                LedgerKind.HUD_SYNC -> Unit
+                LedgerKind.BALANCE -> {
+                    if (entry.txKey != "opening:confirmed" &&
+                        (entry.blockId != start.blockId || !entry.txKey.startsWith("map-ocr:"))) break
+                    val value = entry.balanceAfter ?: return null
+                    if (entry.estimated || entry.uncertain || entry.balanceUncertain || value < 0 ||
+                        (balance != null && balance != value)) return null
+                    balance = value
+                }
+                else -> break
+            }
+            if (entry.timestampMillis < time) return null
+            time = entry.timestampMillis
+        }
+        return balance
+    }
 
     fun toReplayEpisode(
         route: LabyrinthRouteJson,
@@ -124,8 +155,7 @@ object LabyrinthReplayExporter {
                 enhancementListKnown = route.openingRelics?.enhanceNodeIds != null,
                 initialCharacterIds = entries.filter { it.initial && it.kind == LedgerKind.UNIT }.mapNotNull { it.itemId },
                 initialRelicIds = entries.filter { it.initial && it.kind == LedgerKind.RELIC }.mapNotNull { it.itemId?.toIntOrNull() },
-                initialGold = entries.firstOrNull { it.kind == LedgerKind.OPENING }
-                    ?.takeUnless { it.uncertain || it.balanceUncertain }?.balanceAfter,
+                initialGold = openingGold(rawNodes, entries),
             ),
             battleSamples = battleSamples.toList(),
             ledgerEntries = entries,
@@ -143,6 +173,7 @@ object LabyrinthReplayExporter {
                 }
             },
             endReason = end?.outcome, settledScore = end?.settledScore,
+            finalUnitCount = end?.hudUnitCount, finalRelicCount = end?.hudRelicCount,
         )
     }
 

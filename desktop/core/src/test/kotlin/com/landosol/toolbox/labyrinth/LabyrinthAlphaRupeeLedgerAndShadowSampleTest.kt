@@ -4,6 +4,8 @@ import com.landosol.toolbox.labyrinth.kernel.KernelDomain
 import com.landosol.toolbox.labyrinth.kernel.KernelEventKinds
 import com.landosol.toolbox.labyrinth.kernel.KernelRuntime
 import com.landosol.toolbox.labyrinth.kernel.BattleSamplePayload
+import com.landosol.toolbox.labyrinth.kernel.strategy.BattleModelDecisionStatus
+import com.landosol.toolbox.labyrinth.kernel.strategy.BattleModelTrace
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleQuestCatalogMeta
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleRosterUnit
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValueContext
@@ -28,6 +30,63 @@ class LabyrinthAlphaRupeeLedgerAndShadowSampleTest {
             assertNull(episode.initialState.initialGold)
             assertEquals(listOf(opening), episode.ledgerEntries)
         }
+    }
+
+    @Test fun onlyOpeningHudAndExplicitFinalMeasurementsCrossTheExportBoundary() {
+        val route = LabyrinthRouteJson(42, 1, 5, 1, false, false, "", emptyList(), emptyList(),
+            listOf(LabyrinthNodeJson(1, 1, 0, 10L, 1, null, emptyList(), false)))
+        val opening = LedgerEntry("opening", LedgerKind.OPENING, 1, estimated = true,
+            balanceUncertain = true, balanceAfter = 1000)
+        val anchor = LedgerEntry("map-ocr:10:2000:3", LedgerKind.BALANCE, 3, 10L, balanceAfter = 2000)
+        fun replay(vararg more: LedgerEntry) = LabyrinthReplayExporter.toReplayEpisode(route,
+            ledgerEntries = listOf(opening, *more))
+        assertEquals(2000, replay(anchor).initialState.initialGold)
+        assertNull(replay(anchor.copy(uncertain = true)).initialState.initialGold)
+        assertNull(replay(anchor.copy(blockId = 11L)).initialState.initialGold)
+        assertNull(replay(LedgerEntry("move", LedgerKind.NODE_ENTERED, 2, 11L), anchor).initialState.initialGold)
+        assertNull(replay(anchor, anchor.copy(txKey = "map-ocr:10:0:4", balanceAfter = 0)).initialState.initialGold)
+        val ledger = LabyrinthAlphaRupeeLedger()
+        ledger.onMapHudCountsObserved(8, 3, 4, 11L)
+        ledger.recordEnd("end", "CLEARED", 5, 51000)
+        fun result() = LabyrinthReplayExporter.toReplayEpisode(route, ledgerEntries = ledger.entries)
+        assertNull(result().finalUnitCount)
+        assertNull(result().finalRelicCount)
+        ledger.recordEnd("end", "CLEARED", 6, null, finalUnits = 9)
+        assertEquals(9, result().finalUnitCount)
+        assertNull(result().finalRelicCount)
+    }
+
+    @Test fun followUpStaysOnTheFailedAttemptAndDoesNotChangeTheWallet() {
+        val ledger = LabyrinthAlphaRupeeLedger()
+        val lead = LabyrinthRecommendedTeamMember("1002", "secret-name")
+        val plan = LabyrinthBattleTeamRecommendation(
+            listOf(lead, LabyrinthRecommendedTeamMember("1001", "secret-name")), LabyrinthTeamDamageType.NONE,
+            0.0, lead, null, listOf("secret-reason"), 0, 1,
+            modelTrace = BattleModelTrace(BattleModelDecisionStatus.LOW_CONFIDENCE_FALLBACK, detail = "secret-detail"),
+        )
+        val decision = plan.replaySelection(listOf("1001", "1002"), listOf("1003"), emptyList(),
+            LabyrinthFrontlineSurvivalMode.STABLE, 0)
+        assertNull(plan.replaySelection(listOf("invalid"), emptyList(), emptyList(), LabyrinthFrontlineSurvivalMode.STABLE, 0))
+        val attempt = LedgerEntry("win:11:attempt:a", LedgerKind.BATTLE_ATTEMPT, 2, 11L, 1,
+            itemId = "a", outcome = "1", selection = decision)
+        ledger.commit(attempt)
+        val before = ledger.walletEvidence()
+        ledger.recordFailureAction(attempt.txKey, FailureAction.RETRY)
+        ledger.recordFailureAction(attempt.txKey, FailureAction.REQUEST_REROLL)
+        assertEquals(before, ledger.walletEvidence())
+        val win = attempt.copy(txKey = "win:11:attempt:b", itemId = "b", outcome = "0", selection = null)
+        ledger.commit(win)
+        ledger.recordFailureAction(win.txKey, FailureAction.RETRY)
+        val json = LabyrinthReplayExporter.replayJson
+        val entries = json.decodeFromString<List<LedgerEntry>>(json.encodeToString(ledger.entries))
+        assertEquals(listOf("a", "b"), entries.map { it.itemId })
+        assertEquals(listOf(FailureAction.RETRY, null), entries.map { it.afterFailure })
+        assertEquals(listOf(100201, 100101), entries.first().selection?.recommendedUnitIds)
+        assertEquals(listOf(100301), entries.first().selection?.unavailableUnitIds)
+        assertEquals(BattleModelDecisionStatus.LOW_CONFIDENCE_FALLBACK, entries.first().selection?.modelStatus)
+        assertFalse(json.encodeToString(entries).contains("secret"))
+        assertNull(entries.last().selection)
+        assertFalse(json.encodeToString(entries.last()).contains("afterFailure"))
     }
 
     @Test fun areaFourShelfPreservesTheThirdRowAndInvalidatesAfterRefresh() {
