@@ -525,7 +525,18 @@ class AdbDeviceService internal constructor(
                 lose(value, "无法获取模拟器画面，任务已停止。$firstFailure；$failure", retry = false)
                 throw error
             }
-            val remainingBackups = if (mode == primary) backups else backups.drop(1)
+            // Raw and PNG share the device screencap service. After two timeouts, allow one
+            // fresh primary capture only. Input stays paused until acceptRecoveredFrame verifies boot again.
+            val retryPrimary = kind == AdbFailureKind.Timeout && retryKind == AdbFailureKind.Timeout &&
+                mode != primary && primary != CaptureMode.MuMu && mode != CaptureMode.MuMu && backups.size == 1
+            val remainingBackups = when {
+                retryPrimary -> {
+                    lifecycle.withLock { requireVerifiedCaptureSession(value, checkState = true) }
+                    listOf(primary)
+                }
+                mode == primary -> backups
+                else -> backups.drop(1)
+            }
             val allowBackupSweep = if (mode == primary) {
                 preservePrimary && (
                     retryKind !in transientTransportFailures ||
@@ -538,7 +549,8 @@ class AdbDeviceService internal constructor(
                 for (fallbackMode in remainingBackups) {
                     val backupStarted = clockNanos()
                     emit(
-                        if (mode == primary) "原截图 $primary 失败且非传输中断，尝试备用截图 $fallbackMode"
+                        if (retryPrimary) "两种 ADB 截图均超时，已复核原设备，最后重试一次 $primary"
+                        else if (mode == primary) "原截图 $primary 失败且非传输中断，尝试备用截图 $fallbackMode"
                         else "备用截图 $mode 失败，尝试下一备用截图 $fallbackMode",
                     )
                     try {
