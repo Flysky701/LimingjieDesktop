@@ -419,6 +419,78 @@ class AdbDeviceServiceTest {
         }
     }
 
+    @Test fun doubleAdbTimeoutRechecksBootAndRetriesPrimaryOnceWithInputPaused() = runBlocking {
+        val adb = FakeAdb()
+        val touch = RecordingTouch()
+        val lost = CopyOnWriteArrayList<String>()
+        service(adb, touch, lost = lost).use { device ->
+            device.connect("fixture")
+            val attempts = AtomicInteger()
+            val pending = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            adb.calls.clear()
+            adb.handler = { call ->
+                if (!call.screenshot) adb.default(call)
+                else if (attempts.incrementAndGet() <= 2) AdbResult.Failure(AdbFailureKind.Timeout, "timeout")
+                else {
+                    pending.complete(Unit)
+                    release.await()
+                    adb.default(call)
+                }
+            }
+            val capture = async { device.capture() }
+            try {
+                withTimeout(3000) { pending.await() }
+                assertTrue(withTimeout(1000) { device.tap(1f, 1f, FakeAdb.GAME) } is TouchResult.Rejected)
+            } finally { release.complete(Unit) }
+            assertEquals(2, capture.await().width)
+            val calls = adb.calls.toList()
+            val shots = calls.indices.filter { calls[it].screenshot }
+            assertEquals(3, shots.size)
+            assertNotEquals(calls[shots[0]].arguments, calls[shots[1]].arguments)
+            assertEquals(calls[shots[0]].arguments, calls[shots[2]].arguments)
+            val boot = listOf("cat", "/proc/sys/kernel/random/boot_id")
+            assertTrue(calls.subList(shots[1] + 1, shots[2]).any { it.arguments == boot })
+            assertTrue(calls.drop(shots[2] + 1).any { it.arguments == boot })
+            assertTrue(lost.isEmpty())
+            assertTrue(touch.gestures.isEmpty())
+        }
+    }
+
+    @Test fun doubleAdbTimeoutStopsAfterOneFailedFinalCapture() = runBlocking {
+        val adb = FakeAdb()
+        val lost = CopyOnWriteArrayList<String>()
+        service(adb, lost = lost).use { device ->
+            device.connect("fixture")
+            val attempts = AtomicInteger()
+            adb.handler = { call ->
+                if (call.screenshot) AdbResult.Failure(AdbFailureKind.Timeout, "timeout ${attempts.incrementAndGet()}")
+                else adb.default(call)
+            }
+            assertTrue(runCatching { device.capture() }.exceptionOrNull() is DeviceOperationException)
+            assertEquals(3, attempts.get())
+            assertTrue(lost.single().contains("timeout 3"))
+        }
+    }
+
+    @Test fun changedBootAfterDoubleAdbTimeoutPreventsFinalCapture() = runBlocking {
+        val adb = FakeAdb()
+        val lost = CopyOnWriteArrayList<String>()
+        service(adb, lost = lost).use { device ->
+            device.connect("fixture")
+            val attempts = AtomicInteger()
+            adb.handler = { call -> when {
+                call.screenshot -> { attempts.incrementAndGet(); AdbResult.Failure(AdbFailureKind.Timeout, "timeout") }
+                call.arguments == listOf("cat", "/proc/sys/kernel/random/boot_id") && attempts.get() == 2 ->
+                    FakeAdb.success("20000000-1111-2222-3333-444444444444")
+                else -> adb.default(call)
+            } }
+            assertTrue(runCatching { device.capture() }.exceptionOrNull() is DeviceOperationException)
+            assertEquals(2, attempts.get())
+            assertTrue(lost.single().contains("启动身份已变化"))
+        }
+    }
+
     @Test fun screenshotTimeoutVerifiesBootAndUsesBenchmarkedAlternateWithoutSendingInput() = runBlocking {
         val adb = FakeAdb()
         val events = CopyOnWriteArrayList<String>()
