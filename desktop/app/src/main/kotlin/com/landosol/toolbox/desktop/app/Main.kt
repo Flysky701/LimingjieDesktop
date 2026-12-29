@@ -168,7 +168,7 @@ fun main(args: Array<String>) {
                 }
                 SharedRunTabsApp(sharedHost.control, tabs, selectedId, callbacks,
                     devices.map { ManagedDeviceUi(it.id, it.serial, it.name, it.sessionId, it.boundAccountId, it.connected, it.busy, it.status, it.connecting) }, window, error,
-                    windowVisible = visible && !windowState.isMinimized)
+                    windowVisible = visible && !windowState.isMinimized, accountRoleSupervisor = model)
                 if (confirmExit) AlertDialog(
                     onDismissRequest = { if (!exiting) confirmExit = false },
                     title = { Text("关闭黎明界助手") },
