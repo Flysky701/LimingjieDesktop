@@ -19,10 +19,177 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 
 /** Temporary stores and synthetic protocol sessions only. Never connects a device or game server. */
 class SharedDataIntegrationTest {
     @get:Rule val directory = TemporaryFolder()
+
+    @Test fun roleBlockingRoundTripsFromAnotherJvmAndSurvivesOnlyTheCorrectIdentity() = runBlocking {
+        val root = directory.root.toPath().resolve("role-host")
+        val host = SharedDataHost.start(root, startupUpdates = false)
+        try {
+            val editor = AccountEditorState(alias = "role-synthetic", loginId = "synthetic-login", password = "synthetic-password",
+                server = GameServer.CN_BILIBILI)
+            val id = addAccount(host, editor)
+            val client = SharedDataClient(host.endpoint)
+            assertEquals(0L, client.taskData(id).accountRoleBlockSummary!!.identityGeneration)
+
+            runFixture(host, RoleBlockRpcFixture::class.java.name, id.toString())
+
+            val original = client.loadAccountRoleBlockDetail(id)
+            val rename = editor.copy(id = id, alias = "renamed", password = "", gameUid = "41")
+            saveAccount(host, rename)
+            assertEquals(41L, client.taskData(id).authenticatedUid)
+            assertEquals(original, client.loadAccountRoleBlockDetail(id))
+            saveAccount(host, rename.copy(password = "changed-password"))
+            val paused = client.taskData(id)
+            assertNull(paused.authenticatedUid)
+            assertEquals(1L, paused.accountRoleBlockSummary!!.identityGeneration)
+            assertTrue(paused.accountRoleBlockSummary.reverificationRequired)
+            assertTrue(paused.accountRoleBlockPolicy.blockedCharacterIds.isEmpty())
+            val stale = client.reportAccountRosterSync(id, 0, "cn-bilibili", "41", integrationRoster(41, "1003"))
+            assertFalse(stale.accepted)
+            assertEquals(paused.accountRoleBlockSummary, stale.summary)
+            assertTrue(runCatching { client.updateGameUid(id, "41", 0) }.isFailure)
+
+            val absent = AccountRosterSyncResult(AccountRosterSyncStatus.ABSENT)
+            val restored = client.reportAccountRosterSync(id, 1, "cn-bilibili", "41", absent)
+            assertTrue(restored.accepted)
+            assertEquals(original.rosterSummary, client.loadAccountRoleBlockDetail(id).rosterSummary)
+            assertEquals(original.policy.blockedCharacterIds, restored.policy.blockedCharacterIds)
+            assertTrue(client.reportAccountRosterSync(id, 1, "cn-bilibili", "42", absent).accepted)
+            assertTrue(client.loadAccountRoleBlockDetail(id).manualOverrides.isEmpty())
+            assertNull(client.loadAccountRoleBlockDetail(id).rosterSummary)
+            saveAccount(host, rename.copy(server = GameServer.CN_XIAOMI, password = "synthetic-access-key"))
+            assertNull(client.taskData(id).authenticatedUid)
+            assertEquals(2L, client.taskData(id).accountRoleBlockSummary!!.identityGeneration)
+            assertFalse(client.reportAccountRosterSync(id, 2, "cn-bilibili", "41", absent).accepted)
+            assertTrue(client.reportAccountRosterSync(id, 2, "cn-xiaomi", "41", absent).policy.blockedCharacterIds.isEmpty())
+
+            val file = root.resolve("account-role-blocking/account-$id.json")
+            assertTrue(Files.exists(file))
+            host.control.request(ControlOps.ACCOUNT_DELETE, buildJsonObject { put("id", id) })
+            assertFalse(Files.exists(file))
+            assertTrue(runCatching { client.loadAccountRoleBlockDetail(id) }.isFailure)
+        } finally { host.shutdown() }
+    }
+
+    @Test fun manualSyncWritesBackImmediatelyAndReusesOnlyLoadIndexAfterLogin() = runBlocking {
+        val host = SharedDataHost.start(directory.root.toPath().resolve("login-host"), startupUpdates = false)
+        try {
+            val id = addAccount(host, AccountEditorState(alias = "sync-one", loginId = "fake-sdk-uid",
+                password = "fake-access-key", server = GameServer.CN_XIAOMI))
+            val other = addAccount(host, AccountEditorState(alias = "sync-two", loginId = "other-sdk-uid",
+                password = "fake-access-key", server = GameServer.CN_XIAOMI))
+            runFixture(host, RoleBlockWorkerFixture::class.java.name, id.toString(), other.toString(), directory.root.absolutePath)
+        } finally { host.shutdown() }
+    }
+
+    private fun runFixture(host: SharedDataHost, mainClass: String, vararg args: String) {
+        val log = directory.newFile()
+        val probe = ProcessBuilder(workerFixtureCommand(mainClass) + args)
+            .redirectErrorStream(true).redirectOutput(log).apply {
+                environment()[SharedDataEndpoint.PORT_ENV] = host.endpoint.port.toString()
+                environment()[SharedDataEndpoint.TOKEN_ENV] = host.endpoint.token
+                environment()[SharedDataEndpoint.AUTHORITY_ENV] = host.endpoint.authorityId
+            }.start()
+        try {
+            assertTrue("Roster test child timed out", probe.waitFor(45, TimeUnit.SECONDS))
+            assertEquals(log.readText(), 0, probe.exitValue())
+        } finally { if (probe.isAlive) probe.destroyForcibly() }
+    }
+
+    object RoleBlockWorkerFixture {
+        @JvmStatic fun main(args: Array<String>) = runBlocking {
+            val id = args[0].toLong()
+            val other = args[1].toLong()
+            val root = java.nio.file.Path.of(args[2])
+            val profile = GameAccountProfile(51, "synthetic", 100, "synthetic")
+            val requests = mutableListOf<String>()
+            var logins = 0
+            val session = object : BilibiliGameSession {
+                override val profile = profile
+                override suspend fun request(path: String, fields: LinkedHashMap<String, Any?>): GameSessionResult {
+                    requests += path
+                    check(path == "load/index")
+                    return GameSessionResult.Success(mapOf("unit_list" to listOf(mapOf("id" to 100201L, "unit_level" to 95))))
+                }
+            }
+            val gateway = object : BilibiliGameGateway {
+                override suspend fun loginAndLoadProfile(
+                    sdkSession: SdkSession, deviceSeed: String, captcha: CaptchaSolution?,
+                ): GameLoginResult {
+                    logins++
+                    return GameLoginResult.Success(profile, session, integrationRoster(51))
+                }
+            }
+            val client = SharedDataClient(SharedDataEndpoint.fromEnvironment())
+            client.updateAccountRoleBlockConfig(id, AccountRoleAutoBlockThresholds(minLevel = 80), emptyMap())
+            val beforeLogin = client.taskData(id)
+            var delayedSnapshot: SharedTaskData? = null
+            val workerData = object : SharedDataAccess by client {
+                override suspend fun taskData(accountId: Long) =
+                    delayedSnapshot?.takeIf { it.account.id == accountId } ?: client.taskData(accountId)
+            }
+            val graph = DesktopAppGraph(root.resolve("login-worker"), suppliedDevice = UiTestNoIoDevice(),
+                startupUpdates = false, sharedData = workerData, suppliedGameGateway = { gateway })
+            val leaseRoot = root.resolve("login-leases")
+            val service = GraphControlService(graph, "login-worker", "测试设备", UserResourceLeases(leaseRoot), leaseRoot)
+            try {
+                service.execute(ControlOps.ACCOUNT_SELECT, buildJsonObject { put("id", id) })
+                UserResourceLeases(leaseRoot).acquireAccount("cn-channel", "51").use {
+                    assertTrue(runCatching { service.execute(SYNC_ACCOUNT_ROSTER, buildJsonObject {}) }.isFailure)
+                    assertNull(client.loadAccountRoleBlockDetail(id).rosterSummary)
+                    assertNull(graph.gameSessionRegistry.read(id))
+                }
+                service.execute(SYNC_ACCOUNT_ROSTER, buildJsonObject {})
+                val afterLogin = graph.currentAccountRoleBlockSummary()!!
+                assertEquals(2, logins)
+                assertTrue(requests.isEmpty())
+                assertEquals(setOf("1002"), graph.currentAccountRoleBlockPolicy(id).blockedCharacterIds)
+                assertEquals(LabyrinthAccountBlockPolicy.EMPTY, graph.currentAccountRoleBlockPolicy(other))
+                assertEquals(afterLogin, ControlSnapshot(service.snapshot(false)).accountRoleBlockSummary)
+                delayedSnapshot = beforeLogin
+                graph.prepareSharedAccount(id)
+                assertEquals(afterLogin, graph.currentAccountRoleBlockSummary())
+                assertTrue(graph.currentAccountRoleBlockPolicy(id).isBlocked("1002"))
+                delayedSnapshot = null
+
+                service.execute(SYNC_ACCOUNT_ROSTER, buildJsonObject { put("accountId", id) })
+                assertEquals(2, logins)
+                assertEquals(listOf("load/index"), requests)
+                val afterSync = ControlSnapshot(service.snapshot(false)).accountRoleBlockSummary!!
+                assertTrue(afterSync.revision > afterLogin.revision)
+                assertEquals(0, afterSync.effectiveBlockedCount)
+                assertEquals(afterSync, client.taskData(id).accountRoleBlockSummary)
+                assertFalse(service.snapshot(false).getValue("accountRoleBlockSummary").toString().contains("ownedUnits"))
+
+                service.execute(ControlOps.ACCOUNT_SELECT, buildJsonObject { put("id", other) })
+                assertEquals(other, graph.currentAccountRoleBlockSummary()!!.accountId)
+                assertEquals(LabyrinthAccountBlockPolicy.EMPTY, graph.currentAccountRoleBlockPolicy(id))
+                service.execute(ControlOps.ACCOUNT_SELECT, buildJsonObject { put("id", JsonNull) })
+                assertNull(ControlSnapshot(service.snapshot(false)).accountRoleBlockSummary)
+                service.execute(ControlOps.ACCOUNT_SELECT, buildJsonObject { put("id", id) })
+                service.execute(ControlOps.STOP, buildJsonObject {})
+                assertNull(ControlSnapshot(service.snapshot(false)).accountRoleBlockSummary)
+                assertEquals(LabyrinthAccountBlockPolicy.EMPTY, graph.currentAccountRoleBlockPolicy(id))
+            } finally { service.shutdown() }
+        }
+    }
+
+    private suspend fun saveAccount(host: SharedDataHost, editor: AccountEditorState) {
+        host.control.request(ControlOps.ACCOUNT_SAVE, controlArgs("editor" to ControlModelCodec.encode(editor)))
+    }
+
+    private suspend fun addAccount(host: SharedDataHost, editor: AccountEditorState): Long {
+        saveAccount(host, editor)
+        return withTimeout(10_000) {
+            host.control.snapshots.first { raw ->
+                raw["accounts"]?.let { ControlModelCodec.decode<AccountUiState>(it).accounts.any { it.alias == editor.alias } } == true
+            }.getValue("accounts").let { ControlModelCodec.decode<AccountUiState>(it).accounts.single { it.alias == editor.alias }.id }
+        }
+    }
 
     @Test fun soleDataOwnerAuthenticatesRpcAndUnifiesAccountsStrategyOptionsAndRecords() = runBlocking {
         val host = SharedDataHost.start(directory.root.toPath().resolve("authority"), startupUpdates = false)
@@ -267,5 +434,26 @@ class SharedDataIntegrationTest {
         override suspend fun updateGameUid(accountId: Long, uid: String) { verifiedUid = uid.toLong() }
         override suspend fun saveReroll(accountId: Long, value: LabyrinthRerollSettings) { options = value }
         override suspend fun putRecord(sessionId: String, deviceName: String, accountId: Long?, record: DesktopRunRecord) { records += record }
+    }
+}
+
+private fun integrationRoster(viewerId: Long, id: String = "1002") = AccountRosterSyncResult(
+    AccountRosterSyncStatus.SYNCED,
+    AccountRosterSummary(viewerId = viewerId, complete = true, ownedUnits = mapOf(id to AccountOwnedUnitSummary(id, level = 50))),
+)
+
+object RoleBlockRpcFixture {
+    @JvmStatic fun main(args: Array<String>) = runBlocking {
+        val client = SharedDataClient(SharedDataEndpoint.fromEnvironment())
+        val id = args.single().toLong()
+        val sync = client.reportAccountRosterSync(id, 0, "cn-bilibili", "41", integrationRoster(41))
+        check(sync.accepted && sync.summary.ownedCount == 1)
+        val detail = client.updateAccountRoleBlockConfig(id, AccountRoleAutoBlockThresholds(),
+            mapOf("1002" to AccountRoleManualOverride.FORCE_BLOCK))
+        check(detail == client.loadAccountRoleBlockDetail(id))
+        check(detail.catalogUnitCount > 0 && detail.evaluation.detailsByCharacterId.getValue("1002").effectiveBlocked)
+        check(client.loadAccountEffectiveRoleBlockPolicy(id) == detail.policy)
+        val task = client.taskData(id)
+        check(task.accountRoleBlockSummary == detail.summary && task.accountRoleBlockPolicy == detail.policy)
     }
 }

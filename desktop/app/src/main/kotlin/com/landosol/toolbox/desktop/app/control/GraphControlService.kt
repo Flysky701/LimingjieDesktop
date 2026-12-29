@@ -58,6 +58,9 @@ class GraphControlService(
     private var captchaSession: CaptchaSession? = null
     private var captchaTicket: String? = null
     private var captchaGeneration: Long? = null
+    @Volatile private var rosterCaptcha: AccountCaptchaState? = null
+    @Volatile private var rosterCaptchaWorking = false
+    private var rosterSyncInProgress = false
     private var previewTimestamp: Long? = null
     private var previewJpeg: String? = null
     private val catalogJson = RoleCatalogJson()
@@ -96,7 +99,7 @@ class GraphControlService(
         val console = graph.ux.console.value.copy(task = graph.labyrinthController.uiState.value,
             entry = entry.copy(lastResult = sanitizedLastResult, nodeBindings = null), batch = graph.labyrinthBatchController.state.value,
             halt = graph.labyrinthBatchController.haltReason.value, overlay = graph.automationOverlayCoordinator.state.value,
-            device = graph.device.state.value, busy = graph.busy || stopping.get(),
+            device = graph.device.state.value, busy = graph.busy || rosterSyncInProgress || rosterCaptcha != null || stopping.get(),
             starting = graph.taskStarting.value, stopping = graph.taskStopping.value || stopping.get())
         val records = graph.ux.history.records.value
         val logs = graph.log.lines.value
@@ -146,6 +149,7 @@ class GraphControlService(
             put("accountVerified", synchronized(admission) { console.task.selectedAccount?.id in authenticatedAccounts })
             put("accountReminder", "助手绑定只选择任务凭据，不会切换 PCR 登录账号；请人工确认此模拟器登录的是同一账号。")
             put("captcha", captchaDocument())
+            put("accountRoleBlockSummary", cachedModel("accountRoleBlockSummary", graph.currentAccountRoleBlockSummary()))
         }
     }
 
@@ -157,9 +161,13 @@ class GraphControlService(
             graph.deviceConnection.cancel()
             return accepted()
         }
+        return executeCommand { dispatch(op, args) }
+    }
+
+    private suspend fun executeCommand(action: suspend () -> JsonObject): JsonObject {
         val ticket = epoch.get()
         return commands.withLock {
-            val work = scope.async(Dispatchers.Main, start = CoroutineStart.LAZY) { dispatch(op, args) }
+            val work = scope.async(Dispatchers.Main, start = CoroutineStart.LAZY) { action() }
             synchronized(admission) {
                 check(!revoked.get() && !closing.get()) { "控制连接已结束，不能启动新操作" }
                 check(!stopping.get() && ticket == epoch.get()) { "操作已被停止，请重新操作" }
@@ -183,6 +191,7 @@ class GraphControlService(
         if (graph.sharedData != null && op in GLOBAL_EDITS) error("请在全局账号、策略或设置页修改共享数据")
         when (op) {
             ControlOps.START -> startTask(args)
+            SYNC_ACCOUNT_ROSTER -> syncAccountRoster(args["accountId"]?.jsonPrimitive?.longOrNull)
             ControlOps.PAUSE -> graph.setTaskPaused(args["paused"]?.jsonPrimitive?.booleanOrNull)
             ControlOps.DISMISS_MESSAGE -> graph.labyrinthController.dismissMessage()
             ControlOps.SAVE_REROLL -> saveReroll(
@@ -262,6 +271,7 @@ class GraphControlService(
                 }
                 val id = args.long("id")
                 accountOperation({ graph.accounts.selectAccount(id) }) { it.accounts.any { row -> row.id == id && row.isSelected } }
+                graph.clearAccountRoleBlockCache()
                 withTimeout(10_000) { graph.labyrinthController.uiState.first { it.selectedAccount?.id == id && it.settingsReady } }
                 releaseAccount()
                 saveBinding(binding + ("accountId" to JsonPrimitive(id)))
@@ -272,6 +282,10 @@ class GraphControlService(
                 val row = graph.accounts.uiState.value.accounts.firstOrNull { it.id == id } ?: error("账号不存在")
                 graph.accounts.requestDelete(row)
                 accountOperation({ graph.accounts.confirmDelete() }) { it.accounts.none { row -> row.id == id } }
+                if (!graph.dataOnly) {
+                    withContext(Dispatchers.IO) { graph.accountRoleBlockStore.delete(id) }
+                    if (graph.currentAccountRoleBlockSummary()?.accountId == id) graph.clearAccountRoleBlockCache()
+                }
                 synchronized(admission) { authenticatedAccounts.remove(id) }
                 if (binding["accountId"]?.jsonPrimitive?.longOrNull == id) {
                     releaseAccount(); saveBinding(binding - "accountId")
@@ -422,35 +436,60 @@ class GraphControlService(
             }
             ControlOps.CAPTCHA_CANCEL -> {
                 check(args.requiredString("ticketId") == captchaTicket) { "验证码已失效，请使用当前实例的验证" }
-                check(!graph.labyrinthController.uiState.value.isWorking) { "验证正在提交，请稍候；需要中止时请停止任务" }
-                graph.labyrinthController.cancelCaptcha(); closeCaptcha()
+                check(!captchaWorking()) { "验证正在提交，请稍候；需要中止时请停止任务" }
+                if (rosterCaptcha != null) cancelRosterCaptcha() else graph.labyrinthController.cancelCaptcha()
+                closeCaptcha()
             }
             else -> error("不支持的控制操作：$op")
         }
         return accepted()
     }
 
+    private suspend fun syncAccountRoster(expectedAccountId: Long?) {
+        requireIdle()
+        val id = binding["accountId"]?.jsonPrimitive?.longOrNull
+            ?: graph.labyrinthController.uiState.value.selectedAccount?.id
+            ?: error("请先绑定账号")
+        check(expectedAccountId == null || expectedAccountId == id) { "设备绑定的账号已变更，请重新同步" }
+        rosterSyncInProgress = true
+        try {
+            prepareProtocolAccount(id)
+            rosterCaptcha = graph.syncAccountRoster(id)
+        } finally {
+            rosterSyncInProgress = false
+        }
+    }
+
+    private suspend fun prepareProtocolAccount(id: Long) {
+        synchronized(admission) {
+            if (accountStartLease == null) accountStartLease = AccountStartLease.acquire(accountAdmissionDirectory,
+                graph.sharedData?.authorityId ?: AccountStartLease.authority(graph.dataDirectory), id)
+        }
+        val data = graph.sharedData?.let { graph.prepareSharedAccount(id) }
+        val material = graph.accountRepository.loadLoginMaterial(id)
+        if (data == null) {
+            graph.prepareLocalAccountRoleBlock(id, material.server)
+        } else {
+            synchronized(admission) {
+                authenticatedAccounts.remove(id)
+                data.authenticatedUid?.let { authenticatedAccounts[id] = accountServerKey(material.server) to it }
+            }
+        }
+        val session = graph.gameSessionRegistry.read(id)
+        val known = synchronized(admission) { authenticatedAccounts[id] }
+            ?: session?.profile?.viewerId?.let { accountServerKey(material.server) to it }
+        if (known != null) guardAuthenticatedAccount(material.server, known.second)
+    }
+
     private suspend fun startTask(args: JsonObject) {
         requireIdle()
         refreshLocalRerollSettings()
         val task = enumValueOf<DesktopTask>(args.requiredString("task"))
+        val configuredId = binding["accountId"]?.jsonPrimitive?.longOrNull
+            ?: graph.labyrinthController.uiState.value.selectedAccount?.id
         if (graph.sharedData != null) {
-            val id = binding["accountId"]?.jsonPrimitive?.longOrNull
-                ?: graph.labyrinthController.uiState.value.selectedAccount?.id
-            if (task != DesktopTask.RECOGNIZE) {
-                checkNotNull(id) { "请先在设备管理中绑定一个共享账号" }
-                synchronized(admission) {
-                    if (accountStartLease == null) accountStartLease = AccountStartLease.acquire(accountAdmissionDirectory, graph.sharedData.authorityId, id)
-                }
-                val data = graph.prepareSharedAccount(id)
-                synchronized(admission) {
-                    authenticatedAccounts.remove(id)
-                    data.authenticatedUid?.let { uid ->
-                        val server = requireNotNull(GameServer.fromStorageId(data.account.serverId))
-                        authenticatedAccounts[id] = accountServerKey(server) to uid
-                    }
-                }
-            } else if (id != null) graph.prepareSharedAccount(id)
+            if (task != DesktopTask.RECOGNIZE) prepareProtocolAccount(checkNotNull(configuredId) { "请先在设备管理中绑定一个共享账号" })
+            else if (configuredId != null) graph.prepareSharedAccount(configuredId)
         }
         val account = graph.labyrinthController.uiState.value.selectedAccount
         if (task in setOf(DesktopTask.READ, DesktopTask.REROLL, DesktopTask.BATCH)) {
@@ -460,15 +499,7 @@ class GraphControlService(
             val id = account?.id ?: error("请先选择此实例的账号")
             binding["accountId"]?.jsonPrimitive?.longOrNull?.let { check(it == id) { "账号与实例绑定不同，请重新选择账号" } }
             saveBinding(binding + ("accountId" to JsonPrimitive(id)))
-            synchronized(admission) {
-                if (accountStartLease == null) accountStartLease = AccountStartLease.acquire(accountAdmissionDirectory,
-                    graph.sharedData?.authorityId ?: AccountStartLease.authority(graph.dataDirectory), id)
-            }
-            val material = graph.accountRepository.loadLoginMaterial(id)
-            val session = graph.gameSessionRegistry.read(id)
-            val known = synchronized(admission) { authenticatedAccounts[id] }
-                ?: session?.profile?.viewerId?.let { accountServerKey(material.server) to it }
-            if (known != null) guardAuthenticatedAccount(material.server, known.second)
+            if (graph.sharedData == null) prepareProtocolAccount(id)
         }
         if (task in setOf(DesktopTask.BATCH, DesktopTask.ENTRY, DesktopTask.RECOGNIZE)) {
             val ready = (graph.device.state.value as? DeviceConnectionState.Ready)?.device ?: error("请先连接此实例的模拟器")
@@ -536,6 +567,7 @@ class GraphControlService(
         if (id == null) graph.accounts.openNewAccount()
         else accountOperation({ graph.accounts.openEditAccount(id) }) { it.editor?.id == id }
         graph.accounts.updateEditor { editor.copy(savedServerId = authoritative?.savedServerId) }
+        if (!graph.dataOnly) graph.invalidateAccountRoleBlockForEdit(editor)
         accountOperation({ graph.accounts.saveEditor() }) { it.editor == null }
         editor.id?.let { synchronized(admission) { authenticatedAccounts.remove(it) } }
         releaseAccount()
@@ -569,7 +601,7 @@ class GraphControlService(
         try {
             graph.deviceConnection.cancel()
             job.join()
-            withContext(Dispatchers.Main) { closeCaptcha() }
+            commands.withLock { withContext(Dispatchers.Main) { cancelRosterCaptcha(); closeCaptcha() } }
             releaseAccount()
         } finally { stopping.set(false) }
         return accepted()
@@ -590,7 +622,7 @@ class GraphControlService(
             withContext(NonCancellable) {
                 graph.deviceConnection.cancel()
                 commands.withLock {
-                    withContext(Dispatchers.Main) { closeCaptcha() }
+                    withContext(Dispatchers.Main) { cancelRosterCaptcha(); closeCaptcha() }
                     graph.shutdown()
                 }
             }
@@ -602,7 +634,7 @@ class GraphControlService(
 
     private fun requireIdle() {
         check(!revoked.get() && !stopping.get()) { "控制连接已停止" }
-        check(!graph.busy) { "请先停止当前任务，再修改账号、设备或任务配置" }
+        check(!graph.busy && rosterCaptcha == null) { "请先停止当前任务，再修改账号、设备或任务配置" }
     }
 
     private fun guardAuthenticatedAccount(server: GameServer, uid: Long) = synchronized(admission) {
@@ -623,7 +655,7 @@ class GraphControlService(
     }
 
     private fun releaseAccountIfIdle() = synchronized(admission) {
-        if (!commandActive && !graph.busy && !stopping.get()) releaseAccount()
+        if (!commandActive && !graph.busy && rosterCaptcha == null && !stopping.get()) releaseAccount()
     }
 
     private fun releaseAccount() = synchronized(admission) {
@@ -633,8 +665,6 @@ class GraphControlService(
             accountStartLease?.close(); accountStartLease = null
         }
     }
-
-    private fun accountServerKey(server: GameServer) = if (server.isChannelServer) "cn-channel" else server.storageId
 
     private fun readBinding(): JsonObject = try {
         if (Files.exists(bindingFile)) Json.parseToJsonElement(Files.readString(bindingFile)).jsonObject
@@ -648,12 +678,12 @@ class GraphControlService(
     }
 
     private fun refreshCaptcha() {
-        val state = graph.labyrinthController.uiState.value
-        val current = state.captcha
+        val manual = rosterCaptcha != null
+        val current = activeCaptcha()
         if (current == null || revoked.get() || stopping.get()) { closeCaptcha(); return }
         // A solved page is consumed while native login is still using this challenge.
         // Do not mint a second page until that submission completes or changes the challenge.
-        if (state.isWorking) return
+        if (captchaWorking()) return
         if (captchaKey?.accountId == current.accountId && captchaKey?.challenge == current.challenge && captchaGeneration == epoch.get() &&
             captchaSession != null) return
         closeCaptcha()
@@ -664,7 +694,8 @@ class GraphControlService(
             onSolved = { result ->
                 synchronized(admission) {
                     if (captchaCallbackAllowed(ticket, generation, current)) {
-                        graph.labyrinthController.submitCaptcha(result); closeCaptcha()
+                        if (manual) resumeRosterCaptcha(ticket, generation, current, result)
+                        else { graph.labyrinthController.submitCaptcha(result); closeCaptcha() }
                     }
                 }
             },
@@ -672,17 +703,70 @@ class GraphControlService(
                 synchronized(admission) {
                     if (captchaCallbackAllowed(ticket, generation, current)) {
                         val terminal = message == com.landosol.toolbox.desktop.app.adapters.captcha.LoopbackCaptchaHost.TIMEOUT_MESSAGE
-                        graph.labyrinthController.reportCaptchaError(message, terminal = terminal)
-                        if (terminal) closeCaptcha()
+                        if (manual) handleRosterCaptchaError(ticket, generation, current, message, terminal)
+                        else {
+                            graph.labyrinthController.reportCaptchaError(message, terminal = terminal)
+                            if (terminal) closeCaptcha()
+                        }
                     }
                 }
             })
     }
 
     private fun captchaCallbackAllowed(ticket: String, generation: Long, expected: AccountCaptchaState): Boolean {
-        val state = graph.labyrinthController.uiState.value
         return !revoked.get() && !closing.get() && !stopping.get() && epoch.get() == generation && captchaTicket == ticket &&
-            !state.isWorking && state.captcha?.accountId == expected.accountId && state.captcha?.challenge == expected.challenge
+            !captchaWorking() && activeCaptcha()?.let { it.accountId == expected.accountId && it.challenge == expected.challenge } == true
+    }
+
+    private fun activeCaptcha() = rosterCaptcha ?: graph.labyrinthController.uiState.value.captcha
+    private fun captchaWorking() = if (rosterCaptcha != null) rosterCaptchaWorking else graph.labyrinthController.uiState.value.isWorking
+
+    private suspend fun cancelRosterCaptcha() {
+        val current = rosterCaptcha ?: return
+        graph.bilibiliNativeLoginCoordinator.cancel(current.accountId)
+        rosterCaptcha = null
+    }
+
+    private fun resumeRosterCaptcha(ticket: String, generation: Long, current: AccountCaptchaState, proof: String) {
+        handleRosterCaptcha(ticket, generation, current) {
+            closeCaptcha()
+            rosterCaptchaWorking = true
+            try {
+                rosterCaptcha = graph.resumeAccountRosterCaptcha(current.accountId, proof)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                cancelRosterCaptcha()
+                throw failure
+            } finally {
+                rosterCaptchaWorking = false
+            }
+        }
+    }
+
+    private fun handleRosterCaptchaError(ticket: String, generation: Long, current: AccountCaptchaState, message: String, terminal: Boolean) {
+        handleRosterCaptcha(ticket, generation, current) {
+            if (terminal) {
+                cancelRosterCaptcha()
+                closeCaptcha()
+                graph.log.add(message, true)
+            } else rosterCaptcha = current.copy(error = message)
+        }
+    }
+
+    private fun handleRosterCaptcha(ticket: String, generation: Long, current: AccountCaptchaState, action: suspend () -> Unit) {
+        scope.launch {
+            try {
+                executeCommand {
+                    if (captchaCallbackAllowed(ticket, generation, current)) action()
+                    accepted()
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (generation == epoch.get()) graph.log.add(failure.message ?: "角色同步验证失败", true)
+            }
+        }
     }
 
     private fun closeCaptcha() {
@@ -690,12 +774,12 @@ class GraphControlService(
     }
 
     private fun captchaDocument(): JsonElement {
-        val current = graph.labyrinthController.uiState.value.captcha ?: return JsonNull
+        val current = activeCaptcha() ?: return JsonNull
         val session = captchaSession ?: return JsonNull
         return buildJsonObject {
             put("ticketId", captchaTicket); put("url", session.url)
             put("accountAlias", current.accountAlias); put("error", current.error)
-            put("working", graph.labyrinthController.uiState.value.isWorking)
+            put("working", captchaWorking())
         }
     }
 
@@ -740,7 +824,7 @@ class GraphControlService(
             ControlOps.ACCOUNT_DELETE, ControlOps.STRATEGY_SAVE, ControlOps.GLOBAL_RULES_SAVE, ControlOps.STRATEGY_ADD, ControlOps.STRATEGY_EDIT,
             ControlOps.STRATEGY_ACTIVATE, ControlOps.STRATEGY_DELETE, ControlOps.STRATEGY_IMPORT, ControlOps.CONFIG_IMPORT, ControlOps.CONFIG_UNDO,
             ControlOps.SETTINGS_PATCH, ControlOps.ADB_CONFIGURE, ControlOps.ADB_DOWNLOAD, ControlOps.UPDATE_CHECK)
-        val DATA_ROLE_FORBIDDEN = setOf(ControlOps.START, ControlOps.STOP, ControlOps.PAUSE, ControlOps.PREVIEW,
+        val DATA_ROLE_FORBIDDEN = setOf(ControlOps.START, SYNC_ACCOUNT_ROSTER, ControlOps.STOP, ControlOps.PAUSE, ControlOps.PREVIEW,
             ControlOps.DEVICE_CONNECT, ControlOps.DEVICE_DISCONNECT, ControlOps.DEVICE_TEST, ControlOps.CAPTURE_STOP)
     }
 }

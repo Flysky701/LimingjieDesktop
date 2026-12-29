@@ -1,6 +1,9 @@
 package com.landosol.toolbox.desktop.app.control
 
 import com.landosol.toolbox.desktop.device.DeviceDescriptor
+import com.landosol.toolbox.labyrinth.AccountRoleAutoBlockThresholds
+import com.landosol.toolbox.labyrinth.AccountRoleManualOverride
+import com.landosol.toolbox.labyrinth.LabyrinthAccountBlockPolicy
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
@@ -28,6 +31,7 @@ class SharedSupervisorModel(
     private val inventory: RuntimeDeviceInventory = SharedDeviceInventory(global),
     private val workers: RuntimeWorkerFactory = RuntimeWorkerFactory { launcher.startRuntime(it, endpoint) },
 ) : RunSessionSupervisor {
+    private val accountData = SharedDataClient(endpoint)
     private val mutex = Mutex()
     private val discoveryMutex = Mutex()
     private class DeviceLock(val mutex: Mutex = Mutex(), var users: Int = 0)
@@ -168,6 +172,30 @@ class SharedSupervisorModel(
 
     override suspend fun bindAccount(sessionId: String, accountId: Long?) = withSession(sessionId) { item ->
         bind(item, accountId)
+    }
+
+    suspend fun loadAccountRoleBlockDetail(accountId: Long): AccountRoleBlockDetail =
+        accountData.loadAccountRoleBlockDetail(accountId)
+
+    suspend fun updateAccountRoleBlockConfig(
+        accountId: Long,
+        thresholds: AccountRoleAutoBlockThresholds,
+        manualOverrides: Map<String, AccountRoleManualOverride>,
+    ): AccountRoleBlockDetail = accountData.updateAccountRoleBlockConfig(accountId, thresholds, manualOverrides)
+
+    suspend fun loadAccountEffectiveRoleBlockPolicy(accountId: Long): LabyrinthAccountBlockPolicy =
+        accountData.loadAccountEffectiveRoleBlockPolicy(accountId)
+
+    suspend fun syncAccountRoster(deviceId: String) = withDeviceMutex(deviceId) { deviceMutex ->
+        deviceMutex.withLock {
+            val session = mutex.withLock {
+                check(!closing) { "总控正在退出" }
+                sessions.value.firstOrNull { it.deviceId == deviceId }
+            } ?: error("请先打开设备的运行页")
+            val accountId = checkNotNull(session.boundAccountId) { "请先绑定共享账号" }
+            session.link.request(SYNC_ACCOUNT_ROSTER, buildJsonObject { put("accountId", accountId) })
+            Unit
+        }
     }
 
     private suspend fun bind(item: DeviceControlSession, accountId: Long?) {

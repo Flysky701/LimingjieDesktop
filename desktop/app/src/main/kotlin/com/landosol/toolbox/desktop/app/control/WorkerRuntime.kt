@@ -12,6 +12,11 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
 
+const val SYNC_ACCOUNT_ROSTER = "account.syncRoster"
+
+val ControlSnapshot.accountRoleBlockSummary: AccountRoleBlockSnapshotSummary?
+    get() = document["accountRoleBlockSummary"]?.takeUnless { it == JsonNull }?.let { ControlModelCodec.decode(it) }
+
 /** Runs only in the child JVM. Closing the supervisor connection revokes all device actions. */
 internal suspend fun runWorkerTransport(
     port: Int,

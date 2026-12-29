@@ -1,7 +1,12 @@
 package com.landosol.toolbox.desktop.app.control
 
 import com.landosol.toolbox.desktop.app.adapters.storage.DesktopRunRecord
+import com.landosol.toolbox.desktop.app.adapters.storage.forRoleBlockWriteback
 import com.landosol.toolbox.desktop.platform.DesktopSettings
+import com.landosol.toolbox.labyrinth.AccountRoleAutoBlockThresholds
+import com.landosol.toolbox.labyrinth.AccountRoleManualOverride
+import com.landosol.toolbox.labyrinth.AccountRosterSyncResult
+import com.landosol.toolbox.labyrinth.LabyrinthAccountBlockPolicy
 import com.landosol.toolbox.labyrinth.LabyrinthRerollSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -39,6 +44,45 @@ class SharedDataClient(private val endpoint: SharedDataEndpoint) : SharedDataAcc
     override suspend fun updateGameUid(accountId: Long, uid: String) {
         rpc("runtime.uid", buildJsonObject { put("accountId", accountId); put("uid", uid) })
     }
+
+    override suspend fun updateGameUid(accountId: Long, uid: String, identityGeneration: Long) {
+        rpc("runtime.uid", buildJsonObject {
+            put("accountId", accountId)
+            put("uid", uid)
+            put("identityGeneration", identityGeneration)
+        })
+    }
+
+    override suspend fun reportAccountRosterSync(
+        accountId: Long,
+        identityGeneration: Long,
+        serverStorageId: String,
+        verifiedViewerId: String,
+        rosterSync: AccountRosterSyncResult,
+    ): AccountRoleBlockSyncAck = ControlModelCodec.decode(rpc("runtime.accountRosterSync", buildJsonObject {
+        val uid = requireNotNull(verifiedViewerId.toLongOrNull()?.takeIf { it > 0 }) { "服务端 UID 无效" }
+        put("accountId", accountId)
+        put("identityGeneration", identityGeneration)
+        put("serverStorageId", serverStorageId)
+        put("verifiedViewerId", uid)
+        put("rosterSync", ControlModelCodec.encode(rosterSync.forRoleBlockWriteback(uid)))
+    }).getValue("value"))
+
+    override suspend fun loadAccountRoleBlockDetail(accountId: Long): AccountRoleBlockDetail =
+        ControlModelCodec.decode(rpc("runtime.accountRoleBlockDetail", buildJsonObject { put("accountId", accountId) }).getValue("value"))
+
+    override suspend fun updateAccountRoleBlockConfig(
+        accountId: Long,
+        thresholds: AccountRoleAutoBlockThresholds,
+        manualOverrides: Map<String, AccountRoleManualOverride>,
+    ): AccountRoleBlockDetail = ControlModelCodec.decode(rpc("runtime.accountRoleBlockConfig", buildJsonObject {
+        put("accountId", accountId)
+        put("thresholds", ControlModelCodec.encode(thresholds))
+        put("manualOverrides", ControlModelCodec.encode(manualOverrides))
+    }).getValue("value"))
+
+    override suspend fun loadAccountEffectiveRoleBlockPolicy(accountId: Long): LabyrinthAccountBlockPolicy =
+        ControlModelCodec.decode(rpc("runtime.accountRoleBlockPolicy", buildJsonObject { put("accountId", accountId) }).getValue("value"))
 
     override suspend fun saveReroll(accountId: Long, value: LabyrinthRerollSettings) {
         rpc("runtime.reroll", buildJsonObject { put("accountId", accountId); put("value", ControlModelCodec.encode(value)) })

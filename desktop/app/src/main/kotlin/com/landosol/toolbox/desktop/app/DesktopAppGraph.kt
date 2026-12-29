@@ -42,6 +42,10 @@ import com.landosol.toolbox.labyrinth.labyrinthRerollStatusText
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import com.landosol.toolbox.account.AccountRepository
+import com.landosol.toolbox.account.AccountCaptchaState
+import com.landosol.toolbox.account.AccountEditorState
+import com.landosol.toolbox.account.AccountInputValidator
+import com.landosol.toolbox.account.AccountValidationResult
 import com.landosol.toolbox.account.AccountViewModel
 import com.landosol.toolbox.account.SelectedAccountServer
 import com.landosol.toolbox.automation.AutomationAction
@@ -75,6 +79,9 @@ import com.landosol.toolbox.automation.capture.CaptureState
 import com.landosol.toolbox.automation.overlay.AutomationOverlayCoordinator
 import com.landosol.toolbox.data.local.AppDatabase
 import com.landosol.toolbox.labyrinth.LabyrinthEntryActionPlanner
+import com.landosol.toolbox.labyrinth.AccountRosterSyncResult
+import com.landosol.toolbox.labyrinth.AccountRosterSyncStatus
+import com.landosol.toolbox.labyrinth.LabyrinthAccountBlockPolicy
 import com.landosol.toolbox.labyrinth.LabyrinthEntryActionPlannerConfig
 import com.landosol.toolbox.labyrinth.LabyrinthRoleDecisionDataLoader
 import com.landosol.toolbox.labyrinth.LabyrinthCnDatabaseUpdateResult
@@ -89,6 +96,10 @@ import com.landosol.toolbox.labyrinth.vision.EntryAnchorId
 import com.landosol.toolbox.protocol.bilibili.BilibiliLoginCoordinator
 import com.landosol.toolbox.protocol.bilibili.BilibiliGameGateway
 import com.landosol.toolbox.protocol.bilibili.BilibiliGameGatewayFactory
+import com.landosol.toolbox.protocol.bilibili.BilibiliGameSession
+import com.landosol.toolbox.protocol.bilibili.CaptchaProof
+import com.landosol.toolbox.protocol.bilibili.GameAccountProfile
+import com.landosol.toolbox.protocol.bilibili.NativeLoginResult
 import com.landosol.toolbox.protocol.bilibili.GameServer
 import com.landosol.toolbox.protocol.bilibili.BilibiliNativeLoginCoordinator
 import com.landosol.toolbox.protocol.bilibili.BilibiliSdkGatewayFactory
@@ -240,6 +251,82 @@ class DesktopAppGraph(
     val strategyRevision = strategyRevisionState.asStateFlow()
     private val sharedRerollCache = SharedRerollCache()
     private var cachedMaterial: com.landosol.toolbox.protocol.bilibili.AccountLoginMaterial? = null
+    private var cachedMaterialGeneration = 0L
+
+    internal val accountRoleBlockStore by lazy {
+        check(sharedData == null) { "共享角色配置由数据服务管理" }
+        AccountRoleBlockStore(dataDirectory,
+            databaseFile = { labyrinthCnDatabaseRepository.currentDatabaseFile() },
+            databaseVersion = {
+                try { labyrinthCnDatabaseRepository.currentMetadata()?.version }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: java.io.IOException) { null }
+                catch (_: IllegalArgumentException) { null }
+            },
+            onRecovered = { addNotice("账号角色配置损坏，原文件已备份为 ${it.fileName}") },
+        )
+    }
+
+    private class RoleBlockBinding(val accountId: Long, val generation: Long, val server: GameServer)
+    private data class RoleBlockCache(
+        val binding: RoleBlockBinding,
+        val policy: LabyrinthAccountBlockPolicy,
+        val summary: AccountRoleBlockSnapshotSummary,
+    )
+
+    private val roleBlockLock = Any()
+    @Volatile private var roleBlockCache: RoleBlockCache? = null
+
+    fun currentAccountRoleBlockPolicy(accountId: Long?): LabyrinthAccountBlockPolicy =
+        roleBlockCache?.takeIf { accountId != null && it.binding.accountId == accountId }?.policy
+            ?: LabyrinthAccountBlockPolicy.EMPTY
+
+    fun currentAccountRoleBlockSummary(): AccountRoleBlockSnapshotSummary? = roleBlockCache?.summary
+
+    internal fun clearAccountRoleBlockCache() = synchronized(roleBlockLock) { roleBlockCache = null }
+
+    private fun seedAccountRoleBlock(
+        summary: AccountRoleBlockSnapshotSummary,
+        policy: LabyrinthAccountBlockPolicy,
+        server: GameServer,
+    ) = synchronized(roleBlockLock) {
+        val current = roleBlockCache?.takeIf { it.binding.accountId == summary.accountId && it.binding.server == server }
+        if (current != null && (summary.identityGeneration < current.binding.generation ||
+                (summary.identityGeneration == current.binding.generation && summary.revision < current.summary.revision))) {
+            return@synchronized
+        }
+        val binding = current?.binding?.takeIf { it.generation == summary.identityGeneration }
+            ?: RoleBlockBinding(summary.accountId, summary.identityGeneration, server)
+        roleBlockCache = RoleBlockCache(binding, policy, summary)
+    }
+
+    internal suspend fun prepareLocalAccountRoleBlock(accountId: Long, server: GameServer) {
+        check(sharedData == null)
+        val snapshot = withContext(Dispatchers.IO) { accountRoleBlockStore.snapshot(accountId) }
+        seedAccountRoleBlock(snapshot.summary, snapshot.policy, server)
+    }
+
+    /** Use the same normalized input and blank-password semantics as AccountRepository. */
+    internal suspend fun invalidateAccountRoleBlockForEdit(editor: AccountEditorState): Boolean = withContext(Dispatchers.IO) {
+        val id = editor.id ?: return@withContext false
+        val server = editor.server ?: return@withContext false
+        val existing = database.accountDao().getById(id) ?: return@withContext false
+        val serverChanged = existing.serverId != server.storageId
+        val input = (AccountInputValidator.validate(editor.alias, editor.loginId, editor.password, editor.gameUid,
+            passwordRequired = serverChanged, server = server) as? AccountValidationResult.Valid)?.value
+            ?: return@withContext false
+        val changed = serverChanged || accountRepository.loadLoginMaterial(id).let { material ->
+            input.loginId != material.loginId || (input.password.isNotEmpty() && input.password != material.password)
+        }
+        if (!changed) return@withContext false
+        val aliasOwner = database.accountDao().findByAlias(server.storageId, input.alias)
+        if (aliasOwner != null && aliasOwner.id != id) return@withContext false
+        accountRoleBlockStore.requireReverification(id)
+        synchronized(roleBlockLock) {
+            if (roleBlockCache?.binding?.accountId == id) roleBlockCache = null
+        }
+        true
+    }
 
     fun bindSharedRuntime(sessionId: String, name: String) {
         if (sharedData == null) return
@@ -294,13 +381,18 @@ class DesktopAppGraph(
         val material = com.landosol.toolbox.protocol.bilibili.AccountLoginMaterial(accountId, key, snapshot.loginId, snapshot.password,
             requireNotNull(GameServer.fromStorageId(account.serverId)) { "共享账号服务器无法识别" })
         val previous = cachedMaterial
+        val roleSummary = snapshot.accountRoleBlockSummary ?: AccountRoleBlockSnapshotSummary(accountId)
+        check(roleSummary.accountId == accountId) { "共享角色配置账号不匹配" }
         if (previous != null && (previous.accountId != accountId || previous.server != material.server ||
-                previous.loginId != material.loginId || previous.password != material.password)) {
+                previous.loginId != material.loginId || previous.password != material.password ||
+                cachedMaterialGeneration != roleSummary.identityGeneration)) {
+            clearAccountRoleBlockCache()
             sessionStore.delete(previous.credentialKey); gameSessionRegistry.delete(previous.accountId)
             credentialStore.delete(previous.credentialKey)
         }
         credentialStore.save(key, AccountCredentials(material.loginId, material.password))
         cachedMaterial = material
+        cachedMaterialGeneration = roleSummary.identityGeneration
         sharedRerollCache.save(accountId, snapshot.reroll)
         withContext(Dispatchers.IO) {
             val row = AccountEntity(id = accountId, alias = account.alias, serverId = account.serverId, gameUid = account.gameUid,
@@ -308,6 +400,7 @@ class DesktopAppGraph(
             database.accountDao().bindSharedProjection(row)
             settings.save(snapshot.settings.copy(lastDevice = settings.state.value.lastDevice))
         }
+        if (!stoppingState.value) seedAccountRoleBlock(roleSummary, snapshot.accountRoleBlockPolicy, material.server)
         withTimeout(10_000) { labyrinthController.uiState.first { it.selectedAccount?.id == accountId && it.settingsReady } }
         withContext(Dispatchers.Main) {
             if (labyrinthController.uiState.value.rerollSettings() != snapshot.reroll) labyrinthController.saveSettings(snapshot.reroll)
@@ -321,8 +414,10 @@ class DesktopAppGraph(
 
     suspend fun clearSharedBinding() {
         check(sharedData != null && !busy) { "请先停止设备任务" }
+        clearAccountRoleBlockCache()
         cachedMaterial?.let { credentialStore.delete(it.credentialKey); sessionStore.delete(it.credentialKey); gameSessionRegistry.delete(it.accountId) }
         cachedMaterial = null
+        cachedMaterialGeneration = 0L
         database.accountDao().clearSelection()
         withTimeout(10_000) { labyrinthController.uiState.first { it.selectedAccount == null } }
         sharedStrategyIdentity = null
@@ -746,6 +841,10 @@ class DesktopAppGraph(
     private val labyrinthRoleDecisionData by lazy {
         LabyrinthRoleDecisionDataLoader(context).load()
     }
+    internal val accountRoleBlockCharacterNames by lazy {
+        (labyrinthRoleDecisionData as? LabyrinthRoleDecisionDataResult.Ready)?.runtime?.document
+            ?.characters.orEmpty().associate { it.characterId to it.displayName }
+    }
     val labyrinthStrategySettings by lazy {
         DesktopStrategyStore(context, transient = sharedData != null, notice = ::addNotice)
     }
@@ -1028,7 +1127,86 @@ class DesktopAppGraph(
             sessionStore = sessionStore,
             gameGatewayFor = ::gameGatewayFor,
             gameSessionRegistry = gameSessionRegistry,
+            onLoginSucceeded = ::onAccountLoginSucceeded,
         )
+    }
+
+    private class VerifiedGameSession(
+        val binding: RoleBlockBinding?,
+        private val delegate: BilibiliGameSession,
+        private val guard: () -> Unit,
+    ) : BilibiliGameSession {
+        override val profile = delegate.profile
+        override suspend fun request(path: String, fields: LinkedHashMap<String, Any?>):
+            com.landosol.toolbox.protocol.bilibili.GameSessionResult {
+            guard()
+            return delegate.request(path, fields)
+        }
+    }
+
+    private suspend fun onAccountLoginSucceeded(accountId: Long, profile: GameAccountProfile, rosterSync: AccountRosterSyncResult?) {
+        val session = gameSessionRegistry.read(accountId) as? VerifiedGameSession ?: return
+        val binding = session.binding?.takeIf { it.accountId == accountId } ?: return
+        writeAccountRosterSync(binding, profile.viewerId, rosterSync ?: AccountRosterSyncResult(AccountRosterSyncStatus.ABSENT))
+    }
+
+    private suspend fun writeAccountRosterSync(
+        binding: RoleBlockBinding,
+        viewerId: Long,
+        rosterSync: AccountRosterSyncResult,
+    ): Boolean {
+        if (roleBlockCache?.binding !== binding) return false
+        val value = rosterSync.forRoleBlockWriteback(viewerId)
+        val ack = sharedData?.reportAccountRosterSync(binding.accountId, binding.generation, binding.server.storageId,
+            viewerId.toString(), value) ?: withContext(Dispatchers.IO) {
+            accountRoleBlockStore.reportSync(binding.accountId, binding.generation, binding.server.storageId, viewerId.toString(), value)
+        }
+        synchronized(roleBlockLock) {
+            if (roleBlockCache?.binding === binding && ack.summary.accountId == binding.accountId) {
+                seedAccountRoleBlock(ack.summary, ack.policy, binding.server)
+            }
+        }
+        return ack.accepted
+    }
+
+    /** A manual refresh either uses the live session or pauses at the same native captcha coordinator. */
+    internal suspend fun syncAccountRoster(accountId: Long): AccountCaptchaState? {
+        val binding = checkNotNull(roleBlockCache?.binding?.takeIf { it.accountId == accountId }) { "请先绑定账号" }
+        val session = gameSessionRegistry.read(accountId)
+        if (session != null) {
+            authenticatedAccountGuard?.invoke(binding.server, session.profile.viewerId)
+            val result = gameGatewayFor(binding.server).fetchAccountRoster(session)
+            check(writeAccountRosterSync(binding, session.profile.viewerId, result)) { "账号身份已变更，请重新登录后同步" }
+            return null
+        }
+        val material = accountRepository.loadLoginMaterial(accountId)
+        val revision = currentAccountRoleBlockSummary()?.revision
+        return finishManualRosterLogin(accountId, revision, bilibiliNativeLoginCoordinator.start(material))
+    }
+
+    internal suspend fun resumeAccountRosterCaptcha(accountId: Long, proof: String): AccountCaptchaState? {
+        val revision = currentAccountRoleBlockSummary()?.revision
+        return finishManualRosterLogin(accountId, revision, bilibiliNativeLoginCoordinator.completeCaptcha(accountId, CaptchaProof.parse(proof)))
+    }
+
+    private suspend fun finishManualRosterLogin(
+        accountId: Long,
+        previousRevision: Long?,
+        result: NativeLoginResult,
+    ): AccountCaptchaState? = when (result) {
+        is NativeLoginResult.Success -> {
+            val summary = currentAccountRoleBlockSummary()
+            check(summary?.accountId == accountId && summary.revision != previousRevision &&
+                !summary.reverificationRequired && summary.activeViewerId == result.profile.viewerId.toString()) {
+                "登录成功，角色同步结果未能保存，请重试同步"
+            }
+            accountRepository.updateGameUid(accountId, result.profile.viewerId.toString())
+            null
+        }
+        is NativeLoginResult.CaptchaRequired -> AccountCaptchaState(
+            accountId, labyrinthController.uiState.value.selectedAccount?.alias.orEmpty(), result.challenge,
+        )
+        is NativeLoginResult.Failure -> error(result.message)
     }
 
     private val gameGateways = ConcurrentHashMap<Pair<GameServer, DeviceIdentitySnapshot>, BilibiliGameGateway>()
@@ -1064,25 +1242,31 @@ class DesktopAppGraph(
                     deviceSeed: String,
                     captcha: com.landosol.toolbox.protocol.bilibili.CaptchaSolution?,
                 ): com.landosol.toolbox.protocol.bilibili.GameLoginResult {
+                    if (sharedData == null && roleBlockCache == null && !stoppingState.value) {
+                        database.accountDao().getSelected()?.takeIf { it.serverId == server.storageId }
+                            ?.let { prepareLocalAccountRoleBlock(it.id, server) }
+                    }
+                    // Capture before the request. A late success cannot borrow a newer binding's generation.
+                    val binding = roleBlockCache?.binding?.takeIf { it.server == server }
                     val result = delegate.loginAndLoadProfile(sdkSession, deviceSeed, captcha)
                     if (result !is com.landosol.toolbox.protocol.bilibili.GameLoginResult.Success) return result
-                    val guard = authenticatedAccountGuard ?: return result
                     val uid = result.profile.viewerId
-                    guard(server, uid)
-                    val session = object : com.landosol.toolbox.protocol.bilibili.BilibiliGameSession {
-                        override val profile = result.session.profile
-                        override suspend fun request(path: String, fields: LinkedHashMap<String, Any?>):
-                            com.landosol.toolbox.protocol.bilibili.GameSessionResult {
-                            authenticatedAccountGuard?.invoke(server, uid)
-                            return result.session.request(path, fields)
-                        }
-                    }
-                    return result.copy(session = session)
+                    authenticatedAccountGuard?.invoke(server, uid)
+                    return result.copy(session = VerifiedGameSession(binding, result.session) { authenticatedAccountGuard?.invoke(server, uid) })
                 }
+
+                override suspend fun fetchAccountRoster(session: BilibiliGameSession): AccountRosterSyncResult =
+                    delegate.fetchAccountRoster(session)
             }
     val accountRepository: AccountRepository by lazy {
         AccountRepository(database, credentialStore, sessionStore, gameSessionRegistry,
-            onGameUidUpdated = { id, uid -> sharedData?.updateGameUid(id, uid) })
+            onGameUidUpdated = { id, uid ->
+                sharedData?.let { shared ->
+                    val binding = (gameSessionRegistry.read(id) as? VerifiedGameSession)?.binding
+                    if (binding == null) shared.updateGameUid(id, uid)
+                    else shared.updateGameUid(id, uid, binding.generation)
+                }
+            })
     }
     val labyrinthController by lazy {
         com.landosol.toolbox.labyrinth.LabyrinthController(
@@ -1724,6 +1908,7 @@ class DesktopAppGraph(
         resolutionGuard.disarm()
         stopJob?.takeIf { it.isActive }?.let { return it }
         stoppingState.value = true
+        clearAccountRoleBlockCache()
         log.add(reason,kind=UserLogKind.KEY)
         labyrinthController.stopWithReason(reason)
         gameClientHardCloseLedger.clear()

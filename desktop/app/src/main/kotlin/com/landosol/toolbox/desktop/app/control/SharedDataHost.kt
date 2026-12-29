@@ -1,5 +1,6 @@
 package com.landosol.toolbox.desktop.app.control
 
+import com.landosol.toolbox.account.AccountEditorState
 import com.landosol.toolbox.desktop.app.DesktopAppGraph
 import com.landosol.toolbox.desktop.app.adapters.storage.DatabaseRecovery
 import com.landosol.toolbox.desktop.app.adapters.storage.DesktopRunRecord
@@ -8,6 +9,9 @@ import com.landosol.toolbox.desktop.platform.UserRuntimeDirectory
 import com.landosol.toolbox.core.AppContext
 import com.landosol.toolbox.core.logging.LogRedactor
 import com.landosol.toolbox.desktop.shared.AtomicFiles
+import com.landosol.toolbox.labyrinth.AccountRoleAutoBlockThresholds
+import com.landosol.toolbox.labyrinth.AccountRoleManualOverride
+import com.landosol.toolbox.labyrinth.AccountRosterSyncResult
 import com.landosol.toolbox.labyrinth.LabyrinthRerollSettings
 import com.landosol.toolbox.protocol.bilibili.GameServer
 import com.sun.net.httpserver.HttpServer
@@ -64,8 +68,18 @@ class SharedDataHost private constructor(
             val editingLease = editingId?.let { AccountStartLease.acquire(UserRuntimeDirectory.resolve(), endpoint.authorityId, it) }
             val result = try {
                 // Persist invalidation before any credential mutation, including a crash mid-save.
-                editingId?.let { verifiedUids.remove(it.toString()); saveVerifiedUids() }
-                domain.execute(op, args)
+                val invalidate = when (op) {
+                    ControlOps.ACCOUNT_SAVE -> editingId != null &&
+                        graph.invalidateAccountRoleBlockForEdit(ControlModelCodec.decode<AccountEditorState>(args.getValue("editor")))
+                    ControlOps.ACCOUNT_DELETE -> editingId != null
+                    else -> false
+                }
+                if (invalidate && verifiedUids.remove(editingId.toString()) != null) saveVerifiedUids()
+                domain.execute(op, args).also {
+                    if (op == ControlOps.ACCOUNT_DELETE && editingId != null) {
+                        withContext(Dispatchers.IO) { graph.accountRoleBlockStore.delete(editingId) }
+                    }
+                }
             } finally { editingLease?.close() }
             publish()
             result
@@ -126,6 +140,14 @@ class SharedDataHost private constructor(
 
     private fun saveVerifiedUids() = AtomicFiles.write(verifiedFile, JsonObject(verifiedUids).toString().toByteArray())
 
+    private fun saveVerifiedUid(accountId: Long, serverId: String, uid: Long) {
+        val value = buildJsonObject { put("serverId", serverId); put("uid", uid) }
+        if (verifiedUids[accountId.toString()] != value) {
+            verifiedUids[accountId.toString()] = value
+            saveVerifiedUids()
+        }
+    }
+
     private suspend fun publish() {
         mutableSnapshots.value = JsonObject(domain.snapshot(false) + mapOf(
             "sharedData" to JsonPrimitive(true), "strategyRevision" to JsonPrimitive(strategyRevision())))
@@ -135,31 +157,69 @@ class SharedDataHost private constructor(
     private suspend fun rpc(op: String, args: JsonObject): JsonObject {
         check(!closed) { "共享数据服务已关闭" }
         fun id() = args.getValue("accountId").jsonPrimitive.long.also { require(it > 0) }
+        suspend fun account() = graph.database.accountDao().getById(id()) ?: error("共享账号不存在，请重新绑定")
+        val roleStore = graph.accountRoleBlockStore
         when (op) {
             "runtime.taskData" -> {
-                val id = id()
-                val account = graph.database.accountDao().getById(id) ?: error("共享账号不存在，请重新绑定")
+                val account = account()
+                val id = account.id
                 val material = graph.accountRepository.loadLoginMaterial(id)
                 val library = graph.labyrinthStrategySettings.library.value
                 val globalRules = library.effectiveGlobalRules
                 val strategy = library.effectiveActiveSettings
+                val roleBlock = roleStore.snapshot(id)
+                val verified = (verifiedUids[id.toString()] as? JsonObject)?.takeIf {
+                    !roleBlock.summary.reverificationRequired && it["serverId"]?.jsonPrimitive?.content == account.serverId
+                }
                 val value = SharedTaskData(SharedAccountMetadata(id, account.alias, account.serverId, account.gameUid, account.updatedAt),
                     material.loginId, material.password, graph.labyrinthStrategySettings.load(id),
                     strategy, strategyRevision(), graph.settings.state.value,
-                    (verifiedUids[id.toString()] as? JsonObject)?.takeIf { it["serverId"]?.jsonPrimitive?.content == account.serverId }
-                        ?.get("uid")?.jsonPrimitive?.longOrNull, graph.ux.preferences.state.value,
-                    library.active.identity, globalRules)
+                    verified?.get("uid")?.jsonPrimitive?.longOrNull, graph.ux.preferences.state.value,
+                    library.active.identity, globalRules, roleBlock.policy, roleBlock.summary)
                 return buildJsonObject { put("value", ControlModelCodec.encode(value)) }
             }
             "runtime.settings" -> return buildJsonObject { put("value", ControlModelCodec.encode(graph.settings.state.value)) }
             "runtime.uid" -> {
-                val uid = args.getValue("uid").jsonPrimitive.content
-                require(uid.matches(Regex("[1-9][0-9]*"))) { "服务端 UID 无效" }
-                val accountId = id()
-                graph.accountRepository.updateGameUid(accountId, uid)
-                val account = checkNotNull(graph.database.accountDao().getById(accountId))
-                verifiedUids[accountId.toString()] = buildJsonObject { put("serverId", account.serverId); put("uid", uid.toLong()) }
-                saveVerifiedUids()
+                val uid = args.getValue("uid").jsonPrimitive.long.also { require(it > 0) { "服务端 UID 无效" } }
+                val account = account()
+                val summary = roleStore.snapshot(account.id).summary
+                val generation = args["identityGeneration"]?.jsonPrimitive?.longOrNull ?: 0L
+                check(generation == summary.identityGeneration && !summary.reverificationRequired &&
+                    (summary.activeViewerId == null || summary.activeViewerId == uid.toString())) { "账号身份已变更，请重新登录" }
+                if (account.gameUid != uid.toString()) graph.accountRepository.updateGameUid(account.id, uid.toString())
+                saveVerifiedUid(account.id, account.serverId, uid)
+            }
+            "runtime.accountRosterSync" -> {
+                val account = account()
+                val generation = args.getValue("identityGeneration").jsonPrimitive.long
+                val serverId = args.getValue("serverStorageId").jsonPrimitive.content
+                val ack = if (serverId != account.serverId) {
+                    roleStore.snapshot(account.id).copy(accepted = false)
+                } else {
+                    val uid = args.getValue("verifiedViewerId").jsonPrimitive.long.also { require(it > 0) { "服务端 UID 无效" } }
+                    roleStore.reportSync(account.id, generation, serverId, uid.toString(),
+                        ControlModelCodec.decode<AccountRosterSyncResult>(args.getValue("rosterSync"))).also {
+                        if (it.accepted) {
+                            if (account.gameUid != uid.toString()) graph.accountRepository.updateGameUid(account.id, uid.toString())
+                            saveVerifiedUid(account.id, account.serverId, uid)
+                        }
+                    }
+                }
+                return buildJsonObject { put("value", ControlModelCodec.encode(ack)) }
+            }
+            "runtime.accountRoleBlockDetail" -> {
+                val detail = roleStore.loadDetail(account().id).withCharacterNames()
+                return buildJsonObject { put("value", ControlModelCodec.encode(detail)) }
+            }
+            "runtime.accountRoleBlockConfig" -> {
+                val detail = roleStore.updateConfig(account().id,
+                    ControlModelCodec.decode<AccountRoleAutoBlockThresholds>(args.getValue("thresholds")),
+                    ControlModelCodec.decode<Map<String, AccountRoleManualOverride>>(args.getValue("manualOverrides"))).withCharacterNames()
+                return buildJsonObject { put("value", ControlModelCodec.encode(detail)) }
+            }
+            "runtime.accountRoleBlockPolicy" -> {
+                val policy = roleStore.snapshot(account().id).policy
+                return buildJsonObject { put("value", ControlModelCodec.encode(policy)) }
             }
             "runtime.reroll" -> {
                 val accountId = id()
@@ -184,6 +244,9 @@ class SharedDataHost private constructor(
         }
         return buildJsonObject { put("accepted", true) }
     }
+
+    private fun AccountRoleBlockDetail.withCharacterNames() = copy(characterNames =
+        graph.accountRoleBlockCharacterNames.filterKeys { it in evaluation.detailsByCharacterId })
 
     suspend fun shutdown() = shutdownLock.withLock {
         if (closed) return@withLock
