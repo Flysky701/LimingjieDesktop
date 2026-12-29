@@ -85,8 +85,12 @@ fun SharedRunTabsApp(
         }
     }
     var page by remember { mutableStateOf(Page.Run) }
+    var accountsFocusId by remember { mutableStateOf<Long?>(null) }
     val visited = remember { mutableStateListOf<Page>() }
-    LaunchedEffect(page) { if (page != Page.Run && page !in visited) visited += page }
+    LaunchedEffect(page) {
+        if (page != Page.Run && page !in visited) visited += page
+        if (page != Page.Accounts) accountsFocusId = null
+    }
     var wizard by remember { mutableStateOf(false) }
     var pending by remember { mutableStateOf<PendingSessionAction?>(null) }
     val selected = sessions.firstOrNull { it.id == selectedId } ?: sessions.firstOrNull()
@@ -94,6 +98,10 @@ fun SharedRunTabsApp(
     val shellFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) { shellFocus.requestFocus() }
     fun openRun(id: String) { callbacks.selectSession(id); page = Page.Run }
+    fun openAccounts(accountId: Long?) {
+        accountsFocusId = accountId
+        page = Page.Accounts
+    }
     fun confirmDraftChange(id: String, title: String, label: String, action: () -> Unit) {
         if (dirty[id] == true) {
             pending = PendingSessionAction(title, "此设备会话有未保存的修改，继续会丢弃这些修改。已保存的账号和配置会保留。", label, action)
@@ -262,12 +270,26 @@ fun SharedRunTabsApp(
                                                 val visible = windowVisible && page == Page.Run && selected?.id == tab.id
                                                 val view = checkNotNull(views[tab.id]).second
                                                 val connection by tab.session.connection.collectAsState()
+                                                val device = devices.firstOrNull { it.sessionId == tab.id }
+                                                val connected = device?.connected == true && connection == WorkerConnectionStatus.CONNECTED
                                                 LaunchedEffect(visible, tab.session) { tab.session.setSelected(visible) }
                                                 DisposableEffect(tab.id) { onDispose { keys.remove(tab.id) } }
                                                 CompositionLocalProvider(
                                                     LocalControlVisible provides visible,
                                                     LocalControlName provides tab.name,
                                                     LocalBoundRunAccountId provides tab.boundAccountId,
+                                                    LocalAccountRoleBlocking provides accountRoleBlocking,
+                                                    LocalRunAccountBinding provides RunAccountBindingUi(
+                                                        sessionId = tab.id,
+                                                        deviceId = tab.deviceId,
+                                                        deviceName = device?.name ?: tab.name,
+                                                        connected = connected,
+                                                        boundAccountId = tab.boundAccountId,
+                                                        accounts = accounts.accounts,
+                                                        canChangeBinding = connected && device?.busy == false,
+                                                        onBindAccount = { deviceCallbacks.bindAccount(tab.id, it) },
+                                                        onOpenAccounts = ::openAccounts,
+                                                    ),
                                                     LocalControlDirty provides { part, changed -> report(tab.id, part, changed) },
                                                     LocalControlKeyActions provides { keys[tab.id] = it },
                                                 ) {
@@ -316,7 +338,15 @@ fun SharedRunTabsApp(
                                     ) {
                                         Box(retainedViewport(visible)) {
                                             when (target) {
-                                                Page.Accounts -> AccountsPage(global, bindings, shared = true)
+                                                Page.Accounts -> AccountsPage(
+                                                    global,
+                                                    bindings,
+                                                    shared = true,
+                                                    devices = devices,
+                                                    onBindDeviceAccount = deviceCallbacks.bindAccount,
+                                                    onOpenRun = ::openRun,
+                                                    initialFocusAccountId = accountsFocusId.takeIf { page == Page.Accounts },
+                                                )
                                                 Page.Strategies -> StrategiesPage(global)
                                                 Page.Devices -> SharedDeviceManager(global, devices, deviceCallbacks, ::openRun, views.mapValues { it.value.second })
                                                 Page.Records -> RecordsPage(

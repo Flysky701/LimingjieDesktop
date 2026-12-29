@@ -28,6 +28,7 @@ object WindowsMemoryStatus {
     }
 
     private val counters by lazy { Native.load("kernel32", ProcessCounters::class.java) }
+    private val directBufferProbe = DirectBufferMemoryProbe { JvmBufferPools.directMemoryUsed() }
 
     fun snapshot(): WindowsMemorySnapshot? = snapshot(ProcessHandle.current().pid())
 
@@ -70,9 +71,29 @@ object WindowsMemoryStatus {
             availPhysicalBytes = status.ullAvailPhys.toLong(),
             privateBytes = privateBytes,
             handleCount = handles,
-            directBufferBytes = if (current) ManagementFactory.getPlatformMXBeans(BufferPoolMXBean::class.java)
-                .firstOrNull { it.name == "direct" }?.memoryUsed?.takeIf { it >= 0 } else null,
+            directBufferBytes = if (current) directBufferProbe.memoryUsed() else null,
         )
+    }
+}
+
+private object JvmBufferPools {
+    fun directMemoryUsed(): Long? = ManagementFactory.getPlatformMXBeans(BufferPoolMXBean::class.java)
+        .firstOrNull { it.name == "direct" }?.memoryUsed?.takeIf { it >= 0 }
+}
+
+internal class DirectBufferMemoryProbe(private val read: () -> Long?) {
+    private var unavailable = false
+
+    @Synchronized
+    fun memoryUsed(): Long? {
+        if (unavailable) return null
+        return try {
+            read()
+        } catch (_: LinkageError) {
+            // The slim runtime may omit java.management. Windows counters still work.
+            unavailable = true
+            null
+        }
     }
 }
 

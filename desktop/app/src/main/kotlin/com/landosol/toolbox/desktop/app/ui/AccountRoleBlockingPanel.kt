@@ -16,13 +16,33 @@ import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
-private enum class RoleMinimum(val label: String, val read: (AccountRoleAutoBlockThresholds) -> Int?) {
-    LEVEL("最低等级", AccountRoleAutoBlockThresholds::minLevel),
-    RANK("最低 Rank", AccountRoleAutoBlockThresholds::minRank),
-    RARITY("最低星级", AccountRoleAutoBlockThresholds::minRarity),
-    UNIQUE_1("专武 1 最低等级", AccountRoleAutoBlockThresholds::minUniqueEquip1Level),
-    UNIQUE_2("专武 2 最低等级", AccountRoleAutoBlockThresholds::minUniqueEquip2Level),
+private enum class RoleMinimum(
+    val label: String,
+    val placeholder: String,
+    val read: (AccountRoleAutoBlockThresholds) -> Int?,
+) {
+    LEVEL("最低等级", "如 320", AccountRoleAutoBlockThresholds::minLevel),
+    RANK("最低 Rank", "如 34", AccountRoleAutoBlockThresholds::minRank),
+    RARITY("最低星级", "如 3", AccountRoleAutoBlockThresholds::minRarity),
+    UNIQUE_1("专武 1 最低等级", "不限，如 30", AccountRoleAutoBlockThresholds::minUniqueEquip1Level),
+    UNIQUE_2("专武 2 最低星级（0～5）", "不限，0=刚解锁", AccountRoleAutoBlockThresholds::minUniqueEquip2Level),
 }
+
+private enum class RoleBlockPreset(val label: String, val thresholds: AccountRoleAutoBlockThresholds) {
+    RENTAL("仅屏蔽 320 租借", AccountRoleAutoBlockThresholds(blockUnownedRental = true)),
+    RENTAL_UNIQUE_1(
+        "320 租借 + 未开专1（推荐）",
+        AccountRoleAutoBlockThresholds(blockUnownedRental = true, requireUniqueEquip1 = true),
+    ),
+    RENTAL_MINIMUMS(
+        "320 租借 + 低于 Lv320/R34/专1",
+        AccountRoleAutoBlockThresholds(blockUnownedRental = true, minLevel = 320, minRank = 34, requireUniqueEquip1 = true),
+    ),
+    CLEAR("清空自动条件", AccountRoleAutoBlockThresholds()),
+}
+
+private fun AccountRoleAutoBlockThresholds.minimumInputs() =
+    RoleMinimum.entries.associateWith { it.read(this)?.toString().orEmpty() }
 
 private data class RoleBlockDraft(
     val toggles: AccountRoleAutoBlockThresholds,
@@ -47,11 +67,20 @@ private data class RoleBlockDraft(
             minUniqueEquip2Level = number(RoleMinimum.UNIQUE_2),
         )
     }
+
+    fun withPreset(preset: AccountRoleAutoBlockThresholds) = copy(
+        toggles = toggles.copy(
+            blockUnownedRental = preset.blockUnownedRental,
+            requireUniqueEquip1 = preset.requireUniqueEquip1,
+            requireUniqueEquip2 = preset.requireUniqueEquip2,
+        ),
+        minimums = preset.minimumInputs(),
+    )
 }
 
 private fun AccountRoleBlockDetail.toDraft() = RoleBlockDraft(
     thresholds,
-    RoleMinimum.entries.associateWith { it.read(thresholds)?.toString().orEmpty() },
+    thresholds.minimumInputs(),
     manualOverrides,
     summary.identityGeneration,
     summary.activeNamespace,
@@ -68,10 +97,12 @@ private enum class RoleBlockFilter(val label: String) {
 
 private val roleSyncTimeFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.systemDefault())
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun AccountRoleBlockingPanel(
     accountId: Long,
     context: AccountRoleBlockingUi,
+    inRunDialog: Boolean = false,
     onDirtyChange: (Boolean) -> Unit,
 ) {
     val supervisor = context.supervisor
@@ -118,9 +149,15 @@ internal fun AccountRoleBlockingPanel(
     Panel("角色练度与屏蔽") {
         val loaded = detail
         val current = draft
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(
+            "被屏蔽的角色不会进入战斗编组，但加入迷宫后仍照常计算收集分与人数遗物（50001/50010）；未同步练度前，自动规则不会误封角色。",
+            style = MaterialTheme.typography.bodySmall,
+            color = Muted,
+        )
+        if (!inRunDialog) FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             OutlinedButton(
-                enabled = syncDevice != null && !syncing && !saving,
+                modifier = Modifier.align(Alignment.CenterVertically),
+                enabled = syncDevice?.connected == true && !syncDevice.busy && !syncing && !saving,
                 onClick = {
                     val device = checkNotNull(syncDevice)
                     syncing = true
@@ -146,6 +183,7 @@ internal fun AccountRoleBlockingPanel(
             ) { Text(if (syncing) "正在同步练度…" else "同步练度") }
             Text(
                 syncDevice?.let { "同步设备：${it.name}" } ?: "请先将该账号绑定到运行设备后再同步练度",
+                modifier = Modifier.align(Alignment.CenterVertically),
                 color = Muted,
                 style = MaterialTheme.typography.bodySmall,
             )
@@ -188,14 +226,33 @@ internal fun AccountRoleBlockingPanel(
             "已持有 ${summary.ownedCount} 人 · 生效屏蔽 $effectiveCount 人（自动命中 ${evaluation.autoBlockedCharacterIds.size} / 手动屏蔽 $manualBlocks / 手动放行 $manualAllows）",
             style = MaterialTheme.typography.bodySmall,
         )
+        val reasonBreakdown = remember(evaluation) {
+            AccountRoleAutoBlockReason.entries.mapNotNull { reason ->
+                val count = evaluation.detailsByCharacterId.values.count { reason in it.autoReasons }
+                if (count > 0) "${reason.label} $count 人" else null
+            }.joinToString(" · ")
+        }
+        if (reasonBreakdown.isNotEmpty()) {
+            Text("自动命中构成：$reasonBreakdown", color = Muted, style = MaterialTheme.typography.bodySmall)
+        }
 
         HorizontalDivider(color = Line)
         fun edit(updated: RoleBlockDraft) {
             draft = updated
             feedback = null
         }
-        RoleBlockThresholdFields(current, enabled = !saving, onChange = ::edit)
         val invalid = RoleMinimum.entries.any(current::isInvalid)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            RoleBlockPreset.entries.forEach { preset ->
+                FilterChip(
+                    selected = !invalid && thresholds == preset.thresholds,
+                    onClick = { edit(current.withPreset(preset.thresholds)) },
+                    label = { Text(preset.label) },
+                    enabled = !saving,
+                )
+            }
+        }
+        RoleBlockThresholdFields(current, enabled = !saving, uniqueEquip2Count = loaded.catalogUnits.count { it.hasUniqueEquip2 }, onChange = ::edit)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Button(
                 enabled = dirty && !invalid && !saving && !syncing && !summary.reverificationRequired,
@@ -239,36 +296,63 @@ internal fun AccountRoleBlockingPanel(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun RoleBlockThresholdFields(draft: RoleBlockDraft, enabled: Boolean, onChange: (RoleBlockDraft) -> Unit) {
+private fun RoleBlockThresholdFields(
+    draft: RoleBlockDraft,
+    enabled: Boolean,
+    uniqueEquip2Count: Int,
+    onChange: (RoleBlockDraft) -> Unit,
+) {
     val toggles = draft.toggles
-    Text("自动屏蔽条件", style = MaterialTheme.typography.titleSmall)
-    RoleBlockToggle("自动屏蔽未持有角色（系统 320 级租借）", toggles.blockUnownedRental, enabled) {
-        onChange(draft.copy(toggles = toggles.copy(blockUnownedRental = it)))
+    val hintStyle = MaterialTheme.typography.bodySmall
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("① 系统租借角色", style = MaterialTheme.typography.titleSmall)
+        RoleBlockToggle("自动屏蔽未持有角色（系统 320 级租借）", toggles.blockUnownedRental, enabled) {
+            onChange(draft.copy(toggles = toggles.copy(blockUnownedRental = it)))
+        }
+        Text("未抽到的角色进迷宫会被系统替换为 320 级 / R34 租借 NPC", color = Muted, style = hintStyle)
     }
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        for (field in listOf(RoleMinimum.LEVEL, RoleMinimum.RANK, RoleMinimum.RARITY)) {
-            RoleBlockMinimumField(field, draft, enabled, onChange)
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("② 已持有角色练度门槛", style = MaterialTheme.typography.titleSmall)
+        Text("任一项低于门槛即自动屏蔽。留空表示不限，等于门槛算达标。", color = Muted, style = hintStyle)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (field in listOf(RoleMinimum.LEVEL, RoleMinimum.RANK, RoleMinimum.RARITY)) {
+                RoleBlockMinimumField(field, draft, enabled, onChange = onChange)
+            }
         }
     }
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Column {
-            RoleBlockToggle("要求专武 1", toggles.requireUniqueEquip1, enabled) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("③ 专属武器门槛", style = MaterialTheme.typography.titleSmall)
+        Text("仅对国服已实装该专武的角色生效，本来没有专武的角色不会被误封。", color = Muted, style = hintStyle)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            RoleBlockToggle("要求已开专武 1", toggles.requireUniqueEquip1, enabled, Modifier.align(Alignment.CenterVertically)) {
                 onChange(draft.copy(toggles = toggles.copy(requireUniqueEquip1 = it)))
             }
-            RoleBlockMinimumField(RoleMinimum.UNIQUE_1, draft, enabled, onChange)
+            RoleBlockMinimumField(RoleMinimum.UNIQUE_1, draft, enabled, onChange = onChange)
         }
-        Column {
-            RoleBlockToggle("要求专武 2", toggles.requireUniqueEquip2, enabled) {
+        Text("填了最低等级时，未开专武 1 的角色也会被屏蔽。", color = Muted, style = hintStyle)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            RoleBlockToggle("要求已开专武 2（慎开）", toggles.requireUniqueEquip2, enabled, Modifier.align(Alignment.CenterVertically)) {
                 onChange(draft.copy(toggles = toggles.copy(requireUniqueEquip2 = it)))
             }
-            RoleBlockMinimumField(RoleMinimum.UNIQUE_2, draft, enabled, onChange)
+            RoleBlockMinimumField(RoleMinimum.UNIQUE_2, draft, enabled, Modifier.width(204.dp), onChange)
         }
+        Text(
+            "仅 $uniqueEquip2Count 名角色有专武 2，多数角色不开专武 2 也能正常上场，建议按需开启或单角色手动屏蔽。填写最低星级也会屏蔽未开的角色。",
+            color = Muted,
+            style = hintStyle,
+        )
     }
 }
 
 @Composable
-private fun RoleBlockToggle(label: String, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+private fun RoleBlockToggle(
+    label: String,
+    checked: Boolean,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onChange: (Boolean) -> Unit,
+) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Switch(checked, onCheckedChange = onChange, enabled = enabled)
         Text(label, style = MaterialTheme.typography.bodySmall)
     }
@@ -279,16 +363,17 @@ private fun RoleBlockMinimumField(
     field: RoleMinimum,
     draft: RoleBlockDraft,
     enabled: Boolean,
+    modifier: Modifier = Modifier.width(158.dp),
     onChange: (RoleBlockDraft) -> Unit,
 ) {
     OutlinedTextField(
         draft.minimums.getValue(field),
         { onChange(draft.copy(minimums = draft.minimums + (field to it))) },
-        modifier = Modifier.width(158.dp),
+        modifier = modifier,
         singleLine = true,
         enabled = enabled,
         label = { Text(field.label) },
-        placeholder = { Text("不限") },
+        placeholder = { Text(field.placeholder) },
         isError = draft.isInvalid(field),
     )
 }
@@ -413,14 +498,14 @@ private val AccountRoleManualOverride.label get() = when (this) {
 }
 
 private val AccountRoleAutoBlockReason.label get() = when (this) {
-    AccountRoleAutoBlockReason.UNOWNED_RENTAL -> "未持有（320 级租借）"
+    AccountRoleAutoBlockReason.UNOWNED_RENTAL -> "未持有（320 租借）"
     AccountRoleAutoBlockReason.LEVEL_BELOW_MIN -> "低于最低等级"
     AccountRoleAutoBlockReason.RANK_BELOW_MIN -> "低于最低 Rank"
     AccountRoleAutoBlockReason.RARITY_BELOW_MIN -> "低于最低星级"
     AccountRoleAutoBlockReason.MISSING_UNIQUE_EQUIP_1 -> "专武 1 未开"
     AccountRoleAutoBlockReason.UNIQUE_EQUIP_1_LEVEL_BELOW_MIN -> "专武 1 低于最低等级"
     AccountRoleAutoBlockReason.MISSING_UNIQUE_EQUIP_2 -> "专武 2 未开"
-    AccountRoleAutoBlockReason.UNIQUE_EQUIP_2_LEVEL_BELOW_MIN -> "专武 2 低于最低等级"
+    AccountRoleAutoBlockReason.UNIQUE_EQUIP_2_LEVEL_BELOW_MIN -> "未达到专武 2 最低星级"
 }
 
 private fun AccountRoleNpcTemplateHint.label(template: LabyrinthNpcEnhanceTemplate?): String {

@@ -1,6 +1,7 @@
 package com.landosol.toolbox.desktop.platform
 
 import com.sun.jna.Platform
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -8,6 +9,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WindowsMemoryStatusTest {
+    @Test
+    fun `missing management classes disable only the direct buffer probe`() {
+        var calls = 0
+        val probe = DirectBufferMemoryProbe {
+            calls++
+            throw NoClassDefFoundError("java/lang/management/BufferPoolMXBean")
+        }
+
+        assertNull(probe.memoryUsed())
+        assertNull(probe.memoryUsed())
+        assertEquals(1, calls)
+    }
+
     @Test
     fun `native snapshot reports usable memory counters on Windows`() {
         val snapshot = WindowsMemoryStatus.snapshot()

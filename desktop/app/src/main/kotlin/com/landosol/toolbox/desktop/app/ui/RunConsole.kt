@@ -101,7 +101,14 @@ internal fun RunConsole(
         Row(Modifier.fillMaxSize().padding(if (compact) 12.dp else 14.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Message(actions.message, onDismiss = { actions.message = null })
-                LocalBoundRunAccountId.current?.let { AccountRoleBlockBrief(graph.port, it) }
+                val accountBinding = LocalRunAccountBinding.current
+                if (accountBinding != null) {
+                    key(graph.port, accountBinding.sessionId, accountBinding.boundAccountId) {
+                        RunAccountBar(graph.port, accountBinding, s.busy, LocalAccountRoleBlocking.current)
+                    }
+                } else {
+                    LocalBoundRunAccountId.current?.let { AccountRoleBlockBrief(graph.port, it) }
+                }
                 if (!s.busy) {
                     RunTaskSetup(
                         configuration, selected, select, setup, standaloneGuild, selectGuild,
@@ -379,19 +386,172 @@ internal fun RunConsole(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AccountRoleBlockBrief(port: ControlSessionPort, accountId: Long) {
+private fun RunAccountBar(
+    port: ControlSessionPort,
+    binding: RunAccountBindingUi,
+    busy: Boolean,
+    roleBlocking: AccountRoleBlockingUi?,
+) {
+    val accountId = binding.boundAccountId
+    val account = binding.accounts.firstOrNull { it.id == accountId }
+    val scope = rememberCoroutineScope()
+    val visible = LocalControlVisible.current
+    var menuOpen by remember { mutableStateOf(false) }
+    var syncing by remember { mutableStateOf(false) }
+    var feedback by remember { mutableStateOf<Pair<String, StatusTone>?>(null) }
+    var showConfig by remember { mutableStateOf(false) }
+    var dirty by remember { mutableStateOf(false) }
+    val canBind = !busy && !syncing && binding.canChangeBinding
+    ReportControlDirty("role-blocking", dirty)
+
+    Surface(Modifier.fillMaxWidth(), shape = DesktopCorners.lg, border = BorderStroke(1.dp, Line)) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "当前账号与角色屏蔽",
+                    Modifier.align(Alignment.CenterVertically),
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                Box(Modifier.align(Alignment.CenterVertically)) {
+                    OutlinedButton(onClick = { menuOpen = true }, enabled = canBind, shape = MaterialTheme.shapes.small) {
+                        val label = if (accountId == null) "未绑定账号（点击选择）" else "账号：${account?.alias ?: accountId}"
+                        Text("$label ▾", Modifier.widthIn(max = 230.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    DropdownMenu(menuOpen && visible, { menuOpen = false }) {
+                        binding.accounts.forEach { candidate ->
+                            val current = candidate.id == accountId
+                            DropdownMenuItem(
+                                text = { Text("${if (current) "✓ " else ""}${candidate.alias} · ${candidate.serverName}") },
+                                enabled = canBind,
+                                onClick = {
+                                    menuOpen = false
+                                    if (!current) binding.onBindAccount(candidate.id)
+                                },
+                            )
+                        }
+                        if (accountId != null) DropdownMenuItem(
+                            text = { Text("不绑定账号") },
+                            enabled = canBind,
+                            onClick = { menuOpen = false; binding.onBindAccount(null) },
+                        )
+                        if (binding.accounts.isNotEmpty() || accountId != null) HorizontalDivider()
+                        DropdownMenuItem(
+                            text = { Text("前往账号库管理…") },
+                            onClick = { menuOpen = false; binding.onOpenAccounts(accountId) },
+                        )
+                    }
+                }
+                if (accountId != null) Box(Modifier.align(Alignment.CenterVertically)) {
+                    AccountRoleBlockBrief(port, accountId, showPrefix = false)
+                }
+                OutlinedButton(
+                    modifier = Modifier.align(Alignment.CenterVertically),
+                    enabled = accountId != null && roleBlocking != null && binding.connected && !busy && !syncing,
+                    onClick = {
+                        val context = checkNotNull(roleBlocking)
+                        val syncedAccountId = checkNotNull(accountId)
+                        syncing = true
+                        feedback = null
+                        scope.launch {
+                            try {
+                                check(context.supervisor.sessions.value.any {
+                                    it.id == binding.sessionId && it.boundAccountId == syncedAccountId
+                                }) { "设备绑定已变更，请重新选择账号" }
+                                context.supervisor.syncAccountRoster(binding.deviceId)
+                                feedback = "已向 ${binding.deviceName} 提交同步。如需人工验证，请在当前运行页完成。" to StatusTone.INFO
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (failure: Exception) {
+                                feedback = "同步练度失败：${failure.message ?: "请重试"}" to StatusTone.ERROR
+                            } finally {
+                                context.refresh(syncedAccountId)
+                                syncing = false
+                            }
+                        }
+                    },
+                    shape = MaterialTheme.shapes.small,
+                ) { Text(if (syncing) "正在同步练度…" else "同步练度") }
+                OutlinedButton(
+                    modifier = Modifier.align(Alignment.CenterVertically),
+                    enabled = accountId != null && roleBlocking != null,
+                    onClick = { showConfig = true },
+                    shape = MaterialTheme.shapes.small,
+                ) { Text("屏蔽配置") }
+            }
+            feedback?.let { (message, tone) ->
+                Box(Modifier.padding(bottom = 4.dp)) {
+                    Message(message, onDismiss = { feedback = null }, tone = tone)
+                }
+            }
+        }
+    }
+    if (showConfig && visible && roleBlocking != null && accountId != null) {
+        RunRoleBlockingDialog(
+            accountId, account?.alias ?: "账号 $accountId", roleBlocking, dirty,
+            onDirtyChange = { dirty = it },
+            onClose = { showConfig = false },
+        )
+    }
+}
+
+@Composable
+private fun RunRoleBlockingDialog(
+    accountId: Long,
+    accountName: String,
+    context: AccountRoleBlockingUi,
+    dirty: Boolean,
+    onDirtyChange: (Boolean) -> Unit,
+    onClose: () -> Unit,
+) {
+    var confirmClose by remember { mutableStateOf(false) }
+    fun requestClose() {
+        if (dirty) confirmClose = true else onClose()
+    }
+    Dialog(onDismissRequest = ::requestClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(
+            Modifier.widthIn(max = 860.dp).fillMaxWidth().heightIn(max = 720.dp),
+            shape = DesktopCorners.lg,
+            border = BorderStroke(1.dp, Line),
+        ) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("屏蔽配置 · $accountName", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                    TextButton(onClick = ::requestClose) { Text("关闭") }
+                }
+                Box(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                    AccountRoleBlockingPanel(accountId, context, inRunDialog = true, onDirtyChange = onDirtyChange)
+                }
+            }
+        }
+        if (confirmClose) AlertDialog(
+            onDismissRequest = { confirmClose = false },
+            title = { Text("放弃未保存的角色屏蔽设置？") },
+            confirmButton = { TextButton(onClick = onClose) { Text("放弃修改") } },
+            dismissButton = { TextButton(onClick = { confirmClose = false }) { Text("继续编辑") } },
+        )
+    }
+}
+
+@Composable
+private fun AccountRoleBlockBrief(port: ControlSessionPort, accountId: Long, showPrefix: Boolean = true) {
     val summaries = remember(port) { port.snapshots.roleBlockSummaries() }
     val latest by summaries.collectAsState(initial = ControlSnapshot(port.snapshots.value).accountRoleBlockSummary)
     val summary = latest?.takeIf { it.accountId == accountId }
     val label = when {
-        summary?.reverificationRequired == true -> "角色屏蔽：凭证变更待重新同步"
-        summary?.lastSuccessfulSyncAtEpochMs != null ->
-            "角色屏蔽：生效 ${summary.effectiveBlockedCount} 人（已同步 ${summary.ownedCount} 人）"
-        else -> "角色屏蔽：尚未同步练度" +
+        summary?.reverificationRequired == true -> "凭证变更待重新同步"
+        summary?.lastSuccessfulSyncAtEpochMs != null -> {
+            val effective = if (showPrefix) "生效" else "生效屏蔽"
+            "$effective ${summary.effectiveBlockedCount} 人（已同步 ${summary.ownedCount} 人）"
+        }
+        else -> "尚未同步练度" +
             (summary?.effectiveBlockedCount?.takeIf { it > 0 }?.let { " · 生效 $it 人" } ?: "")
     }
-    StatusBadge(label, tone = if (summary?.reverificationRequired == true) StatusTone.WARN else StatusTone.NEUTRAL)
+    StatusBadge(
+        if (showPrefix) "角色屏蔽：$label" else label,
+        tone = if (summary?.reverificationRequired == true) StatusTone.WARN else StatusTone.NEUTRAL,
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -492,9 +652,12 @@ internal fun RunReadiness(
     val workerBattleModel by graph.battleModel.collectAsState()
     val credentials by graph.ux.credentials.collectAsState()
     val ready = (s.device as? DeviceConnectionState.Ready)?.device
+    val accountBinding = LocalRunAccountBinding.current
     val actions = rememberActions(graph)
     var expanded by remember { mutableStateOf(false) }
     val missing = startMissing(selected, s.copy(busy = false, stopping = false), ocr is OcrEngineStatus.Ready, hasGoals, credentials[s.task.selectedAccount?.id], resolution)
+    val chooseAccountOnRun = accountBinding != null && accountBinding.boundAccountId == null && accountBinding.accounts.isNotEmpty()
+    val missingSharedAccount = missing == "尚未选择账号" && accountBinding != null && accountBinding.boundAccountId == null
     val needsConfirmation = selected in listOf(DesktopTask.BATCH, DesktopTask.ENTRY)
     val confirmed = settings.gameSettingsConfirmed &&
         (preferences.animationConfirmedVersion == AppVersion.name ||
@@ -533,6 +696,11 @@ internal fun RunReadiness(
                     Text(
                         when {
                             s.busy -> "运行中使用开始时的配置"
+                            missingSharedAccount -> when {
+                                !chooseAccountOnRun -> "尚未绑定账号，请先在账号库新增账号"
+                                accountBinding?.canChangeBinding == true -> "请在运行页顶部为此设备选择账号"
+                                else -> "设备连接后，可在运行页顶部为此设备选择账号"
+                            }
                             reason != null -> reason
                             pendingConfirmation -> "基础检查通过，请完成下方确认"
                             else -> "当前任务的基础检查已通过"
@@ -543,10 +711,12 @@ internal fun RunReadiness(
                 }
             }
         }
-        if (reason != null && !s.busy) {
+        if (reason != null && !s.busy && !(missingSharedAccount && chooseAccountOnRun)) {
             TextButton(
                 onClick = {
-                    navigate(
+                    if (reason.contains("账号") && accountBinding != null) {
+                        accountBinding.onOpenAccounts(accountBinding.boundAccountId)
+                    } else navigate(
                         when {
                             reason.contains("账号") -> Page.Accounts
                             reason.contains("目标") || reason.contains("配置") -> Page.Run
@@ -559,6 +729,8 @@ internal fun RunReadiness(
             ) {
                 Text(
                     when {
+                        missingSharedAccount -> "前往账号库新增账号 →"
+                        reason.contains("账号") && accountBinding != null -> "前往账号库管理 →"
                         reason.contains("账号") -> "选择或编辑账号 →"
                         reason.contains("目标") || reason.contains("配置") -> "填写任务配置"
                         reason.contains("模型") -> "查看识别模型 →"
@@ -591,7 +763,7 @@ internal fun RunReadiness(
                 ReadinessItem("模拟器", ready?.label ?: "未连接", ready != null, "Devices"),
                 ReadinessItem("画面与触控", ready?.let { "${resolution.dimensionsLabel} · ${if (it.touchReady) "就绪" else "只读"}" } ?: "等待连接", ready != null && resolution.supported, "Devices", ready != null && !resolution.supported),
                 ReadinessItem("游戏前台", if (foreground == null) "开始前检查" else if (inForeground) "上次检查通过" else "请打开游戏", inForeground, "Devices", true),
-                ReadinessItem("账号", if (credentials[s.task.selectedAccount?.id] == false) "缺凭据" else s.task.selectedAccount?.alias ?: "未选择", s.task.selectedAccount != null && credentials[s.task.selectedAccount?.id] != false, "Accounts"),
+                ReadinessItem("账号", if (chooseAccountOnRun) "请在页首绑定" else if (credentials[s.task.selectedAccount?.id] == false) "缺凭据" else s.task.selectedAccount?.alias ?: "未选择", s.task.selectedAccount != null && credentials[s.task.selectedAccount?.id] != false, "Accounts"),
                 ReadinessItem("国服数据库", database, database.startsWith("已就绪") || database.startsWith("正在"), "Settings"),
                 ReadinessItem("OCR 识别模型", ocrQueueDetail, ocr is OcrEngineStatus.Ready && ocrTelemetry.consecutiveFailures == 0, "Settings", ocrTelemetry.queueDrops > 0 || ocrTelemetry.consecutiveFailures > 0),
                 battleModelReadiness(settings.battleOnnxEnabled, s.entry.running, globalBattleModel, workerBattleModel),
@@ -602,9 +774,13 @@ internal fun RunReadiness(
                 Row(Modifier.fillMaxWidth().heightIn(min = 24.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(item.title, style = MaterialTheme.typography.bodySmall, color = Muted)
                     Spacer(Modifier.weight(1f))
+                    val accountItem = item.page == "Accounts" && accountBinding != null
                     Text(
                         item.detail,
-                        Modifier.widthIn(max = 155.dp).clickable { navigate(Page.valueOf(item.page)) },
+                        Modifier.widthIn(max = 155.dp).clickable(enabled = !accountItem || !chooseAccountOnRun) {
+                            if (accountItem) accountBinding.onOpenAccounts(accountBinding.boundAccountId)
+                            else navigate(Page.valueOf(item.page))
+                        },
                         color = if (item.passed && !item.warning) Muted else Accent,
                         style = MaterialTheme.typography.bodySmall,
                         maxLines = 1,

@@ -24,7 +24,17 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
-@Composable internal fun AccountsPage(graph: ControlSessionUi,bindings:Map<Long,List<String>> = emptyMap(),shared:Boolean=false) {
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun AccountsPage(
+    graph: ControlSessionUi,
+    bindings: Map<Long, List<String>> = emptyMap(),
+    shared: Boolean = false,
+    devices: List<ManagedDeviceUi> = emptyList(),
+    onBindDeviceAccount: ((sessionId: String, accountId: Long?) -> Unit)? = null,
+    onOpenRun: ((sessionId: String) -> Unit)? = null,
+    initialFocusAccountId: Long? = null,
+) {
     val busy = LocalTaskBusy.current
     val vm = graph.accounts
     val state by vm.uiState.collectAsState()
@@ -40,12 +50,24 @@ import java.time.format.DateTimeFormatter
     DisposableEffect(navigation){onDispose{navigation.intercept=null}}
     val credentials by graph.ux.credentials.collectAsState()
     val connection by graph.device.state.collectAsState()
-    var focusId by remember { mutableStateOf<Long?>(null) }
+    var focusId by remember { mutableStateOf(initialFocusAccountId) }
     val focus = state.accounts.firstOrNull { it.id == focusId } ?: state.accounts.firstOrNull { it.isSelected } ?: state.accounts.firstOrNull()
+    LaunchedEffect(initialFocusAccountId) {
+        if (initialFocusAccountId != null && initialFocusAccountId != focus?.id && state.editor == null) {
+            requestExit { focusId = initialFocusAccountId }
+        }
+    }
+    val sessionDevices = devices.filter { it.sessionId != null && it.connected }
     val snapshot by graph.identityStore.state.collectAsState()
     PageBody("账号库", "在当前 Windows 用户下加密保存凭据。选择账号后，任务按需登录。") {
         if(busy)Message("任务运行中，停止后可新增、切换或修改账号；编辑草稿仍可取消。")
-        if(shared)Message("所有设备共用此账号库。在设备页绑定账号；绑定不会切换游戏客户端中的登录账号。")
+        if (shared) Message(
+            when {
+                onBindDeviceAccount == null -> "所有设备共用此账号库。可在设备页为各设备绑定账号。"
+                sessionDevices.isEmpty() -> "所有设备共用此账号库。请先在设备页连接设备，再为设备绑定账号。"
+                else -> "所有设备共用此账号库。绑定只选择助手使用的凭据，游戏客户端的登录账号不会切换。"
+            },
+        )
         else Message(snapshot?.let { "设备画像：${it.brand} ${it.model} · ${DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(it.capturedAtMillis))}${if (connection is DeviceConnectionState.Ready) "（当前设备）" else "（上次连接设备）"}" }
             ?: "尚未读取模拟器设备信息，请先在“设备”页连接模拟器。账号可以先添加，登录需要设备画像。")
         if (state.editor == null) Message(state.message, vm::dismissMessage)
@@ -75,12 +97,22 @@ import java.time.format.DateTimeFormatter
                     Detail("服务器", focus.serverName)
                     Detail("游戏 UID", focus.gameUid ?: "未填写")
                     Detail(if(shared)"绑定设备" else "状态", if(shared)bindings[focus.id]?.joinToString("、") ?: "未绑定" else if (focus.isSelected) "当前任务账号" else "未选中")
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (shared && sessionDevices.isNotEmpty() && onBindDeviceAccount != null) {
+                            AccountDeviceBindingMenu(focus.id, state.accounts, sessionDevices, onBindDeviceAccount)
+                        }
+                        if (shared && onOpenRun != null) {
+                            val boundSessions = devices.filter { it.sessionId != null && it.boundAccountId == focus.id }
+                            val target = boundSessions.firstOrNull { it.connected } ?: boundSessions.firstOrNull()
+                            target?.sessionId?.let { sessionId ->
+                                TextButton(onClick = { onOpenRun(sessionId) }) { Text("打开运行页 →") }
+                            }
+                        }
                         if (!shared&&!focus.isSelected) Button(shape=MaterialTheme.shapes.small,onClick = { if(!graph.busy)vm.selectAccount(focus.id) }, enabled = !state.isWorking && !busy) { Text("设为当前") }
                         OutlinedButton(shape=MaterialTheme.shapes.small,onClick = { if(!graph.busy) requestExit { vm.openEditAccount(focus.id) } }, enabled = !state.isWorking && !busy) { Text("编辑") }
                         TextButton(onClick = { if(!graph.busy)vm.requestDelete(focus) }, enabled = !state.isWorking && !busy) { Text("删除", color = MaterialTheme.colorScheme.error) }
                     }
-                    Text(if(shared)"在设备管理页为各设备选择绑定账号。" else "“设为当前”只选择助手使用的凭据，不会切换游戏客户端中的账号。", color = Muted, fontSize = 12.5.sp)
+                    if (!shared) Text("“设为当前”只选择助手使用的凭据，不会切换游戏客户端中的账号。", color = Muted, fontSize = 12.5.sp)
                     if (roleBlocking != null) key(focus.id) {
                         AccountRoleBlockingPanel(focus.id, roleBlocking) { roleBlockingDirty = it }
                     }
@@ -93,6 +125,43 @@ import java.time.format.DateTimeFormatter
         title = { Text("删除账号") }, text = { Column { Text("确定删除“${account.alias}”吗？账号元数据和本地加密凭据都会删除，此操作不可撤销。"); state.message?.let { Text(it, color = MaterialTheme.colorScheme.error) } } },
         confirmButton = { TextButton(onClick = {if(!graph.busy)vm.confirmDelete()}, enabled = !state.isWorking && !busy) { Text("删除") } },
         dismissButton = { TextButton(onClick = vm::dismissDelete, enabled = !state.isWorking) { Text("取消") } }) }
+}
+
+@Composable
+private fun AccountDeviceBindingMenu(
+    accountId: Long,
+    accounts: List<AccountListItem>,
+    devices: List<ManagedDeviceUi>,
+    onBind: (String, Long?) -> Unit,
+) {
+    var expanded by remember(accountId) { mutableStateOf(false) }
+    Box {
+        OutlinedButton(onClick = { expanded = true }, shape = MaterialTheme.shapes.small) { Text("绑定到设备 ▾") }
+        DropdownMenu(expanded && LocalControlVisible.current, onDismissRequest = { expanded = false }) {
+            devices.forEach { device ->
+                val boundHere = device.boundAccountId == accountId
+                val state = when {
+                    boundHere -> "已绑定此账号"
+                    device.boundAccountId == null -> "未绑定"
+                    else -> accounts.firstOrNull { it.id == device.boundAccountId }?.let { "已绑定 ${it.alias}" }
+                        ?: "已绑定其他账号"
+                }
+                val action = when {
+                    device.busy -> "运行中"
+                    boundHere -> "解除绑定"
+                    else -> "绑定"
+                }
+                DropdownMenuItem(
+                    text = { Text("${device.name} · $state · $action") },
+                    enabled = !device.busy,
+                    onClick = {
+                        expanded = false
+                        onBind(checkNotNull(device.sessionId), if (boundHere) null else accountId)
+                    },
+                )
+            }
+        }
+    }
 }
 
 @Composable private fun AccountEditor(editor: AccountEditorState, state: AccountUiState, vm: ControlSessionUi.AccountsView,graph:ControlSessionUi) {

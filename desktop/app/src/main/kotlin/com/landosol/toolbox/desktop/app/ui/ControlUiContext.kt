@@ -2,6 +2,7 @@ package com.landosol.toolbox.desktop.app.ui
 
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.staticCompositionLocalOf
+import com.landosol.toolbox.account.AccountListItem
 import com.landosol.toolbox.desktop.app.control.AccountRoleBlockSnapshotSummary
 import com.landosol.toolbox.desktop.app.control.ControlSnapshot
 import com.landosol.toolbox.desktop.app.control.SharedSupervisorModel
@@ -22,6 +23,19 @@ internal data class ControlKeyActions(val start:()->Unit,val pause:()->Unit,val 
 internal val LocalControlKeyActions=staticCompositionLocalOf<(ControlKeyActions)->Unit>{{}}
 internal val LocalBoundRunAccountId = staticCompositionLocalOf<Long?> { null }
 internal val LocalAccountRoleBlocking = staticCompositionLocalOf<AccountRoleBlockingUi?> { null }
+internal val LocalRunAccountBinding = staticCompositionLocalOf<RunAccountBindingUi?> { null }
+
+internal data class RunAccountBindingUi(
+    val sessionId: String,
+    val deviceId: String,
+    val deviceName: String,
+    val connected: Boolean,
+    val boundAccountId: Long?,
+    val accounts: List<AccountListItem>,
+    val canChangeBinding: Boolean,
+    val onBindAccount: (Long?) -> Unit,
+    val onOpenAccounts: (Long?) -> Unit,
+)
 
 internal fun Flow<JsonObject>.roleBlockSummaries() = this
     .distinctUntilChangedBy { it["accountRoleBlockSummary"] }
