@@ -43,14 +43,14 @@ tasks.test {
             }
     }
 }
-val bundledBattleModelName = "r3_v3_a128_b128_dist4_s45"
+val bundledBattleModelName = "r4_cn_set_v3_a128_b128_s45"
 val bundledBattleModelChecksums = mapOf(
-    "tower_a.onnx" to "59855f37f402a69967c5f158f3033720c10ce9c6da64025280db87db610ed078",
-    "tower_b.onnx" to "a8d457ee5d50b7e1f5604f2a3b5fb4f57d905ef01bf3ce0ea1812fb60829a316",
-    "manifest.json" to "903851c7e99c86c22613bc1b2145665f09adefb3683710de5ed0ad4285257a93",
-    "golden_io.json" to "89f9a04e25dc772d22018e726aa0c068cae12c74c747a82248446f9522d2fb48",
-    "feature_pack.json" to "b8c6d76ae0278cd37daa24fd69bbf2ee7b987625af269642f6dda8b362c4b7de",
-    "eval_summary.json" to "e89f27e1166ca5b7b8573f0204e6fe606d2bb158c73207703863ded87c4d327d",
+    "tower_a.onnx" to "8d0334575a45c9baf658c0e25ecb5f852a0929eacc9b43812b8d248c8355bf59",
+    "tower_b.onnx" to "ddbe57842855e1e4b1c78e12cf6983d61d61193e10ac9321385e08d0a04d863c",
+    "manifest.json" to "35ac630e5fa9d93ccf584013da44854dd51f5c94173a50628d6f47dfeb78b13b",
+    "golden_io.json" to "04e69749da0b3cbf04fac6a1329a66c805db1906084aaf85430a58994d7a6908",
+    "feature_pack.json" to "e6f8bde87eb63ce605ded65735ea6540421cbc894d348ecf34490aa64553b3be",
+    "eval_summary.json" to "fd120e49dd3fe56ffb88bfe7eddbce34ee02e25542dea32806f7685e97ea8dc1",
 )
 
 fun sha256Hex(file: File): String {
@@ -73,15 +73,19 @@ val syncBundledBattleModel by tasks.registering {
     val explicitBundle = providers.gradleProperty("limingjieNnBundleDir")
         .orElse(providers.environmentVariable("LIMINGJIE_NN_BUNDLE"))
     val defaultBundle = rootProject.file("../../LimingjieNN/models/$bundledBattleModelName")
-    val targetDir = layout.buildDirectory.dir("compose/binaries/main-release/app/LimingjieAssistant/models/$bundledBattleModelName")
-    outputs.dir(targetDir)
+    val modelsDir = layout.buildDirectory.dir("compose/binaries/main-release/app/LimingjieAssistant/models")
+    val targetDir = modelsDir.map { it.dir(bundledBattleModelName) }
+    inputs.property("bundledBattleModelName", bundledBattleModelName)
+    inputs.property("bundledBattleModelChecksums", bundledBattleModelChecksums)
+    outputs.dir(modelsDir)
     doLast {
         val sourceDir = explicitBundle.orNull?.let(::file) ?: defaultBundle
         check(sourceDir.isDirectory) {
             "Missing battle model bundle directory for $bundledBattleModelName: ${sourceDir.absolutePath}"
         }
+        val modelsRoot = modelsDir.get().asFile
+        if (modelsRoot.exists()) modelsRoot.deleteRecursively()
         val destination = targetDir.get().asFile
-        if (destination.exists()) destination.deleteRecursively()
         Files.createDirectories(destination.toPath())
         for ((name, expectedHash) in bundledBattleModelChecksums) {
             val sourceFile = sourceDir.resolve(name)

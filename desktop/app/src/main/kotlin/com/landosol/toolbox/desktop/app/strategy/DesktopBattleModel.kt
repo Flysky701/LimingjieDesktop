@@ -54,8 +54,8 @@ internal data class BattleBundleLocation(val path: Path, val source: BattleBundl
 }
 
 internal const val BATTLE_DEFAULT_DATA_DIR_ENV = "LIMINGJIE_NN_DEFAULT_DATA_DIR"
-internal const val DEFAULT_BATTLE_BUNDLE_NAME = "r3_v3_a128_b128_dist4_s45"
-internal val LEGACY_BATTLE_BUNDLE_NAMES = listOf("r2b_cross_vpi_seed43", "s4_m2b_r1_seed43")
+internal const val DEFAULT_BATTLE_BUNDLE_NAME = "r4_cn_set_v3_a128_b128_s45"
+internal val LEGACY_BATTLE_BUNDLE_NAMES = listOf("r3_v3_a128_b128_dist4_s45", "r2b_cross_vpi_seed43", "s4_m2b_r1_seed43")
 
 internal fun resolveBattleBundleLocation(
     configuredPath: String,
