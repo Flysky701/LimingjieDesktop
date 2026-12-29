@@ -481,11 +481,11 @@ class LabyrinthEntryRecognitionSession(
         }
     }
     private val shadowBattleRecorder = LabyrinthShadowBattleRecorder()
-    private var replayPlan: Pair<LabyrinthBattleTeamRecommendation, ReplaySelection>? = null
-    private var startedSelection: ReplaySelection? = null
-    private var failedReceipt: String? = null
-    private var finalHudUnits: Int? = null
-    private var finalHudRelics: Int? = null
+    @Volatile private var replayPlan: Pair<LabyrinthBattleTeamRecommendation, ReplaySelection>? = null
+    @Volatile private var startedSelection: ReplaySelection? = null
+    @Volatile private var failedReceipt: String? = null
+    @Volatile private var finalHudUnits: Int? = null
+    @Volatile private var finalHudRelics: Int? = null
 
     private fun recordFollowUp(action: FailureAction) {
         failedReceipt?.let { alphaRupeeLedger.recordFailureAction(it, action) }
