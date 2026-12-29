@@ -48,16 +48,25 @@ internal fun labyrinthExhaustedFormationAction(
     return if (rerollEnabled) LabyrinthExhaustedFormationAction.REROLL else LabyrinthExhaustedFormationAction.PROMPT
 }
 
-/** Whole Boss capacity uses all remaining roles; each later team applies its own mode fallback. */
+/** A supplied unblocked count caps every mode, even when stable formation is active. */
 internal fun labyrinthAggressiveBossPlannedRemainingTeams(
     savedMode: LabyrinthFrontlineSurvivalMode,
     multiBoss: Boolean,
     requestedRemaining: Int,
     availableCount: Int,
     plannedCount: Int,
-): Int = if (savedMode == LabyrinthFrontlineSurvivalMode.VERY_AGGRESSIVE && multiBoss && availableCount >= 5) {
-    minOf(requestedRemaining, availableCount / 5, 3).coerceAtLeast(1)
-} else plannedCount
+    unblockedRemainingCount: Int? = null,
+    teamIndex: Int = 1,
+): Int {
+    if (!multiBoss) return plannedCount
+    if (unblockedRemainingCount != null) {
+        val cap = labyrinthBossTeamCap(requestedRemaining, availableCount, unblockedRemainingCount, teamIndex)
+        return if (savedMode == LabyrinthFrontlineSurvivalMode.VERY_AGGRESSIVE) cap else minOf(plannedCount, cap)
+    }
+    return if (savedMode == LabyrinthFrontlineSurvivalMode.VERY_AGGRESSIVE && availableCount >= 5) {
+        minOf(requestedRemaining, availableCount / 5, 3).coerceAtLeast(1)
+    } else plannedCount
+}
 
 /** Keep confirmed Boss teams; the existing empty-tab/start-button checks still own execution. */
 internal fun labyrinthAggressiveBossRemainingTeamTarget(
@@ -66,7 +75,10 @@ internal fun labyrinthAggressiveBossRemainingTeamTarget(
     teamIndex: Int,
     remainingCount: Int,
     confirmedUsedCount: Int,
-): Int? = if (savedMode == LabyrinthFrontlineSurvivalMode.VERY_AGGRESSIVE && multiTeam &&
-    teamIndex in 2..3 && remainingCount in 0..4 && confirmedUsedCount >= (teamIndex - 1) * 5) {
+    unblockedRemainingCount: Int? = null,
+): Int? = if ((unblockedRemainingCount != null || savedMode == LabyrinthFrontlineSurvivalMode.VERY_AGGRESSIVE) &&
+    multiTeam && teamIndex in 2..3 &&
+    (unblockedRemainingCount ?: remainingCount) in 0 until LABYRINTH_BATTLE_TEAM_SIZE &&
+    confirmedUsedCount >= (teamIndex - 1) * LABYRINTH_BATTLE_TEAM_SIZE) {
     teamIndex - 1
 } else null

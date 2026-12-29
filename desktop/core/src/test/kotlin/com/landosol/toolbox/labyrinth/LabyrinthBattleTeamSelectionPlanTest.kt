@@ -483,10 +483,11 @@ class LabyrinthBattleTeamSelectionPlanTest {
         assertFalse(unidentified.holdCurrentTeam)
         assertFalse(unidentified.teamReady)
 
-        assertTrue(labyrinthHoldsCurrentTeam(requested = true, selectedSlotCount = 5, identifiedSelectedCount = 5))
-        assertFalse(labyrinthHoldsCurrentTeam(requested = true, selectedSlotCount = 5, identifiedSelectedCount = 4))
-        assertFalse(labyrinthHoldsCurrentTeam(requested = true, selectedSlotCount = 4, identifiedSelectedCount = 4))
-        assertFalse(labyrinthHoldsCurrentTeam(requested = false, selectedSlotCount = 5, identifiedSelectedCount = 5))
+        val full = observation(
+            selected = listOf("A", "B", "C", "D", "E").mapIndexed { i, id -> match("s-$i", id, selected = true) },
+        )
+        assertTrue(labyrinthHoldsCurrentTeam(requested = true, observation = full))
+        assertFalse(labyrinthHoldsCurrentTeam(requested = false, observation = full))
     }
 
     @Test

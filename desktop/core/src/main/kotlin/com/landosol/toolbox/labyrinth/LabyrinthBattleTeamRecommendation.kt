@@ -36,6 +36,7 @@ data class LabyrinthBattleTeamRecommendation(
     val formationFallbackReason: LabyrinthBattleFormationFallbackReason? = null,
     val modelAssessment: BattleModelAssessment? = null,
     val modelTrace: BattleModelTrace? = null,
+    val blockedPolicyRevision: Long = 0L,
 ) {
     init {
         require(members.size in 1..5)
@@ -128,8 +129,10 @@ class LabyrinthBattleTeamRecommendationPlanner(
     fun formationCandidateSelection(
         acquiredCharacterIds: Collection<String>,
         mode: LabyrinthFrontlineSurvivalMode,
+        blockedCharacterIds: Set<String> = emptySet(),
+        blockedPolicyRevision: Long = 0L,
     ): LabyrinthBattleCandidateSelection =
-        selectLabyrinthBattleFormationCandidates(acquiredCharacterIds, profiles, mode)
+        selectLabyrinthBattleFormationCandidates(acquiredCharacterIds, profiles, mode, blockedCharacterIds, blockedPolicyRevision)
 
     private val modelSearcher = (battleValueEstimator as? ContextualBattleValueEstimator)?.let {
         ModelGuidedBattleTeamSearcher(it, scorer?.let { scorer -> LabyrinthTeamOptimizer(scorer) })
@@ -151,11 +154,18 @@ class LabyrinthBattleTeamRecommendationPlanner(
         battleValueContext: BattleValueContext? = null,
         modelFallbackTrace: BattleModelTrace? = null,
         autoDowngradeBossMaxTeams: Int = 1,
-    ): LabyrinthBattleTeamRecommendationResult = withFormationMode(acquiredCharacterIds, context) { ids, effectiveContext ->
-        initialRecommendationCore(
-            ids, effectiveContext, requestedBossTeamCount, allowSupplementLead,
-            battleValueContext, modelFallbackTrace, autoDowngradeBossMaxTeams,
-        )
+        blockedCharacterIds: Set<String> = emptySet(),
+        blockedPolicyRevision: Long = 0L,
+        bossTeamIndex: Int = 1,
+    ): LabyrinthBattleTeamRecommendationResult {
+        val teamIndex = constrainedBossTeamIndex(blockedCharacterIds, bossTeamIndex, allowSupplementLead, battleValueContext)
+        return withFormationMode(acquiredCharacterIds, context, blockedCharacterIds, blockedPolicyRevision, teamIndex) { ids, effectiveContext ->
+            initialRecommendationCore(
+                ids, effectiveContext, requestedBossTeamCount, allowSupplementLead || teamIndex >= 2,
+                battleValueContext.forConstrainedBossSlot(teamIndex), modelFallbackTrace, autoDowngradeBossMaxTeams,
+                blockedCharacterIds, teamIndex,
+            )
+        }
     }
 
     fun retryRecommendation(
@@ -168,23 +178,55 @@ class LabyrinthBattleTeamRecommendationPlanner(
         allowSupplementLead: Boolean = false,
         battleValueContext: BattleValueContext? = null,
         modelFallbackTrace: BattleModelTrace? = null,
-    ): LabyrinthBattleTeamRecommendationResult = withFormationMode(acquiredCharacterIds, context) { ids, effectiveContext ->
-        retryRecommendationCore(
-            ids, effectiveContext, failedTeamSignatures, retryNumber, lastFailedTeamSignature,
-            requestedBossTeamCount, allowSupplementLead, battleValueContext, modelFallbackTrace,
-        )
+        blockedCharacterIds: Set<String> = emptySet(),
+        blockedPolicyRevision: Long = 0L,
+        bossTeamIndex: Int = 1,
+    ): LabyrinthBattleTeamRecommendationResult {
+        val teamIndex = constrainedBossTeamIndex(blockedCharacterIds, bossTeamIndex, allowSupplementLead, battleValueContext)
+        return withFormationMode(acquiredCharacterIds, context, blockedCharacterIds, blockedPolicyRevision, teamIndex) { ids, effectiveContext ->
+            retryRecommendationCore(
+                ids, effectiveContext, failedTeamSignatures, retryNumber, lastFailedTeamSignature,
+                requestedBossTeamCount, allowSupplementLead || teamIndex >= 2,
+                battleValueContext.forConstrainedBossSlot(teamIndex), modelFallbackTrace, blockedCharacterIds, teamIndex,
+            )
+        }
+    }
+
+    private fun constrainedBossTeamIndex(
+        blockedCharacterIds: Set<String>,
+        bossTeamIndex: Int,
+        allowSupplementLead: Boolean,
+        battleValueContext: BattleValueContext?,
+    ): Int = if (blockedCharacterIds.isEmpty()) 1 else
+        maxOf(bossTeamIndex, battleValueContext?.startingTeamIndex ?: 1, if (allowSupplementLead) 2 else 1)
+
+    private fun BattleValueContext?.forConstrainedBossSlot(teamIndex: Int): BattleValueContext? =
+        if (teamIndex >= 2) this?.copy(isBossBattle = true, startingTeamIndex = teamIndex) else this
+
+    private fun LabyrinthBattleTeamRecommendationResult.withBlockedPolicyRevision(
+        revision: Long,
+    ): LabyrinthBattleTeamRecommendationResult = when (this) {
+        is LabyrinthBattleTeamRecommendationResult.Ready -> copy(recommendation = recommendation.copy(blockedPolicyRevision = revision))
+        is LabyrinthBattleTeamRecommendationResult.Unavailable -> this
     }
 
     private fun withFormationMode(
         acquiredCharacterIds: Collection<String>,
         context: LabyrinthRoleDecisionContext,
+        blockedCharacterIds: Set<String>,
+        blockedPolicyRevision: Long,
+        teamIndex: Int,
         recommend: (List<String>, LabyrinthRoleDecisionContext) -> LabyrinthBattleTeamRecommendationResult,
     ): LabyrinthBattleTeamRecommendationResult {
         val completePool = acquiredCharacterIds.map(::canonicalLabyrinthRoleId).distinct()
+        if (teamIndex >= 2 && LabyrinthBattleBlockConstraint(completePool, blockedCharacterIds).bossTeamCap(1, teamIndex) == 0) {
+            return LabyrinthBattleTeamRecommendationResult.Unavailable("Boss剩余未封禁角色不足五名，无法组成第${teamIndex}队")
+        }
         // Null mode is the old bool API, not an alias for VERY_AGGRESSIVE. Preserve its pool,
         // scoring context and refusal/fallback behavior exactly, including gate-off protectors.
-        val requestedMode = context.frontlineSurvivalMode ?: return recommend(completePool, context)
-        var selection = formationCandidateSelection(completePool, requestedMode)
+        val requestedMode = context.frontlineSurvivalMode
+            ?: return recommend(completePool, context).withBlockedPolicyRevision(blockedPolicyRevision)
+        var selection = formationCandidateSelection(completePool, requestedMode, blockedCharacterIds, blockedPolicyRevision)
         var result = recommend(selection.characterIds, context.withFrontlineSurvivalMode(selection.effectiveMode))
         if (selection.effectiveMode == LabyrinthFrontlineSurvivalMode.VERY_AGGRESSIVE &&
             result is LabyrinthBattleTeamRecommendationResult.Unavailable &&
@@ -193,6 +235,7 @@ class LabyrinthBattleTeamRecommendationPlanner(
                 completePool,
                 LabyrinthFrontlineSurvivalMode.STABLE,
                 LabyrinthBattleFormationFallbackReason.NO_UNFAILED_FORMATION,
+                blockedPolicyRevision,
             )
             // Retry exactly once with the same original pool and the same failed signatures.
             result = recommend(completePool, context.withFrontlineSurvivalMode(selection.effectiveMode))
@@ -205,6 +248,7 @@ class LabyrinthBattleTeamRecommendationPlanner(
                     reasons = (listOf(modeReason) + finalResult.recommendation.reasons).distinct(),
                     formationMode = selection.effectiveMode,
                     formationFallbackReason = selection.fallbackReason,
+                    blockedPolicyRevision = selection.blockedPolicyRevision,
                 ),
             )
             is LabyrinthBattleTeamRecommendationResult.Unavailable -> finalResult.copy(
@@ -228,6 +272,8 @@ class LabyrinthBattleTeamRecommendationPlanner(
         battleValueContext: BattleValueContext? = null,
         modelFallbackTrace: BattleModelTrace? = null,
         autoDowngradeBossMaxTeams: Int = 1,
+        blockedCharacterIds: Set<String>,
+        teamIndex: Int,
     ): LabyrinthBattleTeamRecommendationResult {
         require(requestedBossTeamCount in 1..3)
         require(autoDowngradeBossMaxTeams <= 3)
@@ -241,19 +287,22 @@ class LabyrinthBattleTeamRecommendationPlanner(
         // play it. Fall back to the vanguard-less composition the Boss follow-up slots already use
         // rather than blocking 编组 (2026-09-19, by request). The planner still never promotes a
         // 掩护者 who fails the survival line into a "safe" lead; it just says so and plays on.
-        val poolHasVanguard = resolved.any { it.isEligibleBattleVanguard(context) }
+        val candidateIds = LabyrinthBattleBlockConstraint(canonicalIds, blockedCharacterIds).candidatePoolIds
+        val poolHasVanguard = candidateIds.any { knownProfiles.getValue(it).isEligibleBattleVanguard(context) }
         // First-area battles share the small opening-roster fallback after safe search fails.
         val supplementLead = allowSupplementLead || !poolHasVanguard ||
-            resolved.size <= TEAM_SIZE || context.currentArea == 1
+            candidateIds.size <= TEAM_SIZE || context.currentArea == 1
 
         val plan = if (requestedBossTeamCount > 1 || allowSupplementLead) {
             teamPlanSearcher.bossMultiTeamSearch(
                 roster = resolved,
                 context = context,
                 requestedTeams = requestedBossTeamCount,
+                blockedCharacterIds = blockedCharacterIds,
+                teamIndex = teamIndex,
             )
         } else {
-            teamPlanSearcher.initialSearch(resolved, context)
+            teamPlanSearcher.initialSearch(resolved, context, blockedCharacterIds)
         }
         val ruleResult = initialRuleRecommendation(
             plan, resolved, context, supplementLead, poolHasVanguard,
@@ -262,6 +311,7 @@ class LabyrinthBattleTeamRecommendationPlanner(
         return modelRecommendation(
             ruleResult, plan.teamCharacterIds(), battleValueContext, resolved, context,
             emptySet(), requestedBossTeamCount, supplementLead, modelFallbackTrace, autoDowngradeBossMaxTeams,
+            blockedCharacterIds,
         )
     }
 
@@ -361,6 +411,7 @@ class LabyrinthBattleTeamRecommendationPlanner(
         context: LabyrinthRoleDecisionContext,
         failedTeamSignatures: Set<String>,
         lastFailedTeamSignature: String,
+        blockedCharacterIds: Set<String>,
     ): LabyrinthBattleTeamRecommendationResult.Ready? {
         val failedIds = lastFailedTeamSignature
             .split(',')
@@ -373,13 +424,17 @@ class LabyrinthBattleTeamRecommendationPlanner(
         val byId = roster.associateBy(LabyrinthRoleProfile::characterId)
         val failedTeam = failedIds.mapNotNull(byId::get)
         if (failedTeam.size != TEAM_SIZE) return null
+        val constraint = LabyrinthBattleBlockConstraint(byId.keys, blockedCharacterIds)
 
         val protectedEffectiveIds = context.effectiveCharacterIds
             .map(::canonicalLabyrinthRoleId)
             .toSet()
         val byScore = compareBy<LabyrinthRoleProfile> { it.effectiveUserScore ?: Double.NEGATIVE_INFINITY }
             .thenBy { it.characterId }
-        val nonVanguard = failedTeam.filterNot { context.frontlineSurvivalGateEnabled && it.isEligibleBattleVanguard(context) }
+        val nonVanguard = failedTeam.filterNot {
+            (blockedCharacterIds.isNotEmpty() && it.characterId in constraint.lockedCharacterIds) ||
+                (context.frontlineSurvivalGateEnabled && it.isEligibleBattleVanguard(context))
+        }
         // Effective-effect roles go last, not never: 2026-09-17 a team of five effective roles
         // made the retry refuse every swap and the run stalled on the failure page.
         val preferred = nonVanguard.filterNot { it.characterId in protectedEffectiveIds }.sortedWith(byScore)
@@ -390,6 +445,7 @@ class LabyrinthBattleTeamRecommendationPlanner(
         val failedIdSet = failedTeam.map(LabyrinthRoleProfile::characterId).toSet()
         val healers = roster
             .filterNot { it.characterId in failedIdSet }
+            .filter { it.characterId in constraint.selectableIds }
             .filter { it.isExRetryHealer() }
             .sortedWith(
                 compareByDescending<LabyrinthRoleProfile> { it.roleClass == "治疗者" }
@@ -402,7 +458,9 @@ class LabyrinthBattleTeamRecommendationPlanner(
         for (removed in removable) {
             for (healer in healers) {
                 val candidate = failedTeam.filterNot { it.characterId == removed.characterId } + healer
-                val signature = labyrinthBattleTeamSignature(candidate.map(LabyrinthRoleProfile::characterId))
+                val candidateIds = candidate.map(LabyrinthRoleProfile::characterId)
+                if (!constraint.isLegalTeam(candidateIds)) continue
+                val signature = labyrinthBattleTeamSignature(candidateIds)
                 if (signature in failedTeamSignatures) continue
 
                 val plan = teamPlanSearcher.initialSearch(
@@ -469,6 +527,8 @@ class LabyrinthBattleTeamRecommendationPlanner(
         allowSupplementLead: Boolean = false,
         battleValueContext: BattleValueContext? = null,
         modelFallbackTrace: BattleModelTrace? = null,
+        blockedCharacterIds: Set<String>,
+        teamIndex: Int,
     ): LabyrinthBattleTeamRecommendationResult {
         require(requestedBossTeamCount in 1..3)
         val canonicalIds = acquiredCharacterIds.map(::canonicalLabyrinthRoleId).distinct()
@@ -479,12 +539,13 @@ class LabyrinthBattleTeamRecommendationPlanner(
         }
         // A retry with a vanguard-less or short team beats leaving the run parked on the failure
         // or formation page (same legal team-size and small-roster rules as initialRecommendation).
-        val retryPoolHasVanguard = resolved.any { it.isEligibleBattleVanguard(context) }
+        val candidateIds = LabyrinthBattleBlockConstraint(canonicalIds, blockedCharacterIds).candidatePoolIds
+        val retryPoolHasVanguard = candidateIds.any { knownProfiles.getValue(it).isEligibleBattleVanguard(context) }
         val retrySupplementLead = allowSupplementLead || !retryPoolHasVanguard ||
-            resolved.size <= TEAM_SIZE || context.currentArea == 1
+            candidateIds.size <= TEAM_SIZE || context.currentArea == 1
 
         val isolatedRetryPlan = if (context.encounterStrategy?.vanguardIsolationRadius != null) {
-            teamPlanSearcher.fallbackSearch(resolved, context, failedTeamSignatures)
+            teamPlanSearcher.fallbackSearch(resolved, context, failedTeamSignatures, blockedCharacterIds)
         } else null
 
         if (context.encounterStrategy != null && retryNumber >= 2 && lastFailedTeamSignature != null) {
@@ -493,6 +554,7 @@ class LabyrinthBattleTeamRecommendationPlanner(
                 context = context,
                 failedTeamSignatures = failedTeamSignatures,
                 lastFailedTeamSignature = lastFailedTeamSignature,
+                blockedCharacterIds = blockedCharacterIds,
             )
             val recoveryRisk = recovery?.let { result ->
                 labyrinthEncounterFormationRisk(result.recommendation.members.map {
@@ -507,6 +569,7 @@ class LabyrinthBattleTeamRecommendationPlanner(
                     recovery, listOf(recovery.recommendation.members.map { it.characterId }),
                     battleValueContext, resolved, context, failedTeamSignatures,
                     requestedBossTeamCount, retrySupplementLead, modelFallbackTrace,
+                    blockedCharacterIds = blockedCharacterIds,
                 )
             }
             // No unfailed healer swap is possible, or it puts more allies around the front
@@ -520,12 +583,15 @@ class LabyrinthBattleTeamRecommendationPlanner(
                 requestedTeams = requestedBossTeamCount,
                 excludedTeamSignatures = failedTeamSignatures,
                 survivalRecovery = true,
+                blockedCharacterIds = blockedCharacterIds,
+                teamIndex = teamIndex,
             )
         } else {
             isolatedRetryPlan ?: teamPlanSearcher.fallbackSearch(
                 roster = resolved,
                 context = context,
                 excludedTeamSignatures = failedTeamSignatures,
+                blockedCharacterIds = blockedCharacterIds,
             )
         }
         val ruleResult = retryRuleRecommendation(
@@ -535,6 +601,7 @@ class LabyrinthBattleTeamRecommendationPlanner(
         return modelRecommendation(
             ruleResult, plan.teamCharacterIds(), battleValueContext, resolved, context,
             failedTeamSignatures, requestedBossTeamCount, retrySupplementLead, modelFallbackTrace,
+            blockedCharacterIds = blockedCharacterIds,
         )
     }
 
@@ -640,6 +707,7 @@ class LabyrinthBattleTeamRecommendationPlanner(
         supplementLead: Boolean,
         modelFallbackTrace: BattleModelTrace? = null,
         autoDowngradeBossMaxTeams: Int = 1,
+        blockedCharacterIds: Set<String> = emptySet(),
     ): LabyrinthBattleTeamRecommendationResult {
         if (battleValueContext == null || modelSearcher == null) {
             return ruleResult.withModelFallback(modelFallbackTrace ?: BattleModelTrace(
@@ -651,6 +719,7 @@ class LabyrinthBattleTeamRecommendationPlanner(
         val result = when (val outcome = modelSearcher.searchOutcome(
             battleValueContext.copy(ruleContext = context), eligibleProfiles, ruleTeams,
             failedTeamSignatures, requestedBossTeamCount, supplementLead, autoDowngradeBossMaxTeams,
+            blockedCharacterIds,
         )) {
             is ModelGuidedBattleTeamSearcher.Outcome.Resolved -> outcome.result
             is ModelGuidedBattleTeamSearcher.Outcome.Fallback -> return ruleResult.withModelFallback(
@@ -696,18 +765,35 @@ class LabyrinthBattleTeamRecommendationPlanner(
         eligibleCharacterIds: List<String>,
         failedTeamSignatures: Set<String>,
         context: LabyrinthRoleDecisionContext,
+        blockedCharacterIds: Set<String> = emptySet(),
+        blockedPolicyRevision: Long = 0L,
     ): LabyrinthBattleTeamRecommendationResult.Ready? {
         val teamIds = plannedTeams.getOrNull(teamIndex - 1) ?: return null
-        if (!teamIds.all(eligibleCharacterIds::contains) ||
-            labyrinthBattleTeamSignature(teamIds) in failedTeamSignatures) return null
+        if (labyrinthBattleTeamSignature(teamIds) in failedTeamSignatures) return null
         val pWin = assessment.teamWinProbabilities.getOrNull(teamIndex - 1) ?: return null
-        val remainingTeams = plannedTeams.drop(teamIndex - 1)
+        val cachedTeams = plannedTeams.drop(teamIndex - 1)
+        val remainingTeams = if (blockedCharacterIds.isEmpty()) {
+            if (!teamIds.all(eligibleCharacterIds::contains)) return null
+            cachedTeams
+        } else {
+            val constraint = LabyrinthBattleBlockConstraint(eligibleCharacterIds, blockedCharacterIds)
+            if (constraint.bossTeamCap(cachedTeams.size, teamIndex) < cachedTeams.size) return null
+            val remainingIds = constraint.eligibleIds.toMutableSet()
+            cachedTeams.map { team ->
+                val ids = team.map(::canonicalLabyrinthRoleId)
+                val slot = LabyrinthBattleBlockConstraint(remainingIds, blockedCharacterIds)
+                if (!slot.isLegalTeam(ids)) return null
+                remainingIds.removeAll(ids.toSet())
+                ids
+            }
+        }
         val knownProfiles = profiles.withKnownRoleIdentities(remainingTeams.flatten())
         return modelTeamRecommendation(
             remainingTeams.map { it.map(knownProfiles::getValue) }, context, assessment.copy(
                 pWin = pWin, conservativePWin = null, pWinEpistemicStd = null, winRemTimeStd = null, clusterWinProbs = emptyList(),
             ),
             BattleModelTrace(BattleModelDecisionStatus.ADOPTED, questId, "沿用多队规划第${teamIndex}队"),
+            blockedPolicyRevision,
         )
     }
 
@@ -716,6 +802,7 @@ class LabyrinthBattleTeamRecommendationPlanner(
         context: LabyrinthRoleDecisionContext,
         assessment: BattleModelAssessment,
         trace: BattleModelTrace,
+        blockedPolicyRevision: Long = 0L,
     ): LabyrinthBattleTeamRecommendationResult.Ready? {
         val lead = teams.first()
         val evaluation = scorer?.evaluate(lead, context)
@@ -750,6 +837,7 @@ class LabyrinthBattleTeamRecommendationPlanner(
                 modelTrace = if (adoptionNote == null) trace else trace.copy(
                     detail = listOfNotNull(trace.detail, adoptionNote).joinToString(" · "),
                 ),
+                blockedPolicyRevision = blockedPolicyRevision,
             ),
         )
     }

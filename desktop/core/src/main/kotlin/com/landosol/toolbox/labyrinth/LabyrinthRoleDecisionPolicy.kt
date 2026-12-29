@@ -1294,21 +1294,24 @@ class LabyrinthTeamOptimizer(
         roster: Collection<LabyrinthRoleProfile>,
         context: LabyrinthRoleDecisionContext,
         requiredIds: Set<String>,
+        blockedCharacterIds: Set<String> = emptySet(),
     ): LabyrinthTeamEvaluation? {
-        if (requiredIds.isEmpty()) return bestBattleFormation(roster, context)
-        val unique = roster.distinctBy(LabyrinthRoleProfile::characterId)
-        if (!requiredIds.all { id -> unique.any { it.characterId == id } }) return null
+        if (requiredIds.isEmpty()) return bestBattleFormation(roster, context, blockedCharacterIds = blockedCharacterIds)
+        val unique = roster.battleCandidateRoster(blockedCharacterIds)
+        val required = if (blockedCharacterIds.isEmpty()) requiredIds else requiredIds.mapTo(hashSetOf(), ::canonicalLabyrinthRoleId)
+        if (!required.all { id -> unique.any { it.characterId == id } }) return null
         if (context.preferSingleDamageSystem && context.encounterStrategy?.vanguardIsolationRadius == null) {
             val cohesive = rankedFormationsInternal(
                 roster = unique, context = context, requiredCharacterId = null, systemOnly = false,
                 limit = 1, requireFrontmostTank = context.frontlineSurvivalGateEnabled, forbidMixedDamageSystem = true,
-                requiredCharacterIds = requiredIds,
+                requiredCharacterIds = required, blockedCharacterIds = blockedCharacterIds,
             ).firstOrNull()
             if (cohesive != null) return cohesive
         }
         return rankedFormationsInternal(
             roster = unique, context = context, requiredCharacterId = null, systemOnly = false,
-            limit = 1, requireFrontmostTank = context.frontlineSurvivalGateEnabled, requiredCharacterIds = requiredIds,
+            limit = 1, requireFrontmostTank = context.frontlineSurvivalGateEnabled, requiredCharacterIds = required,
+            blockedCharacterIds = blockedCharacterIds,
         ).firstOrNull()
     }
 
@@ -1316,6 +1319,7 @@ class LabyrinthTeamOptimizer(
         roster: Collection<LabyrinthRoleProfile>,
         context: LabyrinthRoleDecisionContext,
         excludedTeamSignatures: Set<String> = emptySet(),
+        blockedCharacterIds: Set<String> = emptySet(),
     ): LabyrinthTeamEvaluation? {
         if (context.preferSingleDamageSystem && context.encounterStrategy?.vanguardIsolationRadius == null) {
             val cohesive = rankedFormationsInternal(
@@ -1327,6 +1331,7 @@ class LabyrinthTeamOptimizer(
                 requireFrontmostTank = context.frontlineSurvivalGateEnabled,
                 forbidMixedDamageSystem = true,
                 excludedTeamSignatures = excludedTeamSignatures,
+                blockedCharacterIds = blockedCharacterIds,
             ).firstOrNull()
             if (cohesive != null) return cohesive
         }
@@ -1338,6 +1343,7 @@ class LabyrinthTeamOptimizer(
             limit = 1,
             requireFrontmostTank = context.frontlineSurvivalGateEnabled,
             excludedTeamSignatures = excludedTeamSignatures,
+            blockedCharacterIds = blockedCharacterIds,
         ).firstOrNull()
     }
 
@@ -1350,6 +1356,7 @@ class LabyrinthTeamOptimizer(
         roster: Collection<LabyrinthRoleProfile>,
         context: LabyrinthRoleDecisionContext,
         excludedTeamSignatures: Set<String> = emptySet(),
+        blockedCharacterIds: Set<String> = emptySet(),
     ): LabyrinthTeamEvaluation? = rankedFormationsInternal(
         roster = roster,
         context = context,
@@ -1358,6 +1365,7 @@ class LabyrinthTeamOptimizer(
         limit = 1,
         requireFrontmostTank = false,
         excludedTeamSignatures = excludedTeamSignatures,
+        blockedCharacterIds = blockedCharacterIds,
     ).firstOrNull()
 
     fun bestSystemFormation(
@@ -1377,18 +1385,22 @@ class LabyrinthTeamOptimizer(
         roster: Collection<LabyrinthRoleProfile>,
         context: LabyrinthRoleDecisionContext,
         requiredCharacterId: String? = null,
+        blockedCharacterIds: Set<String> = emptySet(),
     ): List<LabyrinthTeamEvaluation> = rankedFormationsInternal(
         roster = roster,
         context = context,
-        requiredCharacterId = requiredCharacterId,
+        requiredCharacterId = if (blockedCharacterIds.isEmpty()) requiredCharacterId
+            else requiredCharacterId?.let(::canonicalLabyrinthRoleId),
         systemOnly = false,
         requireFrontmostTank = false,
+        blockedCharacterIds = blockedCharacterIds,
     )
 
     fun rankedBattleFormations(
         roster: Collection<LabyrinthRoleProfile>,
         context: LabyrinthRoleDecisionContext,
         excludedTeamSignatures: Set<String> = emptySet(),
+        blockedCharacterIds: Set<String> = emptySet(),
     ): List<LabyrinthTeamEvaluation> = rankedFormationsInternal(
         roster = roster,
         context = context,
@@ -1396,6 +1408,7 @@ class LabyrinthTeamOptimizer(
         systemOnly = false,
         requireFrontmostTank = context.frontlineSurvivalGateEnabled,
         excludedTeamSignatures = excludedTeamSignatures,
+        blockedCharacterIds = blockedCharacterIds,
     )
 
     private fun rankedFormationsInternal(
@@ -1409,9 +1422,14 @@ class LabyrinthTeamOptimizer(
         requiredCharacterIds: Set<String> = emptySet(),
         preparedScoring: LabyrinthPreparedSearchScorer? = null,
         excludedTeamSignatures: Set<String> = emptySet(),
+        blockedCharacterIds: Set<String> = emptySet(),
     ): List<LabyrinthTeamEvaluation> {
         LabyrinthFourThreadRuntime.cooperate()
-        val unique = roster.distinctBy(LabyrinthRoleProfile::characterId)
+        val unique = roster.battleCandidateRoster(blockedCharacterIds)
+        val constraint = if (blockedCharacterIds.isEmpty()) null else LabyrinthBattleBlockConstraint(
+            unique.map(LabyrinthRoleProfile::characterId), blockedCharacterIds,
+        )
+        val lockedIds = constraint?.lockedCharacterIds.orEmpty()
         if (unique.isEmpty()) return emptyList()
         if (requiredCharacterId != null && unique.none { it.characterId == requiredCharacterId }) return emptyList()
         if (requireFrontmostTank && unique.none {
@@ -1419,7 +1437,9 @@ class LabyrinthTeamOptimizer(
             }) {
             return emptyList()
         }
-        val searchPool = if (unique.size <= scorer.config.exhaustiveRosterLimit) {
+        // With locked members, walk the backfill combinations directly. A bounded ordinary
+        // cohort could discard the only backfill that works behind the locked front.
+        val searchPool = if ((constraint?.requiredBackfillCount ?: 0) > 0 || unique.size <= scorer.config.exhaustiveRosterLimit) {
             unique
         } else if (requireFrontmostTank) {
             battleSearchPool(unique, context, reservedIds = requiredCharacterIds)
@@ -1447,8 +1467,12 @@ class LabyrinthTeamOptimizer(
         val order = compareByDescending<RankedCandidate> { it.formationRisk }
             .thenBy { it.score }.thenByDescending { it.ordinal }
         val requiredIndex = requiredCharacterId?.let { id -> searchPool.indexOfFirst { it.characterId == id } } ?: -1
-        val combinationPool = if (requiredIndex < 0) searchPool else searchPool.filterIndexed { index, _ -> index != requiredIndex }
-        val combinationSize = if (requiredIndex < 0) size else size - 1
+        val requiredRole = searchPool.getOrNull(requiredIndex)
+        val extraLocked = if (lockedIds.isEmpty()) emptyList() else
+            searchPool.filter { it.characterId in lockedIds && it != requiredRole }
+        val combinationPool = if (requiredIndex < 0 && extraLocked.isEmpty()) searchPool else
+            searchPool.filterIndexed { index, role -> index != requiredIndex && role.characterId !in lockedIds }
+        val combinationSize = size - extraLocked.size - if (requiredIndex < 0) 0 else 1
         val comboCount = binomialCount(combinationPool.size, combinationSize)
         val numeric = preparedScoring ?: prepareSearchScoring(searchPool, context)
         val observer = searchWorkObserver
@@ -1465,7 +1489,7 @@ class LabyrinthTeamOptimizer(
         )
         val ranked = if (searchThreads > 1 && comboCount >= PARALLEL_MIN_COMBINATIONS) {
             searchFormationsParallel(searchPool, combinationPool, combinationSize, requiredIndex,
-                comboCount.toInt(), filter, limit, order, shardCounts)
+                extraLocked, comboCount.toInt(), filter, limit, order, shardCounts)
         } else {
             val best = PriorityQueue(order)
             val scratch = numeric.newScratch()
@@ -1474,7 +1498,7 @@ class LabyrinthTeamOptimizer(
             val combinationIndices = if (requiredIndex < 0) null else (combinationPool.indices).toList()
             var ordinal = 0L
             if (requiredIndex < 0) {
-                visitCombinations(combinationPool, combinationSize) { team ->
+                visitCombinations(combinationPool, combinationSize, extraLocked) { team ->
                     if ((ordinal and 31L) == 0L) LabyrinthFourThreadRuntime.cooperate()
                     filter.offer(team, ordinal++, best, limit, scratch, counts)
                 }
@@ -1483,6 +1507,7 @@ class LabyrinthTeamOptimizer(
                     if ((ordinal and 31L) == 0L) LabyrinthFourThreadRuntime.cooperate()
                     val team = checkNotNull(working)
                     team.clear()
+                    team.addAll(extraLocked)
                     var inserted = false
                     for (index in indices) {
                         if (!inserted && index >= requiredIndex) {
@@ -1566,6 +1591,7 @@ class LabyrinthTeamOptimizer(
         combinationPool: List<LabyrinthRoleProfile>,
         combinationSize: Int,
         requiredIndex: Int,
+        extraLocked: List<LabyrinthRoleProfile>,
         comboCount: Int,
         filter: CombinationFilter,
         limit: Int,
@@ -1585,11 +1611,12 @@ class LabyrinthTeamOptimizer(
             val counts = shardCounts?.let { LabyrinthSearchWorkCounts().also(it::add) }
             Callable {
                 val best = PriorityQueue(order)
-                val team = ArrayList<LabyrinthRoleProfile>(combinationSize + if (requiredIndex >= 0) 1 else 0)
+                val team = ArrayList<LabyrinthRoleProfile>(extraLocked.size + combinationSize + if (requiredIndex >= 0) 1 else 0)
                 val scratch = filter.numeric.newScratch()
                 for (index in from until until) {
                     if ((index and 31) == 0) LabyrinthFourThreadRuntime.cooperate()
                     team.clear()
+                    team.addAll(extraLocked)
                     val base = index * combinationSize
                     if (requiredIndex < 0) {
                         for (slot in 0 until combinationSize) team.add(combinationPool[flat[base + slot]])
@@ -1743,14 +1770,16 @@ class LabyrinthTeamOptimizer(
         return (playerScore ?: 0.0) * playerWeight + systemPriority * (1.0 - playerWeight)
     }
 
-    private fun <T> visitCombinations(values: List<T>, size: Int, consume: (List<T>) -> Unit) {
-        val working = ArrayList<T>(size)
+    private fun <T> visitCombinations(values: List<T>, size: Int, prefix: List<T> = emptyList(), consume: (List<T>) -> Unit) {
+        val targetSize = prefix.size + size
+        val working = ArrayList<T>(targetSize)
+        working.addAll(prefix)
         fun visit(start: Int) {
-            if (working.size == size) {
+            if (working.size == targetSize) {
                 consume(working)
                 return
             }
-            val remaining = size - working.size
+            val remaining = targetSize - working.size
             for (index in start..values.size - remaining) {
                 working += values[index]
                 visit(index + 1)
@@ -2074,23 +2103,27 @@ class LabyrinthTeamPlanSearcher(
     fun search(
         roster: Collection<LabyrinthRoleProfile>,
         context: LabyrinthRoleDecisionContext,
-    ): LabyrinthTeamPlan = initialSearch(roster, context)
+        blockedCharacterIds: Set<String> = emptySet(),
+    ): LabyrinthTeamPlan = initialSearch(roster, context, blockedCharacterIds)
 
     fun initialSearch(
         roster: Collection<LabyrinthRoleProfile>,
         context: LabyrinthRoleDecisionContext,
+        blockedCharacterIds: Set<String> = emptySet(),
     ): LabyrinthTeamPlan {
-        if (roster.distinctBy(LabyrinthRoleProfile::characterId).isEmpty()) {
+        val candidates = if (blockedCharacterIds.isEmpty()) roster else roster.battleCandidateRoster(blockedCharacterIds)
+        if (candidates.isEmpty()) {
             return LabyrinthTeamPlan(
                 LabyrinthTeamPlanKind.INSUFFICIENT_ROLES,
                 emptyList(),
                 "没有可用于编组的可靠角色",
             )
         }
-        val guideCore = labyrinthEncounterGuideCore(roster, context)
-        val coreFirst = if (guideCore.isEmpty()) null else optimizer.bestBattleFormationIncluding(roster, context, guideCore)
+        val guideCore = labyrinthEncounterGuideCore(candidates, context)
+        val coreFirst = if (guideCore.isEmpty()) null else
+            optimizer.bestBattleFormationIncluding(candidates, context, guideCore, blockedCharacterIds)
         val ordinary = if (coreFirst == null || context.encounterStrategy?.vanguardIsolationRadius != null) {
-            optimizer.bestBattleFormation(roster, context)
+            optimizer.bestBattleFormation(candidates, context, blockedCharacterIds = blockedCharacterIds)
         } else null
         val chosenCore = coreFirst?.takeIf { core ->
             ordinary == null || labyrinthEncounterFormationRisk(core.members, context) <=
@@ -2102,19 +2135,19 @@ class LabyrinthTeamPlanSearcher(
             // Outside area 1, a larger pool with a qualified vanguard keeps the refusal below.
             ?: return if (
                 context.frontlineSurvivalGateEnabled && context.currentArea != 1 &&
-                roster.distinctBy(LabyrinthRoleProfile::characterId).size > TEAM_SIZE &&
-                hasAnyEligibleVanguard(roster, context)
+                candidates.distinctBy(LabyrinthRoleProfile::characterId).size > TEAM_SIZE &&
+                hasAnyEligibleVanguard(candidates, context)
             ) {
                 LabyrinthTeamPlan(
                     LabyrinthTeamPlanKind.INSUFFICIENT_ROLES,
                     emptyList(),
-                    frontlineGateRefusalReason(roster, context),
+                    frontlineGateRefusalReason(candidates, context),
                 )
             } else {
-                vanguardlessPlan(roster, context)
+                vanguardlessPlan(candidates, context, blockedCharacterIds = blockedCharacterIds)
             }
         val coreNames = guideCore.joinToString("、") { id ->
-            roster.firstOrNull { it.characterId == id }?.displayName ?: id
+            candidates.firstOrNull { it.characterId == id }?.displayName ?: id
         }
         val coreNote = when {
             guideCore.isEmpty() -> ""
@@ -2153,21 +2186,29 @@ class LabyrinthTeamPlanSearcher(
          * the tank-led teams still take the opening hits.
          */
         supplementTeams: Boolean = true,
+        blockedCharacterIds: Set<String> = emptySet(),
+        teamIndex: Int = 1,
     ): LabyrinthTeamPlan {
         require(requestedTeams in 1..3)
-        val unique = roster.distinctBy(LabyrinthRoleProfile::characterId)
-        if (unique.size < TEAM_SIZE) {
+        val unique = roster.battleCandidateRoster(blockedCharacterIds)
+        val constraint = if (blockedCharacterIds.isEmpty()) null else LabyrinthBattleBlockConstraint(
+            unique.map(LabyrinthRoleProfile::characterId), blockedCharacterIds,
+        )
+        val fullTeamCapacity = constraint?.bossTeamCap(3, teamIndex) ?: (unique.size / TEAM_SIZE)
+        val teamCapacity = minOf(requestedTeams, fullTeamCapacity)
+        if (teamCapacity == 0) {
             return LabyrinthTeamPlan(
                 LabyrinthTeamPlanKind.INSUFFICIENT_ROLES,
                 emptyList(),
-                "Boss可用角色不足五名，无法组成安全队伍",
+                if (constraint != null && teamIndex >= 2) "Boss剩余未封禁角色不足五名，无法组成后续队伍"
+                else "Boss可用角色不足五名，无法组成安全队伍",
             )
         }
         val searchContext = if (survivalRecovery) context.copy(survivalRecovery = true) else context
-        val ranked = optimizer.rankedBattleFormations(unique, searchContext, excludedTeamSignatures)
+        val ranked = optimizer.rankedBattleFormations(unique, searchContext, excludedTeamSignatures, blockedCharacterIds)
         if (ranked.isEmpty()) {
             if (supplementTeams) {
-                val fill = supplementFill(emptyList(), unique, searchContext, requestedTeams, excludedTeamSignatures)
+                val fill = supplementFill(emptyList(), unique, searchContext, teamCapacity, excludedTeamSignatures, blockedCharacterIds)
                 if (fill.isNotEmpty()) {
                     return LabyrinthTeamPlan(
                         LabyrinthTeamPlanKind.SUPPLEMENT_FILL,
@@ -2195,11 +2236,10 @@ class LabyrinthTeamPlanSearcher(
         } else {
             ""
         }
-        val fullTeamCapacity = unique.size / TEAM_SIZE
         val safeCapacity = if (searchContext.frontlineSurvivalGateEnabled) {
-            minOf(requestedTeams, qualifiedVanguards, fullTeamCapacity)
+            minOf(teamCapacity, qualifiedVanguards)
         } else {
-            minOf(requestedTeams, fullTeamCapacity)
+            teamCapacity
         }
         if (safeCapacity <= 0) {
             return LabyrinthTeamPlan(
@@ -2236,7 +2276,7 @@ class LabyrinthTeamPlanSearcher(
                 LabyrinthTeamPlanKind.TWO_STABLE_TEAMS
             }
             val fill = if (supplementTeams) {
-                supplementFill(teams, unique, searchContext, requestedTeams, excludedTeamSignatures)
+                supplementFill(teams, unique, searchContext, teamCapacity, excludedTeamSignatures, blockedCharacterIds)
             } else {
                 emptyList()
             }
@@ -2254,12 +2294,12 @@ class LabyrinthTeamPlanSearcher(
             !survivalRecovery &&
             excludedTeamSignatures.isEmpty()
         ) {
-            initialSearch(unique, context).teams.singleOrNull() ?: ranked.first()
+            initialSearch(unique, context, blockedCharacterIds).teams.singleOrNull() ?: ranked.first()
         } else {
             ranked.first()
         }
         val fill = if (supplementTeams) {
-            supplementFill(listOf(single), unique, searchContext, requestedTeams, excludedTeamSignatures)
+            supplementFill(listOf(single), unique, searchContext, teamCapacity, excludedTeamSignatures, blockedCharacterIds)
         } else {
             emptyList()
         }
@@ -2311,6 +2351,7 @@ class LabyrinthTeamPlanSearcher(
         roster: Collection<LabyrinthRoleProfile>,
         context: LabyrinthRoleDecisionContext,
         excludedTeamSignatures: Set<String> = emptySet(),
+        blockedCharacterIds: Set<String> = emptySet(),
     ): LabyrinthTeamPlan {
         val unique = roster.distinctBy(LabyrinthRoleProfile::characterId)
         if (unique.isEmpty()) {
@@ -2320,7 +2361,8 @@ class LabyrinthTeamPlanSearcher(
                 "没有可用于编组的可靠角色",
             )
         }
-        val team = optimizer.bestSupplementFormation(unique, context, excludedTeamSignatures) ?: return LabyrinthTeamPlan(
+        val team = optimizer.bestSupplementFormation(unique, context, excludedTeamSignatures, blockedCharacterIds)
+            ?: return LabyrinthTeamPlan(
             LabyrinthTeamPlanKind.INSUFFICIENT_ROLES,
             emptyList(),
             if (excludedTeamSignatures.isNotEmpty()) {
@@ -2343,13 +2385,17 @@ class LabyrinthTeamPlanSearcher(
         context: LabyrinthRoleDecisionContext,
         requestedTeams: Int,
         excludedTeamSignatures: Set<String>,
+        blockedCharacterIds: Set<String>,
     ): List<LabyrinthTeamEvaluation> {
         val used = safeTeams.flatMapTo(hashSetOf()) { team -> team.members.map(LabyrinthRoleProfile::characterId) }
         val fill = mutableListOf<LabyrinthTeamEvaluation>()
         while (safeTeams.size + fill.size < requestedTeams) {
             val remaining = unique.filterNot { it.characterId in used }
-            if (remaining.size < TEAM_SIZE) break
-            val next = optimizer.bestSupplementFormation(remaining, context, excludedTeamSignatures) ?: break
+            // On the first slot a constrained Boss can use a short team. If there is a second
+            // slot, the cap already guaranteed the input pool consists solely of unblocked roles.
+            val minimumSize = if (blockedCharacterIds.isNotEmpty() && used.isEmpty()) 1 else TEAM_SIZE
+            if (remaining.size < minimumSize) break
+            val next = optimizer.bestSupplementFormation(remaining, context, excludedTeamSignatures, blockedCharacterIds) ?: break
             fill += next
             next.members.forEach { used += it.characterId }
         }
@@ -2363,8 +2409,9 @@ class LabyrinthTeamPlanSearcher(
         roster: Collection<LabyrinthRoleProfile>,
         context: LabyrinthRoleDecisionContext,
         excludedTeamSignatures: Set<String> = emptySet(),
+        blockedCharacterIds: Set<String> = emptySet(),
     ): LabyrinthTeamPlan {
-        val unique = roster.distinctBy(LabyrinthRoleProfile::characterId)
+        val unique = roster.battleCandidateRoster(blockedCharacterIds)
         if (unique.isEmpty()) {
             return LabyrinthTeamPlan(
                 LabyrinthTeamPlanKind.INSUFFICIENT_ROLES,
@@ -2372,14 +2419,16 @@ class LabyrinthTeamPlanSearcher(
                 "没有可用于编组的可靠角色",
             )
         }
-        val ranked = optimizer.rankedBattleFormations(unique, context.copy(survivalRecovery = true), excludedTeamSignatures)
+        val ranked = optimizer.rankedBattleFormations(
+            unique, context.copy(survivalRecovery = true), excludedTeamSignatures, blockedCharacterIds,
+        )
         if (ranked.isEmpty()) {
             // Small rosters and first-area retries share the initial attempt's vanguardless
             // fallback; larger pools in later areas retain the refusal when a tank exists.
             if (!context.frontlineSurvivalGateEnabled || context.currentArea == 1 ||
                 unique.size <= TEAM_SIZE || !hasAnyEligibleVanguard(unique, context)
             ) {
-                return vanguardlessPlan(unique, context, excludedTeamSignatures)
+                return vanguardlessPlan(unique, context, excludedTeamSignatures, blockedCharacterIds)
             }
             return LabyrinthTeamPlan(
                 LabyrinthTeamPlanKind.INSUFFICIENT_ROLES,
@@ -2403,7 +2452,10 @@ class LabyrinthTeamPlanSearcher(
             )
         }
 
-        val beam = ranked.take(config.multiTeamBeamWidth)
+        val teamCapacity = if (blockedCharacterIds.isEmpty()) 3 else LabyrinthBattleBlockConstraint(
+            unique.map(LabyrinthRoleProfile::characterId), blockedCharacterIds,
+        ).bossTeamCap(3)
+        val beam = ranked.take(if (teamCapacity >= 2) config.multiTeamBeamWidth else 0)
         val mainCleanup = bestDisjointPair(beam) { main, cleanup ->
             main.score >= config.mainTeamScore &&
                 cleanup.score >= config.cleanupTeamScore &&
@@ -2428,7 +2480,7 @@ class LabyrinthTeamPlanSearcher(
             )
         }
 
-        val three = bestDisjointTriple(beam)
+        val three = if (teamCapacity >= 3) bestDisjointTriple(beam) else null
         if (three != null) {
             return LabyrinthTeamPlan(
                 LabyrinthTeamPlanKind.THREE_TEAM_FALLBACK,
@@ -2538,6 +2590,21 @@ class LabyrinthTeamPlanSearcher(
          */
         const val MAX_RESIDUAL_FIRST_TEAM_SEEDS = 6
     }
+}
+
+private fun Collection<LabyrinthRoleProfile>.battleCandidateRoster(
+    blockedCharacterIds: Set<String>,
+): List<LabyrinthRoleProfile> {
+    if (blockedCharacterIds.isEmpty()) return distinctBy(LabyrinthRoleProfile::characterId)
+    val constraint = LabyrinthBattleBlockConstraint(map(LabyrinthRoleProfile::characterId), blockedCharacterIds)
+    return mapNotNull { role ->
+        val id = canonicalLabyrinthRoleId(role.characterId)
+        when {
+            id !in constraint.candidatePoolIds -> null
+            id == role.characterId -> role
+            else -> role.copy(characterId = id)
+        }
+    }.distinctBy(LabyrinthRoleProfile::characterId)
 }
 
 /**

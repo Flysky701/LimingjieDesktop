@@ -166,6 +166,8 @@ data class LabyrinthBattleTeamSelectionPlan(
      * keeps the full diff behaviour.
      */
     val holdCurrentTeam: Boolean = false,
+    val blockedCharacterIds: Set<String> = emptySet(),
+    val blockedPolicyRevision: Long = 0L,
 ) {
     @Transient val dryRun: Boolean = false
 
@@ -173,17 +175,25 @@ data class LabyrinthBattleTeamSelectionPlan(
         currentSessionId: AutomationSessionId,
         recommendation: LabyrinthBattleTeamRecommendation?,
         observation: LabyrinthBattleTeamObservation,
+        currentBlockedCharacterIds: Set<String> = blockedCharacterIds,
+        currentBlockedPolicyRevision: Long = blockedPolicyRevision,
     ): Boolean {
         if (!readyToExecute || currentSessionId != sessionId) return false
+        if (currentBlockedPolicyRevision != blockedPolicyRevision ||
+            currentBlockedCharacterIds.mapTo(hashSetOf(), ::canonicalLabyrinthRoleId) !=
+            blockedCharacterIds.mapTo(hashSetOf(), ::canonicalLabyrinthRoleId)
+        ) return false
         if (observation.recognitionState != LabyrinthBattleTeamRecognitionState.STABLE) return false
         if (observation.viewportRevision != viewportRevision || observation.currentFilter != currentFilter) return false
         // When the team is deliberately held, [recommendedIds] mirrors the currently selected
         // members instead of the planner output, so comparing it against the recommendation would
         // fail every frame. The viewport, filter and selected-team checks still apply, so a team
         // change or page change invalidates the plan as before.
-        if (!holdCurrentTeam) {
-            val currentRecommendationIds = recommendation?.members
-                ?.map { canonicalLabyrinthRoleId(it.characterId) } ?: return false
+        if (holdCurrentTeam) {
+            if (!labyrinthHoldsCurrentTeam(true, observation, minimumCharacterConfidence, currentBlockedCharacterIds)) return false
+        } else {
+            if (recommendation == null || recommendation.blockedPolicyRevision != currentBlockedPolicyRevision) return false
+            val currentRecommendationIds = recommendation.members.map { canonicalLabyrinthRoleId(it.characterId) }
             if (currentRecommendationIds != recommendedIds) return false
         }
         val selectedMatches = observation.effectiveSelectedCharacters()
@@ -192,8 +202,7 @@ data class LabyrinthBattleTeamSelectionPlan(
             match.characterId?.let(::canonicalLabyrinthRoleId) ?: return false
         }
         if (selectedIds != currentlySelectedIds) return false
-        if (holdCurrentTeam && (selectedIds.size != LABYRINTH_TEAM_SIZE ||
-                selectedIds.distinct().size != selectedIds.size || selectedIds != recommendedIds)) return false
+        if (holdCurrentTeam && selectedIds != recommendedIds) return false
         return (visibleSelectTargets + visibleDeselectTargets).all { target ->
             val source = when (target.kind) {
                 LabyrinthBattleTeamSelectionTargetKind.SELECT -> observation.visibleCharacters
@@ -369,9 +378,11 @@ fun labyrinthBattleTeamExecutionStep(
     frameWidth: Int,
     frameHeight: Int,
     scrollDirection: LabyrinthBattleRosterScrollDirection = LabyrinthBattleRosterScrollDirection.NEXT_PAGE,
+    currentBlockedCharacterIds: Set<String> = plan.blockedCharacterIds,
+    currentBlockedPolicyRevision: Long = plan.blockedPolicyRevision,
 ): LabyrinthBattleTeamExecutionStep? {
     if (frameWidth <= 0 || frameHeight <= 0) return null
-    if (!plan.isStillValid(sessionId, recommendation, observation)) return null
+    if (!plan.isStillValid(sessionId, recommendation, observation, currentBlockedCharacterIds, currentBlockedPolicyRevision)) return null
 
     fun tap(rect: EntryPixelRect): AutomationAction.Tap = AutomationAction.Tap(
         ScreenPoint(
@@ -586,11 +597,21 @@ internal fun labyrinthRequestsCurrentNormalBattleTeam(
  */
 internal fun labyrinthHoldsCurrentTeam(
     requested: Boolean,
-    selectedSlotCount: Int,
-    identifiedSelectedCount: Int,
-): Boolean = requested && selectedSlotCount >= LABYRINTH_TEAM_SIZE && identifiedSelectedCount == selectedSlotCount
-
-private const val LABYRINTH_TEAM_SIZE = 5
+    observation: LabyrinthBattleTeamObservation,
+    minimumCharacterConfidence: Double = LABYRINTH_BATTLE_CHARACTER_SAFE_CONFIDENCE,
+    blockedCharacterIds: Set<String> = emptySet(),
+): Boolean {
+    if (!requested || observation.recognitionState != LabyrinthBattleTeamRecognitionState.STABLE ||
+        observation.selectedCharacters.size < LABYRINTH_BATTLE_TEAM_SIZE
+    ) return false
+    val ids = observation.selectedCharacters.map { match ->
+        val id = match.characterId?.takeIf { match.confidence >= minimumCharacterConfidence } ?: return false
+        canonicalLabyrinthRoleId(id)
+    }
+    val blockedIds = blockedCharacterIds.mapTo(hashSetOf(), ::canonicalLabyrinthRoleId)
+    return ids.size == LABYRINTH_BATTLE_TEAM_SIZE && ids.toSet().size == LABYRINTH_BATTLE_TEAM_SIZE &&
+        ids.none(blockedIds::contains)
+}
 
 class LabyrinthBattleTeamSelectionPlanner(
     private val profiles: Map<String, LabyrinthRoleProfile>,
@@ -612,6 +633,8 @@ class LabyrinthBattleTeamSelectionPlanner(
         exhaustedFilters: Set<LabyrinthBattleElementFilter> = emptySet(),
         holdCurrentTeamRequested: Boolean = false,
         unavailableCharacterIds: Set<String> = emptySet(),
+        blockedCharacterIds: Set<String> = emptySet(),
+        blockedPolicyRevision: Long = 0L,
     ): LabyrinthBattleTeamSelectionPlan {
         // The current-member strip is authoritative. Favourite stars and bright portrait art can
         // resemble the large yellow roster checkmark, so roster-card marker guesses must never
@@ -623,15 +646,11 @@ class LabyrinthBattleTeamSelectionPlanner(
                 id to (match.displayName ?: profiles[id]?.displayName ?: id)
             }
         }.toMap()
-        // Ordinary battle shortcut: treat the current members as the recommendation so the diff
-        // is empty and the plan goes straight to "start battle" — but only when the team is
-        // already full (the game caps a team at 5) and every member of the strip is identified.
-        // A partial or unreadable strip still goes through the normal diff, so a battle can never
-        // start on an unknown or short team.
         val holdCurrentTeam = labyrinthHoldsCurrentTeam(
             requested = holdCurrentTeamRequested,
-            selectedSlotCount = selectedMatches.size,
-            identifiedSelectedCount = selectedIds.size,
+            observation = observation,
+            minimumCharacterConfidence = minimumCharacterConfidence,
+            blockedCharacterIds = blockedCharacterIds,
         )
         val recommendedIds = if (holdCurrentTeam) {
             selectedIds
@@ -726,6 +745,9 @@ class LabyrinthBattleTeamSelectionPlanner(
 
         val blockReasons = buildList {
             if (recommendation == null && !holdCurrentTeam) add("现队不满足沿用条件，等待可用推荐")
+            if (!holdCurrentTeam && recommendation != null && recommendation.blockedPolicyRevision != blockedPolicyRevision) {
+                add("角色封禁策略版本已变化，等待重新推荐")
+            }
             val unavailable = recommendedIds.filter(unavailableCharacterIds::contains)
             if (unavailable.isNotEmpty()) add("本队不可用角色：${unavailable.joinToString("、")}")
             if (observation.recognitionState == LabyrinthBattleTeamRecognitionState.WAITING_FOR_STABILITY) {
@@ -788,6 +810,8 @@ class LabyrinthBattleTeamSelectionPlanner(
             teamReady = teamReady,
             minimumCharacterConfidence = minimumCharacterConfidence,
             holdCurrentTeam = holdCurrentTeam,
+            blockedCharacterIds = blockedCharacterIds.mapTo(linkedSetOf(), ::canonicalLabyrinthRoleId),
+            blockedPolicyRevision = blockedPolicyRevision,
         )
     }
 
