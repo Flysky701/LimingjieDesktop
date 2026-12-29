@@ -1143,12 +1143,15 @@ class LabyrinthSpecialEquipmentSessionFlowTest {
         val dispatched = mutableListOf<String?>()
 
         for (tab in 1..3) {
+            val members = teamIds.map { "$it-$tab" }
+            setBattleTeamPlan(session, readyPlan(members))
+            setBattleTeamRecommendation(session, readyRecommendation(members))
             val frame: (LabyrinthSpecialEquipmentObservation?) -> LabyrinthEntryFrameResult = { observation ->
                 teamPageFrame(
                     observation,
                     bossTeamIndex = tab,
                     withStartButton = true,
-                    selectedCharacterIds = teamIds,
+                    selectedCharacterIds = members,
                     bossTeamTabs = bossTeamTabs,
                 )
             }
@@ -1205,9 +1208,9 @@ class LabyrinthSpecialEquipmentSessionFlowTest {
             dispatched += feedFrame(session, frame(teamPageObservation()), now)
             assertEquals(
                 if (tab < 3) {
-                    "boss-next:$tab:${teamIds.joinToString(",")}"
+                    "boss-next:$tab:${members.joinToString(",")}"
                 } else {
-                    "start:${teamIds.joinToString(",")}"
+                    "start:${members.joinToString(",")}"
                 },
                 lastExecutionKey(session),
             )
@@ -1275,6 +1278,7 @@ class LabyrinthSpecialEquipmentSessionFlowTest {
             bossTeamMode = LabyrinthBossTeamMode.MULTI_TEAM,
             bossMultiTeamTargetCount = 2,
         )
+        confirmPriorBossTabs(session, teamIds, (5..9).map { "r$it" })
         // 计划只用 2 队，第 3 队留空：一个 characterId 都没有。
         assertEquals(
             "Boss仅编组2队，其余留空，开始挑战",
@@ -1304,7 +1308,7 @@ class LabyrinthSpecialEquipmentSessionFlowTest {
             kind = LabyrinthCombatKind.BOSS,
             settings = settingsFor(LabyrinthCombatKind.BOSS),
             bossTeamMode = LabyrinthBossTeamMode.SINGLE_TEAM,
-        ).also { setField(it, "preparedBossFirstTeamIds", listOf("r0")) }
+        ).also { confirmPriorBossTabs(it, listOf("r0"), emptyList()) }
         var now = 1_000L
         val dispatched = mutableListOf<String?>()
 
@@ -1803,12 +1807,29 @@ class LabyrinthSpecialEquipmentSessionFlowTest {
     private fun roundBossTeamIndex(session: Any): Int? =
         field(session, "specialEquipmentRoundBossTeamIndex").get(session) as Int?
 
+    /** These fixtures enter the final tab after the first two switch receipts were acknowledged. */
+    @Suppress("UNCHECKED_CAST")
+    private fun confirmPriorBossTabs(session: LabyrinthEntryRecognitionSession, first: List<String>, second: List<String>) {
+        val tabs = field(session, "confirmedBossTabs").get(session) as MutableMap<Int, LabyrinthEntryRecognitionSession.ConfirmedBossTab>
+        val teams = listOf(first, second)
+        teams.forEachIndexed { index, ids ->
+            tabs[index + 1] = LabyrinthEntryRecognitionSession.ConfirmedBossTab(LabyrinthAccountBlockPolicy.EMPTY, ids)
+        }
+        if (field(session, "bossTeamMode").get(session) == LabyrinthBossTeamMode.SINGLE_TEAM) {
+            setField(session, "preparedBossFirstTeamIds", first)
+        } else {
+            val signatures = field(session, "currentBattleTeamSignatures").get(session) as MutableSet<String>
+            signatures.addAll(teams.filter { it.isNotEmpty() }.map(::labyrinthBattleTeamSignature))
+            (field(session, "committedBattleCharacterIds").get(session) as MutableSet<String>).addAll(teams.flatten())
+        }
+    }
+
     /** Boss 单队首战：同一帧在闸门放行时会产出 `boss-single` 的 START_BATTLE 执行步。 */
     private fun bossSingleTeamSession(settings: LabyrinthStrategySettings?): LabyrinthEntryRecognitionSession =
         session(kind = LabyrinthCombatKind.BOSS, settings = settings).also { session ->
             setField(session, "bossTeamMode", LabyrinthBossTeamMode.SINGLE_TEAM)
             setField(session, "bossEditorPreparationStage", LabyrinthBossEditorPreparationStage.COMPLETE)
-            setField(session, "preparedBossFirstTeamIds", listOf("1001"))
+            confirmPriorBossTabs(session, listOf("1001"), emptyList())
         }
 
     /** Boss 部分多队：同一帧在闸门放行时会产出 `boss-partial` 的 START_BATTLE 执行步。 */
@@ -1817,6 +1838,7 @@ class LabyrinthSpecialEquipmentSessionFlowTest {
             setField(session, "bossTeamMode", LabyrinthBossTeamMode.MULTI_TEAM)
             setField(session, "bossEditorPreparationStage", LabyrinthBossEditorPreparationStage.COMPLETE)
             setField(session, "bossMultiTeamTargetCount", 1)
+            confirmPriorBossTabs(session, teamIds, emptyList())
         }
 
     private fun settingsFor(vararg kinds: LabyrinthCombatKind): LabyrinthStrategySettings =

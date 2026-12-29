@@ -8,11 +8,14 @@ import com.landosol.toolbox.labyrinth.kernel.planning.LabyrinthRunPlanningContex
 import com.landosol.toolbox.labyrinth.kernel.planning.baseScore
 import com.landosol.toolbox.labyrinth.kernel.planning.ModelBattlePassEstimator
 import com.landosol.toolbox.labyrinth.kernel.planning.PlanningState
+import com.landosol.toolbox.labyrinth.kernel.planning.BattleExam
 import com.landosol.toolbox.labyrinth.kernel.planning.BattleEncounterOrigin
 import com.landosol.toolbox.labyrinth.kernel.planning.ScoreCounts
 import com.landosol.toolbox.labyrinth.kernel.planning.ScoreTargetEvaluation
 import com.landosol.toolbox.labyrinth.kernel.planning.evaluateMidRunScoreTarget
 import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
+import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValueContext
+import com.landosol.toolbox.labyrinth.kernel.strategy.buildBattleValueContext
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleModelAssessment
 import com.landosol.toolbox.labyrinth.kernel.strategy.ContextualBattleValueEstimator
 import com.landosol.toolbox.labyrinth.kernel.strategy.LabyrinthBattleValueEstimator
@@ -84,6 +87,7 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryFrameResult
 import com.landosol.toolbox.labyrinth.vision.LabyrinthCharacterMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
+import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleCharacterMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleTeamObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleTeamRecognitionState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthRelicMatch
@@ -292,6 +296,7 @@ class LabyrinthEntryRecognitionSession(
     private val onKernelTraceStopped: ((String) -> Unit)? = null,
     private val fastCaptureActive: () -> Boolean = { false },
     private val incidentCapture: ((String, CapturedFrame, LabyrinthEntryRecognitionSessionState, LabyrinthEntryFrameResult, AutomationOverlayPresentation) -> Unit)? = null,
+    private val accountBlockPolicyProvider: (Long?) -> LabyrinthAccountBlockPolicy = { LabyrinthAccountBlockPolicy.EMPTY },
 ) {
     @Volatile var battleValueEstimator: LabyrinthBattleValueEstimator? = null
         private set
@@ -863,6 +868,7 @@ class LabyrinthEntryRecognitionSession(
     private data class RolePlanningRequestKey(
         val role: LabyrinthBalancedRolePlanningKey,
         val planningFingerprint: String?,
+        val blockPolicyKey: String,
     )
     private val rolePlanning = LabyrinthBalancedPlanningSlot<RolePlanningRequestKey, LabyrinthRoleRewardChoiceDecision>(
         this.actionScope, clock, ::publishBalancedDiagnostics,
@@ -870,7 +876,11 @@ class LabyrinthEntryRecognitionSession(
     private val shopPlanning = LabyrinthBalancedPlanningSlot<List<Any?>, LabyrinthShopDecision>(
         this.actionScope, clock, ::publishBalancedDiagnostics,
     )
-    private val shopImprintRoleSearch = LabyrinthBattleRosterSearch()
+    private val freeRoleRosterSearch = LabyrinthBattleRosterSearch()
+    private var freeRoleScrollCount = 0
+    private enum class FreeRoleScanPhase { SEARCH, RETURN_TO_FALLBACK, COMPLETE }
+    private var freeRoleScanPhase = FreeRoleScanPhase.SEARCH
+    private var bestBlockedFreeRole: LabyrinthBattleCharacterMatch? = null
     private val freeRolePlanning = LabyrinthBalancedPlanningSlot<List<Any?>, LabyrinthRoleRewardChoiceDecision>(this.actionScope, clock, ::publishBalancedDiagnostics)
     private val eventPlanning = LabyrinthEventPlanningLane(this.actionScope, clock, ::publishBalancedDiagnostics)
     private val eventActionPermit = LabyrinthEventActionPermit()
@@ -1087,6 +1097,16 @@ class LabyrinthEntryRecognitionSession(
     private var activeSessionId: AutomationSessionId? = null
     @Volatile
     private var activeRunAccountId: Long? = null
+    @Volatile private var activeAccountBlockPolicy: LabyrinthAccountBlockPolicy = LabyrinthAccountBlockPolicy.EMPTY
+
+    private fun unbindRunAccount() {
+        activeRunAccountId = null
+        activeAccountBlockPolicy = LabyrinthAccountBlockPolicy.EMPTY
+    }
+
+    private fun policyIsCurrent(sessionId: AutomationSessionId, policy: LabyrinthAccountBlockPolicy) =
+        activeSessionId == sessionId && activeAccountBlockPolicy === policy && !stopRequested.get()
+
     private var lease: CaptureFrameConsumerLease? = null
     private var firstFrameWatchdog: Job? = null
     private var lastProcessedAt = Long.MIN_VALUE
@@ -1164,6 +1184,7 @@ class LabyrinthEntryRecognitionSession(
          */
         val previousNormalTeamSignature: String? = null,
         val switchReceipt: LabyrinthBossTabReceipt? = null,
+        val policy: LabyrinthAccountBlockPolicy = LabyrinthAccountBlockPolicy.EMPTY,
     )
 
     @Volatile
@@ -1312,6 +1333,8 @@ class LabyrinthEntryRecognitionSession(
     private var pendingBossTeamAdvance: Pair<Int, List<String>>? = null
     private var bossEditorBlocked = false
     private var bossEditorPreparationStage = LabyrinthBossEditorPreparationStage.INACTIVE
+    internal data class ConfirmedBossTab(val policy: LabyrinthAccountBlockPolicy, val members: List<String>)
+    private val confirmedBossTabs = mutableMapOf<Int, ConfirmedBossTab>()
     private var preparedBossFirstTeamIds: List<String> = emptyList()
     /** Chosen safe team count for the current Boss multi-team attempt; 1/2 teams leave later tabs empty. */
     private var bossMultiTeamTargetCount: Int? = null
@@ -1700,14 +1723,24 @@ class LabyrinthEntryRecognitionSession(
     ): LabyrinthEntryRecognitionStartResult {
         val admission = configurationGate.tryBeginTask()
             ?: return LabyrinthEntryRecognitionStartResult.Blocked(com.landosol.toolbox.automation.TaskConfigurationGate.TRANSFER_MESSAGE)
-        return try { startAdmitted(dryRun, accountId, runId) } finally { admission.close() }
+        return try {
+            mutex.withLock {
+                try {
+                    startAdmitted(dryRun, accountId, runId)
+                } finally {
+                    if (activeSessionId == null) unbindRunAccount()
+                }
+            }
+        } finally {
+            admission.close()
+        }
     }
 
     private suspend fun startAdmitted(
         dryRun: Boolean,
         accountId: Long?,
         runId: String?,
-    ): LabyrinthEntryRecognitionStartResult = mutex.withLock {
+    ): LabyrinthEntryRecognitionStartResult {
         activeSessionId?.let { return LabyrinthEntryRecognitionStartResult.AlreadyRunning(it) }
         sessionManager.current()?.let { running ->
             val reason = "已有${running.mode.name}任务运行"
@@ -1734,6 +1767,7 @@ class LabyrinthEntryRecognitionSession(
                 return LabyrinthEntryRecognitionStartResult.Blocked(reason)
             }
             when (val result = runCatching { gate(accountId) }.getOrElse { failure ->
+                if (failure is kotlinx.coroutines.CancellationException) throw failure
                 LabyrinthExecutionGateResult.Blocked(
                     "执行前联网校验失败：${failure.message ?: "未知错误"}",
                 )
@@ -1756,6 +1790,12 @@ class LabyrinthEntryRecognitionSession(
         }
         val journalDirectory: File?
         val strategySnapshot = try {
+            // The host login/sync and execution gate have finished. Detach the roster from host edits.
+            activeRunAccountId = accountId
+            activeAccountBlockPolicy = accountId?.let { id ->
+                val policy = accountBlockPolicyProvider(id)
+                LabyrinthAccountBlockPolicy.from(id, policy.revision, policy.blockedCharacterIds)
+            } ?: LabyrinthAccountBlockPolicy.EMPTY
             journalDirectory = journalDirectoryProvider?.invoke()
             eventPackProvider?.invoke()?.let(::installEventPacks)
             strategyProvider?.invoke()
@@ -1849,7 +1889,6 @@ class LabyrinthEntryRecognitionSession(
         activeSessionId = session.id
         lastDisplayedRecordId = scoreRecordId(session.id)
         supplementedActiveRunScore = null
-        activeRunAccountId = accountId
         confirmedNodeEntryReceipt = null
         validatedRoute = executionRoute
         ledgerDirectory = journalDirectory.takeUnless { dryRun }
@@ -2001,7 +2040,6 @@ class LabyrinthEntryRecognitionSession(
                 lease = null
                 activeSessionId = null
                 currentRunId = null
-                activeRunAccountId = null
                 pendingTerminalOutcome = null
                 validatedRoute = null
                 actionPlanner = null
@@ -2015,6 +2053,10 @@ class LabyrinthEntryRecognitionSession(
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 releaseStartup(LabyrinthEntryRecognitionStatus.STOPPED, "launch_cancelled", "启动已取消")
                 throw cancelled
+            } catch (failure: Exception) {
+                val reason = "无法启动公主连结：${failure.message ?: failure.javaClass.simpleName}"
+                releaseStartup(LabyrinthEntryRecognitionStatus.ERROR, "launcher_failed", reason)
+                return LabyrinthEntryRecognitionStartResult.Blocked(reason)
             }
             if (!launched) {
                 val reason = "无法启动公主连结"
@@ -2022,7 +2064,7 @@ class LabyrinthEntryRecognitionSession(
                 return LabyrinthEntryRecognitionStartResult.Blocked(reason)
             }
         }
-        LabyrinthEntryRecognitionStartResult.Started(session.id)
+        return LabyrinthEntryRecognitionStartResult.Started(session.id)
     }
 
     suspend fun startAutomation(
@@ -2155,7 +2197,7 @@ class LabyrinthEntryRecognitionSession(
         firstFrameWatchdog?.cancel()
         firstFrameWatchdog = null
         activeSessionId = null
-        activeRunAccountId = null
+        unbindRunAccount()
         validatedRoute = null
         actionPlanner = null
         endGuardedAction()
@@ -2944,6 +2986,14 @@ class LabyrinthEntryRecognitionSession(
                 return
             }
         }
+        if (pageState == LabyrinthEntryPageState.BATTLE_TEAM_SELECTION &&
+            lastObservedPageState == LabyrinthEntryPageState.BATTLE_RESULT &&
+            result.battleTeamSelection?.bossTeamIndex == null && combatContext?.kind == LabyrinthCombatKind.BOSS
+        ) {
+            // No tabs in this editor: advance the slot before building its recommendation and plan.
+            combatContext = combatContext?.let { it.copy(teamIndex = it.teamIndex + 1) }
+            _state.value = _state.value.copy(combatContext = combatContext)
+        }
         invalidatePreviousPageState(
             pageState = pageState,
             preservePendingNodeMoveConfirmation =
@@ -3399,6 +3449,7 @@ class LabyrinthEntryRecognitionSession(
         resetReturnedToStartTracking()
         resetKernelRoute("entry_navigation_restarted")
         kernelBundle.resetForEntryRestart()
+        resetFreeRoleSearch()
         mirrorSettlementProgress()
         lastPublishedShopPathBTarget = null
         invalidateEventPermission("entry_navigation_restarted")
@@ -3420,6 +3471,7 @@ class LabyrinthEntryRecognitionSession(
         pendingBossTeamAdvance = null
         bossEditorBlocked = false
         bossEditorPreparationStage = LabyrinthBossEditorPreparationStage.INACTIVE
+        confirmedBossTabs.clear()
         preparedBossFirstTeamIds = emptyList()
         pendingLedgerUnit = null
         pendingLedgerChoice = null
@@ -3740,6 +3792,7 @@ class LabyrinthEntryRecognitionSession(
                 }
             }
             if (newRound) {
+                resetFreeRoleSearch()
                 roleRewardChoiceCommitted = false
                 roleRewardCommitAttempts = 0
                 roleRewardRoundAcquisitionBooked = false
@@ -3790,6 +3843,7 @@ class LabyrinthEntryRecognitionSession(
         frameWidth: Int,
         frameHeight: Int,
     ): Boolean {
+        val policy = activeAccountBlockPolicy
         val requestGeneration = roleDecisionGeneration.get()
         val requestRound = roleRewardRound.epoch()
         synchronized(roleDecisionPublishLock) {
@@ -3830,7 +3884,7 @@ class LabyrinthEntryRecognitionSession(
                 .plus(pendingSelectedIds).toSet()
             val planningContext = buildRunPlanningContext()
             val cacheKey = buildString {
-                append(planningContext?.cacheFingerprint).append('|')
+                append(policy.cacheKey).append('|').append(planningContext?.cacheFingerprint).append('|')
                 append("$frameWidth/$frameHeight/$defenseStacks/")
                 append(acquiredIds.sorted().joinToString(","))
                 result.characterMatches.forEach {
@@ -3841,7 +3895,7 @@ class LabyrinthEntryRecognitionSession(
             computedCacheKey = cacheKey
             if (cacheKey == roleRewardDecisionCacheKey && _state.value.roleRewardChoiceDecision is LabyrinthRoleRewardChoiceDecision.Select) {
                 return synchronized(roleDecisionPublishLock) {
-                    labyrinthRoleDecisionCanPublish(activeSessionId == sessionId && !stopRequested.get(),
+                    labyrinthRoleDecisionCanPublish(policyIsCurrent(sessionId, policy),
                         _state.value.running, _state.value.paused, requestGeneration, roleDecisionGeneration.get(),
                         requestRound, roleRewardRound.epoch(), roleRewardRound.blocksPlanning())
                 }
@@ -3854,7 +3908,7 @@ class LabyrinthEntryRecognitionSession(
             val started = System.nanoTime()
             planner.decide(candidates = result.characterMatches, acquiredCharacterIds = acquiredIds,
                 context = LabyrinthRoleDecisionContext(defenseMarkStacks = defenseStacks),
-                frameWidth = frameWidth, frameHeight = frameHeight, planningContext = planningContext).also {
+                frameWidth = frameWidth, frameHeight = frameHeight, planningContext = planningContext, blockedCharacterIds = policy.blockedCharacterIds).also {
                 runCatching { AppLogger.d("LabyrinthEntry", "roleRewardDecisionMillis=${(System.nanoTime() - started) / 1_000_000}") }
             }
         }
@@ -3869,7 +3923,7 @@ class LabyrinthEntryRecognitionSession(
         }
         return synchronized(roleDecisionPublishLock) {
             val current = _state.value
-            if (!labyrinthRoleDecisionCanPublish(activeSessionId == sessionId && !stopRequested.get(), current.running,
+            if (!labyrinthRoleDecisionCanPublish(policyIsCurrent(sessionId, policy), current.running,
                     current.paused, requestGeneration, roleDecisionGeneration.get(), requestRound,
                     roleRewardRound.epoch(), roleRewardRound.blocksPlanning())) {
                 discardedRoleDecisions.incrementAndGet()
@@ -3899,10 +3953,12 @@ class LabyrinthEntryRecognitionSession(
             candidates.map { LabyrinthBalancedRoleCandidateKey(it.slotId, it.characterId, it.displayName,
                 !it.characterId.isNullOrBlank() && !it.displayName.isNullOrBlank() && labyrinthRoleRewardIdentityIsActionSafe(it)) },
             acquired.toList(), context)
-        val key = RolePlanningRequestKey(roleKey, planningContext?.cacheFingerprint)
+        val policy = activeAccountBlockPolicy
+        val key = RolePlanningRequestKey(roleKey, planningContext?.cacheFingerprint, policy.cacheKey)
         val ready = rolePlanning.request(key) {
-            planner.decide(candidates, acquired, context, frameWidth, frameHeight, planningContext)
+            planner.decide(candidates, acquired, context, frameWidth, frameHeight, planningContext, policy.blockedCharacterIds)
         }
+        if (!policyIsCurrent(sessionId, policy)) return false
         val capturedAt = balancedDetailCapturedAt
         val decision = if (ready == null || capturedAt == null || capturedAt <= rolePlanning.readyAt) {
             LabyrinthRoleRewardChoiceDecision.Wait("角色规划进行中，等待规划返回后的新详细帧")
@@ -4009,7 +4065,7 @@ class LabyrinthEntryRecognitionSession(
             targetCount = combatContext?.targetCount ?: 1)
         val key = labyrinthEventPlanningSemanticKey(sessionId, roleDecisionGeneration.get(), balancedSceneEpoch,
             planner, observation, acquired.toList(), context, stacks, rejected.toList()) +
-            listOf(observation.rawText.takeIf { eventDomain.extensionPack.rules.isNotEmpty() }, planningContext?.cacheFingerprint, alphaCoin)
+            listOf(activeAccountBlockPolicy.cacheKey, observation.rawText.takeIf { eventDomain.extensionPack.rules.isNotEmpty() }, planningContext?.cacheFingerprint, alphaCoin)
         return EventPlanningInputs(key, acquired, context, stacks, rejected, planningContext, alphaCoin)
     }
 
@@ -4530,6 +4586,13 @@ class LabyrinthEntryRecognitionSession(
             )
         }
         if (pageState != LabyrinthEntryPageState.INITIAL_CHARACTER_SELECTION) {
+            if (pageState != LabyrinthEntryPageState.UNKNOWN) {
+                resetFreeRoleSearch()
+                eventFreeRoleSelectedCharacterIds.clear()
+                eventFreeRoleObservedSelectedCount = 0
+                eventFreeRoleLastSelectAt = Long.MIN_VALUE
+                resetEventFreeRoleProgress()
+            }
             _state.value = _state.value.copy(roleRewardChoiceDecision = null)
         }
         if (pageState != LabyrinthEntryPageState.EVENT_CHOICE) {
@@ -4943,7 +5006,7 @@ class LabyrinthEntryRecognitionSession(
     }
 
     private data class ShopRouteSnapshot(val route: LabyrinthRouteJson?, val cursor: Long?,
-        val visited: Set<Long>, val topology: LabyrinthRunPlanningContext)
+        val visited: Set<Long>, val topology: LabyrinthRunPlanningContext, val policyKey: String)
     private var shopRouteSnapshot: ShopRouteSnapshot? = null
 
     private fun resolveNumericEventId(eventId: String?, area: Int?): Int? {
@@ -4975,6 +5038,7 @@ class LabyrinthEntryRecognitionSession(
 
     private fun buildRunPlanningContext(forShop: Boolean = false): LabyrinthRunPlanningContext? {
         if (!pathBPlanningEnabled) return null
+        val blockPolicy = activeAccountBlockPolicy
         val route = validatedRoute
         val current = _state.value
         val area = activeNodeArea ?: current.routeProgress?.currentArea ?: currentLedgerNode()?.area
@@ -4986,11 +5050,12 @@ class LabyrinthEntryRecognitionSession(
         if (forShop && area in 3..5) {
             val policy = shopPolicy.planningPolicy
             val cached = shopRouteSnapshot?.takeIf { it.route === route && it.cursor == cursor && it.visited == visited &&
-                it.topology.currentArea == area && it.topology.shopPolicy == policy }
+                it.topology.currentArea == area && it.topology.shopPolicy == policy && it.policyKey == blockPolicy.cacheKey }
             val topology = cached?.topology ?: LabyrinthRunPlanningContext.fromRoute(true, route, currentArea = area,
                 cursor = cursor, visited = visited, observedRelicIds = emptySet(), markStacks = emptyMap(),
                 reviveAvailable = false, alphaRupee = null, passEstimator = null, shopPolicy = policy,
-                forShop = true).also { shopRouteSnapshot = ShopRouteSnapshot(route, cursor, visited, it) }
+                forShop = true, blockedCharacterIds = blockPolicy.blockedCharacterIds, estimatorTag = blockPolicy.cacheKey)
+                .also { shopRouteSnapshot = ShopRouteSnapshot(route, cursor, visited, it, blockPolicy.cacheKey) }
             val counts = alphaRupeeLedger.confirmedCounts()
             val settings = topology.scoreSettings
             val ticks = baseScore(settings, counts) * settings.scoreRates.getValue(topology.difficulty)
@@ -5015,7 +5080,7 @@ class LabyrinthEntryRecognitionSession(
                 append(walletEvidence.revision).append('|').append(ticks).append('|')
                 append(confirmedAreaIds.sorted()).append('|').append(openingRandomRelicObserved)
             }
-            return topology.copy(observedRelicIds = relics, openShop = openShop, targetScore = targetScore,
+            return topology.copy(blockedCharacterIds = blockPolicy.blockedCharacterIds, observedRelicIds = relics, openShop = openShop, targetScore = targetScore,
                 markStacks = marks, reviveAvailable = reviveAvailable, reviveUsed = reviveUsed,
                 confirmedPts = ticks / 100, scoreRemainder = (ticks % 100).toInt(), confirmedAreaIds = confirmedAreaIds,
                 alphaRupee = alphaRupee, walletEvidence = walletEvidence,
@@ -5052,7 +5117,8 @@ class LabyrinthEntryRecognitionSession(
             alphaRupee = alphaRupeeLedger.currentBalance,
             reviveUsed = if (battleRelicReviveConsumed) 1 else 0,
             passEstimator = planningEstimator,
-            estimatorTag = planningEstimatorRevision.toString(),
+            estimatorTag = "$planningEstimatorRevision/${blockPolicy.cacheKey}",
+            blockedCharacterIds = blockPolicy.blockedCharacterIds,
             shopPolicy = shopPolicy.planningPolicy,
             targetScore = activeRunTargetScore,
             forShop = forShop,
@@ -5311,6 +5377,76 @@ class LabyrinthEntryRecognitionSession(
         )
     }
 
+    private data class BattleAttemptRoster(
+        val acquired: List<String>, val unavailable: Set<String>, val constraint: LabyrinthBattleBlockConstraint,
+    ) {
+        val eligible = constraint.eligibleIds.toList()
+    }
+
+    private fun battleAttemptRoster(committed: Set<String>, policy: LabyrinthAccountBlockPolicy): BattleAttemptRoster {
+        val acquired = labyrinthBattlePlanningRoster(_state.value.joinedCharacters, lastKnownJoinedCharacters)
+            .map { canonicalLabyrinthRoleId(it.characterId) }.distinct()
+        val unavailable = unavailableBattleCharacterIds
+        return BattleAttemptRoster(acquired, unavailable,
+            LabyrinthBattleBlockConstraint(acquired - committed - unavailable, policy.blockedCharacterIds))
+    }
+
+    /** Tabbed retries rebuild all three teams. A sequential retry reopens only the failed slot. */
+    private data class BattleRetrySlot(val teamIndex: Int, val retainedSignatures: Set<String>, val retainedMembers: Set<String>)
+
+    private fun nextBattleRetry(context: LabyrinthCombatContext?, submitted: Set<String>): BattleRetrySlot {
+        if (context?.kind != LabyrinthCombatKind.BOSS || bossEditorTeamIndex != null || context.teamIndex <= 1)
+            return BattleRetrySlot(1, emptySet(), emptySet())
+        val failedTeam = submitted.lastOrNull()
+        return BattleRetrySlot(context.teamIndex, submitted - setOfNotNull(failedTeam),
+            committedBossCharacterIds() - failedTeam.orEmpty().split(",").toSet())
+    }
+
+    private fun BattleModelInputs.sessionValueContext(
+        acquired: List<String>, profiles: Map<String, LabyrinthRoleProfile>, context: LabyrinthRoleDecisionContext,
+        policy: LabyrinthAccountBlockPolicy, requireModelEstimator: Boolean = true,
+    ): BattleValueContext? {
+        if (acquired.isEmpty() || (requireModelEstimator && estimator !is ContextualBattleValueEstimator)) return null
+        val quest = questId ?: BattleExam.UNRECOGNIZED_QUEST.takeIf {
+            combatKind == LabyrinthCombatKind.NORMAL && (estimator as? ContextualBattleValueEstimator)?.supportsUnknownNormal == true
+        } ?: return null
+        val area = context.currentArea ?: return null
+        val level = difficulty ?: return null
+        return buildBattleValueContext(acquired, profiles, quest, area, level, context, relicIds, markStacks, alphaRupee,
+            reviveAvailable, strategyStyle, isBossBattle = isBossBattle, isExBattle = isExBattle,
+            isFinalBoss = isBossBattle && area == (if (level == 1) 3 else 5), origin = origin,
+            enhanceNodeIds = enhanceNodeIds, blockedCharacterIds = policy.blockedCharacterIds)
+    }
+
+    private fun recommendBattleTeam(
+        planner: LabyrinthBattleTeamRecommendationPlanner?, unavailableReason: String?, roster: BattleAttemptRoster,
+        policy: LabyrinthAccountBlockPolicy, context: LabyrinthRoleDecisionContext, inputs: BattleModelInputs,
+        profiles: Map<String, LabyrinthRoleProfile>, failed: Set<String>, lastFailed: String?, retryNumber: Int,
+        requestedTeams: Int, allowSupplementLead: Boolean, teamIndex: Int, autoDowngradeBossMaxTeams: Int = 1,
+    ): LabyrinthBalancedBattlePlanningOutput {
+        if (planner == null) return LabyrinthBalancedBattlePlanningOutput(
+            LabyrinthBattleTeamRecommendationResult.Unavailable(unavailableReason ?: "角色决策资料未加载"), false)
+        return try {
+            val model = inputs.sessionValueContext(roster.acquired, profiles, context, policy)?.copy(
+                isBossBattle = inputs.isBossBattle || allowSupplementLead, startingTeamIndex = teamIndex)
+            val trace = if (model == null) inputs.skipTrace(inputs.combatKind, context.currentArea, roster.acquired, profiles, context) else null
+            val result = if (retryNumber > 0) planner.retryRecommendation(roster.eligible, context, failed,
+                retryNumber, lastFailed, requestedTeams, allowSupplementLead, model, trace,
+                blockedCharacterIds = policy.blockedCharacterIds, blockedPolicyRevision = policy.revision, bossTeamIndex = teamIndex)
+            else planner.initialRecommendation(roster.eligible, context, requestedTeams, allowSupplementLead, model,
+                trace, autoDowngradeBossMaxTeams, blockedCharacterIds = policy.blockedCharacterIds,
+                blockedPolicyRevision = policy.revision, bossTeamIndex = teamIndex)
+            LabyrinthBalancedBattlePlanningOutput(result, true)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            val oom = failure is OutOfMemoryError
+            val reason = if (oom) "编组计算内存不足，已停止本次自动编组；请停止并重启辅助 App 后再试"
+                else "生成第${teamIndex}队建议失败：${failure.message ?: "未知错误"}"
+            LabyrinthBalancedBattlePlanningOutput(LabyrinthBattleTeamRecommendationResult.Unavailable(reason), oom)
+        }
+    }
+
     private fun battleTeamPlanningFrozen(): Boolean =
         pendingBattleTeamAction?.kind == LabyrinthBattleTeamExecutionKind.START_BATTLE || battleWaitActive
 
@@ -5425,13 +5561,13 @@ class LabyrinthEntryRecognitionSession(
         } else {
             1
         }
-        val acquiredCharacterIds = labyrinthBattlePlanningRoster(current.joinedCharacters, lastKnownJoinedCharacters)
-            .map(LabyrinthJoinedCharacter::characterId)
-            .map(::canonicalLabyrinthRoleId)
-            .distinct()
+        val policy = activeAccountBlockPolicy
+        val teamIndex = currentCombatContext?.teamIndex ?: 1
         val usedCharacterIds = labyrinthBattleCommittedExclusions(currentCombatContext?.kind, committedBossCharacterIds())
-        val unresponsiveIds = unavailableBattleCharacterIds
-        val eligibleCharacterIds = acquiredCharacterIds.filterNot { it in usedCharacterIds || it in unresponsiveIds }
+        val roster = battleAttemptRoster(usedCharacterIds, policy)
+        val acquiredCharacterIds = roster.acquired
+        val eligibleCharacterIds = roster.eligible
+        val unresponsiveIds = roster.unavailable
         val autoDowngradeBossMaxTeams = if (
             currentCombatContext?.kind == LabyrinthCombatKind.BOSS &&
             bossTeamMode == LabyrinthBossTeamMode.SINGLE_TEAM &&
@@ -5440,16 +5576,17 @@ class LabyrinthEntryRecognitionSession(
             battleRetryCount == 0 &&
             preparedBossFirstTeamIds.isEmpty() &&
             usedCharacterIds.isEmpty() &&
-            eligibleCharacterIds.size >= 10
-        ) minOf(3, eligibleCharacterIds.size / 5) else 1
+            roster.constraint.unblockedIds.size >= 10
+        ) roster.constraint.bossTeamCap(3, teamIndex) else 1
         val planner = battleTeamRecommendationPlanner
         val savedFrontlineMode = battleStrategySettingsSnapshot.effectiveFrontlineSurvivalMode
         val requestedFrontlineMode = battleFormationState.requestedMode(savedFrontlineMode)
-        val candidateSelection = planner?.formationCandidateSelection(eligibleCharacterIds, requestedFrontlineMode)
+        val candidateSelection = planner?.formationCandidateSelection(eligibleCharacterIds, requestedFrontlineMode,
+            blockedCharacterIds = policy.blockedCharacterIds, blockedPolicyRevision = policy.revision)
         val reducedBossTarget = labyrinthAggressiveBossRemainingTeamTarget(
             savedFrontlineMode, bossTeamMode == LabyrinthBossTeamMode.MULTI_TEAM &&
                 currentCombatContext?.kind == LabyrinthCombatKind.BOSS,
-            currentCombatContext?.teamIndex ?: 1, eligibleCharacterIds.size, usedCharacterIds.size,
+            teamIndex, eligibleCharacterIds.size, usedCharacterIds.size, unblockedRemainingCount = roster.constraint.unblockedIds.size,
         )
         if (reducedBossTarget != null) {
             bossMultiTeamTargetCount = reducedBossTarget
@@ -5465,6 +5602,7 @@ class LabyrinthEntryRecognitionSession(
             return
         }
         val cacheKey = buildString {
+            append(policy.cacheKey).append('|')
             append(acquiredCharacterIds.sorted().joinToString(","))
             append("|roleGeneration=").append(roleDecisionGeneration.get())
             append("|savedFrontlineMode=").append(savedFrontlineMode.name)
@@ -5539,7 +5677,6 @@ class LabyrinthEntryRecognitionSession(
         val lastFailedSignature = synchronized(failedBattleTeamSignatures) { failedBattleTeamSignatures.lastOrNull() }
         val retryNumber = battleRetryCount
         val unavailableReason = battleTeamRecommendationUnavailableReason
-        val teamIndex = currentCombatContext?.teamIndex ?: 1
         val profiles = battleRoleProfiles
         val savedBossAssessment = plannedBossModelAssessment?.takeIf {
             retryNumber == 0 && (allowSupplementLead ||
@@ -5551,24 +5688,20 @@ class LabyrinthEntryRecognitionSession(
             val plannedRecommendation = savedBossAssessment?.let {
                 planner?.plannedBossRecommendation(
                     savedBossTeams, it, teamIndex, modelInputs.questId, eligibleCharacterIds, failedSignatures, decisionContext,
+                    blockedCharacterIds = policy.blockedCharacterIds, blockedPolicyRevision = policy.revision,
                 )
             }
             if (plannedRecommendation != null) {
                 LabyrinthBalancedBattlePlanningOutput(plannedRecommendation, true)
             } else {
-                val battleValueContext = modelInputs.valueContext(acquiredCharacterIds, profiles, decisionContext)
-                val modelFallbackTrace = if (battleValueContext == null) {
-                    modelInputs.skipTrace(currentCombatContext?.kind, battleArea, acquiredCharacterIds, profiles, decisionContext)
-                } else null
-                labyrinthBalancedBattleRecommendation(planner, unavailableReason, eligibleCharacterIds,
-                    decisionContext, failedSignatures, lastFailedSignature, retryNumber,
-                    requestedBossTeamCount, allowSupplementLead, teamIndex, battleValueContext, modelFallbackTrace,
-                    autoDowngradeBossMaxTeams = autoDowngradeBossMaxTeams)
+                recommendBattleTeam(planner, unavailableReason, roster, policy, decisionContext, modelInputs, profiles,
+                    failedSignatures, lastFailedSignature, retryNumber, requestedBossTeamCount, allowSupplementLead,
+                    teamIndex, autoDowngradeBossMaxTeams)
             }
         }
         val output = if (balancedMode) {
             val key = listOf(sessionId, roleDecisionGeneration.get(), balancedSceneEpoch, planner,
-                acquiredCharacterIds.toList(), eligibleCharacterIds.toList(), decisionContext,
+                policy.cacheKey, acquiredCharacterIds.toList(), eligibleCharacterIds.toList(), decisionContext,
                 failedSignatures.toList(), lastFailedSignature, retryNumber, requestedBossTeamCount, autoDowngradeBossMaxTeams,
                 allowSupplementLead, bossTeamMode, bossMultiTeamTargetCount, currentCombatContext,
                 usedCharacterIds.toList(), savedFrontlineMode, requestedFrontlineMode, candidateSelection,
@@ -5585,6 +5718,7 @@ class LabyrinthEntryRecognitionSession(
             if (!ready.cacheable) battlePlanning.invalidate()
             ready
         } else computeRecommendation()
+        if (!policyIsCurrent(sessionId, policy)) return
         val recommendationResultCacheable = output.cacheable
         val recommendationResult = output.result
         // 只缓存「由 cacheKey 唯一决定」的结果：瞬时故障不写缓存键，下一帧就会重算。
@@ -5616,6 +5750,7 @@ class LabyrinthEntryRecognitionSession(
                         bossTeamMode == LabyrinthBossTeamMode.MULTI_TEAM,
                     if (downgradeAssessment != null) originalPlan.plannedBossTeamCount else requestedBossTeamCount,
                     eligibleCharacterIds.size, originalPlan.plannedBossTeamCount,
+                    unblockedRemainingCount = roster.constraint.unblockedIds.size, teamIndex = teamIndex,
                 )
                 val planned = originalPlan.copy(
                     plannedBossTeamCount = plannedCount,
@@ -5637,7 +5772,7 @@ class LabyrinthEntryRecognitionSession(
                     val absoluteTarget = (bossTeamIndex - 1 + recommendation.plannedBossTeamCount).coerceIn(bossTeamIndex, 3)
                     if (bossMultiTeamTargetCount == null || teamIndex == 1) {
                         bossMultiTeamTargetCount = absoluteTarget
-                    } else if (savedFrontlineMode == LabyrinthFrontlineSurvivalMode.VERY_AGGRESSIVE) {
+                    } else if (policy.blockedCharacterIds.isNotEmpty() || savedFrontlineMode == LabyrinthFrontlineSurvivalMode.VERY_AGGRESSIVE) {
                         bossMultiTeamTargetCount = minOf(bossMultiTeamTargetCount!!, absoluteTarget)
                     }
                     if (teamIndex == 1) {
@@ -5659,7 +5794,7 @@ class LabyrinthEntryRecognitionSession(
                         unavailableReason = null,
                     ),
                 )
-                val log = recommendation.logText()
+                val log = "${recommendation.logText()} blockedEligible=${roster.constraint.blockedEligibleIds.size}"
                 if (lastBattleTeamRecommendationLog != log) {
                     lastBattleTeamRecommendationLog = log
                     runCatching { AppLogger.i(TEAM_RECOMMENDATION_LOG_TAG, log) }
@@ -5694,7 +5829,7 @@ class LabyrinthEntryRecognitionSession(
                         unavailableReason = reason,
                     ),
                 )
-                val log = "第一队建议不可用：${reason}"
+                val log = "第${teamIndex}队建议不可用：$reason blockedEligible=${roster.constraint.blockedEligibleIds.size}"
                 if (lastBattleTeamRecommendationLog != log) {
                     lastBattleTeamRecommendationLog = log
                     runCatching { AppLogger.w(TEAM_RECOMMENDATION_LOG_TAG, log) }
@@ -5717,6 +5852,8 @@ class LabyrinthEntryRecognitionSession(
             recommendation = null,
             observation = observation,
             holdCurrentTeamRequested = true,
+            blockedCharacterIds = activeAccountBlockPolicy.blockedCharacterIds,
+            blockedPolicyRevision = activeAccountBlockPolicy.revision,
         )
         if (!plan.holdCurrentTeam || !plan.teamReady) return false
         battleFormationExhaustedReason = null
@@ -5775,6 +5912,8 @@ class LabyrinthEntryRecognitionSession(
             sessionId = sessionId,
             recommendation = recommendation,
             observation = observation,
+            blockedCharacterIds = activeAccountBlockPolicy.blockedCharacterIds,
+            blockedPolicyRevision = activeAccountBlockPolicy.revision,
             exhaustedFilters = exhaustedBattleRosterFilters.toSet(),
             unavailableCharacterIds = unavailableBattleCharacterIds + if ((observation.bossTeamIndex ?: 1) > 1)
                 committedBossCharacterIds() else emptySet(),
@@ -6146,6 +6285,7 @@ class LabyrinthEntryRecognitionSession(
         val remainingRouteNodes: List<LabyrinthMapNode>,
         val planningState: PlanningState,
         val cacheKey: String,
+        val blockPolicy: LabyrinthAccountBlockPolicy,
     )
 
     private fun currentScoreTargetGateConfig(targetScore: Long): ScoreTargetGateConfig = ScoreTargetGateConfig(
@@ -6200,7 +6340,9 @@ class LabyrinthEntryRecognitionSession(
             }
         val remainingPolicy = route.remainingPolicy(visitedSet)
         val openingRandomRelicObserved = alphaRupeeLedger.openingRandomRelicObserved()
+        val blockPolicy = activeAccountBlockPolicy
         val cacheKey = buildString {
+            append(blockPolicy.cacheKey).append('|')
             append(shopPolicy.planningPolicy).append('|').append(strictProbabilityScreening).append('|')
             append(remainingPolicy).append('|').append(pendingEventId).append('|')
             append(route.enterId).append('|').append(targetScore).append('|')
@@ -6216,6 +6358,7 @@ class LabyrinthEntryRecognitionSession(
             difficulty = route.difficulty,
             currentArea = nodeState.currentArea,
             ownedCharacterIds = acquiredIds,
+            blockedCharacterIds = blockPolicy.blockedCharacterIds,
             relicIds = relicIds,
             markStacks = markStacks,
             remainingShops = remainingRouteNodes.count { it.blockType == LabyrinthNodeTypes.SHOP },
@@ -6234,7 +6377,7 @@ class LabyrinthEntryRecognitionSession(
             targetScore = targetScore,
             openingRandomRelicObserved = openingRandomRelicObserved,
         )
-        return MidRunPlanningSnapshot(confirmedCounts, remainingRouteNodes, planningState, cacheKey)
+        return MidRunPlanningSnapshot(confirmedCounts, remainingRouteNodes, planningState, cacheKey, blockPolicy)
     }
 
     private fun maybeDynamicReplanAtFork(
@@ -6476,7 +6619,8 @@ class LabyrinthEntryRecognitionSession(
         snapshot: MidRunPlanningSnapshot,
     ) = synchronized(scoreBackgroundLock) {
         val targetScore = snapshot.planningState.targetScore.coerceAtLeast(0L)
-        if (targetScore <= 0L || activeSessionId != sessionId || stopRequested.get()) return
+        val policy = snapshot.blockPolicy
+        if (targetScore <= 0L || !policyIsCurrent(sessionId, policy)) return
         val cacheKey = snapshot.cacheKey
         if (activeBackgroundScoreKey == cacheKey && scoreBackgroundFuture?.isDone == false) return
         cancelBackgroundScoreEvaluation()
@@ -6490,7 +6634,7 @@ class LabyrinthEntryRecognitionSession(
         val cancelled = AtomicBoolean(false)
 
         fun checkBgCancelled() {
-            if (cancelled.get() || activeSessionId != sessionId || lifecycleEpoch.get() != epoch || stopRequested.get()) {
+            if (cancelled.get() || !policyIsCurrent(sessionId, policy) || lifecycleEpoch.get() != epoch) {
                 throw kotlinx.coroutines.CancellationException("后台刷分计算已取消")
             }
         }
@@ -7005,6 +7149,18 @@ class LabyrinthEntryRecognitionSession(
                     pendingBattleTeamAction = null
                     bossSwitchRecoveryPending = false
                     battleTeamActionUnconfirmedAttempts = 0
+                    if (pending.policy !== activeAccountBlockPolicy ||
+                        (pending.kind == LabyrinthBattleTeamExecutionKind.NEXT_BOSS_TEAM &&
+                            !bossSubmissionMatchesPolicy(receipt.sourceIndex, pending.confirmedTeamIds, pending.policy))) {
+                        pendingBossTeamAdvance = null
+                        bossEditorBlocked = true
+                        return true
+                    }
+                    if (pending.kind == LabyrinthBattleTeamExecutionKind.NEXT_BOSS_TEAM) {
+                        val emptySingleTab = bossTeamMode == LabyrinthBossTeamMode.SINGLE_TEAM && receipt.sourceIndex > 1
+                        confirmedBossTabs[receipt.sourceIndex] = ConfirmedBossTab(pending.policy,
+                            if (emptySingleTab) emptyList() else pending.confirmedTeamIds)
+                    }
                     synchronizeBossEditor(result)
                     return false
                 }
@@ -7139,6 +7295,7 @@ class LabyrinthEntryRecognitionSession(
         if (selectedIds.size > eventFreeRoleObservedSelectedCount) {
             // Observed progress is the only thing allowed to restart the give-up clock.
             eventFreeRoleObservedSelectedCount = selectedIds.size
+            resetFreeRoleSearch()
             resetEventFreeRoleProgress()
         }
 
@@ -7228,24 +7385,29 @@ class LabyrinthEntryRecognitionSession(
         val context = LabyrinthRoleDecisionContext(defenseMarkStacks = defenseStacks)
         val planningContext = buildRunPlanningContext()
         val imprintPool = shopDomain.choiceImprintPool
+        val policy = activeAccountBlockPolicy
         val initialPreferredImprint = shopDomain.preferredImprintCharacterId
         val visibleCandidates = viewport.visibleCharacters.filter { card ->
             imprintPool.isEmpty() || card.characterId?.let(::canonicalLabyrinthRoleId) in imprintPool
         }
-        if (initialPreferredImprint != null &&
+        if (initialPreferredImprint != null && !policy.isBlocked(initialPreferredImprint) &&
             visibleCandidates.none { it.trusted && it.characterId?.let(::canonicalLabyrinthRoleId) == initialPreferredImprint } &&
-            seekShopImprintRole(sessionId, result, viewport, initialPreferredImprint, timestampMillis)) return
-        val preferredImprint = shopDomain.preferredImprintCharacterId
+            seekFreeRole(sessionId, result, viewport, listOf(initialPreferredImprint), timestampMillis) { reason, elapsed ->
+                nodeLog("shop-imprint-seek-fallback preferred=$initialPreferredImprint blockedMs=$elapsed reason=$reason", warning = true)
+                shopDomain.clearPreferredImprintCharacter()
+            }) return
+        val preferredImprint = if (freeRoleScanPhase == FreeRoleScanPhase.RETURN_TO_FALLBACK)
+            bestBlockedFreeRole?.characterId else shopDomain.preferredImprintCharacterId
         val decision = if (balancedMode) {
             val candidates = visibleCandidates
             val key = listOf(sessionId, roleDecisionGeneration.get(), balancedSceneEpoch, planner,
                 candidates.sortedWith(compareBy({ it.screenRect.top }, { it.screenRect.left }))
                     .map { listOf(it.characterId, it.trusted, it.selected) }, acquiredIds.toList(), context,
-                planningContext?.cacheFingerprint, preferredImprint, imprintPool)
+                policy.cacheKey, planningContext?.cacheFingerprint, preferredImprint, imprintPool)
             val ready = freeRolePlanning.request(key, EVENT_FREE_ROLE_SETTLE_MILLIS, { failure ->
                 LabyrinthRoleRewardChoiceDecision.Wait("自由选角规划未完成：${failure.message ?: failure.javaClass.simpleName}")
             }) {
-                planner.decideFreeVisibleRole(candidates, acquiredIds, context, planningContext, preferredImprint)
+                planner.decideFreeVisibleRole(candidates, acquiredIds, context, planningContext, preferredImprint, policy.blockedCharacterIds)
             }
             freeRolePlanning.terminalFailureMessage?.let {
                 finishFromPlanner(sessionId, it, stopImmediately = true)
@@ -7275,7 +7437,40 @@ class LabyrinthEntryRecognitionSession(
             context = context,
             planningContext = planningContext,
             preferredCharacterId = preferredImprint,
+            blockedCharacterIds = policy.blockedCharacterIds,
         )
+        if (!policyIsCurrent(sessionId, policy)) return
+        val candidate = decision as? LabyrinthRoleRewardChoiceDecision.Select
+        if (policy.blockedCharacterIds.isNotEmpty() && (candidate == null || candidate.allConfidentCandidatesBlocked)) {
+            if (candidate?.actionSafe == true) {
+                val candidateCanonicalId = canonicalLabyrinthRoleId(candidate.characterId)
+                val card = visibleCandidates.firstOrNull {
+                    it.characterId?.let(::canonicalLabyrinthRoleId) == candidateCanonicalId
+                }
+                if (card != null) {
+                    val previous = bestBlockedFreeRole
+                    if (previous == null) bestBlockedFreeRole = card
+                    else if (previous.characterId?.let(::canonicalLabyrinthRoleId) != candidateCanonicalId) {
+                        // Blocked rewards give the same joined headcount. Compare the two page winners using
+                        // the planner's preference and score ordering, retaining only an identity for relocation.
+                        val best = planner.decideFreeVisibleRole(listOf(previous, card), acquiredIds, context,
+                            preferredCharacterId = initialPreferredImprint, blockedCharacterIds = policy.blockedCharacterIds)
+                        if ((best as? LabyrinthRoleRewardChoiceDecision.Select)?.characterId?.let(::canonicalLabyrinthRoleId) == candidateCanonicalId)
+                            bestBlockedFreeRole = card
+                    }
+                }
+            }
+            if (freeRoleScanPhase == FreeRoleScanPhase.SEARCH) {
+                if (seekFreeRole(sessionId, result, viewport, emptyList(), timestampMillis) { _, _ ->
+                    freeRoleScanPhase = if (bestBlockedFreeRole != null) FreeRoleScanPhase.RETURN_TO_FALLBACK else FreeRoleScanPhase.COMPLETE
+                }) return
+            }
+            if (freeRoleScanPhase == FreeRoleScanPhase.RETURN_TO_FALLBACK && candidate == null) {
+                if (seekFreeRole(sessionId, result, viewport, listOfNotNull(bestBlockedFreeRole?.characterId), timestampMillis) { _, _ ->
+                    freeRoleScanPhase = FreeRoleScanPhase.COMPLETE
+                }) return
+            }
+        }
         when (decision) {
             is LabyrinthRoleRewardChoiceDecision.Wait -> {
                 // Nothing usable *here*: with a 32-role party and a roster several screens long,
@@ -7318,29 +7513,43 @@ class LabyrinthEntryRecognitionSession(
         }
     }
 
-    private fun seekShopImprintRole(
+    private fun seekFreeRole(
         sessionId: AutomationSessionId,
         frame: LabyrinthEntryFrameResult,
         viewport: LabyrinthBattleTeamObservation,
-        preferredId: String,
+        targetIds: List<String>,
         now: Long,
+        onExhausted: (String, Long) -> Unit,
     ): Boolean {
         if (labyrinthPostEntryCooldownRemaining(now, lastPostEntryActionAt, lastPostEntryActionLandedAt,
                 POST_ENTRY_ACTION_INTERVAL_MILLIS) > 0L) return true
-        val search = shopImprintRoleSearch.observe(sessionId, viewport, listOf(preferredId), now)
-        val direction = when (search) {
+        fun exhausted(reason: String, elapsed: Long = 0L): Boolean {
+            freeRoleRosterSearch.reset()
+            freeRoleScrollCount = 0
+            resetEventFreeRoleProgress()
+            onExhausted(reason, elapsed)
+            return false
+        }
+        fun waitForScroll(reason: String): Boolean {
+            if (eventFreeRoleBlockedSince == Long.MIN_VALUE) eventFreeRoleBlockedSince = now
+            val elapsed = (now - eventFreeRoleBlockedSince).coerceAtLeast(0L)
+            if (labyrinthEventFreeRoleBlockedAction(elapsed) == LabyrinthEventFreeRoleBlockedAction.STOP)
+                return exhausted(reason, elapsed)
+            _state.value = _state.value.copy(message = reason)
+            return true
+        }
+        if (freeRoleScrollCount >= MAX_BATTLE_TEAM_SCROLL_ACTIONS) return exhausted("scroll_limit")
+        // The free picker has no battle element tabs. Its shop mark restriction is applied to card IDs.
+        val grid = if (activeAccountBlockPolicy.blockedCharacterIds.isNotEmpty() && viewport.currentFilter == LabyrinthBattleElementFilter.UNKNOWN)
+            viewport.copy(currentFilter = LabyrinthBattleElementFilter.ALL) else viewport
+        val direction = when (val search = freeRoleRosterSearch.observe(sessionId, grid, targetIds, now)) {
             LabyrinthBattleRosterSearchDecision.TO_TOP -> LabyrinthBattleRosterScrollDirection.TO_TOP
             LabyrinthBattleRosterSearchDecision.NEXT_PAGE -> LabyrinthBattleRosterScrollDirection.NEXT_PAGE
-            LabyrinthBattleRosterSearchDecision.WAIT_FOR_SETTLE ->
-                return handleShopImprintSeekBlocked(sessionId, now, preferredId, "商店选择印记：等待角色列表稳定以查找计划角色")
-            LabyrinthBattleRosterSearchDecision.EXHAUSTED, LabyrinthBattleRosterSearchDecision.UNAVAILABLE -> {
-                fallbackShopImprintSeek(preferredId, "search=${search.name}", blockedMillis = 0L)
-                return false
-            }
+            LabyrinthBattleRosterSearchDecision.WAIT_FOR_SETTLE -> return waitForScroll("自由选角：等待角色列表稳定")
+            LabyrinthBattleRosterSearchDecision.EXHAUSTED, LabyrinthBattleRosterSearchDecision.UNAVAILABLE -> return exhausted(search.name)
         }
-        if (frame.frameWidth <= 0 || frame.frameHeight <= 0 || !beginGuardedAction()) {
-            return handleShopImprintSeekBlocked(sessionId, now, preferredId, "商店选择印记：等待执行角色列表滚动")
-        }
+        if (frame.frameWidth <= 0 || frame.frameHeight <= 0 || !beginGuardedAction())
+            return waitForScroll("自由选角：等待执行角色列表滚动")
         val upper = ScreenPoint(frame.frameWidth * 0.75f, frame.frameHeight * 0.43f)
         val lower = ScreenPoint(frame.frameWidth * 0.75f, frame.frameHeight * 0.67f)
         val toTop = direction == LabyrinthBattleRosterScrollDirection.TO_TOP
@@ -7349,30 +7558,26 @@ class LabyrinthEntryRecognitionSession(
         launchGuardedAction {
             val executor = actionExecutor
             if (executor == null) {
-                handleShopImprintSeekBlocked(sessionId, now, preferredId, "商店选择印记：动作执行器不可用")
+                waitForScroll("自由选角：动作执行器不可用")
                 return@launchGuardedAction
             }
             when (val outcome = executeBalancedAction(executor, sessionId, swipe)) {
                 is AutomationActionResult.Executed -> if (activeSessionId == sessionId) {
                     val landed = clock()
-                    shopImprintRoleSearch.recordExecutedScroll(direction, viewport.scrollbar.position)
+                    freeRoleScrollCount++
+                    freeRoleRosterSearch.recordExecutedScroll(direction, viewport.scrollbar.position)
                     invalidateShopEvidence()
                     lastPostEntryActionAt = now
                     lastPostEntryActionLandedAt = landed
                     resetEventFreeRoleProgress()
                     _state.value = _state.value.copy(actionCount = _state.value.actionCount + 1,
-                        message = "商店选择印记：查找计划角色")
+                        message = "自由选角：查找可领取的角色")
                 }
                 is AutomationActionResult.Rejected -> if (activeSessionId == sessionId) {
                     if (outcome.reason == GAME_NOT_FOREGROUND_REASON) {
                         publishWaitingForGameForeground(sessionId)
                     } else {
-                        handleShopImprintSeekBlocked(
-                            sessionId,
-                            now,
-                            preferredId,
-                            "商店选择印记：角色列表滚动被拒绝（${outcome.reason}）",
-                        )
+                        waitForScroll("自由选角：角色列表滚动被拒绝（${outcome.reason}）")
                     }
                 }
                 else -> Unit
@@ -7381,30 +7586,11 @@ class LabyrinthEntryRecognitionSession(
         return true
     }
 
-    private fun handleShopImprintSeekBlocked(
-        sessionId: AutomationSessionId,
-        now: Long,
-        preferredId: String,
-        reason: String,
-    ): Boolean {
-        if (eventFreeRoleBlockedSince == Long.MIN_VALUE) eventFreeRoleBlockedSince = now
-        val blockedMillis = (now - eventFreeRoleBlockedSince).coerceAtLeast(0L)
-        if (labyrinthEventFreeRoleBlockedAction(blockedMillis) == LabyrinthEventFreeRoleBlockedAction.STOP) {
-            fallbackShopImprintSeek(preferredId, reason, blockedMillis)
-            _state.value = _state.value.copy(
-                message = "商店选择印记：查找计划角色超过${blockedMillis / 1000}秒未推进，回退选择当前可见最优角色",
-            )
-            return false
-        }
-        noteEventFreeRoleBlocked(sessionId, now, reason)
-        return true
-    }
-
-    private fun fallbackShopImprintSeek(preferredId: String, reason: String, blockedMillis: Long) {
-        nodeLog("shop-imprint-seek-fallback preferred=$preferredId blockedMs=$blockedMillis reason=$reason", warning = true)
-        shopImprintRoleSearch.reset()
-        shopDomain.clearPreferredImprintCharacter()
-        resetEventFreeRoleProgress()
+    private fun resetFreeRoleSearch() {
+        freeRoleRosterSearch.reset()
+        freeRoleScrollCount = 0
+        freeRoleScanPhase = FreeRoleScanPhase.SEARCH
+        bestBlockedFreeRole = null
     }
 
     private fun resetEventFreeRoleProgress() {
@@ -7749,21 +7935,6 @@ class LabyrinthEntryRecognitionSession(
             clearRoleRewardBatchTracking()
         }
 
-        if (pageState == LabyrinthEntryPageState.BATTLE_TEAM_SELECTION &&
-            previousPostEntryState == LabyrinthEntryPageState.BATTLE_RESULT &&
-            result.battleTeamSelection?.bossTeamIndex == null &&
-            combatContext?.kind == LabyrinthCombatKind.BOSS
-        ) {
-            combatContext = combatContext?.copy(
-                teamIndex = (combatContext?.teamIndex ?: 1) + 1,
-            )
-            if (activeSessionId == sessionId) {
-                _state.value = _state.value.copy(
-                    combatContext = combatContext,
-                    message = "Boss第${combatContext?.teamIndex}队编组：正在生成安全编组计划",
-                )
-            }
-        }
         recoveryDomain.postEntryUnknownSince = postEntryUnknownSince
         val unknownTimeout = recoveryDomain.evaluatePostEntryUnknownTimeout(result, timestampMillis,
             characterAcquisitionActive, postBossStage != LabyrinthPostBossStage.NONE, eventDomain.currentFrame)
@@ -8635,6 +8806,7 @@ class LabyrinthEntryRecognitionSession(
                     bossEditorTeamIndex = 1
                     bossEditorBlocked = false
                     pendingBossTeamAdvance = null
+                    confirmedBossTabs.clear()
                     preparedBossFirstTeamIds = emptyList()
                     bossMultiTeamTargetCount = null
                     synchronized(committedBattleCharacterIds) { committedBattleCharacterIds.clear() }
@@ -8672,6 +8844,7 @@ class LabyrinthEntryRecognitionSession(
             bossEditorTeamIndex = observation.bossTeamIndex
             bossEditorBlocked = false
             pendingBossTeamAdvance = null
+            confirmedBossTabs.clear()
             preparedBossFirstTeamIds = emptyList()
             bossMultiTeamTargetCount = null
             synchronized(committedBattleCharacterIds) { committedBattleCharacterIds.clear() }
@@ -8812,7 +8985,8 @@ class LabyrinthEntryRecognitionSession(
                 return
             }
             val plan = _state.value.battleTeamSelectionPlan ?: return
-            if (!plan.isStillValid(sessionId, recommendation, observation)) return
+            if (!plan.isStillValid(sessionId, recommendation, observation,
+                    activeAccountBlockPolicy.blockedCharacterIds, activeAccountBlockPolicy.revision)) return
             val search = battleRosterSearch.observe(sessionId, observation, plan.recommendedIds, timestampMillis)
             var rosterRecoveryStep: LabyrinthBattleTeamExecutionStep? = null
             if (plan.scrollRequired) {
@@ -8870,6 +9044,8 @@ class LabyrinthEntryRecognitionSession(
                 startButtonRect = anchorRect(result, EntryAnchorId.BATTLE_TEAM_START_BUTTON),
                 frameWidth = frameWidth,
                 frameHeight = frameHeight,
+                currentBlockedCharacterIds = activeAccountBlockPolicy.blockedCharacterIds,
+                currentBlockedPolicyRevision = activeAccountBlockPolicy.revision,
                 scrollDirection = if (search == LabyrinthBattleRosterSearchDecision.TO_TOP)
                     LabyrinthBattleRosterScrollDirection.TO_TOP else LabyrinthBattleRosterScrollDirection.NEXT_PAGE,
             )
@@ -9414,6 +9590,25 @@ class LabyrinthEntryRecognitionSession(
         return true
     }
 
+    /** Prior tabs are committed only after their switch receipts. Empty final tabs have no current plan. */
+    private fun bossSubmissionMatchesPolicy(index: Int, ids: List<String>, policy: LabyrinthAccountBlockPolicy): Boolean {
+        val priorTeams = (1 until index).map { tab ->
+            confirmedBossTabs[tab]?.takeIf { it.policy === policy }?.members ?: return false
+        }.filter { it.isNotEmpty() }
+        if (index > 1 && bossTeamMode == LabyrinthBossTeamMode.SINGLE_TEAM)
+            return priorTeams.singleOrNull() == ids && preparedBossFirstTeamIds == ids
+
+        val target = bossMultiTeamTargetCount ?: 3
+        if (index > 1 && (priorTeams.size != minOf(index - 1, target) ||
+                priorTeams.map(::labyrinthBattleTeamSignature) != synchronized(currentBattleTeamSignatures) { currentBattleTeamSignatures.toList() }))
+            return false
+        if (index > target) return ids.isEmpty()
+        if (ids.isEmpty()) return false
+        if (policy.blockedCharacterIds.isEmpty()) return true
+        val constraint = battleAttemptRoster(committedBossCharacterIds(), policy).constraint
+        return constraint.bossTeamCap(1, index) == 1 && constraint.isLegalTeam(ids)
+    }
+
     private fun dispatchBattleTeamAction(
         sessionId: AutomationSessionId,
         step: LabyrinthBattleTeamExecutionStep,
@@ -9425,6 +9620,13 @@ class LabyrinthEntryRecognitionSession(
         val selectionAtDispatch = replayPlan?.takeIf { it.first === _state.value.battleTeamRecommendation }?.second
         val membershipBefore = battleTeamMembership
         val sourceIndex = currentResult?.battleTeamSelection?.bossTeamIndex ?: bossEditorTeamIndex
+        val policy = activeAccountBlockPolicy
+        if (sourceIndex != null && step.kind in setOf(LabyrinthBattleTeamExecutionKind.NEXT_BOSS_TEAM,
+                LabyrinthBattleTeamExecutionKind.START_BATTLE) && !bossSubmissionMatchesPolicy(sourceIndex, step.confirmedTeamIds, policy)) {
+            bossEditorBlocked = true
+            traceReject("boss-team-confirmation-invalid")
+            return
+        }
         val expectedIndex = labyrinthBossTabTarget(step.kind, step.key, sourceIndex)
         if (tabSwitch && (sourceIndex == null || expectedIndex == null || sourceIndex == expectedIndex)) {
             traceReject("boss-tab-target-not-confirmed"); return
@@ -9442,7 +9644,7 @@ class LabyrinthEntryRecognitionSession(
         if (tabReceipt != null) {
             pendingBattleTeamAction = PendingBattleTeamAction(step.kind, step.label, step.confirmedTeamIds,
                 currentResult?.let(::battleTeamEditorSignature) ?: "BATTLE_TEAM_SELECTION:$sourceIndex",
-                clock(), switchReceipt = tabReceipt)
+                clock(), switchReceipt = tabReceipt, policy = policy)
             lastBossTabDiagnostic = null
             lastSessionActionAt = clock()
         } else {
@@ -9460,7 +9662,7 @@ class LabyrinthEntryRecognitionSession(
                     signature = currentResult?.let(::battleTeamEditorSignature)
                         ?: "BATTLE_TEAM_SELECTION:${sourceIndex ?: -1}",
                     dispatchedAt = timestampMillis,
-                    previousNormalTeamSignature = previousNormalTeamSignature,
+                    previousNormalTeamSignature = previousNormalTeamSignature, policy = policy,
                 )
                 pendingBattleTeamAction = startPending
             }
@@ -9493,8 +9695,8 @@ class LabyrinthEntryRecognitionSession(
             lastBattleTeamActionAt = Long.MIN_VALUE
             lastSessionActionAt = Long.MIN_VALUE
         }) {
-            if (tabReceipt != null && (activeSessionId != sessionId || activeRunStartedAt != dispatchedRunStartedAt ||
-                    pendingBattleTeamAction?.switchReceipt !== tabReceipt)) return@launchKernelInput
+            if (!policyIsCurrent(sessionId, policy) || activeRunStartedAt != dispatchedRunStartedAt ||
+                (tabReceipt != null && pendingBattleTeamAction?.switchReceipt !== tabReceipt)) return@launchKernelInput
             tabReceipt?.markDispatched(clock())
             val executor = actionExecutor
             authorization.dispatch()
@@ -9503,8 +9705,8 @@ class LabyrinthEntryRecognitionSession(
             } else {
                 executeBalancedAction(executor, sessionId, step.action)
             }
-            if (tabReceipt != null && (activeSessionId != sessionId || activeRunStartedAt != dispatchedRunStartedAt ||
-                    pendingBattleTeamAction?.switchReceipt !== tabReceipt)) return@launchKernelInput
+            if (!policyIsCurrent(sessionId, policy) || activeRunStartedAt != dispatchedRunStartedAt ||
+                (tabReceipt != null && pendingBattleTeamAction?.switchReceipt !== tabReceipt)) return@launchKernelInput
             authorization.receipt(actionResult.javaClass.simpleName)?.let { kernelRouteCause = it }
             if (tabReceipt != null && actionResult !is AutomationActionResult.Executed) {
                 tabReceipt.rejected()
@@ -9588,8 +9790,8 @@ class LabyrinthEntryRecognitionSession(
                                 currentArea = area,
                             )
                             val acquiredForSample = (planningAcquiredIds() + teams.flatten().map(::canonicalLabyrinthRoleId)).distinct()
-                            val battleContext = modelInputs.valueContext(
-                                acquiredForSample, battleRoleProfiles, ruleContext, requireModelEstimator = false,
+                            val battleContext = modelInputs.sessionValueContext(
+                                acquiredForSample, battleRoleProfiles, ruleContext, activeAccountBlockPolicy, requireModelEstimator = false,
                             )
                             if (battleContext != null && submitted.indices.all { submitted[it].size == teams[it].size }) {
                                 val teamIndex = if (sequential) combatContext?.teamIndex ?: 1 else submitted.size
@@ -9733,7 +9935,7 @@ class LabyrinthEntryRecognitionSession(
         _state.value.joinedCharacters.map(LabyrinthJoinedCharacter::characterId),
     )
 
-    private sealed interface BattleRetryFeasibility {
+    internal sealed interface BattleRetryFeasibility {
         data object Proceed : BattleRetryFeasibility
         data class Pending(val message: String) : BattleRetryFeasibility
         data class Unrecoverable(val reason: String) : BattleRetryFeasibility
@@ -9741,10 +9943,10 @@ class LabyrinthEntryRecognitionSession(
 
     /**
      * Checks whether a legal un-failed retry formation still exists before tapping "重新挑战".
-     * In balanced mode, runs [labyrinthBalancedBattleRecommendation] asynchronously on CPU workers
+     * In balanced mode, runs [recommendBattleTeam] asynchronously on CPU workers
      * so large-roster parallel search never executes `invokeAll` on T2.
      */
-    private fun evaluateBattleRetryFeasibility(
+    internal fun evaluateBattleRetryFeasibility(
         sessionId: AutomationSessionId,
         context: LabyrinthCombatContext,
     ): BattleRetryFeasibility {
@@ -9758,10 +9960,10 @@ class LabyrinthEntryRecognitionSession(
             return BattleRetryFeasibility.Proceed
         }
         val current = _state.value
-        val acquiredCharacterIds = current.joinedCharacters
-            .map(LabyrinthJoinedCharacter::characterId)
-            .map(::canonicalLabyrinthRoleId)
-            .distinct()
+        val policy = activeAccountBlockPolicy
+        val retry = nextBattleRetry(context, currentSignatures)
+        val roster = battleAttemptRoster(retry.retainedMembers, policy)
+        val teamIndex = retry.teamIndex
         val battleArea = labyrinthBattleTeamArea(
             activeNodeArea, context.kind, validatedRoute, current.routeProgress?.currentArea,
         )
@@ -9787,7 +9989,7 @@ class LabyrinthEntryRecognitionSession(
         val decisionContext = LabyrinthRoleDecisionContext(
             defenseMarkStacks = defenseStacks,
             targetCount = targetCount,
-            optimizeBossVanguardSynergy = context.kind == LabyrinthCombatKind.BOSS,
+            optimizeBossVanguardSynergy = context.kind == LabyrinthCombatKind.BOSS && teamIndex == 1,
             preferSingleDamageSystem = preferCohesiveDamageSystem,
             encounterStrategy = encounterStrategy,
             effectiveCharacterIds = synchronized(effectiveExCharacterIds) { effectiveExCharacterIds.toSet() },
@@ -9798,7 +10000,7 @@ class LabyrinthEntryRecognitionSession(
         )
         val nextFailedSignatures = LinkedHashSet<String>().apply {
             synchronized(failedBattleTeamSignatures) { addAll(failedBattleTeamSignatures) }
-            addAll(currentSignatures)
+            addAll(currentSignatures - retry.retainedSignatures)
         }.toSet()
         val lastFailedSignature = nextFailedSignatures.lastOrNull()
         val nextRetryNumber = battleRetryCount + 1
@@ -9806,34 +10008,21 @@ class LabyrinthEntryRecognitionSession(
             context.kind == LabyrinthCombatKind.BOSS &&
             bossTeamMode == LabyrinthBossTeamMode.MULTI_TEAM
         ) {
-            3
+            4 - teamIndex
         } else {
             1
         }
-        val teamIndex = context.teamIndex
         val unavailableReason = battleTeamRecommendationUnavailableReason
         val modelInputs = battleModelInputs(
             context.kind, battleArea, exEncounter.strategy, current.observedRelics, markStacks,
         )
+        val profiles = battleRoleProfiles
+        val supplement = context.kind == LabyrinthCombatKind.BOSS && bossTeamMode == LabyrinthBossTeamMode.MULTI_TEAM && teamIndex > 1
         val computeFeasibility = {
-            val battleValueContext = modelInputs.valueContext(acquiredCharacterIds, battleRoleProfiles, decisionContext)
-            val modelFallbackTrace = if (battleValueContext == null) {
-                modelInputs.skipTrace(context.kind, battleArea, acquiredCharacterIds, battleRoleProfiles, decisionContext)
-            } else null
-            labyrinthBalancedBattleRecommendation(
-                planner = planner,
-                unavailableReason = unavailableReason,
-                eligibleIds = acquiredCharacterIds,
-                context = decisionContext,
-                failedSignatures = nextFailedSignatures,
-                lastFailedSignature = lastFailedSignature,
-                retryNumber = nextRetryNumber,
-                requestedBossTeamCount = requestedBossTeamCount,
-                allowSupplementLead = false,
-                teamIndex = teamIndex,
-                battleValueContext = battleValueContext,
-                modelFallbackTrace = modelFallbackTrace,
-            )
+            recommendBattleTeam(planner, unavailableReason, roster, policy, decisionContext, modelInputs, profiles,
+                nextFailedSignatures, lastFailedSignature, nextRetryNumber, requestedBossTeamCount,
+                allowSupplementLead = supplement,
+                teamIndex = teamIndex)
         }
         val output = if (balancedMode) {
             val key = listOf(
@@ -9841,7 +10030,7 @@ class LabyrinthEntryRecognitionSession(
                 roleDecisionGeneration.get(),
                 balancedSceneEpoch,
                 planner,
-                acquiredCharacterIds,
+                policy.cacheKey, roster.acquired, roster.eligible, teamIndex,
                 decisionContext,
                 requestedFrontlineMode,
                 nextFailedSignatures.toList(),
@@ -9873,6 +10062,7 @@ class LabyrinthEntryRecognitionSession(
             }
             syncOutput
         }
+        if (!policyIsCurrent(sessionId, policy)) return BattleRetryFeasibility.Pending("重试规划已失效")
         return when (val nextResult = output.result) {
             is LabyrinthBattleTeamRecommendationResult.Ready -> BattleRetryFeasibility.Proceed
             is LabyrinthBattleTeamRecommendationResult.Unavailable -> BattleRetryFeasibility.Unrecoverable(nextResult.reason)
@@ -10331,16 +10521,19 @@ class LabyrinthEntryRecognitionSession(
                         LabyrinthPostEntryActionKind.BATTLE_RETRY,
                         LabyrinthPostEntryActionKind.BATTLE_RETRY_SWITCH_MULTI,
                         -> {
+                            val submitted = synchronized(currentBattleTeamSignatures) { currentBattleTeamSignatures.toSet() }
+                            val slot = nextBattleRetry(combatContext, submitted)
+                            val unavailable = unavailableBattleCharacterIds
                             if (!awaitingRetryBattleAfterFailure) {
                                 val switchToMulti = pendingSingleBossFallbackToMulti
                                 val retry = battleDomain.commitHostRetry(switchToMulti, kernelRouteCause)
                                 recordFollowUp(if (switchToMulti) FailureAction.RETRY_MULTI else FailureAction.RETRY)
                                 synchronized(failedBattleTeamSignatures) {
                                     failedBattleTeamSignatures.clear()
-                                    failedBattleTeamSignatures += retry.failedTeamSignatures
+                                    failedBattleTeamSignatures += retry.failedTeamSignatures - slot.retainedSignatures
                                 }
-                                synchronized(currentBattleTeamSignatures) { currentBattleTeamSignatures.clear() }
-                                synchronized(committedBattleCharacterIds) { committedBattleCharacterIds.clear() }
+                                synchronized(currentBattleTeamSignatures) { currentBattleTeamSignatures.retainAll(slot.retainedSignatures) }
+                                synchronized(committedBattleCharacterIds) { committedBattleCharacterIds.retainAll(slot.retainedMembers) }
                                 bossTeamMode = retry.bossTeamMode
                                 battleRetryCount = retry.battleRetryCount
                                 awaitingRetryBattleAfterFailure = retry.awaitingRetryBattleAfterFailure
@@ -10363,14 +10556,16 @@ class LabyrinthEntryRecognitionSession(
                             } else {
                                 LabyrinthBossEditorPreparationStage.INACTIVE
                             }
+                            confirmedBossTabs.clear()
                             preparedBossFirstTeamIds = emptyList()
                             bossMultiTeamTargetCount = null
-                            combatContext = combatContext?.copy(teamIndex = 1)
+                            combatContext = combatContext?.copy(teamIndex = slot.teamIndex)
                             lastBattleTeamRecommendationKey = null
                             lastBattleTeamRecommendationLog = null
                             lastBattleTeamSelectionPlanLog = null
                             resetBattleTeamExecutionTracking()
                             resetBattleTeamMembershipTracking()
+                            missingBattleRosterIds = unavailable
                             postEntryStableFrames = 0
                             postEntryAttempts = 0
                         }
@@ -10535,7 +10730,7 @@ class LabyrinthEntryRecognitionSession(
     /** 把 1920x1080 参考坐标按当前帧尺寸换算成一个小点击框。 */
     /** The picker has been answered, or the run left the shop without one appearing. */
     private fun clearShopChoiceImprintRolePending() {
-        shopImprintRoleSearch.reset()
+        resetFreeRoleSearch()
         shopDomain.clearChoiceImprintRolePending()
     }
 
@@ -10569,6 +10764,7 @@ class LabyrinthEntryRecognitionSession(
         eventFreeRoleSelectedCharacterIds.clear()
         eventFreeRoleLastSelectAt = Long.MIN_VALUE
         eventFreeRoleObservedSelectedCount = 0
+        resetFreeRoleSearch()
         resetEventFreeRoleProgress()
         nodeSession = null
         nodeInitStarted.set(false)
@@ -10651,6 +10847,7 @@ class LabyrinthEntryRecognitionSession(
         pendingBossTeamAdvance = null
         bossEditorBlocked = false
         bossEditorPreparationStage = LabyrinthBossEditorPreparationStage.INACTIVE
+        confirmedBossTabs.clear()
         preparedBossFirstTeamIds = emptyList()
         bossMultiTeamTargetCount = null
         activeNodeType = null
@@ -11504,6 +11701,7 @@ class LabyrinthEntryRecognitionSession(
         eventFreeRoleSelectedCharacterIds.clear()
         eventFreeRoleLastSelectAt = Long.MIN_VALUE
         eventFreeRoleObservedSelectedCount = 0
+        resetFreeRoleSearch()
         resetEventFreeRoleProgress()
         val previousNodeType = activeNodeType
         activeNodeType = blockType
@@ -11545,6 +11743,7 @@ class LabyrinthEntryRecognitionSession(
         } else {
             LabyrinthBossEditorPreparationStage.INACTIVE
         }
+        confirmedBossTabs.clear()
         preparedBossFirstTeamIds = emptyList()
         bossMultiTeamTargetCount = null
         combatContext = combatContextFor(blockType)
@@ -13098,3 +13297,5 @@ internal fun labyrinthBattleCommittedExclusions(
     combatKind: LabyrinthCombatKind?,
     committedBossIds: Set<String>,
 ): Set<String> = if (combatKind == LabyrinthCombatKind.BOSS) committedBossIds else emptySet()
+
+private val LabyrinthAccountBlockPolicy.cacheKey: String get() = "$accountId/$revision/$fingerprint"
