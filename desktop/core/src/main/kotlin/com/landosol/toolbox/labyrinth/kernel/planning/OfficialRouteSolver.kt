@@ -320,7 +320,10 @@ private class OfficialRouteSolver(
         settings.refreshFeeOrNull(used)?.takeIf { used < refreshLimit(id) }
     val rate = settings.scoreRates.getValue(difficulty)
     private val finalArea = if (difficulty == 1) 3 else 5
-    private val currentRoles = state?.ownedCharacterIds?.mapTo(sortedSetOf(), ::canonicalLabyrinthRoleId)
+    private val currentRoles = state?.ownedCharacterIds.orEmpty().canonicalRoleIds()
+    private val blocked = state?.canonicalBlockedCharacterIds.orEmpty()
+    private fun combatRoles(roles: Set<String>) = if (blocked.isEmpty()) roles else roles - blocked
+    private val currentCombatRoles = combatRoles(currentRoles)
     private val currentRelics = state?.let { it.relicIds + OpeningEconomy.from(it.guildId, enhancements).relicIds }
     private val cashNeeded = mutableSetOf<Long>().apply {
         for (id in graph.order.asReversed()) {
@@ -703,7 +706,7 @@ private class OfficialRouteSolver(
                                 else -> LabyrinthCombatKind.NORMAL
                             }
                             val battleEstimate = if (config.ceilingQuantile < 1.0 && !final) {
-                                ceilingBattleEstimate(n, pos)
+                                battleEstimate(n, pos)
                             } else null
                             val coins = BattleIncomeRules.ceilingGoldOnWin(
                                 kind = kind,
@@ -937,7 +940,7 @@ private class OfficialRouteSolver(
     private fun Assets.walletMask() = OpeningWalletPolicy.assets(roles, relics)
 
     private fun modelAssets(assets: Assets) = estimator != null &&
-        (assets.concrete || (assets.roles.size >= 5 && assets.relics.hasCoinBattleRelic()))
+        (assets.concrete || (assets.relics.hasCoinBattleRelic() && combatRoles(assets.roles).size >= 5))
 
     private fun battleExam(node: LabyrinthMapNode): BattleExam? {
         val boss = node.blockType == Node.BOSS
@@ -948,10 +951,14 @@ private class OfficialRouteSolver(
             maxTeams = if (boss) 3 else 1, isFinalBoss = boss && node.area == finalArea)
     }
 
-    private fun canEstimateBattle(exam: BattleExam, pos: Position): Boolean =
-        state != null && modelAssets(pos.assets) &&
-            (pos.assets.roles.size >= 5 || exam.questId == BattleExam.UNRECOGNIZED_QUEST && pos.assets.roles.isNotEmpty()) &&
-            (state.currentArea == exam.area || pos.assets.roles != currentRoles || pos.assets.relics.hasCoinBattleRelic())
+    private fun canEstimateBattle(exam: BattleExam, pos: Position): Boolean {
+        if (state == null || !modelAssets(pos.assets)) return false
+        val roles = combatRoles(pos.assets.roles)
+        val minimum = if (exam.questId == BattleExam.UNRECOGNIZED_QUEST) 1 else 5
+        val headcountChanged = pos.assets.roles.size != currentRoles.size && pos.assets.relics.any(HEADCOUNT_RELIC_IDS::contains)
+        return roles.size >= minimum && (state.currentArea == exam.area || roles != currentCombatRoles ||
+            headcountChanged || pos.assets.relics.hasCoinBattleRelic())
+    }
 
     // Collection certainty controls admission to inference, but is not an input to the estimate.
     private fun estimateKey(exam: BattleExam, pos: Position): Pair<BattleExam, Position> {
@@ -1586,7 +1593,7 @@ private class OfficialRouteSolver(
         officialEventTree(1.0, 1.0, 40009 in currentRelics.orEmpty(), 41 in enhancements, battleRemainingSec = sec)
     }
 
-    private fun ceilingBattleEstimate(n: LabyrinthMapNode, pos: Position): PassEstimate? {
+    private fun battleEstimate(n: LabyrinthMapNode, pos: Position): PassEstimate? {
         val est = estimator ?: return null
         val exam = battleExam(n) ?: return null
         if (!canEstimateBattle(exam, pos)) return null
@@ -1604,8 +1611,9 @@ private class OfficialRouteSolver(
                 markStacks = pos.assets.marks,
                 checkCancelled = checkCancelled,
             )
-            estimates[key] = (est as? ModelBattlePassEstimator)?.estimateRouteState(battleState, exam)
-                ?: est.estimate(battleState, exam)
+            val routeEstimate = if (est is ModelBattlePassEstimator && !battleState.blockedPolicyActive)
+                est.estimateRouteState(battleState, exam) else null
+            estimates[key] = routeEstimate ?: est.estimate(battleState, exam)
         }
         return estimates[key]?.also { usedModel = true }
     }
@@ -1667,20 +1675,7 @@ private class OfficialRouteSolver(
         val final = boss && n.area == finalArea
         val kind = if (boss) LabyrinthCombatKind.BOSS else if (ex) LabyrinthCombatKind.EX else LabyrinthCombatKind.NORMAL
         val effects = EnhancementEffects(enhancements, pos.assets.relics)
-        val exam = battleExam(n)
-        val estimate = if (estimator != null && exam != null && canEstimateBattle(exam, pos)) {
-            val key = estimateKey(exam, pos)
-            if (key !in estimates) {
-                budget.reserveEstimate()
-                val battleState = requireNotNull(state).copy(currentArea = n.area, ownedCharacterIds = pos.assets.roles,
-                    relicIds = pos.assets.relics, alphaRupee = key.second.gold, enhanceNodeIds = enhancements,
-                    reviveAvailable = pos.revive, reviveUsed = pos.reviveUsed, markStacks = pos.assets.marks,
-                    checkCancelled = checkCancelled)
-                estimates[key] = (estimator as? ModelBattlePassEstimator)?.estimateRouteState(battleState, exam)
-                    ?: estimator.estimate(battleState, exam)
-            }
-            estimates[key]?.also { usedModel = true }
-        } else null
+        val estimate = battleEstimate(n, pos)
         val fallbackP = when {
             boss -> if (state == null) config.openingBossWinProb else config.midRunBossWinProb
             ex -> if (state == null) config.openingExWinProb else config.midRunExWinProb
@@ -1768,7 +1763,8 @@ internal fun officialEventContinuation(
     val shelves = planning.regularShopShelfModel ?: ShopShelfModel.forOwnedRelics(initial.relicIds)
     val alternatives = enhancementAlternatives(planning.enhanceNodeIds, initial).associateWith { ids ->
         OfficialRouteSolver(graph, settings, initial.difficulty, initial.targetScore, config,
-            initial.copy(openShop = null, pendingEventId = null), ids, planning.passEstimator, shelves,
+            initial.copy(openShop = null, pendingEventId = null, blockedCharacterIds = initial.blockedCharacterIds + planning.blockedCharacterIds),
+            ids, planning.passEstimator, shelves,
             emptySet(), planning.shopPolicy.area4Stock(ownedRelicIds = initial.relicIds), checkCancelled = budget.checkCancelled,
             collectDistribution = false, budget = budget)
     }
@@ -1788,7 +1784,7 @@ internal fun officialEventContinuation(
                 listOfNotNull(range?.first ?: evidence?.minBalance, range?.last ?: evidence?.maxBalance)
                     .distinct().ifEmpty { listOf(opening.gold) }
             }
-            val assets = Assets(after.ownedCharacterIds, after.relicIds + opening.relicIds, after.concreteAssets, after.markStacks)
+            val assets = Assets(after.ownedCharacterIds.canonicalRoleIds(), after.relicIds + opening.relicIds, after.concreteAssets, after.markStacks)
             val inferred = ((opening.relicIds - after.relicIds).size + pendingOpeningRandomRelic(initial, opening.relicIds)).toLong() * settings.relicPts
             val ticks = after.confirmedPts * 100 + after.scoreRemainder + (inferred + blockPts + areaPts) * solver.rate
             val values = balances.map { gold ->
@@ -1825,7 +1821,8 @@ internal fun officialShopContinuationModel(
     val estimates = enhancements.associateWith { mutableMapOf<Pair<BattleExam, Position>, PassEstimate?>() }
     fun solvers(policy: ScoreTargetGateConfig) = enhancements.map { ids ->
         OpeningEconomy.from(planning.guildId, ids).relicIds to OfficialRouteSolver(graph, settings, planning.difficulty, planning.targetScore, policy,
-            state.copy(openShop = null), ids, planning.passEstimator, shelves,
+            state.copy(openShop = null, blockedCharacterIds = state.blockedCharacterIds + planning.blockedCharacterIds),
+            ids, planning.passEstimator, shelves,
             emptySet(), config.shopPolicy.area4Stock(ownedRelicIds = state.relicIds),
             maxStates = maxStates, checkCancelled = checkCancelled, collectDistribution = false, budget = budget,
             estimates = estimates.getValue(ids))
@@ -1841,7 +1838,7 @@ internal fun officialShopContinuationModel(
             val newTicks = (blockPts.toLong() + areaPts + inferredPts) * solver.rate
             solver.continueAfterShop(id, Position(exit.scoreTicks + newTicks, exit.gold,
                 exit.reviveAvailable || canInferRevive(state, relics),
-                Assets(exit.roles, relics, exit.concreteAssets, exit.marks), state.reviveUsed))
+                Assets(exit.roles.canonicalRoleIds(), relics, exit.concreteAssets, exit.marks), state.reviveUsed))
         }
         // As in the route evaluator, missing enhancement ownership has no calibrated prior.
         val forecast = forecasts.minWith(evalOrder())
@@ -2081,7 +2078,7 @@ fun evaluateOfficialScoreRoute(
         val supported = supports[OpeningEconomy.mask(ids)]
         if (supports.isNotEmpty() && supported == null) continue
         val opening = OpeningEconomy.from(state?.guildId ?: guildId, ids)
-        val assets = Assets(state?.ownedCharacterIds.orEmpty().mapTo(sortedSetOf(), ::canonicalLabyrinthRoleId),
+        val assets = Assets(state?.ownedCharacterIds.orEmpty().canonicalRoleIds(),
             state?.relicIds.orEmpty() + opening.relicIds, state?.concreteAssets ?: true, state?.markStacks.orEmpty())
         val openingRandomRelic = if (50005 in opening.relicIds) 1 else 0
         val inferredRelics = if (state == null) 0 else (opening.relicIds - state.relicIds).size + pendingOpeningRandomRelic(state, opening.relicIds)
@@ -2101,6 +2098,7 @@ fun evaluateOfficialScoreRoute(
         val balancePlans = balances.map { gold ->
             val revive = state?.reviveAvailable == true || canInferRevive(state, assets.relics)
             val pos = Position(startTicks, gold, revive, assets, state?.reviveUsed ?: 0)
+            // Only anonymous openings may share results across runs. Every account policy has a state.
             val key = if (!ceilingOnly && state == null && zeroRewardNodeIds.isEmpty() && shelfModel == null)
                 OpeningKey(graph.nodes, graph.children, graph.starts, graph.areaEnds, graph.clearEnds, settings,
                     difficulty, gold, startTicks, (if (21 in ids) 25 else 0) + (if (40003 in assets.relics) 10 else 0), 41 in ids,

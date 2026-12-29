@@ -54,14 +54,23 @@ data class BattleValueContext(
     val origin: BattleEncounterOrigin = BattleEncounterOrigin.MAP,
     val enhanceNodeIds: Set<Int>? = null,
     val startingTeamIndex: Int = 1,
+    val blockedCharacterIds: Set<String> = emptySet(),
+    val totalJoinedUnitCount: Int? = null,
 ) {
+    val canonicalBlockedCharacterIds: Set<String> = blockedCharacterIds.mapTo(mutableSetOf(), ::canonicalLabyrinthRoleId)
+    val combatOwnedUnits = if (canonicalBlockedCharacterIds.isEmpty()) ownedUnits else ownedUnits.filterNot {
+        canonicalLabyrinthRoleId(it.profile.characterId) in canonicalBlockedCharacterIds
+    }
+    val effectiveTotalJoinedUnitCount = totalJoinedUnitCount ?: ownedUnits.size
+
     init {
+        require(effectiveTotalJoinedUnitCount >= combatOwnedUnits.size)
         require(ownedUnits.all { it.unitId > 0 } && ownedUnits.distinctBy { it.unitId }.size == ownedUnits.size)
         require(ownedUnits.distinctBy { it.profile.characterId }.size == ownedUnits.size)
     }
 
-    fun roleCounts() = (1..8).map { role -> ownedUnits.count { it.roleId == role } }
-    fun talentCounts() = (1..5).map { talent -> ownedUnits.count { it.talentId == talent } }
+    fun roleCounts() = (1..8).map { role -> combatOwnedUnits.count { it.roleId == role } }
+    fun talentCounts() = (1..5).map { talent -> combatOwnedUnits.count { it.talentId == talent } }
 }
 
 data class BattleValue(
@@ -397,6 +406,8 @@ internal fun buildBattleValueContext(
     isFinalBoss: Boolean = false,
     origin: BattleEncounterOrigin = BattleEncounterOrigin.MAP,
     enhanceNodeIds: Set<Int>? = null,
+    blockedCharacterIds: Set<String> = emptySet(),
+    totalJoinedUnitCount: Int? = null,
 ): BattleValueContext? {
     val canonicalIds = acquiredCharacterIds.map(::canonicalLabyrinthRoleId).distinct()
     val knownProfiles = profiles.withKnownRoleIdentities(canonicalIds)
@@ -419,6 +430,7 @@ internal fun buildBattleValueContext(
         alphaRupee = alphaRupee, reviveAvailable = reviveAvailable,
         strategyStyle = strategyStyle, isBossBattle = isBossBattle,
         isExBattle = isExBattle, isFinalBoss = isFinalBoss, origin = origin, enhanceNodeIds = enhanceNodeIds,
+        blockedCharacterIds = blockedCharacterIds, totalJoinedUnitCount = totalJoinedUnitCount,
     )
 }
 

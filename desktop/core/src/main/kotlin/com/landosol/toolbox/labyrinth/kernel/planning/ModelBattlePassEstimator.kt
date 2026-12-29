@@ -6,10 +6,10 @@ import com.landosol.toolbox.labyrinth.LabyrinthRelicMark
 import com.landosol.toolbox.labyrinth.LabyrinthRoleDecisionContext
 import com.landosol.toolbox.labyrinth.LabyrinthRoleProfile
 import com.landosol.toolbox.labyrinth.LabyrinthTeamOptimizer
-import com.landosol.toolbox.labyrinth.canonicalLabyrinthRoleId
 import com.landosol.toolbox.labyrinth.hasEligibleVanguardAtActualFront
 import com.landosol.toolbox.labyrinth.isEligibleBattleVanguard
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleRosterUnit
+import com.landosol.toolbox.labyrinth.kernel.strategy.BATTLE_MODEL_GOLD_CAP
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValue
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValueContext
 import com.landosol.toolbox.labyrinth.kernel.strategy.BattleValueSource
@@ -41,6 +41,9 @@ class ModelBattlePassEstimator(
         val origin: BattleEncounterOrigin,
         val eventAward: Int?,
         val owned: List<String>,
+        val blocked: List<String>,
+        val gold: Int?,
+        val limitSeconds: Double,
         val relics: List<Int>,
         val marks: Map<LabyrinthRelicMark, Int>,
         val enhanceNodeIds: Set<Int>?,
@@ -71,7 +74,10 @@ class ModelBattlePassEstimator(
         maxTeams = exam.maxTeams,
         origin = exam.origin,
         eventAward = exam.eventAward,
-        owned = state.ownedCharacterIds.map(::canonicalLabyrinthRoleId).distinct().sorted(),
+        owned = state.ownedCharacterIds.canonicalRoleIds().toList(),
+        blocked = state.canonicalBlockedCharacterIds.toList(),
+        gold = state.alphaRupee?.coerceIn(0, BATTLE_MODEL_GOLD_CAP),
+        limitSeconds = exam.limitSeconds,
         relics = state.relicIds.sorted(),
         marks = state.markStacks,
         enhanceNodeIds = state.enhanceNodeIds,
@@ -83,6 +89,7 @@ class ModelBattlePassEstimator(
     internal fun clearCache() = synchronized(estimateCacheLock) { estimateCache.clear() }
 
     internal fun cachedEstimate(state: PlanningState, exam: BattleExam, routeStateOnly: Boolean = false): PassEstimate? {
+        if (routeStateOnly && state.blockedPolicyActive) return null
         val key = cacheKey(routeStateOnly, state, exam)
         return synchronized(estimateCacheLock) { estimateCache[key] }
     }
@@ -95,11 +102,11 @@ class ModelBattlePassEstimator(
                 ?: cachedEstimate(state, exam, routeStateOnly = true)
     }
 
-    private fun context(state: PlanningState, exam: BattleExam): BattleValueContext? {
+    private fun context(state: PlanningState, exam: BattleExam, fullOwned: List<String>): BattleValueContext? {
         checkPlanningCancellation(state.checkCancelled)
-        val owned = state.ownedCharacterIds.map(::canonicalLabyrinthRoleId).distinct().sorted()
+        val combatOwned = fullOwned.filterNot(state.canonicalBlockedCharacterIds::contains)
         val unknownNormal = exam.questId == BattleExam.UNRECOGNIZED_QUEST && !exam.isBoss && !exam.isEx && supportsUnknownNormal
-        if (owned.size < (if (unknownNormal) 1 else TEAM_SIZE) || owned.any { it !in profiles } || exam.maxTeams < 1) return null
+        if (combatOwned.size < (if (unknownNormal) 1 else TEAM_SIZE) || combatOwned.any { it !in profiles } || exam.maxTeams < 1) return null
         val encounter = if (exam.isBoss) {
             LabyrinthBossEncounterCatalog.forUnitId(LabyrinthBossCatalog.unitIdForQuest(exam.area, exam.questId))
         } else null
@@ -114,29 +121,30 @@ class ModelBattlePassEstimator(
             frontlineSurvivalGateEnabled = requireLeadVanguard,
         )
         val gate = optimizer?.scoringConfig?.vanguardGate(baseRule)
-        val poolHasVanguard = owned.any { profiles.getValue(it).isEligibleBattleVanguard(baseRule, gate) }
+        val poolHasVanguard = combatOwned.any { profiles.getValue(it).isEligibleBattleVanguard(baseRule, gate) }
         val rule = baseRule.copy(
             frontlineSurvivalGateEnabled = requireLeadVanguard &&
-                (!unknownNormal || (owned.size > TEAM_SIZE && poolHasVanguard)),
+                (!unknownNormal || (combatOwned.size > TEAM_SIZE && poolHasVanguard)),
         )
         return buildBattleValueContext(
-            owned, profiles, exam.questId, exam.area, state.difficulty, rule,
+            combatOwned, profiles, exam.questId, exam.area, state.difficulty, rule,
             state.relicIds.sorted(), state.markStacks, state.alphaRupee, state.reviveAvailable,
             isBossBattle = exam.isBoss, isExBattle = exam.isEx, isFinalBoss = exam.isFinalBoss,
             origin = exam.origin, enhanceNodeIds = state.enhanceNodeIds,
+            blockedCharacterIds = state.canonicalBlockedCharacterIds, totalJoinedUnitCount = fullOwned.size,
         )
     }
 
     /** Cheap state-only estimate for ordinary route battles, where no formation is selected. */
     internal fun estimateRouteState(state: PlanningState, exam: BattleExam): PassEstimate? {
-        if (exam.isBoss || exam.isEx || exam.origin != BattleEncounterOrigin.MAP ||
+        if (state.blockedPolicyActive || exam.isBoss || exam.isEx || exam.origin != BattleEncounterOrigin.MAP ||
             (exam.questId == BattleExam.UNRECOGNIZED_QUEST && !supportsUnknownNormal)
         ) return null
         val key = cacheKey(routeStateOnly = true, state, exam)
         synchronized(estimateCacheLock) {
             if (key in estimateCache) return estimateCache[key]
         }
-        val context = context(state, exam) ?: return null
+        val context = context(state, exam, key.owned) ?: return null
         if (context.ownedUnits.size <= TEAM_SIZE) return null
         val remainingRatio = estimator.stateValueRemTime(context)?.takeIf { it in 0.0..1.0 } ?: return null
         val pWin = estimator.stateValue(context)?.takeIf { it in 0.0..1.0 } ?: return null
@@ -154,14 +162,14 @@ class ModelBattlePassEstimator(
         synchronized(estimateCacheLock) {
             if (key in estimateCache) return estimateCache[key]
         }
-        val context = context(state, exam) ?: return null
+        val context = context(state, exam, key.owned) ?: return null
         val rule = context.ruleContext
         val affinities = estimator.unitAffinities(context).orEmpty()
         var remaining = context.ownedUnits.sortedWith(
             compareByDescending<BattleRosterUnit> { affinities[it.unitId] ?: Double.NEGATIVE_INFINITY }
                 .thenBy { it.unitId },
         )
-        val teamCount = if (exam.isBoss) minOf(exam.maxTeams, remaining.size / TEAM_SIZE, 3) else 1
+        val teamCount = if (exam.isBoss) minOf(exam.maxTeams, (remaining.size / TEAM_SIZE).coerceAtLeast(1), 3) else 1
         val evaluated = linkedMapOf<List<Int>, EvaluatedTeam>()
         val byId = context.ownedUnits.associateBy { it.unitId }
         val evaluator = packEvaluator(state, exam)

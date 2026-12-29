@@ -43,8 +43,10 @@ internal class BattleFeaturizer(
     private fun sortedTeam(candidate: List<Int>) = candidate.filterNot { it == 0 }.distinct().sortedWith(positions).take(5)
 
     fun row(context: BattleValueContext, candidate: List<Int>): Map<String, BattleFeature> {
-        val owned = context.ownedUnits.map { it.unitId }
-        val team = sortedTeam(candidate)
+        val owned = context.combatOwnedUnits.map { it.unitId }
+        val eligible = if (context.blockedCharacterIds.isEmpty() && context.totalJoinedUnitCount == null) candidate
+            else candidate.filter { it in owned }
+        val team = sortedTeam(eligible)
         require(team.size <= rosterLength) { "Team exceeds model roster capacity" }
         val roster = (team + owned.filterNot { it in team }.sortedWith(positions)).pad(rosterLength)
         val contextFeatures = contextFeatures(context, roster)
@@ -52,7 +54,7 @@ internal class BattleFeaturizer(
     }
 
     fun contextRow(context: BattleValueContext): ContextFeatures {
-        val roster = context.ownedUnits.map { it.unitId }.sortedWith(positions).pad(rosterLength)
+        val roster = context.combatOwnedUnits.map { it.unitId }.sortedWith(positions).pad(rosterLength)
         return contextFeatures(context, roster)
     }
 
@@ -188,13 +190,14 @@ internal class BattleFeaturizer(
         val enemies = wave.pad(5)
         val relicIds = context.relicIds.toList()
         val relics = relicIds.pad(relicLength)
-        val count = context.ownedUnits.size
+        val combatCount = context.combatOwnedUnits.size
+        val combatOwnedNorm = minOf(combatCount, 25) / 25.0
         val gold = (context.alphaRupee ?: 0).coerceIn(0, BATTLE_MODEL_GOLD_CAP).toDouble() / BATTLE_MODEL_GOLD_CAP
-        val ownedNorm = minOf(count, 25) / 25.0
+        val headcountOwnedNorm = minOf(context.effectiveTotalJoinedUnitCount, 25) / 25.0
         val stacks = context.markStacks.pad(5)
         val roleCounts = IntArray(9)
         val talentCounts = IntArray(6)
-        for (unit in context.ownedUnits) {
+        for (unit in context.combatOwnedUnits) {
             val catalogUnit = catalog.units[unit.unitId]
             val role = if (unit.roleId == 0) catalogUnit?.role ?: 0 else unit.roleId
             val talent = if (unit.talentId == 0) catalogUnit?.talent ?: 0 else unit.talentId
@@ -204,8 +207,8 @@ internal class BattleFeaturizer(
         val global = buildList {
             addAll(stacks.map { it / 15.0 })
             for (threshold in listOf(4, 9, 15)) addAll(stacks.map { (it >= threshold).numeric() })
-            add(ownedNorm)
-            add(count / 60.0)
+            add(combatOwnedNorm)
+            add(combatCount / 60.0)
             addAll(roleCounts.drop(1).map { it / 20.0 })
             addAll(talentCounts.drop(1).map { it / 20.0 })
             add(gold)
@@ -255,11 +258,11 @@ internal class BattleFeaturizer(
             relicAmpSum += r.amp
         }
         return ContextFeatures(
-            inputs, rosterPositions, relicIds, gold, ownedNorm,
+            inputs, rosterPositions, relicIds, gold, combatOwnedNorm,
             relicPdefSum = relicPdefSum,
             relicMdefSum = relicMdefSum,
             relicGoldTerm = gold * relicGoldCount,
-            relicOwnedTerm = ownedNorm * relicOwnedCount,
+            relicOwnedTerm = headcountOwnedNorm * relicOwnedCount,
             relicAmpSum = relicAmpSum,
         )
     }
@@ -276,7 +279,7 @@ internal class BattleFeaturizer(
                 } else addAll(listOf(0.0, 0.0, 0.0))
             }
         }
-        val synergy = synergy(team, context.relicIds, context.gold, context.ownedNorm)
+        val synergy = synergy(team, context.relicIds, context.gold, context.relicOwnedTerm)
         return mapOf(
             "team_roster_pos" to indices(slots.map { id -> if (id == 0) 0 else context.rosterPosByUnitId.getValue(id) }),
             "team_slot_mask" to mask(slots),
@@ -285,7 +288,7 @@ internal class BattleFeaturizer(
         )
     }
 
-    private fun synergy(team: List<Int>, relicIds: List<Int>, gold: Double, ownedNorm: Double): List<Double> {
+    private fun synergy(team: List<Int>, relicIds: List<Int>, gold: Double, relicOwnedTerm: Double): List<Double> {
         val units = team.mapNotNull(catalog.units::get)
         val talents = (1..5).map { id -> units.count { it.talent == id } }
         val most = talents.max()
@@ -303,7 +306,7 @@ internal class BattleFeaturizer(
             add((front?.defense ?: 0.0) / 1000.0 * relics.sumOf { it.pdef })
             add((front?.magicDefense ?: 0.0) / 1000.0 * relics.sumOf { it.mdef })
             add(gold * relics.count { it.gold })
-            add(ownedNorm * relics.count { it.owned })
+            add(relicOwnedTerm)
             add(relics.sumOf { it.amp })
         }
     }

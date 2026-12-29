@@ -34,7 +34,7 @@ data class LabyrinthRunPlanningContext(
     val alphaRupee: Int?,
     val scoreSettings: ScoreSettings = ScoreSettings.currentOfficial(),
     val passEstimator: BattlePassEstimator?,
-    val cacheFingerprint: String,
+    var cacheFingerprint: String,
     val targetScore: Long = 0L,
     val enhanceNodeIds: Set<Int>? = null,
     val reachableShops: List<ReachableShop> = emptyList(),
@@ -56,7 +56,17 @@ data class LabyrinthRunPlanningContext(
     internal val maxPlanningStates: Int = DEFAULT_MAX_DP_STATES,
     internal val selectedSuccessors: Map<Long, Long> = emptyMap(),
     val openingRandomRelicObserved: Boolean? = null,
+    val blockedCharacterIds: Set<String> = emptySet(),
 ) {
+    val blockedPolicyActive get() = blockedCharacterIds.isNotEmpty()
+    val canonicalBlockedCharacterIds = blockedCharacterIds.canonicalRoleIds()
+    val blockedPolicyFingerprint get() = canonicalBlockedCharacterIds.joinToString(",")
+
+    init {
+        // copy() may carry the preceding policy's fingerprint or a freshly supplied live fingerprint.
+        val base = if (cacheFingerprint.startsWith("blocked=")) cacheFingerprint.substringAfter('|') else cacheFingerprint
+        cacheFingerprint = if (blockedPolicyActive) "blocked=$blockedPolicyFingerprint|$base" else base
+    }
     /** Follow one connected suffix. A missing cursor/graph supplies no evidence of a terminal shop. */
     internal fun shopProjection(relics: Set<Int>, ownedRoles: Set<String> = emptySet()): ShopProjection? {
         val graph = remainingGraph ?: return null
@@ -207,6 +217,7 @@ data class LabyrinthRunPlanningContext(
             shopPolicy: ShopPlanningPolicy = route?.shopPolicy ?: ShopPlanningPolicy(),
             forShop: Boolean = false,
             openingRandomRelicObserved: Boolean? = null,
+            blockedCharacterIds: Set<String> = emptySet(),
         ): LabyrinthRunPlanningContext {
             val nodes = allNodes.ifEmpty { route?.toLabyrinthRoute()?.nodes.orEmpty() }
                 .sortedWith(compareBy<LabyrinthMapNode> { it.area }.thenBy { it.column }.thenBy { it.blockId })
@@ -277,6 +288,7 @@ data class LabyrinthRunPlanningContext(
                 confirmedBlockIds = visited, confirmedAreaIds = confirmedCounts.areaIds(settings), reviveUsed = reviveUsed, shopPolicy = shopPolicy,
                 selectedSuccessors = if (forShop) route?.blockIds.orEmpty().zipWithNext().toMap() else emptyMap(),
                 openingRandomRelicObserved = openingRandomRelicObserved,
+                blockedCharacterIds = blockedCharacterIds,
             )
         }
     }

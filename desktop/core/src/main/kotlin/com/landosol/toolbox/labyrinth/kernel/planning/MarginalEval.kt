@@ -38,6 +38,11 @@ data class BattleExam(
 data class ShopVisitState(val blockId: Long, val refreshesUsed: Int = 0, val shelf: List<ShopItem>? = null,
                           val initialShelf: List<ShopItem>? = null)
 
+internal val HEADCOUNT_RELIC_IDS = setOf(50001, 50010)
+
+internal fun Set<String>.canonicalRoleIds(): Set<String> =
+    if (isEmpty()) emptySet() else mapTo(sortedSetOf(), ::canonicalLabyrinthRoleId)
+
 data class PlanningState(
     val difficulty: Int,
     val currentArea: Int,
@@ -63,7 +68,12 @@ data class PlanningState(
     val remainingPolicy: com.landosol.toolbox.labyrinth.LabyrinthRoutePolicy? = null,
     val openingRandomRelicObserved: Boolean? = null,
     val concreteAssets: Boolean = true,
+    val blockedCharacterIds: Set<String> = emptySet(),
 ) {
+    val blockedPolicyActive get() = blockedCharacterIds.isNotEmpty()
+    val canonicalBlockedCharacterIds = blockedCharacterIds.canonicalRoleIds()
+    val blockedPolicyFingerprint get() = canonicalBlockedCharacterIds.joinToString(",")
+    val combatOwnedCharacterIds get() = ownedCharacterIds.canonicalRoleIds() - canonicalBlockedCharacterIds
     internal val discount: ShopDiscountModel get() = ShopDiscountModel(enhanceNodeIds?.contains(21) ?: enhanceNode21, 40003 in relicIds)
 }
 
@@ -245,6 +255,9 @@ data class RoleChoiceEval(
     val beforePassProb: Double,
     val afterPassProb: Double,
     val usedModel: Boolean,
+    val combatDeltaPts: Double = battleDeltaPts,
+    val headcountRelicDeltaPts: Double = 0.0,
+    val isBlockedCandidate: Boolean = false,
 )
 
 data class RelicChoiceEval(
@@ -274,17 +287,26 @@ fun evaluateRoleChoices(
     val walletValue = shopCurve ?: PlanningWalletCurve(settings, shelfModel)::value
     val beforeShop = walletValue(state)
     val beforeSeeds = before?.selectedTeamsByQuest.orEmpty()
+    val owned = state.ownedCharacterIds.canonicalRoleIds()
     return candidates.map { id ->
         val after = awardCollections(state, settings, characterIds = listOf(id))
-        val afterSeeds = if (after == state) beforeSeeds else seedTeamsWithAddedCharacters(beforeSeeds, listOf(id))
-        val profile = if (after == state) before else passProfile(after, exams, estimator, afterSeeds)
+        val canonicalId = canonicalLabyrinthRoleId(id)
+        val blocked = canonicalId in state.canonicalBlockedCharacterIds
+        val profile = when {
+            canonicalId in owned -> before
+            blocked && after.relicIds.none(HEADCOUNT_RELIC_IDS::contains) -> before
+            blocked -> passProfile(after, exams, estimator, beforeSeeds)
+            else -> passProfile(after, exams, estimator, seedTeamsWithAddedCharacters(beforeSeeds, listOf(canonicalId)))
+        }
         val battle = if (before != null && profile != null) {
             battlePoints(exams, profile, settings, state.difficulty) - battlePoints(exams, before, settings, state.difficulty)
         } else 0.0
         val collection = (after.confirmedPts - state.confirmedPts).toDouble()
         val shop = walletValue(after) - beforeShop
         RoleChoiceEval(id, collection + shop + battle, battle, collection, before?.pPass ?: 0.0,
-            profile?.pPass ?: 0.0, exams.isNotEmpty() && before?.usedModel == true && profile?.usedModel == true)
+            profile?.pPass ?: 0.0, exams.isNotEmpty() && before?.usedModel == true && profile?.usedModel == true,
+            combatDeltaPts = if (blocked) 0.0 else battle, headcountRelicDeltaPts = if (blocked) battle else 0.0,
+            isBlockedCandidate = blocked)
     }.sortedWith(compareByDescending<RoleChoiceEval> { it.totalScore }.thenBy { it.characterId })
 }
 
@@ -532,6 +554,7 @@ fun evaluateEventOptions(
     val initialShop = if (continuation == null) payouts(state)?.expectedPts() ?: shopCurve?.invoke(state) ?: 0.0 else 0.0
     val initialProfile = passProfile(state, exams, estimator)
     val beforeSeeds = initialProfile?.selectedTeamsByQuest.orEmpty()
+    val initialCombatRoles = state.combatOwnedCharacterIds
     fun points(profile: BattlePassProfile) = battlePoints(exams, profile, settings, state.difficulty)
     val initialBattle = initialProfile?.let(::points) ?: 0.0
 
@@ -562,9 +585,13 @@ fun evaluateEventOptions(
             }
             val distribution = payouts(after)
             val balance = distribution?.expectedPts() ?: shopCurve?.invoke(after) ?: 0.0
-            val afterSeeds = if (after == state || beforeSeeds.isEmpty()) beforeSeeds
-            else seedTeamsWithAddedCharacters(beforeSeeds, after.ownedCharacterIds - state.ownedCharacterIds)
-            val profile = if (after == state) initialProfile else passProfile(after, exams, estimator, afterSeeds)
+            val addedCombatRoles = after.combatOwnedCharacterIds - initialCombatRoles
+            val onlyBlockedCollection = state.blockedPolicyActive && addedCombatRoles.isEmpty() &&
+                after.relicIds.none(HEADCOUNT_RELIC_IDS::contains) &&
+                after.copy(ownedCharacterIds = state.ownedCharacterIds, confirmedPts = state.confirmedPts,
+                    scoreRemainder = state.scoreRemainder) == state
+            val profile = if (after == state || onlyBlockedCollection) initialProfile else
+                passProfile(after, exams, estimator, seedTeamsWithAddedCharacters(beforeSeeds, addedCombatRoles))
             direct += scoreWeight * (after.confirmedPts - state.confirmedPts)
             shop += scoreWeight * (balance - initialShop)
             time += prob * (elapsed + (profile?.expectedTimeSec ?: 0.0))

@@ -110,11 +110,12 @@ internal class DesktopBattleModel(
         val alphaRupee: Int?,
         val reviveAvailable: Boolean,
         val enemyIds: List<Int>?,
+        val totalJoinedUnitCount: Int,
     ) {
         constructor(context: BattleValueContext) : this(
-            context.questId, context.area, context.difficulty, context.ownedUnits.sortedBy { it.unitId },
+            context.questId, context.area, context.difficulty, context.combatOwnedUnits.sortedBy { it.unitId },
             context.relicIds.toList(), context.markStacks.toList(), context.alphaRupee?.coerceIn(0, BATTLE_MODEL_GOLD_CAP), context.reviveAvailable,
-            context.enemyIds?.toList(),
+            context.enemyIds?.toList(), context.effectiveTotalJoinedUnitCount,
         )
     }
 

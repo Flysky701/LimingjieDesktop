@@ -105,6 +105,68 @@ class PathBPlannersWiringTest {
         assertTrue(alreadyOwned.characterId in roleIds.take(2))
     }
 
+    @Test fun bothRewardPickersFilterBeforeScoringAndKeepRecognitionGuards() {
+        val planner = LabyrinthRoleRewardChoicePlanner(profiles, LabyrinthRoleChoicePolicy(optimizer))
+        val cards = LabyrinthRoleRewardChoicePlanner.SLOT_IDS.zip(listOf("1006", "1007", "1008")).map { (slot, id) ->
+            LabyrinthCharacterMatch(slot, id, id, confidence = .9, screenRect = rect, trusted = true)
+        }
+        val visible = cards.map {
+            LabyrinthBattleCharacterMatch(it.slotId, it.characterId, it.displayName, null, .9, rect, selected = false)
+        }
+        val calls = mutableListOf<Set<String>>()
+        val pathB = planning.copy(blockedCharacterIds = setOf("1008"), passEstimator = BattlePassEstimator { state, _ ->
+            assertEquals(setOf("1006", "1008"), state.canonicalBlockedCharacterIds)
+            calls += state.ownedCharacterIds
+            PassEstimate(.5, 1.0)
+        })
+        for (context in listOf(null, pathB)) {
+            val explicit = if (context == null) setOf("1006", "1008") else setOf("1006")
+            val three = planner.decide(cards, owned, rules, 1920, 1080, context, explicit)
+            val free = planner.decideFreeVisibleRole(visible, owned, rules, context, preferredCharacterId = "1006",
+                blockedCharacterIds = explicit)
+            for (choice in listOf(three, free)) {
+                val selected = choice as LabyrinthRoleRewardChoiceDecision.Select
+                assertEquals("1007", selected.characterId)
+                assertTrue(!selected.chosenCandidateBlocked && !selected.allConfidentCandidatesBlocked)
+            }
+        }
+        assertEquals(listOf(owned, owned + "1007", owned, owned + "1007"), calls)
+        fun unsafe(matches: List<LabyrinthCharacterMatch>) =
+            planner.decide(matches, owned, rules, 1920, 1080, blockedCharacterIds = profiles.keys) is LabyrinthRoleRewardChoiceDecision.Wait
+        assertTrue(unsafe(cards + cards.first()))
+        assertTrue(unsafe(cards.dropLast(1) + cards.last().copy(characterId = cards.first().characterId)))
+        assertTrue(unsafe(cards.mapIndexed { i, card -> if (i < 2) card.copy(trusted = false) else card }))
+    }
+
+    @Test fun allBlockedCardsWithoutProfilesUseStablePositionsAndReportHeadcountSeparately() {
+        val planner = LabyrinthRoleRewardChoicePlanner(emptyMap(), LabyrinthRoleChoicePolicy(optimizer))
+        val cards = LabyrinthRoleRewardChoicePlanner.SLOT_IDS.zip(listOf("1807", "1007", "1008")).map { (slot, id) ->
+            LabyrinthCharacterMatch(slot, id, id, confidence = .9, screenRect = rect, trusted = true)
+        }
+        val visible = cards.mapIndexed { i, card ->
+            LabyrinthBattleCharacterMatch(card.slotId, card.characterId, card.displayName, null, .9,
+                rect.copy(left = rect.left + i * rect.width), selected = false)
+        }
+        val blocked = setOf("1183", "1007", "1008")
+        val pathB = planning.copy(observedRelicIds = setOf(50010), passEstimator = BattlePassEstimator { state, _ ->
+            assertEquals(owned, state.combatOwnedCharacterIds)
+            PassEstimate(state.ownedCharacterIds.size / 10.0, 1.0)
+        })
+        for (context in listOf(null, pathB)) {
+            val three = planner.decide(cards.reversed(), owned, rules, 1920, 1080, context, blocked)
+            val free = planner.decideFreeVisibleRole(visible.reversed(), owned, rules, context, blockedCharacterIds = blocked)
+            for (choice in listOf(three, free)) {
+                val selected = choice as LabyrinthRoleRewardChoiceDecision.Select
+                assertEquals("1807", selected.characterId)
+                assertTrue(selected.actionSafe && selected.allConfidentCandidatesBlocked && selected.chosenCandidateBlocked)
+                if (context != null) {
+                    val reason = selected.explanation.first()
+                    assertTrue(reason, "收集 +" in reason && "战力 +0.0" in reason && "人数遗物（50001/50010）+" in reason)
+                }
+            }
+        }
+    }
+
     @Test fun relicModelRespectsCapstoneAndFallsBackWhenUnavailable() {
         val policy = LabyrinthRelicChoicePolicy()
         val baseline = relic("41001", "加速", "3")
