@@ -1,5 +1,8 @@
 package com.landosol.toolbox.protocol.bilibili
 
+import com.landosol.toolbox.core.logging.AppLogger
+import com.landosol.toolbox.labyrinth.AccountRosterSyncResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -10,6 +13,8 @@ class BilibiliNativeLoginCoordinator(
     /** 每个服务器一个游戏服网关：B 服与渠道服的网关、资源密钥和 PLATFORM-ID 各不相同。 */
     private val gameGatewayFor: (GameServer) -> BilibiliGameGateway,
     private val gameSessionRegistry: GameSessionRegistry,
+    private val onLoginSucceeded: suspend (accountId: Long, profile: GameAccountProfile, rosterSync: AccountRosterSyncResult?) -> Unit =
+        { _, _, _ -> },
 ) {
     // B 服 SDK 依赖按需求值：只有渠道服账号时绝不触发，否则会查询本机未安装的国服包。
     private val sdkCoordinatorLazy = lazy(sdkCoordinatorProvider)
@@ -129,7 +134,16 @@ class BilibiliNativeLoginCoordinator(
     ): NativeLoginResult = when (result) {
         is GameLoginResult.Success -> {
             gameSessionRegistry.save(material.accountId, result.session)
-            NativeLoginResult.Success(result.profile)
+            try {
+                onLoginSucceeded(material.accountId, result.profile, result.rosterSync)
+            } catch (failure: Throwable) {
+                if (failure is CancellationException || failure is Error) throw failure
+                AppLogger.w(
+                    "BilibiliNativeLogin",
+                    "Login success callback failed accountId=${material.accountId} type=${failure.javaClass.simpleName}",
+                )
+            }
+            NativeLoginResult.Success(result.profile, result.rosterSync)
         }
         GameLoginResult.RiskRequired -> requestGameCaptcha(material, session)
         is GameLoginResult.SessionRejected -> failure(LoginFailureKind.Rejected, result.message, material, session)

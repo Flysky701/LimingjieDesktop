@@ -1,5 +1,7 @@
 package com.landosol.toolbox.protocol.bilibili
 
+import com.landosol.toolbox.labyrinth.AccountRosterSyncResult
+
 data class GameAccountProfile(
     val viewerId: Long,
     val userName: String,
@@ -11,6 +13,7 @@ sealed interface GameLoginResult {
     data class Success(
         val profile: GameAccountProfile,
         val session: BilibiliGameSession,
+        val rosterSync: AccountRosterSyncResult? = null,
     ) : GameLoginResult
     data object RiskRequired : GameLoginResult
     data class SessionRejected(val message: String) : GameLoginResult
@@ -77,10 +80,16 @@ interface BilibiliGameGateway {
         deviceSeed: String,
         captcha: CaptchaSolution? = null,
     ): GameLoginResult
+
+    suspend fun fetchAccountRoster(session: BilibiliGameSession): AccountRosterSyncResult =
+        fetchAccountRosterFromSession(session)
 }
 
 sealed interface NativeLoginResult {
-    data class Success(val profile: GameAccountProfile) : NativeLoginResult
+    data class Success(
+        val profile: GameAccountProfile,
+        val rosterSync: AccountRosterSyncResult? = null,
+    ) : NativeLoginResult
     data class CaptchaRequired(val challenge: CaptchaChallenge) : NativeLoginResult
     data class Failure(val kind: LoginFailureKind, val message: String) : NativeLoginResult
 }

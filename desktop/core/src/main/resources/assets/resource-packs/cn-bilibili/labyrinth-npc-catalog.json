@@ -1,0 +1,2504 @@
+{
+  "schemaVersion": 1,
+  "sourceDbVersion": "202612111840",
+  "enhanceTemplates": [
+    {
+      "enhanceId": 1001,
+      "unitLevel": 320,
+      "promotionLevel": 34,
+      "rarity": 3,
+      "uniqueEquipmentLevel1": 30,
+      "uniqueEquipmentLevel2": 0
+    },
+    {
+      "enhanceId": 1002,
+      "unitLevel": 320,
+      "promotionLevel": 34,
+      "rarity": 6,
+      "uniqueEquipmentLevel1": 30,
+      "uniqueEquipmentLevel2": 0
+    }
+  ],
+  "units": [
+    {
+      "characterId": "1001",
+      "unitId": 100101,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1002",
+      "unitId": 100201,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1003",
+      "unitId": 100301,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1004",
+      "unitId": 100401,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1005",
+      "unitId": 100501,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1006",
+      "unitId": 100601,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1007",
+      "unitId": 100701,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1008",
+      "unitId": 100801,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1009",
+      "unitId": 100901,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1010",
+      "unitId": 101001,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1011",
+      "unitId": 101101,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1012",
+      "unitId": 101201,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1013",
+      "unitId": 101301,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1014",
+      "unitId": 101401,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1015",
+      "unitId": 101501,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1016",
+      "unitId": 101601,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1017",
+      "unitId": 101701,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1018",
+      "unitId": 101801,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1020",
+      "unitId": 102001,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1021",
+      "unitId": 102101,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1022",
+      "unitId": 102201,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1023",
+      "unitId": 102301,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1025",
+      "unitId": 102501,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1026",
+      "unitId": 102601,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1027",
+      "unitId": 102701,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1028",
+      "unitId": 102801,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1029",
+      "unitId": 102901,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1030",
+      "unitId": 103001,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1031",
+      "unitId": 103101,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1032",
+      "unitId": 103201,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1033",
+      "unitId": 103301,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1034",
+      "unitId": 103401,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1036",
+      "unitId": 103601,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1037",
+      "unitId": 103701,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1038",
+      "unitId": 103801,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1040",
+      "unitId": 104001,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1042",
+      "unitId": 104201,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1043",
+      "unitId": 104301,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1044",
+      "unitId": 104401,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1045",
+      "unitId": 104501,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1046",
+      "unitId": 104601,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1047",
+      "unitId": 104701,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1048",
+      "unitId": 104801,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1049",
+      "unitId": 104901,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1050",
+      "unitId": 105001,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1051",
+      "unitId": 105101,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1052",
+      "unitId": 105201,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1053",
+      "unitId": 105301,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1054",
+      "unitId": 105401,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1055",
+      "unitId": 105501,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1056",
+      "unitId": 105601,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1057",
+      "unitId": 105701,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1058",
+      "unitId": 105801,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1059",
+      "unitId": 105901,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1060",
+      "unitId": 106001,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1061",
+      "unitId": 106101,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1063",
+      "unitId": 106301,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1064",
+      "unitId": 106401,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1065",
+      "unitId": 106501,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1066",
+      "unitId": 106601,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1067",
+      "unitId": 106701,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1068",
+      "unitId": 106801,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1069",
+      "unitId": 106901,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1070",
+      "unitId": 107001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1071",
+      "unitId": 107101,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1075",
+      "unitId": 107501,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1076",
+      "unitId": 107601,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1077",
+      "unitId": 107701,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1078",
+      "unitId": 107801,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1079",
+      "unitId": 107901,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1080",
+      "unitId": 108001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1081",
+      "unitId": 108101,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1082",
+      "unitId": 108201,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1083",
+      "unitId": 108301,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1084",
+      "unitId": 108401,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1085",
+      "unitId": 108501,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1086",
+      "unitId": 108601,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1087",
+      "unitId": 108701,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1088",
+      "unitId": 108801,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1089",
+      "unitId": 108901,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1090",
+      "unitId": 109001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1091",
+      "unitId": 109101,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1092",
+      "unitId": 109201,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1093",
+      "unitId": 109301,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1094",
+      "unitId": 109401,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1095",
+      "unitId": 109501,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1096",
+      "unitId": 109601,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1100",
+      "unitId": 110001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1101",
+      "unitId": 110101,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1103",
+      "unitId": 110301,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1104",
+      "unitId": 110401,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1105",
+      "unitId": 110501,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1106",
+      "unitId": 110601,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1107",
+      "unitId": 110701,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1108",
+      "unitId": 110801,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1109",
+      "unitId": 110901,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1110",
+      "unitId": 111001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1111",
+      "unitId": 111101,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1112",
+      "unitId": 111201,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1113",
+      "unitId": 111301,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1114",
+      "unitId": 111401,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1115",
+      "unitId": 111501,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1116",
+      "unitId": 111601,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1117",
+      "unitId": 111701,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1118",
+      "unitId": 111801,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1119",
+      "unitId": 111901,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1120",
+      "unitId": 112001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1121",
+      "unitId": 112101,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1122",
+      "unitId": 112201,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1123",
+      "unitId": 112301,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1127",
+      "unitId": 112701,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1128",
+      "unitId": 112801,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1129",
+      "unitId": 112901,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1130",
+      "unitId": 113001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1131",
+      "unitId": 113101,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1132",
+      "unitId": 113201,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1133",
+      "unitId": 113301,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1134",
+      "unitId": 113401,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1135",
+      "unitId": 113501,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1136",
+      "unitId": 113601,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1137",
+      "unitId": 113701,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1138",
+      "unitId": 113801,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1139",
+      "unitId": 113901,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1140",
+      "unitId": 114001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1141",
+      "unitId": 114101,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1142",
+      "unitId": 114201,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1143",
+      "unitId": 114301,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1144",
+      "unitId": 114401,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1145",
+      "unitId": 114501,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1146",
+      "unitId": 114601,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1147",
+      "unitId": 114701,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1150",
+      "unitId": 115001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1155",
+      "unitId": 115501,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1156",
+      "unitId": 115601,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1157",
+      "unitId": 115701,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1158",
+      "unitId": 115801,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1159",
+      "unitId": 115901,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1160",
+      "unitId": 116001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1162",
+      "unitId": 116201,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1163",
+      "unitId": 116301,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1164",
+      "unitId": 116401,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1165",
+      "unitId": 116501,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1166",
+      "unitId": 116601,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1167",
+      "unitId": 116701,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1168",
+      "unitId": 116801,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1169",
+      "unitId": 116901,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1170",
+      "unitId": 117001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1171",
+      "unitId": 117101,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": true
+    },
+    {
+      "characterId": "1172",
+      "unitId": 117201,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1173",
+      "unitId": 117301,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1174",
+      "unitId": 117401,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1175",
+      "unitId": 117501,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1176",
+      "unitId": 117601,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1177",
+      "unitId": 117701,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1178",
+      "unitId": 117801,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1179",
+      "unitId": 117901,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1180",
+      "unitId": 118001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1181",
+      "unitId": 118101,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1182",
+      "unitId": 118201,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1185",
+      "unitId": 118501,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1186",
+      "unitId": 118601,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1190",
+      "unitId": 119001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1191",
+      "unitId": 119101,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1192",
+      "unitId": 119201,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1193",
+      "unitId": 119301,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1199",
+      "unitId": 119901,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1200",
+      "unitId": 120001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1207",
+      "unitId": 120701,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1208",
+      "unitId": 120801,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1209",
+      "unitId": 120901,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1210",
+      "unitId": 121001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1211",
+      "unitId": 121101,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1212",
+      "unitId": 121201,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1213",
+      "unitId": 121301,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1214",
+      "unitId": 121401,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1215",
+      "unitId": 121501,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1216",
+      "unitId": 121601,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1219",
+      "unitId": 121901,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1220",
+      "unitId": 122001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1221",
+      "unitId": 122101,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1222",
+      "unitId": 122201,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1223",
+      "unitId": 122301,
+      "enhanceId": 1002,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1224",
+      "unitId": 122401,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1225",
+      "unitId": 122501,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1226",
+      "unitId": 122601,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1227",
+      "unitId": 122701,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1228",
+      "unitId": 122801,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1229",
+      "unitId": 122901,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1230",
+      "unitId": 123001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1231",
+      "unitId": 123101,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1232",
+      "unitId": 123201,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1233",
+      "unitId": 123301,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1235",
+      "unitId": 123501,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1236",
+      "unitId": 123601,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1237",
+      "unitId": 123701,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1238",
+      "unitId": 123801,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1239",
+      "unitId": 123901,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1240",
+      "unitId": 124001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1241",
+      "unitId": 124101,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1242",
+      "unitId": 124201,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1245",
+      "unitId": 124501,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1246",
+      "unitId": 124601,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1247",
+      "unitId": 124701,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1248",
+      "unitId": 124801,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1249",
+      "unitId": 124901,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1250",
+      "unitId": 125001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1251",
+      "unitId": 125101,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1252",
+      "unitId": 125201,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1253",
+      "unitId": 125301,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1254",
+      "unitId": 125401,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1255",
+      "unitId": 125501,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1256",
+      "unitId": 125601,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1257",
+      "unitId": 125701,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1258",
+      "unitId": 125801,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1260",
+      "unitId": 126001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1261",
+      "unitId": 126101,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1262",
+      "unitId": 126201,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1263",
+      "unitId": 126301,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1264",
+      "unitId": 126401,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1265",
+      "unitId": 126501,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1266",
+      "unitId": 126601,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1267",
+      "unitId": 126701,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1268",
+      "unitId": 126801,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1269",
+      "unitId": 126901,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1270",
+      "unitId": 127001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1271",
+      "unitId": 127101,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1272",
+      "unitId": 127201,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1273",
+      "unitId": 127301,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1275",
+      "unitId": 127501,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1276",
+      "unitId": 127601,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1277",
+      "unitId": 127701,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1278",
+      "unitId": 127801,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1279",
+      "unitId": 127901,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1280",
+      "unitId": 128001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1283",
+      "unitId": 128301,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1284",
+      "unitId": 128401,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1285",
+      "unitId": 128501,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1287",
+      "unitId": 128701,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1288",
+      "unitId": 128801,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1289",
+      "unitId": 128901,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1290",
+      "unitId": 129001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1293",
+      "unitId": 129301,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1294",
+      "unitId": 129401,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1295",
+      "unitId": 129501,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1296",
+      "unitId": 129601,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1297",
+      "unitId": 129701,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1298",
+      "unitId": 129801,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1299",
+      "unitId": 129901,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1300",
+      "unitId": 130001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1301",
+      "unitId": 130101,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1302",
+      "unitId": 130201,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1307",
+      "unitId": 130701,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1308",
+      "unitId": 130801,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1309",
+      "unitId": 130901,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1310",
+      "unitId": 131001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1311",
+      "unitId": 131101,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1312",
+      "unitId": 131201,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1316",
+      "unitId": 131601,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1317",
+      "unitId": 131701,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1318",
+      "unitId": 131801,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1322",
+      "unitId": 132201,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1323",
+      "unitId": 132301,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1324",
+      "unitId": 132401,
+      "enhanceId": 1001,
+      "startTime": "2026/7/9 11:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1325",
+      "unitId": 132501,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1328",
+      "unitId": 132801,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1329",
+      "unitId": 132901,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1330",
+      "unitId": 133001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1331",
+      "unitId": 133101,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1332",
+      "unitId": 133201,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1335",
+      "unitId": 133501,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1336",
+      "unitId": 133601,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1337",
+      "unitId": 133701,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1338",
+      "unitId": 133801,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1339",
+      "unitId": 133901,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1340",
+      "unitId": 134001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1343",
+      "unitId": 134301,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1344",
+      "unitId": 134401,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1345",
+      "unitId": 134501,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1346",
+      "unitId": 134601,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1347",
+      "unitId": 134701,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1348",
+      "unitId": 134801,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1349",
+      "unitId": 134901,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1350",
+      "unitId": 135001,
+      "enhanceId": 1001,
+      "startTime": "2025/6/30 12:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1351",
+      "unitId": 135101,
+      "enhanceId": 1001,
+      "startTime": "2025/7/10 12:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1352",
+      "unitId": 135201,
+      "enhanceId": 1001,
+      "startTime": "2025/7/23 12:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1353",
+      "unitId": 135301,
+      "enhanceId": 1001,
+      "startTime": "2025/7/31 12:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1354",
+      "unitId": 135401,
+      "enhanceId": 1001,
+      "startTime": "2026/8/9 11:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1355",
+      "unitId": 135501,
+      "enhanceId": 1001,
+      "startTime": "2025/8/31 12:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1356",
+      "unitId": 135601,
+      "enhanceId": 1001,
+      "startTime": "2025/9/8 12:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1357",
+      "unitId": 135701,
+      "enhanceId": 1001,
+      "startTime": "2025/9/16 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1358",
+      "unitId": 135801,
+      "enhanceId": 1001,
+      "startTime": "2025/9/30 12:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1359",
+      "unitId": 135901,
+      "enhanceId": 1001,
+      "startTime": "2026/10/9 11:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1360",
+      "unitId": 136001,
+      "enhanceId": 1001,
+      "startTime": "2025/10/31 12:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1362",
+      "unitId": 136201,
+      "enhanceId": 1001,
+      "startTime": "2025/11/14 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1363",
+      "unitId": 136301,
+      "enhanceId": 1001,
+      "startTime": "2026/12/14 11:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1364",
+      "unitId": 136401,
+      "enhanceId": 1001,
+      "startTime": "2026/11/30 11:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1371",
+      "unitId": 137101,
+      "enhanceId": 1001,
+      "startTime": "2025/8/15 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1374",
+      "unitId": 137401,
+      "enhanceId": 1001,
+      "startTime": "2025/11/03 12:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1801",
+      "unitId": 180101,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1802",
+      "unitId": 180201,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1803",
+      "unitId": 180301,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1804",
+      "unitId": 180401,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1805",
+      "unitId": 180501,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1806",
+      "unitId": 180601,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1807",
+      "unitId": 180701,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1808",
+      "unitId": 180801,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1809",
+      "unitId": 180901,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": true,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1810",
+      "unitId": 181001,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1811",
+      "unitId": 181101,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    },
+    {
+      "characterId": "1812",
+      "unitId": 181201,
+      "enhanceId": 1001,
+      "startTime": "2015/4/1 15:00:00",
+      "hasUniqueEquip1": false,
+      "hasUniqueEquip2": false
+    }
+  ]
+}

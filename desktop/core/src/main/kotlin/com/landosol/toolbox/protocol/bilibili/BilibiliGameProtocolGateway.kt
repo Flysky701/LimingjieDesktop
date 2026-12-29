@@ -1,6 +1,11 @@
 package com.landosol.toolbox.protocol.bilibili
 
 import com.landosol.toolbox.core.logging.AppLogger
+import com.landosol.toolbox.labyrinth.AccountRosterSyncResult
+import com.landosol.toolbox.labyrinth.AccountRosterSyncStatus
+import com.landosol.toolbox.labyrinth.LabyrinthNpcCatalog
+import com.landosol.toolbox.labyrinth.LabyrinthNpcCatalogLoader
+import com.landosol.toolbox.labyrinth.parseLoadIndexAccountRoster
 import java.io.IOException
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -36,6 +41,8 @@ class BilibiliGameProtocolGateway(
     private val crypto: GameProtocolCrypto = GameProtocolCrypto(),
     private val json: Json = Json { ignoreUnknownKeys = true },
     private val campaignRandom: SecureRandom = SecureRandom(),
+    private val npcCatalogProvider: () -> LabyrinthNpcCatalog = { LabyrinthNpcCatalogLoader.loadBundled() },
+    private val nowEpochMs: () -> Long = System::currentTimeMillis,
 ) : BilibiliGameGateway {
     override suspend fun loginAndLoadProfile(
         sdkSession: SdkSession,
@@ -93,7 +100,8 @@ class BilibiliGameProtocolGateway(
             val userName = user.string("user_name").orEmpty().ifBlank { "未命名玩家" }
             val teamLevel = user.long("team_level")?.toInt() ?: 0
             val accountProfile = GameAccountProfile(viewerId, userName, teamLevel, profile.appVersion)
-            GameLoginResult.Success(accountProfile, ProtocolSession(state, accountProfile))
+            val rosterSync = parseAccountRosterSafely(load, viewerId, npcCatalogProvider, nowEpochMs)
+            GameLoginResult.Success(accountProfile, ProtocolSession(state, accountProfile), rosterSync)
         } catch (failure: GameApiFailure) {
             val message = failure.message.orEmpty().ifBlank { "游戏服拒绝请求" }.take(MAX_MESSAGE_LENGTH)
             when {
@@ -110,6 +118,9 @@ class BilibiliGameProtocolGateway(
             )
         }
     }
+
+    override suspend fun fetchAccountRoster(session: BilibiliGameSession): AccountRosterSyncResult =
+        fetchAccountRosterFromSession(session, npcCatalogProvider, nowEpochMs)
 
     private fun discoverServer(state: ClientState) {
         val envelope = plainRequest(state, "source_ini/index?format=json", Stage.SERVER_DISCOVERY)
@@ -326,6 +337,38 @@ class BilibiliGameProtocolGateway(
         const val MAX_MESSAGE_LENGTH = 200
         const val MAX_NETWORK_DETAIL_LENGTH = 80
     }
+}
+
+suspend fun fetchAccountRosterFromSession(
+    session: BilibiliGameSession,
+    catalogProvider: () -> LabyrinthNpcCatalog = { LabyrinthNpcCatalogLoader.loadBundled() },
+    nowEpochMs: () -> Long = System::currentTimeMillis,
+): AccountRosterSyncResult = try {
+    when (val response = session.request("load/index", linkedMapOf("carrier" to "OPPO"))) {
+        is GameSessionResult.Success ->
+            parseAccountRosterSafely(response.data.toMap(), session.profile.viewerId, catalogProvider, nowEpochMs)
+        is GameSessionResult.Rejected, is GameSessionResult.NetworkFailure, is GameSessionResult.ProtocolFailure ->
+            AccountRosterSyncResult(AccountRosterSyncStatus.REQUEST_FAILED, message = "角色列表请求失败")
+    }
+} catch (failure: Throwable) {
+    if (failure is CancellationException || failure is Error) throw failure
+    AccountRosterSyncResult(AccountRosterSyncStatus.REQUEST_FAILED, message = "角色列表请求失败")
+}
+
+private fun parseAccountRosterSafely(
+    load: Map<Any?, Any?>,
+    viewerId: Long,
+    catalogProvider: () -> LabyrinthNpcCatalog,
+    nowEpochMs: () -> Long,
+): AccountRosterSyncResult = try {
+    if (load.containsKey("unit_list")) {
+        parseLoadIndexAccountRoster(load, catalogProvider(), viewerId, nowEpochMs())
+    } else {
+        AccountRosterSyncResult(AccountRosterSyncStatus.ABSENT)
+    }
+} catch (failure: Throwable) {
+    if (failure is CancellationException || failure is Error) throw failure
+    AccountRosterSyncResult(AccountRosterSyncStatus.EMPTY_OR_MALFORMED, message = "角色列表无法解析")
 }
 
 @Suppress("UNCHECKED_CAST")
