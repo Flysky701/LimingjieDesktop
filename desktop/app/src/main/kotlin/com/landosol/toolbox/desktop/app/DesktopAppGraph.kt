@@ -1101,6 +1101,7 @@ class DesktopAppGraph(
                 requestGameLaunch(target)
             },
             fastCaptureActive = ::isFastCaptureActive,
+            accountBlockPolicyProvider = ::currentAccountRoleBlockPolicy,
         ).also { diagnosticsRecorder.attachKernelEventSource(it.kernelRuntime.log) }
     }
 
