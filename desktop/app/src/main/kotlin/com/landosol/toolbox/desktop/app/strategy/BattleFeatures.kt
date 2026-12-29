@@ -43,12 +43,12 @@ internal class BattleFeaturizer(
     private fun sortedTeam(candidate: List<Int>) = candidate.filterNot { it == 0 }.distinct().sortedWith(positions).take(5)
 
     fun row(context: BattleValueContext, candidate: List<Int>): Map<String, BattleFeature> {
-        val owned = context.combatOwnedUnits.map { it.unitId }
+        val combatOwned = context.combatOwnedUnits.map { it.unitId }
         val eligible = if (context.blockedCharacterIds.isEmpty() && context.totalJoinedUnitCount == null) candidate
-            else candidate.filter { it in owned }
+            else candidate.filter { id -> context.ownedUnits.any { it.unitId == id } }
         val team = sortedTeam(eligible)
         require(team.size <= rosterLength) { "Team exceeds model roster capacity" }
-        val roster = (team + owned.filterNot { it in team }.sortedWith(positions)).pad(rosterLength)
+        val roster = (team + combatOwned.filterNot { it in team }.sortedWith(positions)).pad(rosterLength)
         val contextFeatures = contextFeatures(context, roster)
         return contextFeatures.inputs + teamFeatures(contextFeatures, team)
     }

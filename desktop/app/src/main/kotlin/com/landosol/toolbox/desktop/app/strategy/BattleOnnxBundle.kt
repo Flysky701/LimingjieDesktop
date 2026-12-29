@@ -391,13 +391,27 @@ internal class BattleOnnxBundle private constructor(
                     fastTeams += team
                 }
             }
-            val scores = if (fastTeams.isEmpty()) emptyList() else scoreBatchFast(encoded, fastTeams, shrink)
-            var fastIndex = 0
-            teams.mapIndexed { index, team ->
-                val raw = if (isFast[index]) scores[fastIndex++] else {
-                    val shrinkFallback = shrink && fastTeams.isEmpty() && index == teams.lastIndex
-                    predict(listOf(features.row(context, team)), shrinkAfter = shrinkFallback).single()
+            val fastScores = if (fastTeams.isEmpty()) emptyList() else scoreBatchFast(encoded, fastTeams, shrink)
+            val fallbackScores = if (fastTeams.size == teams.size) emptyList() else {
+                val fallbackRows = buildList(teams.size - fastTeams.size) {
+                    for (index in teams.indices) {
+                        if (!isFast[index]) add(features.row(context, teams[index]))
+                    }
                 }
+                val shrinkFallback = shrink && fastTeams.isEmpty()
+                if (context.blockedCharacterIds.isEmpty() && context.totalJoinedUnitCount == null) {
+                    // Keep the legacy ONNX batch shape as well as the legacy row features.
+                    fallbackRows.mapIndexed { index, row ->
+                        predict(listOf(row), shrinkAfter = shrinkFallback && index == fallbackRows.lastIndex).single()
+                    }
+                } else {
+                    predict(fallbackRows, shrinkAfter = shrinkFallback)
+                }
+            }
+            var fastIndex = 0
+            var fallbackIndex = 0
+            teams.mapIndexed { index, _ ->
+                val raw = if (isFast[index]) fastScores[fastIndex++] else fallbackScores[fallbackIndex++]
                 calibrate(raw, context.questId)
             }.also { if (shrink) lastScoreShrinkAt = System.nanoTime() }
         }

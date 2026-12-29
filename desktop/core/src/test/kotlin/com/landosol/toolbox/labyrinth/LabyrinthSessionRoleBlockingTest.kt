@@ -203,6 +203,50 @@ class LabyrinthSessionRoleBlockingTest {
         } finally { host.stop() }
     }
 
+    @Test fun `empty boss tabs confirm under both policies while empty tab one needs an empty policy`() = runBlocking {
+        val host = session({ LabyrinthAccountBlockPolicy.EMPTY })
+        try {
+            val first = ids.take(5)
+            val second = ids.drop(5).take(5)
+            val emptyPolicy = LabyrinthAccountBlockPolicy(1, 1)
+            val blockingPolicy = LabyrinthAccountBlockPolicy(1, 2, setOf(ids.last()))
+            fun allowed(index: Int, members: List<String>, policy: LabyrinthAccountBlockPolicy) =
+                host.call("bossSubmissionMatchesPolicy", index, members, policy) as Boolean
+            assertTrue(allowed(1, emptyList(), emptyPolicy))
+            assertFalse(allowed(1, emptyList(), blockingPolicy))
+
+            @Suppress("UNCHECKED_CAST")
+            val confirmedTabs = host.field("confirmedBossTabs").get(host) as
+                MutableMap<Int, LabyrinthEntryRecognitionSession.ConfirmedBossTab>
+            @Suppress("UNCHECKED_CAST")
+            val signatures = host.field("currentBattleTeamSignatures").get(host) as MutableSet<String>
+            host.field("preparedBossFirstTeamIds").set(host, first)
+            val emptyPage = grid(emptyList()).copy(bossTeamTabs = List(3) { rect })
+            val modes = listOf(LabyrinthBossTeamMode.SINGLE_TEAM to 1, LabyrinthBossTeamMode.MULTI_TEAM to 1,
+                LabyrinthBossTeamMode.MULTI_TEAM to 2)
+            for (policy in listOf(emptyPolicy, blockingPolicy)) for ((mode, target) in modes) {
+                host.field("bossTeamMode").set(host, mode)
+                host.field("bossMultiTeamTargetCount").set(host, target)
+                confirmedTabs.clear()
+                signatures.clear()
+                for ((index, team) in listOf(first, second).take(target).withIndex()) {
+                    confirmedTabs[index + 1] = LabyrinthEntryRecognitionSession.ConfirmedBossTab(policy, team)
+                    signatures += labyrinthBattleTeamSignature(team)
+                }
+                for (page in (target + 1)..3) {
+                    val observation = emptyPage.copy(bossTeamIndex = page)
+                    val step = requireNotNull(when (mode) {
+                        LabyrinthBossTeamMode.SINGLE_TEAM -> labyrinthBossSingleTeamExecutionStep(observation, first, rect)
+                        LabyrinthBossTeamMode.MULTI_TEAM -> labyrinthBossPartialMultiTeamExecutionStep(observation, target, rect)
+                    })
+                    assertTrue("$mode target $target page $page policy ${policy.revision}",
+                        allowed(page, step.confirmedTeamIds, policy))
+                    confirmedTabs[page] = LabyrinthEntryRecognitionSession.ConfirmedBossTab(policy, emptyList())
+                }
+            }
+        } finally { host.stop() }
+    }
+
     @Test fun `free picker relocates its blocked fallback when the last page has no eligible card`() =
         exerciseFreePicker(returnToFirstPage = true)
 

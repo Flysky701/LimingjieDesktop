@@ -9603,8 +9603,8 @@ class LabyrinthEntryRecognitionSession(
                 priorTeams.map(::labyrinthBattleTeamSignature) != synchronized(currentBattleTeamSignatures) { currentBattleTeamSignatures.toList() }))
             return false
         if (index > target) return ids.isEmpty()
-        if (ids.isEmpty()) return false
         if (policy.blockedCharacterIds.isEmpty()) return true
+        if (ids.isEmpty()) return false
         val constraint = battleAttemptRoster(committedBossCharacterIds(), policy).constraint
         return constraint.bossTeamCap(1, index) == 1 && constraint.isLegalTeam(ids)
     }
