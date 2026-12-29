@@ -16,9 +16,13 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.landosol.toolbox.desktop.app.control.ControlSessionUi
 import com.landosol.toolbox.desktop.app.ui.theme.DesktopCorners
+import com.landosol.toolbox.labyrinth.LabyrinthAccountBlockPolicy
+import com.landosol.toolbox.labyrinth.LabyrinthOpeningRosterBlockConflicts
 import com.landosol.toolbox.labyrinth.LabyrinthOpeningRosterCatalog
 import com.landosol.toolbox.labyrinth.LabyrinthRoleRatingItem
+import com.landosol.toolbox.labyrinth.evaluateOpeningRosterBlockConflicts
 import com.landosol.toolbox.labyrinth.openingRosterOverrideError
+import kotlinx.coroutines.CancellationException
 
 @Composable
 internal fun DesktopOpeningRosterEditor(
@@ -27,6 +31,8 @@ internal fun DesktopOpeningRosterEditor(
     onChange: (Int, List<List<String>>?) -> Unit,
     onClose: () -> Unit,
     backLabel: String = "返回全局规则",
+    previewAccountId: Long? = null,
+    onPreviewAccountChange: (Long?) -> Unit = {},
 ) {
     val catalog by graph.ux.catalog.collectAsState()
     val catalogById = remember(catalog) { catalog.associateBy { it.id } }
@@ -123,6 +129,8 @@ internal fun DesktopOpeningRosterEditor(
                     Message(it, tone = StatusTone.ERROR)
                 }
 
+                OpeningRosterConflictPreview(graph, rosters, previewAccountId, onPreviewAccountChange, selectedGuildId)
+
                 slots.forEachIndexed { slotIndex, candidates ->
                     Surface(
                         Modifier.fillMaxWidth(),
@@ -202,6 +210,117 @@ internal fun DesktopOpeningRosterEditor(
         )
     }
 }
+
+@Composable
+internal fun OpeningRosterConflictPreview(
+    graph: ControlSessionUi,
+    rosters: Map<Int, List<List<String>>>,
+    accountId: Long?,
+    onSelectAccount: (Long?) -> Unit,
+    guildId: Int? = null,
+) {
+    val context = LocalAccountRoleBlocking.current ?: return
+    val visible = LocalControlVisible.current
+    val accounts by graph.accounts.uiState.collectAsState()
+    val selected = accounts.accounts.firstOrNull { it.id == accountId }
+    var choosing by remember { mutableStateOf(false) }
+    Box {
+        OutlinedButton(
+            onClick = { choosing = true },
+            enabled = accounts.accounts.isNotEmpty(),
+            shape = MaterialTheme.shapes.small,
+        ) { Text("按账号预览开局冲突：${selected?.alias ?: "请选择账号"}") }
+        DropdownMenu(expanded = choosing && visible, onDismissRequest = { choosing = false }, modifier = Modifier.heightIn(max = 340.dp)) {
+            DropdownMenuItem(text = { Text("清除账号选择") }, enabled = selected != null, onClick = {
+                choosing = false
+                onSelectAccount(null)
+            })
+            accounts.accounts.forEach { account ->
+                DropdownMenuItem(text = { Text(account.alias) }, onClick = {
+                    choosing = false
+                    onSelectAccount(account.id)
+                })
+            }
+        }
+    }
+
+    val id = selected?.id ?: return
+    key(id) {
+        val workerSummaries = remember(context, id) { context.workerSummaries(id) }
+        val updates by workerSummaries.collectAsState(initial = emptyList())
+        val refresh = context.refreshCount(id)
+        var policy by remember { mutableStateOf<LabyrinthAccountBlockPolicy?>(null) }
+        var loadError by remember { mutableStateOf<String?>(null) }
+        LaunchedEffect(context, selected, visible, updates, refresh) {
+            if (!visible) return@LaunchedEffect
+            loadError = null
+            try {
+                policy = context.supervisor.loadAccountEffectiveRoleBlockPolicy(id)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                policy = null
+                loadError = "读取账号角色屏蔽设置失败：${failure.message ?: "请重试"}"
+            }
+        }
+
+        val effectivePolicy = policy
+        if (effectivePolicy == null) {
+            Text(loadError ?: "正在读取账号角色屏蔽设置…", color = Muted, style = MaterialTheme.typography.bodySmall)
+            if (loadError != null) TextButton(onClick = { context.refresh(id) }) { Text("重新读取") }
+        } else {
+            val catalog by graph.ux.catalog.collectAsState()
+            val names = remember(catalog) { catalog.associate { it.id to it.name } }
+            val warning = remember(guildId, rosters, effectivePolicy, names) {
+                openingRosterWarning(guildId, rosters, effectivePolicy, names)
+            }
+            Message(warning, tone = StatusTone.WARN)
+        }
+    }
+}
+
+private fun openingRosterWarning(
+    guildId: Int?,
+    rosters: Map<Int, List<List<String>>>,
+    policy: LabyrinthAccountBlockPolicy,
+    names: Map<String, String>,
+): String? {
+    val guilds = LabyrinthOpeningRosterCatalog.guilds.filter { guildId == null || it.guildId == guildId }
+    val lines = guilds.mapNotNull { guild ->
+        val conflict = evaluateOpeningRosterBlockConflicts(guild.guildId, rosters, policy.blockedCharacterIds, names)
+        if (conflict.slotConflicts.isEmpty() && conflict.blockedGrantedCharacters.isEmpty()) null
+        else if (guildId != null) conflict.describe()
+        else {
+            val exhausted = conflict.slotConflicts.count { it.allCandidatesBlocked }
+            val parts = buildList {
+                if (conflict.slotConflicts.isNotEmpty()) add("${conflict.slotConflicts.size} 个槽位命中")
+                if (exhausted > 0) add("$exhausted 个槽位无未屏蔽候选")
+                if (conflict.blockedGrantedCharacters.isNotEmpty()) {
+                    add("公会附赠命中 ${conflict.blockedGrantedCharacters.joinToString("、") { it.displayName }}")
+                }
+            }
+            "${guild.guildName}：${parts.joinToString("，")}"
+        }
+    }
+    return lines.takeIf { it.isNotEmpty() }?.joinToString("\n", prefix = "该账号的角色屏蔽设置与开局阵容有冲突\n")
+}
+
+private fun LabyrinthOpeningRosterBlockConflicts.describe(): String = buildList {
+    slotConflicts.forEach { slot ->
+        val hits = slot.blockedCandidates.joinToString("、") {
+            "${if (it.isPrimary) "首选" else "候补"} ${it.displayName}"
+        }
+        val remaining = when {
+            slot.allCandidatesBlocked -> "无未屏蔽候选"
+            slot.hasUnblockedFallback -> "剩余 ${slot.remainingCandidateCount} 个未屏蔽候选，仍有候补"
+            else -> "只剩首选未屏蔽"
+        }
+        add("${slot.slotLabel}：$hits · $remaining")
+    }
+    if (blockedGrantedCharacters.isNotEmpty()) {
+        add("公会附赠命中：${blockedGrantedCharacters.joinToString("、") { it.displayName }}")
+    }
+}.joinToString("\n")
 
 @Composable
 private fun OpeningCandidatePickerDialog(

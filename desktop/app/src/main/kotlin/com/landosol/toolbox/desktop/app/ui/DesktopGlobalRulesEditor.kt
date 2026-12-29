@@ -37,6 +37,7 @@ internal fun DesktopGlobalRulesEditor(
     var draft by remember(saved) { mutableStateOf(saved) }
     var group by remember { mutableStateOf(GlobalRuleGroup.OPENING) }
     var editingOpeningRoster by remember { mutableStateOf(false) }
+    var previewAccountId by remember { mutableStateOf<Long?>(null) }
     var confirmReset by remember { mutableStateOf(false) }
     var pendingExit by remember { mutableStateOf<(() -> Unit)?>(null) }
 
@@ -64,6 +65,8 @@ internal fun DesktopGlobalRulesEditor(
             },
             onClose = { editingOpeningRoster = false },
             backLabel = "返回全局规则",
+            previewAccountId = previewAccountId,
+            onPreviewAccountChange = { previewAccountId = it },
         )
     } else {
         Column(Modifier.fillMaxSize()) {
@@ -122,6 +125,7 @@ internal fun DesktopGlobalRulesEditor(
                                 Text(desktopOpeningRosterSummary(draft.openingRosters), style = MaterialTheme.typography.bodyMedium)
                                 Text("为每个公会自定义 3 个槽位的候选角色顺序；所有「普通规则」方案与 NN / Path B 共用，公会附赠角色由游戏决定。", style = MaterialTheme.typography.bodySmall, color = Muted)
                                 draft.openingRosterError()?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                                OpeningRosterConflictPreview(graph, draft.openingRosters, previewAccountId, { previewAccountId = it })
                                 DesktopTooltip("查看或修改各公会开局 3 槽候选角色顺序。已内置 10 公会常用高分阵容，新手无需修改。") {
                                     OutlinedButton(onClick = { editingOpeningRoster = true }, enabled = !saving, shape = MaterialTheme.shapes.small) {
                                         Text("编辑开局角色")

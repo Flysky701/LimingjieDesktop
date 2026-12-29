@@ -101,6 +101,7 @@ internal fun RunConsole(
         Row(Modifier.fillMaxSize().padding(if (compact) 12.dp else 14.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Message(actions.message, onDismiss = { actions.message = null })
+                LocalBoundRunAccountId.current?.let { AccountRoleBlockBrief(graph.port, it) }
                 if (!s.busy) {
                     RunTaskSetup(
                         configuration, selected, select, setup, standaloneGuild, selectGuild,
@@ -376,6 +377,21 @@ internal fun RunConsole(
             }
         }
     }
+}
+
+@Composable
+private fun AccountRoleBlockBrief(port: ControlSessionPort, accountId: Long) {
+    val summaries = remember(port) { port.snapshots.roleBlockSummaries() }
+    val latest by summaries.collectAsState(initial = ControlSnapshot(port.snapshots.value).accountRoleBlockSummary)
+    val summary = latest?.takeIf { it.accountId == accountId }
+    val label = when {
+        summary?.reverificationRequired == true -> "角色屏蔽：凭证变更待重新同步"
+        summary?.lastSuccessfulSyncAtEpochMs != null ->
+            "角色屏蔽：生效 ${summary.effectiveBlockedCount} 人（已同步 ${summary.ownedCount} 人）"
+        else -> "角色屏蔽：尚未同步练度" +
+            (summary?.effectiveBlockedCount?.takeIf { it > 0 }?.let { " · 生效 $it 人" } ?: "")
+    }
+    StatusBadge(label, tone = if (summary?.reverificationRequired == true) StatusTone.WARN else StatusTone.NEUTRAL)
 }
 
 @OptIn(ExperimentalLayoutApi::class)

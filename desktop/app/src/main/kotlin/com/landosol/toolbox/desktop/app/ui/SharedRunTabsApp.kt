@@ -34,8 +34,10 @@ fun SharedRunTabsApp(
     hostWindow: java.awt.Window? = null,
     error: String? = null,
     windowVisible: Boolean = true,
+    accountRoleSupervisor: SharedSupervisorModel? = null,
 ) {
     val global = remember(globalSession) { ControlSessionUi(globalSession) }
+    val accountRoleBlocking = remember(accountRoleSupervisor) { accountRoleSupervisor?.let(::AccountRoleBlockingUi) }
     DisposableEffect(global) { onDispose { global.close() } }
     val preferences by global.ux.preferences.state.collectAsState()
     val settings by global.settings.state.collectAsState()
@@ -265,6 +267,7 @@ fun SharedRunTabsApp(
                                                 CompositionLocalProvider(
                                                     LocalControlVisible provides visible,
                                                     LocalControlName provides tab.name,
+                                                    LocalBoundRunAccountId provides tab.boundAccountId,
                                                     LocalControlDirty provides { part, changed -> report(tab.id, part, changed) },
                                                     LocalControlKeyActions provides { keys[tab.id] = it },
                                                 ) {
@@ -306,6 +309,7 @@ fun SharedRunTabsApp(
                                     CompositionLocalProvider(
                                         LocalControlVisible provides visible,
                                         LocalControlName provides "全局管理",
+                                        LocalAccountRoleBlocking provides accountRoleBlocking,
                                         LocalTaskBusy provides (global.busy || actions.working),
                                         LocalNavigationGuard provides navigation,
                                         LocalControlDirty provides { part, changed -> report(SHARED_UI_DIRTY_ID, part, changed) },

@@ -28,10 +28,15 @@ import java.time.format.DateTimeFormatter
     val busy = LocalTaskBusy.current
     val vm = graph.accounts
     val state by vm.uiState.collectAsState()
-    ReportControlDirty("account",vm.dirty)
+    val roleBlocking = LocalAccountRoleBlocking.current
+    var roleBlockingDirty by remember { mutableStateOf(false) }
+    ReportControlDirty("account", vm.dirty || roleBlockingDirty)
     val navigation=LocalNavigationGuard.current
     var pendingExit by remember{mutableStateOf<(() -> Unit)?>(null)}
-    SideEffect{navigation.intercept={next->if(vm.dirty)pendingExit=next else next()}}
+    fun requestExit(next: () -> Unit) {
+        if (vm.dirty || roleBlockingDirty) pendingExit = next else next()
+    }
+    SideEffect { navigation.intercept = ::requestExit }
     DisposableEffect(navigation){onDispose{navigation.intercept=null}}
     val credentials by graph.ux.credentials.collectAsState()
     val connection by graph.device.state.collectAsState()
@@ -46,10 +51,10 @@ import java.time.format.DateTimeFormatter
         if (state.editor == null) Message(state.message, vm::dismissMessage)
         Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
             Column(Modifier.width(230.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                Button(shape=MaterialTheme.shapes.small,onClick = { if(!graph.busy)vm.openNewAccount() }, enabled = !state.isWorking && !busy && state.editor == null, modifier = Modifier.fillMaxWidth()) { Text("+ 新增账号") }
+                Button(shape=MaterialTheme.shapes.small,onClick = { if(!graph.busy) requestExit { vm.openNewAccount() } }, enabled = !state.isWorking && !busy && state.editor == null, modifier = Modifier.fillMaxWidth()) { Text("+ 新增账号") }
                 if (state.accounts.isEmpty()) Text("还没有账号", Modifier.padding(12.dp), color = Muted)
                 state.accounts.forEach { account ->
-                    Surface(onClick = { focusId = account.id }, enabled = state.editor == null && !state.isWorking,
+                    Surface(onClick = { if (account.id != focus?.id) requestExit { focusId = account.id } }, enabled = state.editor == null && !state.isWorking,
                         color = if (focus?.id == account.id) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
                         shape = RoundedCornerShape(10.dp), border = BorderStroke(1.dp, if (focus?.id == account.id) Accent else Line)) {
                         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -72,15 +77,18 @@ import java.time.format.DateTimeFormatter
                     Detail(if(shared)"绑定设备" else "状态", if(shared)bindings[focus.id]?.joinToString("、") ?: "未绑定" else if (focus.isSelected) "当前任务账号" else "未选中")
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (!shared&&!focus.isSelected) Button(shape=MaterialTheme.shapes.small,onClick = { if(!graph.busy)vm.selectAccount(focus.id) }, enabled = !state.isWorking && !busy) { Text("设为当前") }
-                        OutlinedButton(shape=MaterialTheme.shapes.small,onClick = { if(!graph.busy)vm.openEditAccount(focus.id) }, enabled = !state.isWorking && !busy) { Text("编辑") }
+                        OutlinedButton(shape=MaterialTheme.shapes.small,onClick = { if(!graph.busy) requestExit { vm.openEditAccount(focus.id) } }, enabled = !state.isWorking && !busy) { Text("编辑") }
                         TextButton(onClick = { if(!graph.busy)vm.requestDelete(focus) }, enabled = !state.isWorking && !busy) { Text("删除", color = MaterialTheme.colorScheme.error) }
                     }
                     Text(if(shared)"在设备管理页为各设备选择绑定账号。" else "“设为当前”只选择助手使用的凭据，不会切换游戏客户端中的账号。", color = Muted, fontSize = 12.5.sp)
+                    if (roleBlocking != null) key(focus.id) {
+                        AccountRoleBlockingPanel(focus.id, roleBlocking) { roleBlockingDirty = it }
+                    }
                 } else Panel("添加你的第一个账号") { Text("选择服务器并填写账号资料。渠道服使用 uid 与 access_key，B 服使用登录账号与密码。", color = Muted) }
             }
         }
     }
-    if(pendingExit!=null&&LocalControlVisible.current)AlertDialog(onDismissRequest={pendingExit=null},title={Text("放弃未保存的账号修改？")},text={Text("账号草稿尚未保存。")},confirmButton={TextButton(onClick={vm.dismissEditor();val next=pendingExit;pendingExit=null;next?.invoke()}){Text("放弃修改")}},dismissButton={TextButton(onClick={pendingExit=null}){Text("继续编辑")}})
+    if(pendingExit!=null&&LocalControlVisible.current)AlertDialog(onDismissRequest={pendingExit=null},title={Text("放弃未保存的账号修改？")},text={Text(if (roleBlockingDirty) "角色屏蔽设置尚未保存。" else "账号草稿尚未保存。")},confirmButton={TextButton(onClick={if (vm.dirty) vm.dismissEditor();val next=pendingExit;pendingExit=null;next?.invoke()}){Text("放弃修改")}},dismissButton={TextButton(onClick={pendingExit=null}){Text("继续编辑")}})
     state.deleteCandidate?.takeIf{LocalControlVisible.current}?.let { account -> AlertDialog(onDismissRequest = vm::dismissDelete,
         title = { Text("删除账号") }, text = { Column { Text("确定删除“${account.alias}”吗？账号元数据和本地加密凭据都会删除，此操作不可撤销。"); state.message?.let { Text(it, color = MaterialTheme.colorScheme.error) } } },
         confirmButton = { TextButton(onClick = {if(!graph.busy)vm.confirmDelete()}, enabled = !state.isWorking && !busy) { Text("删除") } },
