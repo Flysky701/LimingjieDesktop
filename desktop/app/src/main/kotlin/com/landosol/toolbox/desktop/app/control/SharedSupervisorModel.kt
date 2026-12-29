@@ -181,7 +181,12 @@ class SharedSupervisorModel(
         accountId: Long,
         thresholds: AccountRoleAutoBlockThresholds,
         manualOverrides: Map<String, AccountRoleManualOverride>,
-    ): AccountRoleBlockDetail = accountData.updateAccountRoleBlockConfig(accountId, thresholds, manualOverrides)
+        expectedIdentityGeneration: Long,
+        expectedNamespace: String?,
+        expectedViewerId: String?,
+    ): AccountRoleBlockDetail = accountData.updateAccountRoleBlockConfig(
+        accountId, thresholds, manualOverrides, expectedIdentityGeneration, expectedNamespace, expectedViewerId,
+    )
 
     suspend fun loadAccountEffectiveRoleBlockPolicy(accountId: Long): LabyrinthAccountBlockPolicy =
         accountData.loadAccountEffectiveRoleBlockPolicy(accountId)

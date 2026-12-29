@@ -28,6 +28,9 @@ private data class RoleBlockDraft(
     val toggles: AccountRoleAutoBlockThresholds,
     val minimums: Map<RoleMinimum, String>,
     val overrides: Map<String, AccountRoleManualOverride>,
+    val expectedIdentityGeneration: Long,
+    val expectedNamespace: String?,
+    val expectedViewerId: String?,
 ) {
     fun isInvalid(field: RoleMinimum): Boolean {
         val value = minimums.getValue(field).trim()
@@ -50,6 +53,9 @@ private fun AccountRoleBlockDetail.toDraft() = RoleBlockDraft(
     thresholds,
     RoleMinimum.entries.associateWith { it.read(thresholds)?.toString().orEmpty() },
     manualOverrides,
+    summary.identityGeneration,
+    summary.activeNamespace,
+    summary.activeViewerId,
 )
 
 private enum class RoleBlockFilter(val label: String) {
@@ -77,8 +83,8 @@ internal fun AccountRoleBlockingPanel(
     val refresh = context.refreshCount(accountId)
     val visible = LocalControlVisible.current
     val scope = rememberCoroutineScope()
-    var detail by remember { mutableStateOf<AccountRoleBlockDetail?>(null) }
-    var draft by remember { mutableStateOf<RoleBlockDraft?>(null) }
+    var detail by remember(accountId) { mutableStateOf<AccountRoleBlockDetail?>(null) }
+    var draft by remember(accountId) { mutableStateOf<RoleBlockDraft?>(null) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var feedback by remember { mutableStateOf<Pair<String, StatusTone>?>(null) }
     var saving by remember { mutableStateOf(false) }
@@ -94,7 +100,13 @@ internal fun AccountRoleBlockingPanel(
         loadError = null
         try {
             val loaded = supervisor.loadAccountRoleBlockDetail(accountId)
-            if (draft == detail?.toDraft()) draft = loaded.toDraft()
+            val previous = detail?.summary
+            val next = loaded.summary
+            if (previous == null || previous.identityGeneration != next.identityGeneration ||
+                previous.activeNamespace != next.activeNamespace || previous.activeViewerId != next.activeViewerId ||
+                previous.reverificationRequired != next.reverificationRequired || draft == detail?.toDraft()) {
+                draft = loaded.toDraft()
+            }
             detail = loaded
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -156,7 +168,7 @@ internal fun AccountRoleBlockingPanel(
             color = Muted,
         )
         if (summary.reverificationRequired) {
-            Message("凭证变更待重新同步，角色屏蔽暂缓生效。", tone = StatusTone.WARN)
+            Message("账号凭证已变更，请先同步练度再保存。角色屏蔽暂缓生效。", tone = StatusTone.WARN)
         }
         summary.lastSyncErrorSummary?.takeIf { it.isNotBlank() }?.let { Message(it, tone = StatusTone.WARN) }
 
@@ -186,14 +198,17 @@ internal fun AccountRoleBlockingPanel(
         val invalid = RoleMinimum.entries.any(current::isInvalid)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Button(
-                enabled = dirty && !invalid && !saving && !syncing,
+                enabled = dirty && !invalid && !saving && !syncing && !summary.reverificationRequired,
                 shape = MaterialTheme.shapes.small,
                 onClick = {
                     saving = true
                     feedback = null
                     scope.launch {
                         try {
-                            val saved = supervisor.updateAccountRoleBlockConfig(accountId, thresholds, current.overrides)
+                            val saved = supervisor.updateAccountRoleBlockConfig(
+                                accountId, thresholds, current.overrides,
+                                current.expectedIdentityGeneration, current.expectedNamespace, current.expectedViewerId,
+                            )
                             detail = saved
                             draft = saved.toDraft()
                             context.refresh(accountId)

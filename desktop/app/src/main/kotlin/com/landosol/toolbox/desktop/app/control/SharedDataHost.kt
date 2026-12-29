@@ -2,6 +2,7 @@ package com.landosol.toolbox.desktop.app.control
 
 import com.landosol.toolbox.account.AccountEditorState
 import com.landosol.toolbox.desktop.app.DesktopAppGraph
+import com.landosol.toolbox.desktop.app.adapters.cndb.DesktopLabyrinthCnDatabaseRepository
 import com.landosol.toolbox.desktop.app.adapters.storage.DatabaseRecovery
 import com.landosol.toolbox.desktop.app.adapters.storage.DesktopRunRecord
 import com.landosol.toolbox.desktop.platform.InstanceLock
@@ -43,6 +44,9 @@ class SharedDataHost private constructor(
     private var lastStrategy = graph.labyrinthStrategySettings.library.value.let { it.active to it.effectiveGlobalRules }
     private var revision = System.currentTimeMillis()
     private val verifiedFile = graph.dataDirectory.resolve("shared/verified-uids.json")
+    private val roleCatalogDatabaseFile = graph.context.filesDir
+        .resolve(DesktopLabyrinthCnDatabaseRepository.DATABASE_DIRECTORY)
+        .resolve(DesktopLabyrinthCnDatabaseRepository.DATABASE_FILE_NAME)
     private val verifiedUids = if (Files.exists(verifiedFile)) runCatching {
         Json.parseToJsonElement(Files.readString(verifiedFile)).jsonObject.toMutableMap()
     }.getOrElse { mutableMapOf() } else mutableMapOf()
@@ -175,7 +179,8 @@ class SharedDataHost private constructor(
                     material.loginId, material.password, graph.labyrinthStrategySettings.load(id),
                     strategy, strategyRevision(), graph.settings.state.value,
                     verified?.get("uid")?.jsonPrimitive?.longOrNull, graph.ux.preferences.state.value,
-                    library.active.identity, globalRules, roleBlock.policy, roleBlock.summary)
+                    library.active.identity, globalRules, roleBlock.policy, roleBlock.summary,
+                    roleCatalogDatabaseFile.absolutePath)
                 return buildJsonObject { put("value", ControlModelCodec.encode(value)) }
             }
             "runtime.settings" -> return buildJsonObject { put("value", ControlModelCodec.encode(graph.settings.state.value)) }
@@ -214,12 +219,19 @@ class SharedDataHost private constructor(
             "runtime.accountRoleBlockConfig" -> {
                 val detail = roleStore.updateConfig(account().id,
                     ControlModelCodec.decode<AccountRoleAutoBlockThresholds>(args.getValue("thresholds")),
-                    ControlModelCodec.decode<Map<String, AccountRoleManualOverride>>(args.getValue("manualOverrides"))).withCharacterNames()
+                    ControlModelCodec.decode<Map<String, AccountRoleManualOverride>>(args.getValue("manualOverrides")),
+                    expectedIdentityGeneration = args["expectedIdentityGeneration"]?.takeUnless { it == JsonNull }?.jsonPrimitive?.long,
+                    expectedNamespace = args["expectedNamespace"]?.jsonPrimitive?.contentOrNull,
+                    expectedViewerId = args["expectedViewerId"]?.jsonPrimitive?.contentOrNull,
+                ).withCharacterNames()
                 return buildJsonObject { put("value", ControlModelCodec.encode(detail)) }
             }
             "runtime.accountRoleBlockPolicy" -> {
-                val policy = roleStore.snapshot(account().id).policy
-                return buildJsonObject { put("value", ControlModelCodec.encode(policy)) }
+                val snapshot = roleStore.snapshot(account().id)
+                return buildJsonObject {
+                    put("value", ControlModelCodec.encode(snapshot.policy))
+                    put("summary", ControlModelCodec.encode(snapshot.summary))
+                }
             }
             "runtime.reroll" -> {
                 val accountId = id()

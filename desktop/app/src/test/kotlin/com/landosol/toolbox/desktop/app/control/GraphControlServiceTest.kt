@@ -38,7 +38,12 @@ import com.landosol.toolbox.protocol.bilibili.GameAccountProfile
 import com.landosol.toolbox.protocol.bilibili.GameSessionResult
 import com.landosol.toolbox.protocol.bilibili.GameLoginResult
 import com.landosol.toolbox.protocol.bilibili.BilibiliGameGateway
+import com.landosol.toolbox.protocol.bilibili.BilibiliSdkGateway
+import com.landosol.toolbox.protocol.bilibili.CaptchaChallenge
 import com.landosol.toolbox.protocol.bilibili.SdkSession
+import com.landosol.toolbox.protocol.bilibili.SdkCaptchaResult
+import com.landosol.toolbox.protocol.bilibili.SdkLoginCredentials
+import com.landosol.toolbox.protocol.bilibili.SdkLoginResult
 import com.landosol.toolbox.protocol.bilibili.CaptchaSolution
 import com.landosol.toolbox.account.NormalizedAccountInput
 import kotlinx.coroutines.*
@@ -49,6 +54,14 @@ import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.time.Duration
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipFile
 
@@ -298,6 +311,85 @@ class GraphControlServiceTest {
             AccountStartLease.acquire(runtime, AccountStartLease.authority(data), accountId).close()
             leases.acquireAccount("cn-channel", "7654321").close()
             assertEquals(0, fake.ioCalls.get())
+        } finally { service.shutdown() }
+    }
+
+    @Test fun manualRosterLoginRejectionKeepsBareSidOutOfExceptionsWorkerRepliesAndLogs() = runBlocking {
+        val bareSid = "fixture-sdk-response-sid"
+        val safeMessage = "同步练度时登录被拒绝，请核对账号凭证后重试"
+        val needsCaptcha = AtomicBoolean(false)
+        val gateway = object : BilibiliGameGateway {
+            override suspend fun loginAndLoadProfile(sdkSession: SdkSession, deviceSeed: String, captcha: CaptchaSolution?) =
+                if (needsCaptcha.get() && captcha == null) GameLoginResult.RiskRequired
+                else GameLoginResult.SessionRejected("Server rejected values $bareSid")
+        }
+        val sdk = object : BilibiliSdkGateway {
+            override suspend fun login(credentials: SdkLoginCredentials, captcha: CaptchaSolution?) =
+                SdkLoginResult.Success(SdkSession("sdk-uid", "synthetic-access-key"))
+
+            override suspend fun startCaptcha() =
+                SdkCaptchaResult.Ready(CaptchaChallenge("fixture-gt", "fixture-challenge", "fixture-user", "1"))
+        }
+        val root = directory.root.toPath()
+        val graph = DesktopAppGraph(root.resolve("roster-rejection"), suppliedDevice = NoIoDevice(), startupUpdates = false,
+            suppliedGameGateway = { gateway }, suppliedSdkGateway = sdk)
+        val leaseRoot = root.resolve("roster-leases")
+        val service = GraphControlService(graph, "roster", "离线同步", UserResourceLeases(leaseRoot), leaseRoot)
+        try {
+            graph.identityStore.save(DeviceIdentitySnapshot("fixture", "fixture", "fixture", "12", 31,
+                emptyList(), "", 1280, 720, emptyMap(), 1))
+            val accountId = graph.accountRepository.create(
+                NormalizedAccountInput("fixture", "fixture-login", "fixture-password", null, GameServer.CN_BILIBILI),
+            )
+            withTimeout(5_000) { graph.labyrinthController.uiState.first { it.selectedAccount?.id == accountId } }
+            val initial = runCatching { service.execute(SYNC_ACCOUNT_ROSTER, emptyArgs()) }.exceptionOrNull()
+            assertEquals(safeMessage, initial?.message)
+            assertFalse(initial!!.stackTraceToString().contains(bareSid))
+
+            needsCaptcha.set(true)
+            assertNotNull(graph.syncAccountRoster(accountId))
+            val resumed = runCatching { graph.resumeAccountRosterCaptcha(accountId, "fixture-proof") }.exceptionOrNull()
+            assertEquals(safeMessage, resumed?.message)
+            assertFalse(resumed!!.stackTraceToString().contains(bareSid))
+            needsCaptcha.set(false)
+
+            ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { server ->
+                val worker = async(Dispatchers.IO) { runWorkerTransport(server.localPort, "fixture", "roster", "run", service) }
+                try {
+                    withContext(Dispatchers.IO) {
+                        server.soTimeout = 5_000
+                        WorkerWire(server.accept().apply { soTimeout = 5_000 }).use { peer ->
+                            assertEquals("hello", peer.read().wireString("kind"))
+                            peer.write(wireMessage("hello.ok", "roster", "run"))
+                            fun request(id: String, op: String): JsonObject {
+                                peer.write(wireMessage("request", "roster", "run") { put("requestId", id); put("op", op) })
+                                while (true) {
+                                    val response = peer.read()
+                                    assertFalse(response.toString().contains(bareSid))
+                                    if (response.wireString("requestId") == id) return response
+                                }
+                            }
+                            assertEquals(safeMessage, request("initial", SYNC_ACCOUNT_ROSTER).wireString("error"))
+
+                            needsCaptcha.set(true)
+                            assertNull(request("captcha", SYNC_ACCOUNT_ROSTER).wireString("error"))
+                            val captcha = service.snapshot(false).getValue("captcha").jsonObject
+                            val url = URI.create(captcha.getValue("url").jsonPrimitive.content)
+                            val proof = HttpRequest.newBuilder(URI.create("${url}/solved"))
+                                .header("Origin", "${url.scheme}://${url.authority}")
+                                .timeout(Duration.ofSeconds(5))
+                                .POST(HttpRequest.BodyPublishers.ofString("fixture-proof"))
+                                .build()
+                            assertEquals(200, HttpClient.newHttpClient().send(proof, HttpResponse.BodyHandlers.discarding()).statusCode())
+                            withTimeout(5_000) { graph.log.lines.first { lines -> lines.any { it.error && it.text == safeMessage } } }
+                            assertFalse(graph.log.text().contains(bareSid))
+                            assertTrue(request("logs", ControlOps.LOG_LOAD).getValue("result").toString().contains(safeMessage))
+                        }
+                    }
+                } finally {
+                    withTimeout(10_000) { worker.await() }
+                }
+            }
         } finally { service.shutdown() }
     }
 

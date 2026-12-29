@@ -46,6 +46,10 @@ class AccountRoleBlockStoreTest {
         assertTrue(paused.summary.reverificationRequired)
         assertTrue(paused.policy.blockedCharacterIds.isEmpty())
         assertFalse(paused.evaluation.detailsByCharacterId.getValue("1002").effectiveBlocked)
+        val whilePaused = assertThrows(IllegalStateException::class.java) {
+            store.updateConfig(1, AccountRoleAutoBlockThresholds(), emptyMap())
+        }
+        assertEquals("账号凭证已变更，请先重新同步练度再保存", whilePaused.message)
         assertFalse(store.reportSync(1, 0, "cn-bilibili", "21", roster(21, "1003")).accepted)
         assertEquals(paused, store.loadDetail(1))
 
@@ -66,6 +70,35 @@ class AccountRoleBlockStoreTest {
         assertEquals(thresholds, store.loadDetail(1).thresholds)
         store.reportSync(1, 1, "cn-bilibili", "22", absent)
         assertEquals(setOf("1003"), store.loadDetail(1).policy.blockedCharacterIds)
+
+        val current = store.loadDetail(1)
+        val staleDrafts = listOf(
+            original.summary,
+            current.summary.copy(activeViewerId = "21"),
+            current.summary.copy(activeNamespace = "cn-channel"),
+            current.summary.copy(identityGeneration = 0),
+        )
+        for (stale in staleDrafts) {
+            val failure = assertThrows(IllegalStateException::class.java) {
+                store.updateConfig(1, thresholds, overrides, stale.identityGeneration, stale.activeNamespace, stale.activeViewerId)
+            }
+            assertEquals("账号身份已变更，请重新核对角色屏蔽设置后再保存", failure.message)
+        }
+        assertEquals(current, store.loadDetail(1))
+    }
+
+    @Test fun draftFromBeforeFirstSyncCannotOverwriteTheVerifiedProfile() {
+        val store = AccountRoleBlockStore(root)
+        val unsynced = store.loadDetail(1).summary
+        val beforeSync = store.updateConfig(1, thresholds, overrides, unsynced.identityGeneration)
+        assertEquals(thresholds, beforeSync.thresholds)
+        store.reportSync(1, unsynced.identityGeneration, "cn-bilibili", "21", roster(21))
+        val verified = store.loadDetail(1)
+        assertEquals(unsynced.identityGeneration, verified.summary.identityGeneration)
+        assertThrows(IllegalStateException::class.java) {
+            store.updateConfig(1, AccountRoleAutoBlockThresholds(), emptyMap(), unsynced.identityGeneration)
+        }
+        assertEquals(verified, store.loadDetail(1))
     }
 
     @Test fun concurrentConfigAndRosterUpdatesMerge() = runBlocking {

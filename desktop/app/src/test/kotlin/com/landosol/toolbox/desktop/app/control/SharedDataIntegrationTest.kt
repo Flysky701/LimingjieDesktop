@@ -5,10 +5,18 @@ import com.landosol.toolbox.account.AccountUiState
 import com.landosol.toolbox.desktop.app.DesktopAppGraph
 import com.landosol.toolbox.desktop.app.adapters.storage.*
 import com.landosol.toolbox.desktop.app.ux.UiTestNoIoDevice
+import com.landosol.toolbox.desktop.device.*
 import com.landosol.toolbox.desktop.platform.DesktopSettings
 import com.landosol.toolbox.desktop.platform.UserResourceLeases
+import com.landosol.toolbox.desktop.shared.CapturePixels
+import com.landosol.toolbox.desktop.shared.DesktopCaptureService
+import com.landosol.toolbox.desktop.shared.DeviceIdentitySnapshot
+import com.landosol.toolbox.desktop.shared.GamePackageIdentity
 import com.landosol.toolbox.labyrinth.*
+import com.landosol.toolbox.labyrinth.batch.LabyrinthBatchPorts
 import com.landosol.toolbox.protocol.bilibili.*
+import com.landosol.toolbox.protocol.labyrinth.LabyrinthMapNode
+import com.landosol.toolbox.protocol.labyrinth.LabyrinthRoute
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
@@ -59,8 +67,15 @@ class SharedDataIntegrationTest {
             assertEquals(original.rosterSummary, client.loadAccountRoleBlockDetail(id).rosterSummary)
             assertEquals(original.policy.blockedCharacterIds, restored.policy.blockedCharacterIds)
             assertTrue(client.reportAccountRosterSync(id, 1, "cn-bilibili", "42", absent).accepted)
-            assertTrue(client.loadAccountRoleBlockDetail(id).manualOverrides.isEmpty())
-            assertNull(client.loadAccountRoleBlockDetail(id).rosterSummary)
+            val newIdentity = client.loadAccountRoleBlockDetail(id)
+            assertTrue(newIdentity.manualOverrides.isEmpty())
+            assertNull(newIdentity.rosterSummary)
+            val rejectedSave = runCatching {
+                client.updateAccountRoleBlockConfig(id, original.thresholds, original.manualOverrides,
+                    restored.summary.identityGeneration, restored.summary.activeNamespace, restored.summary.activeViewerId)
+            }.exceptionOrNull()
+            assertEquals("账号身份已变更，请重新核对角色屏蔽设置后再保存", rejectedSave?.message)
+            assertEquals(newIdentity, client.loadAccountRoleBlockDetail(id))
             saveAccount(host, rename.copy(server = GameServer.CN_XIAOMI, password = "synthetic-access-key"))
             assertNull(client.taskData(id).authenticatedUid)
             assertEquals(2L, client.taskData(id).accountRoleBlockSummary!!.identityGeneration)
@@ -75,7 +90,7 @@ class SharedDataIntegrationTest {
         } finally { host.shutdown() }
     }
 
-    @Test fun manualSyncWritesBackImmediatelyAndReusesOnlyLoadIndexAfterLogin() = runBlocking {
+    @Test fun manualSyncWritesBackAndLaterBatchRunsRefreshPolicyWithoutRelogin() = runBlocking {
         val host = SharedDataHost.start(directory.root.toPath().resolve("login-host"), startupUpdates = false)
         try {
             val id = addAccount(host, AccountEditorState(alias = "sync-one", loginId = "fake-sdk-uid",
@@ -132,7 +147,12 @@ class SharedDataIntegrationTest {
                 override suspend fun taskData(accountId: Long) =
                     delayedSnapshot?.takeIf { it.account.id == accountId } ?: client.taskData(accountId)
             }
-            val graph = DesktopAppGraph(root.resolve("login-worker"), suppliedDevice = UiTestNoIoDevice(),
+            val device = UiTestNoIoDevice()
+            val gamePackage = GameServer.CN_XIAOMI.packageName
+            val foregroundDevice = object : DeviceService by device {
+                override suspend fun queryForeground() = gamePackage
+            }
+            val graph = DesktopAppGraph(root.resolve("login-worker"), suppliedDevice = foregroundDevice,
                 startupUpdates = false, sharedData = workerData, suppliedGameGateway = { gateway })
             val leaseRoot = root.resolve("login-leases")
             val service = GraphControlService(graph, "login-worker", "测试设备", UserResourceLeases(leaseRoot), leaseRoot)
@@ -165,6 +185,10 @@ class SharedDataIntegrationTest {
                 assertEquals(afterSync, client.taskData(id).accountRoleBlockSummary)
                 assertFalse(service.snapshot(false).getValue("accountRoleBlockSummary").toString().contains("ownedUnits"))
 
+                verifyBatchRolePolicyRefresh(graph, device, gamePackage, client, id)
+                assertEquals(2, logins)
+                assertEquals(listOf("load/index"), requests)
+
                 service.execute(ControlOps.ACCOUNT_SELECT, buildJsonObject { put("id", other) })
                 assertEquals(other, graph.currentAccountRoleBlockSummary()!!.accountId)
                 assertEquals(LabyrinthAccountBlockPolicy.EMPTY, graph.currentAccountRoleBlockPolicy(id))
@@ -175,6 +199,62 @@ class SharedDataIntegrationTest {
                 assertNull(ControlSnapshot(service.snapshot(false)).accountRoleBlockSummary)
                 assertEquals(LabyrinthAccountBlockPolicy.EMPTY, graph.currentAccountRoleBlockPolicy(id))
             } finally { service.shutdown() }
+        }
+
+        private suspend fun verifyBatchRolePolicyRefresh(
+            graph: DesktopAppGraph,
+            device: UiTestNoIoDevice,
+            gamePackage: String,
+            client: SharedDataClient,
+            id: Long,
+        ) {
+            val pkg = InstalledPackage(gamePackage, "synthetic", 1, "0".repeat(32), "")
+            val identity = DeviceIdentity("fixture", "fixture", "fixture", "12", 31, emptyList(), "", 1280, 720,
+                mapOf(gamePackage to pkg), 1)
+            device.state.value = DeviceConnectionState.Ready(
+                DeviceReady("fixture", "fixture", 1280, 720, emptyList(), CaptureMode.Raw, true, true, identity),
+            )
+            graph.identityStore.save(DeviceIdentitySnapshot(identity.deviceKey, identity.brand, identity.model, identity.release,
+                identity.sdkInt, identity.supportedAbis, identity.androidId, identity.displayWidth, identity.displayHeight,
+                mapOf(gamePackage to GamePackageIdentity(pkg.versionName, pkg.versionCode, pkg.certificateMd5, pkg.lastUpdateTime)), 1))
+            withTimeout(5_000) { while (graph.selectedGameServer != GameServer.CN_XIAOMI) delay(10) }
+
+            val node = LabyrinthMapNode(1, 1, 1, 10101, 1, null, emptyList(), false)
+            val config = LabyrinthRerollConfig(id, 1, 1, maxAttempts = 1, retireExisting = false)
+            val route = LabyrinthRoute(11, listOf(node))
+            graph.labyrinthRouteStore.save(config, route, attempt = 1, allNodes = route.nodes)
+            RoomLabyrinthRerollCheckpointStore(graph.database).save(
+                LabyrinthRerollCheckpoint(id, 1, route.enterId, config.guildId, config.difficulty,
+                    config.routePolicy, LabyrinthRouteVerdict.TARGET, null, 1),
+            )
+            val controller = graph.labyrinthBatchController
+            val ports = controller.javaClass.getDeclaredField("ports").apply { isAccessible = true }.get(controller) as LabyrinthBatchPorts
+            val recognition = graph.labyrinthEntryRecognitionSession
+            val policyField = recognition.javaClass.getDeclaredField("activeAccountBlockPolicy").apply { isAccessible = true }
+            val session = checkNotNull(graph.gameSessionRegistry.read(id))
+            val frame = CapturePixels(1280, 720, IntArray(1280 * 720), 1)
+            val capture = DesktopCaptureService(source = { frame }, previewEnabled = { false }, captureSuspended = { true })
+            try {
+                withTimeout(5_000) { capture.start() }
+                assertTrue(graph.log.text(), ports.startRun(id, config.guildId, "round-1"))
+                val first = graph.currentAccountRoleBlockPolicy(id)
+                assertEquals(first, policyField.get(recognition))
+                assertTrue(first.blockedCharacterIds.isEmpty())
+                val updated = client.updateAccountRoleBlockConfig(id, AccountRoleAutoBlockThresholds(),
+                    mapOf("1002" to AccountRoleManualOverride.FORCE_BLOCK))
+                assertEquals(first, policyField.get(recognition))
+
+                ports.stopRun("fixture round finished")
+                assertTrue(graph.log.text(), ports.startRun(id, config.guildId, "round-2"))
+                assertEquals(updated.policy, policyField.get(recognition))
+                assertEquals(updated.summary, graph.currentAccountRoleBlockSummary())
+                assertSame(session, graph.gameSessionRegistry.read(id))
+            } finally {
+                ports.stopRun("fixture finished")
+                capture.stopAndJoin("fixture finished")
+                capture.close()
+                device.state.value = DeviceConnectionState.Disconnected
+            }
         }
     }
 
@@ -446,10 +526,17 @@ object RoleBlockRpcFixture {
     @JvmStatic fun main(args: Array<String>) = runBlocking {
         val client = SharedDataClient(SharedDataEndpoint.fromEnvironment())
         val id = args.single().toLong()
+        val unsynced = client.loadAccountRoleBlockDetail(id).summary
         val sync = client.reportAccountRosterSync(id, 0, "cn-bilibili", "41", integrationRoster(41))
         check(sync.accepted && sync.summary.ownedCount == 1)
+        check(sync.summary.activeNamespace == "cn-bilibili")
+        check(runCatching {
+            client.updateAccountRoleBlockConfig(id, AccountRoleAutoBlockThresholds(), emptyMap(),
+                unsynced.identityGeneration, unsynced.activeNamespace, unsynced.activeViewerId)
+        }.exceptionOrNull()?.message == "账号身份已变更，请重新核对角色屏蔽设置后再保存")
         val detail = client.updateAccountRoleBlockConfig(id, AccountRoleAutoBlockThresholds(),
-            mapOf("1002" to AccountRoleManualOverride.FORCE_BLOCK))
+            mapOf("1002" to AccountRoleManualOverride.FORCE_BLOCK),
+            sync.summary.identityGeneration, sync.summary.activeNamespace, sync.summary.activeViewerId)
         check(detail == client.loadAccountRoleBlockDetail(id))
         check(detail.catalogUnitCount > 0 && detail.evaluation.detailsByCharacterId.getValue("1002").effectiveBlocked)
         check(client.loadAccountEffectiveRoleBlockPolicy(id) == detail.policy)

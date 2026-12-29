@@ -54,6 +54,7 @@ data class AccountRoleBlockSnapshotSummary(
     val manualAllowedCount: Int = 0,
     val reverificationRequired: Boolean = false,
     val activeViewerId: String? = null,
+    val activeNamespace: String? = null,
 )
 
 @Serializable
@@ -96,6 +97,7 @@ data class SharedTaskData(
     val globalRules: LabyrinthGlobalRules? = null,
     val accountRoleBlockPolicy: LabyrinthAccountBlockPolicy = LabyrinthAccountBlockPolicy.EMPTY,
     val accountRoleBlockSummary: AccountRoleBlockSnapshotSummary? = null,
+    val accountRoleCatalogDatabasePath: String? = null,
 ) {
     override fun toString() = "SharedTaskData(accountId=${account.id}, strategyRevision=$strategyRevision, credentials=REDACTED)"
 }
@@ -123,7 +125,16 @@ interface SharedDataAccess {
         accountId: Long,
         thresholds: AccountRoleAutoBlockThresholds,
         manualOverrides: Map<String, AccountRoleManualOverride>,
+        expectedIdentityGeneration: Long? = null,
+        expectedNamespace: String? = null,
+        expectedViewerId: String? = null,
     ): AccountRoleBlockDetail = error("当前共享数据服务不支持角色配置")
+
+    suspend fun loadAccountRoleBlockSnapshot(accountId: Long): AccountRoleBlockSyncAck {
+        val task = taskData(accountId)
+        return AccountRoleBlockSyncAck(true, task.accountRoleBlockPolicy,
+            task.accountRoleBlockSummary ?: AccountRoleBlockSnapshotSummary(accountId))
+    }
 
     suspend fun loadAccountEffectiveRoleBlockPolicy(accountId: Long): LabyrinthAccountBlockPolicy =
         LabyrinthAccountBlockPolicy.EMPTY

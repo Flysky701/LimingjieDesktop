@@ -4,6 +4,7 @@ import com.landosol.toolbox.core.AppContext
 import com.landosol.toolbox.core.MonotonicClock
 import com.landosol.toolbox.core.logging.AppLogger
 import com.landosol.toolbox.core.logging.CrashLogWriter
+import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import com.landosol.toolbox.AppVersion
@@ -85,6 +86,7 @@ import com.landosol.toolbox.labyrinth.LabyrinthAccountBlockPolicy
 import com.landosol.toolbox.labyrinth.LabyrinthEntryActionPlannerConfig
 import com.landosol.toolbox.labyrinth.LabyrinthRoleDecisionDataLoader
 import com.landosol.toolbox.labyrinth.LabyrinthCnDatabaseUpdateResult
+import com.landosol.toolbox.labyrinth.LabyrinthNpcCatalogLoader
 import com.landosol.toolbox.labyrinth.LabyrinthRoleDecisionDataResult
 import com.landosol.toolbox.labyrinth.RoomLabyrinthRunStateStore
 import com.landosol.toolbox.labyrinth.RoomLabyrinthRouteStore
@@ -96,9 +98,12 @@ import com.landosol.toolbox.labyrinth.vision.EntryAnchorId
 import com.landosol.toolbox.protocol.bilibili.BilibiliLoginCoordinator
 import com.landosol.toolbox.protocol.bilibili.BilibiliGameGateway
 import com.landosol.toolbox.protocol.bilibili.BilibiliGameGatewayFactory
+import com.landosol.toolbox.protocol.bilibili.BilibiliGameProtocolGateway
 import com.landosol.toolbox.protocol.bilibili.BilibiliGameSession
 import com.landosol.toolbox.protocol.bilibili.CaptchaProof
+import com.landosol.toolbox.protocol.bilibili.DesktopGameProtocolProfileFactory
 import com.landosol.toolbox.protocol.bilibili.GameAccountProfile
+import com.landosol.toolbox.protocol.bilibili.LoginFailureKind
 import com.landosol.toolbox.protocol.bilibili.NativeLoginResult
 import com.landosol.toolbox.protocol.bilibili.GameServer
 import com.landosol.toolbox.protocol.bilibili.BilibiliNativeLoginCoordinator
@@ -117,6 +122,7 @@ import com.landosol.toolbox.labyrinth.LabyrinthAutoRunRoundOutcome
 import com.landosol.toolbox.labyrinth.LabyrinthExecutionGateResult
 import com.landosol.toolbox.labyrinth.validateLabyrinthExecution
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -127,6 +133,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
 
 class DesktopAppGraph(
     val dataDirectory: Path,
@@ -137,6 +145,7 @@ class DesktopAppGraph(
     val dataOnly: Boolean = false,
     private val suppliedGameGateway: ((GameServer) -> BilibiliGameGateway)? = null,
     private val onFatalError: ((Throwable) -> Unit)? = null,
+    private val suppliedSdkGateway: BilibiliSdkGateway? = null,
 ) : AutoCloseable {
     @Volatile private var activeTraceId: String? = null
     @Volatile private var latestTraceId: String? = null
@@ -252,20 +261,21 @@ class DesktopAppGraph(
     private val sharedRerollCache = SharedRerollCache()
     private var cachedMaterial: com.landosol.toolbox.protocol.bilibili.AccountLoginMaterial? = null
     private var cachedMaterialGeneration = 0L
+    @Volatile private var sharedRoleCatalogDatabase: File? = null
 
     internal val accountRoleBlockStore by lazy {
         check(sharedData == null) { "共享角色配置由数据服务管理" }
         AccountRoleBlockStore(dataDirectory,
             databaseFile = { labyrinthCnDatabaseRepository.currentDatabaseFile() },
-            databaseVersion = {
-                try { labyrinthCnDatabaseRepository.currentMetadata()?.version }
-                catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: java.io.IOException) { null }
-                catch (_: IllegalArgumentException) { null }
-            },
+            databaseVersion = ::localRoleCatalogDatabaseVersion,
             onRecovered = { addNotice("账号角色配置损坏，原文件已备份为 ${it.fileName}") },
         )
     }
+
+    private fun localRoleCatalogDatabaseVersion(): String? =
+        try { labyrinthCnDatabaseRepository.currentMetadata()?.version }
+        catch (_: java.io.IOException) { null }
+        catch (_: IllegalArgumentException) { null }
 
     private class RoleBlockBinding(val accountId: Long, val generation: Long, val server: GameServer)
     private data class RoleBlockCache(
@@ -304,6 +314,24 @@ class DesktopAppGraph(
         check(sharedData == null)
         val snapshot = withContext(Dispatchers.IO) { accountRoleBlockStore.snapshot(accountId) }
         seedAccountRoleBlock(snapshot.summary, snapshot.policy, server)
+    }
+
+    private suspend fun refreshAccountRoleBlockForRun(accountId: Long) {
+        val binding = roleBlockCache?.binding?.takeIf { it.accountId == accountId }
+        val snapshot = sharedData?.loadAccountRoleBlockSnapshot(accountId)
+            ?: withContext(Dispatchers.IO) { accountRoleBlockStore.snapshot(accountId) }
+        check(snapshot.summary.accountId == accountId) { "角色配置账号不匹配" }
+        val server = binding?.server ?: withContext(Dispatchers.IO) {
+            val serverId = database.accountDao().getById(accountId)?.serverId
+            checkNotNull(serverId?.let(GameServer::fromStorageId)) { "找不到当前账号的服务器，请重新绑定账号" }
+        }
+        synchronized(roleBlockLock) {
+            // The current login material and session still belong to the prepared generation.
+            check(binding == null || (roleBlockCache?.binding === binding && binding.generation == snapshot.summary.identityGeneration)) {
+                "账号凭证已变更，请重新启动任务以验证账号"
+            }
+            seedAccountRoleBlock(snapshot.summary, snapshot.policy, server)
+        }
     }
 
     /** Use the same normalized input and blank-password semantics as AccountRepository. */
@@ -393,6 +421,7 @@ class DesktopAppGraph(
         credentialStore.save(key, AccountCredentials(material.loginId, material.password))
         cachedMaterial = material
         cachedMaterialGeneration = roleSummary.identityGeneration
+        sharedRoleCatalogDatabase = snapshot.accountRoleCatalogDatabasePath?.let(::File)
         sharedRerollCache.save(accountId, snapshot.reroll)
         withContext(Dispatchers.IO) {
             val row = AccountEntity(id = accountId, alias = account.alias, serverId = account.serverId, gameUid = account.gameUid,
@@ -418,6 +447,7 @@ class DesktopAppGraph(
         cachedMaterial?.let { credentialStore.delete(it.credentialKey); sessionStore.delete(it.credentialKey); gameSessionRegistry.delete(it.accountId) }
         cachedMaterial = null
         cachedMaterialGeneration = 0L
+        sharedRoleCatalogDatabase = null
         database.accountDao().clearSelection()
         withTimeout(10_000) { labyrinthController.uiState.first { it.selectedAccount == null } }
         sharedStrategyIdentity = null
@@ -1116,7 +1146,7 @@ class DesktopAppGraph(
         val identity = DesktopBindings.identity()
         val cached = sdkCache
         if (cached != null && cached.first == identity) return cached.second to cached.third
-        val gateway = BilibiliSdkGatewayFactory.create(context)
+        val gateway = suppliedSdkGateway ?: BilibiliSdkGatewayFactory.create(context)
         val coordinator = BilibiliLoginCoordinator(gateway, sessionStore)
         sdkCache = Triple(identity, gateway, coordinator)
         return gateway to coordinator
@@ -1207,7 +1237,12 @@ class DesktopAppGraph(
         is NativeLoginResult.CaptchaRequired -> AccountCaptchaState(
             accountId, labyrinthController.uiState.value.selectedAccount?.alias.orEmpty(), result.challenge,
         )
-        is NativeLoginResult.Failure -> error(result.message)
+        is NativeLoginResult.Failure -> error(when (result.kind) {
+            LoginFailureKind.InvalidState -> "同步练度的登录验证已失效，请重新同步"
+            LoginFailureKind.Rejected -> "同步练度时登录被拒绝，请核对账号凭证后重试"
+            LoginFailureKind.Network -> "同步练度时无法连接登录服务，请检查网络后重试"
+            LoginFailureKind.Protocol -> "同步练度时登录响应异常，请稍后重试"
+        })
     }
 
     private val gameGateways = ConcurrentHashMap<Pair<GameServer, DeviceIdentitySnapshot>, BilibiliGameGateway>()
@@ -1223,13 +1258,27 @@ class DesktopAppGraph(
             check(server.packageName in installedGamePackages) {
                 "未安装${server.displayName}客户端（${server.packageName}），无法登录该账号"
             }
-            val delegate = BilibiliGameGatewayFactory.create(
-                context,
-                server.packageName,
-                if (server.isChannelServer) {
-                    BilibiliGameGatewayFactory.ChannelEndpoint.CHANNEL_UO
-                } else {
-                    BilibiliGameGatewayFactory.ChannelEndpoint.BILIBILI
+            val endpoint = if (server.isChannelServer) {
+                BilibiliGameGatewayFactory.ChannelEndpoint.CHANNEL_UO
+            } else {
+                BilibiliGameGatewayFactory.ChannelEndpoint.BILIBILI
+            }
+            val delegate = BilibiliGameProtocolGateway(
+                client = OkHttpClient.Builder()
+                    .connectTimeout(20, TimeUnit.SECONDS)
+                    .readTimeout(30, TimeUnit.SECONDS)
+                    .writeTimeout(20, TimeUnit.SECONDS)
+                    .callTimeout(60, TimeUnit.SECONDS)
+                    .retryOnConnectionFailure(false)
+                    .build(),
+                bootstrapEndpoint = endpoint.bootstrap.toHttpUrl(),
+                profile = DesktopGameProtocolProfileFactory(context, server.packageName, endpoint.resKey, endpoint.platformId).create(),
+                npcCatalogProvider = {
+                    val sharedFile = sharedRoleCatalogDatabase
+                    LabyrinthNpcCatalogLoader.loadWithOptionalSqliteOverlay(
+                        sharedFile ?: labyrinthCnDatabaseRepository.currentDatabaseFile(),
+                        if (sharedFile == null) localRoleCatalogDatabaseVersion() else null,
+                    )
                 },
             )
             guardedGameGateway(server, delegate)
@@ -1615,8 +1664,9 @@ class DesktopAppGraph(
 
                 override suspend fun startRun(accountId: Long, guildId: Int, runId: String): Boolean {
                     refreshSharedSettings()
-                    return labyrinthEntryRecognitionSession.startAutomation(accountId, runId) is
-                        LabyrinthEntryRecognitionStartResult.Started
+                    val result = startLabyrinthRun(accountId, runId)
+                    if (result is LabyrinthEntryRecognitionStartResult.Blocked) log.add(result.reason, true)
+                    return result is LabyrinthEntryRecognitionStartResult.Started
                 }
 
                 override suspend fun stopRun(reason: String) {
@@ -1681,7 +1731,7 @@ class DesktopAppGraph(
         LabyrinthAutoRunWorkflow(
             startRun = { accountId ->
                 refreshSharedSettings()
-                labyrinthEntryRecognitionSession.startAutomation(accountId) is
+                startLabyrinthRun(accountId) is
                     LabyrinthEntryRecognitionStartResult.Started
             },
             awaitRunFinished = {
@@ -1873,6 +1923,24 @@ class DesktopAppGraph(
         return resolutionGuard.recheck().also { log.add(it.message, !it.supported) }
     }
     suspend fun startPreview() { captureService.start() }
+
+    private suspend fun startLabyrinthRun(
+        accountId: Long?,
+        runId: String? = null,
+        dryRun: Boolean = false,
+    ): LabyrinthEntryRecognitionStartResult {
+        if (accountId != null) {
+            try {
+                refreshAccountRoleBlockForRun(accountId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                return LabyrinthEntryRecognitionStartResult.Blocked("读取本局角色屏蔽设置失败：${failure.message ?: "请重试"}")
+            }
+        }
+        return labyrinthEntryRecognitionSession.start(dryRun, accountId, runId)
+    }
+
     fun startRecognition(dryRun: Boolean): Job = synchronized(startLock) {
         if (busy) { log.add("请先停止当前任务", true); return Job().apply { complete() } }
         freezeTaskStrategy()
@@ -1887,7 +1955,7 @@ class DesktopAppGraph(
             check(ocr.status.value is OcrEngineStatus.Ready) { "OCR 尚未就绪，请查看设置与环境" }
             check(dryRun || actionsAvailable()) { "触控服务未就绪，请在设备页重新连接" }
             captureService.start()
-            when (val result = labyrinthEntryRecognitionSession.start(dryRun, labyrinthController.uiState.value.selectedAccount?.id)) {
+            when (val result = startLabyrinthRun(labyrinthController.uiState.value.selectedAccount?.id, dryRun = dryRun)) {
                 is LabyrinthEntryRecognitionStartResult.Blocked -> { resolutionGuard.disarm(); log.add(result.reason, true); captureService.stop() }
                 else -> Unit
             }

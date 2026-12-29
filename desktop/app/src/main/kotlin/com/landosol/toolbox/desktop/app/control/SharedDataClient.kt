@@ -75,11 +75,23 @@ class SharedDataClient(private val endpoint: SharedDataEndpoint) : SharedDataAcc
         accountId: Long,
         thresholds: AccountRoleAutoBlockThresholds,
         manualOverrides: Map<String, AccountRoleManualOverride>,
+        expectedIdentityGeneration: Long?,
+        expectedNamespace: String?,
+        expectedViewerId: String?,
     ): AccountRoleBlockDetail = ControlModelCodec.decode(rpc("runtime.accountRoleBlockConfig", buildJsonObject {
         put("accountId", accountId)
         put("thresholds", ControlModelCodec.encode(thresholds))
         put("manualOverrides", ControlModelCodec.encode(manualOverrides))
+        expectedIdentityGeneration?.let { put("expectedIdentityGeneration", it) }
+        expectedNamespace?.let { put("expectedNamespace", it) }
+        expectedViewerId?.let { put("expectedViewerId", it) }
     }).getValue("value"))
+
+    override suspend fun loadAccountRoleBlockSnapshot(accountId: Long): AccountRoleBlockSyncAck {
+        val result = rpc("runtime.accountRoleBlockPolicy", buildJsonObject { put("accountId", accountId) })
+        return AccountRoleBlockSyncAck(true,
+            ControlModelCodec.decode(result.getValue("value")), ControlModelCodec.decode(result.getValue("summary")))
+    }
 
     override suspend fun loadAccountEffectiveRoleBlockPolicy(accountId: Long): LabyrinthAccountBlockPolicy =
         ControlModelCodec.decode(rpc("runtime.accountRoleBlockPolicy", buildJsonObject { put("accountId", accountId) }).getValue("value"))

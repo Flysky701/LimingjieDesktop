@@ -34,10 +34,19 @@ class AccountRoleBlockStore(
         accountId: Long,
         thresholds: AccountRoleAutoBlockThresholds,
         manualOverrides: Map<String, AccountRoleManualOverride>,
+        expectedIdentityGeneration: Long? = null,
+        expectedNamespace: String? = null,
+        expectedViewerId: String? = null,
     ): AccountRoleBlockDetail {
-        val normalized = normalizeOverrides(manualOverrides)
         val state = store(accountId).update { current ->
-            current.withProfile(current.profile.copy(thresholds = thresholds, manualOverrides = normalized))
+            check(!current.reverificationRequired) { "账号凭证已变更，请先重新同步练度再保存" }
+            if (expectedIdentityGeneration != null || expectedNamespace != null || expectedViewerId != null) {
+                check(current.identityGeneration == expectedIdentityGeneration &&
+                    current.activeNamespace == expectedNamespace && current.activeViewerId == expectedViewerId) {
+                    "账号身份已变更，请重新核对角色屏蔽设置后再保存"
+                }
+            }
+            current.withProfile(current.profile.copy(thresholds = thresholds, manualOverrides = normalizeOverrides(manualOverrides)))
         }
         return detail(state)
     }
@@ -136,6 +145,7 @@ class AccountRoleBlockStore(
             manualAllowedCount = profile.manualOverrides.count { it.value == AccountRoleManualOverride.FORCE_ALLOW },
             reverificationRequired = state.reverificationRequired,
             activeViewerId = state.activeViewerId,
+            activeNamespace = state.activeNamespace,
         )
         return AccountRoleBlockDetail(state.accountId, summary, profile.thresholds, profile.manualOverrides,
             profile.rosterSummary, evaluation, policy, catalog.sourceDbVersion, catalog.units.size, catalog.units)
