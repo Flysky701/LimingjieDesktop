@@ -502,4 +502,5 @@ fun replanMidRunRouteFromCurrentNode(
 
 private const val REPLAN_SCORE_HYSTERESIS = 200.0
 private const val REPLAN_PROB_HYSTERESIS = 0.02
-private const val MAX_MID_RUN_REPLAN_STATES = 2_000
+// Includes the compact wallet table shared by all branches of this fork.
+private const val MAX_MID_RUN_REPLAN_STATES = 20_000

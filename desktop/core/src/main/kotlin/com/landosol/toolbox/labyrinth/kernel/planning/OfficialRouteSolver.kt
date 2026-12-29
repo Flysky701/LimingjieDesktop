@@ -331,8 +331,6 @@ private class OfficialRouteSolver(
             if (canShop(node, node.blockId in resolved) || pendingEvent(node) != null || graph.children.getValue(id).any(::contains)) add(id)
         }
     }
-    // With no remaining forks, no inference and anonymous shelves, spending and collection
-    // cannot change survival. Ordinary-score policies are invariant to accumulated whole points.
     private val linear = mutableSetOf<Long>().apply {
         for (id in graph.order.asReversed()) {
             val children = graph.children.getValue(id)
@@ -602,7 +600,7 @@ private class OfficialRouteSolver(
         val totalRemainingShopBase = selfRemainingShopBase + afterShop
         val shopBase = if (totalRemainingShopBase == 0L) {
             0L
-        } else if (afterShop == 0L && feeAt(id, used) == null && anonymousStock && !modelAssets(entered.assets)) {
+        } else if (afterShop == 0L && feeAt(id, used) == null && !needsAssets(id, entered.assets)) {
             val discount = ShopDiscountModel(21 in enhancements, 40003 in entered.assets.relics)
             val menu = baskets.getOrPut(discount) { ShopBaskets(settings, discount, config.shopPolicy) }
             val stock = open?.takeIf { it.refreshesUsed == used }?.shelf?.let { listOf(1.0 to it) } ?: shelvesAt(id).shelves
@@ -834,11 +832,14 @@ private class OfficialRouteSolver(
     private fun bestChildChoice(ids: List<Long>, pos: Position, inheritedMode: Int): Pair<Long, Eval> {
         var bestId = -1L
         var best: Eval? = null
-        val wallet = openingWallets
-        val options = if (wallet != null && ids.size > 1) {
-            val scores = ids.map { wallet.nodeScore(it, pos.gold, pos.assets.walletMask()) }
+        val wallet = if (ids.size > 1 && useWalletScore) walletAt(ids.first(), pos)?.takeIf { w ->
+            ids.drop(1).all { walletAt(it, pos) === w }
+        } else null
+        val options = if (wallet != null) {
+            val candidates = if (state != null && 40009 !in pos.assets.relics) economicChildren[ids] ?: ids else ids
+            val scores = candidates.map { wallet.nodeScore(it, pos.gold, pos.assets.walletMask()) }
             val max = scores.max()
-            ids.filterIndexed { i, _ -> scores[i] >= max - 1e-9 }
+            candidates.filterIndexed { i, _ -> scores[i] >= max - 1e-9 }
         } else ids
         for (id in options) {
             val v = node(id, pos, inheritedMode)
@@ -918,29 +919,158 @@ private class OfficialRouteSolver(
             ShopThresholdTable(singleVisit, withRefresh)
         }
 
-    private val openingWallets: OpeningWalletPolicy? by lazy {
-        openingEconomy?.let { economy ->
-            val discount = ShopDiscountModel(21 in enhancements, 40003 in economy.relicIds)
-            val menu = baskets.getOrPut(discount) { ShopBaskets(settings, discount, config.shopPolicy) }
-            OpeningWalletPolicy(graph, settings, difficulty, config.shopPolicy, economy,
-                unknownEvents, { id -> blockBase(graph.nodes.getValue(id), id) }, { !hasNoDownstreamShopsAfter(it) },
-                stock = { id, owns ->
-                    val assets = Assets(emptySet(), if (owns) setOf(30001) else emptySet(), concrete = false)
-                    shelvesAt(id).shelves.filter { it.first > 0.0 }.map { (p, shelf) ->
-                        p to menu.on(executableShelf(id, shelf), assets).map {
-                            OpeningPurchase(it.price, it.base, !owns && 30001 in it.assets.relics, it.seconds)
-                        }
+    private val openingWallets by lazy { openingEconomy?.let { createWallet(graph, it) } }
+
+    private fun createWallet(dag: RouteGraph, economy: OpeningEconomy): OpeningWalletPolicy {
+        val discount = ShopDiscountModel(21 in enhancements, 40003 in economy.relicIds)
+        val menu = baskets.getOrPut(discount) { ShopBaskets(settings, discount, config.shopPolicy) }
+        return OpeningWalletPolicy(dag, settings, difficulty, config.shopPolicy, economy,
+            unknownEvents, { id -> blockBase(graph.nodes.getValue(id), id) }, { !hasNoDownstreamShopsAfter(it) },
+            stock = { id, owns ->
+                val assets = Assets(emptySet(), if (owns) setOf(30001) else emptySet(), concrete = false)
+                shelvesAt(id).shelves.filter { it.first > 0.0 }.map { (p, shelf) ->
+                    p to menu.on(executableShelf(id, shelf), assets).map {
+                        OpeningPurchase(it.price, it.base, !owns && 30001 in it.assets.relics, it.seconds)
                     }
-                }, reserve = budget::reserveRouteState,
-                checkCancelled = { checkStep(force = true) }, unrestricted = unrestricted?.openingWallets,
-                sharedSuffix = sharedSuffix)
+                }
+            }, reserve = budget::reserveRouteState,
+            checkCancelled = { checkStep(force = true) }, unrestricted = unrestricted?.openingWallets,
+            sharedSuffix = sharedSuffix)
+    }
+
+    // The opening tables also describe a mid-run suffix once only anonymous receipts remain.
+    // Seed every possible entry, including event branches which enter below the graph start.
+    // Above the table's certified entry balance the ordinary exact-wallet DP remains available.
+    private val walletGraph by lazy {
+        val order = graph.order.filter { !suffixes.getValue(it).observedAssets && suffixes.getValue(it).clears }
+        val nodes = order.associateWith { id ->
+            val n = graph.nodes.getValue(id)
+            if (n.blockId in resolved) n.copy(blockType = Node.START) else n
+        }
+        graph.copy(nodes = nodes, children = order.associateWith(graph.children::getValue), starts = order, order = order)
+    }
+    // Siblings that reconverge immediately have the same continuation. Without the
+    // reduced-income slot event, surplus gold can always be left unspent. A strictly
+    // larger guaranteed receipt then wins on primary score before either tie-break.
+    private val economicChildren by lazy {
+        val receipts = walletGraph.nodes.mapValues { (id, n) ->
+            val base = if (n.blockType in listOf(Node.CLEAR, Node.UNKNOWN, Node.START)) 0L else blockBase(n, id)
+            when (n.blockType) {
+                Node.EVENT, Node.SHOP, Node.BOSS -> null
+                Node.NORMAL_BATTLE, Node.EX_BATTLE -> {
+                    val ex = n.blockType == Node.EX_BATTLE
+                    val kind = if (ex) LabyrinthCombatKind.EX else LabyrinthCombatKind.NORMAL
+                    val gold = requireNotNull(BattleIncomeRules.goldOnWin(kind, 1, BattleIncomeRules.DEFAULT_WIN_REMAINING_SEC,
+                        false, EnhancementEffects(enhancements)))
+                    (base + (if (ex) settings.exPts else settings.normalPts) + settings.nodeDropBase(n.blockType)) to gold
+                }
+                else -> (base + settings.nodeDropBase(n.blockType)) to 0
+            }
+        }
+        walletGraph.children.values.distinct().associateWith { ids ->
+            ids.filter { id ->
+                val receipt = receipts[id]
+                receipt == null || ids.none { other ->
+                    val higher = receipts[other]
+                    higher != null && higher.first > receipt.first && higher.second >= receipt.second &&
+                        graph.children.getValue(id) == graph.children.getValue(other)
+                }
+            }
         }
     }
 
-    private fun Assets.walletMask() = OpeningWalletPolicy.assets(roles, relics)
+    private val primaryGraph by lazy {
+        walletGraph.copy(children = walletGraph.children.mapValues { economicChildren.getValue(it.value) })
+    }
 
-    private fun modelAssets(assets: Assets) = estimator != null &&
-        (assets.concrete || (assets.relics.hasCoinBattleRelic() && combatRoles(assets.roles).size >= 5))
+    private val walletEntryLimit by lazy {
+        val funds = state?.alphaRupee ?: state?.walletEvidence?.maxBalance ?: 0
+        // Bound the backward threshold bitsets even for an unusually large observed wallet.
+        (funds.toLong() + (maxNonShopGoldNo40009.values.maxOrNull() ?: 0)).coerceIn(0L, 65_535L).toInt()
+    }
+    private val suffixWallets = mutableMapOf<Pair<Boolean, Boolean>, OpeningWalletPolicy>()
+    private fun walletAt(id: Long, pos: Position): OpeningWalletPolicy? {
+        openingWallets?.let { return it }
+        if (state == null || pos.gold > walletEntryLimit || !suffixes.getValue(id).clears ||
+            needsAssets(id, pos.assets)) return null
+        val discount = 40003 in pos.assets.relics
+        val reduced = 40009 in pos.assets.relics
+        return suffixWallets.getOrPut(discount to reduced) {
+            val economy = OpeningEconomy(pos.assets.relics, EnhancementEffects(enhancements, pos.assets.relics), walletEntryLimit)
+            createWallet(if (useWalletScore && !reduced) primaryGraph else walletGraph, economy)
+        }
+    }
+
+    // A named shelf or a pending choice can change model inputs. Ordinary drops instead lose
+    // their identity. Only coin relics allow inference to continue past such a drop.
+    private data class Suffix(
+        val observedAssets: Boolean, val battles: Int, val concreteBattles: Int,
+        val battlesAfterJun: Int, val clears: Boolean,
+    )
+
+    // Bit pairs describe known and unrecognized exams, in this area and in other areas.
+    private fun examBit(exam: BattleExam) = (if (exam.area == state?.currentArea) 1 else 4) *
+        (if (exam.questId == BattleExam.UNRECOGNIZED_QUEST) 2 else 1)
+
+    private val suffixes by lazy {
+        val result = HashMap<Long, Suffix>()
+        for (id in graph.order.asReversed()) {
+            val n = graph.nodes.getValue(id)
+            val children = graph.children.getValue(id).map(result::getValue)
+            val skip = n.blockId in resolved
+            val battle = !skip && n.blockType in listOf(Node.NORMAL_BATTLE, Node.EX_BATTLE, Node.BOSS)
+            val exam = if (battle && estimator != null) battleExam(n) else null
+            val self = exam?.let(::examBit) ?: 0
+            val later = children.fold(0) { bits, s -> bits or s.battles }
+            val drops = !skip && settings.nodeDropBase(n.blockType, n.blockType == Node.BOSS && n.area == finalArea) > 0
+            val namedShop = canShop(n, skip) && (n.blockId == state?.openShop?.blockId ||
+                shelvesAt(id).shelves.any { (_, shelf) -> executableShelf(id, shelf).any {
+                    it.characterId != null || it.choicePool.isNotEmpty() || (it.relicId != null && it.relicId != 30001)
+                } })
+            val jun = !skip && n.blockType == Node.EVENT && n.area in 3..4
+            result[id] = Suffix(
+                namedShop || pendingEvent(n) != null || children.any { it.observedAssets },
+                self or later,
+                if (drops) self else children.fold(self) { bits, s -> bits or s.concreteBattles },
+                if (jun) later else children.fold(0) { bits, s -> bits or s.battlesAfterJun },
+                if (children.isEmpty()) id in graph.clearEnds else children.all { it.clears },
+            )
+        }
+        result
+    }
+
+    private fun needsAssets(id: Long, assets: Assets): Boolean {
+        val suffix = suffixes.getValue(id)
+        if (suffix.observedAssets) return true
+        if (estimator == null || suffix.battles == 0) return false
+        val coin = assets.relics.hasCoinBattleRelic()
+        val reachable = if (coin && combatRoles(assets.roles).size >= 5) suffix.battles else suffix.concreteBattles
+        if (reachable and eligibleExams(assets) != 0) return true
+        if (suffix.battlesAfterJun == 0 || "1047" in assets.roles || (!coin && settings.unitPts != 0)) return false
+        val withJun = assets.copy(roles = assets.roles + "1047", concrete = assets.concrete && settings.unitPts == 0)
+        return suffix.battlesAfterJun and eligibleExams(withJun) != 0
+    }
+
+    private fun eligibleExams(assets: Assets): Int {
+        if (state == null || estimator == null) return 0
+        val coin = assets.relics.hasCoinBattleRelic()
+        if (!assets.concrete && !coin) return 0
+        val roles = combatRoles(assets.roles)
+        val here = when {
+            roles.size >= 5 -> 3
+            roles.isNotEmpty() && assets.concrete -> 2
+            else -> 0
+        }
+        val headcountChanged = assets.roles.size != currentRoles.size && assets.relics.any(HEADCOUNT_RELIC_IDS::contains)
+        return if (coin || roles != currentCombatRoles || headcountChanged) here or (here shl 2) else here
+    }
+
+    // The economic Bellman table ranks raw base points. Fractional final-score rounding
+    // and arbitrary model payouts stay in the full evaluator. Distribution replay uses
+    // the recorded full shop decisions, including purchases tied on expected points.
+    private val useWalletScore = !collectDistribution && (openingEconomy != null ||
+        (rate > 0 && rate % 100 == 0 && config.midRunBossWinProb > 0))
+    private fun Assets.walletMask() = OpeningWalletPolicy.assets(roles, relics)
 
     private fun battleExam(node: LabyrinthMapNode): BattleExam? {
         val boss = node.blockType == Node.BOSS
@@ -951,14 +1081,7 @@ private class OfficialRouteSolver(
             maxTeams = if (boss) 3 else 1, isFinalBoss = boss && node.area == finalArea)
     }
 
-    private fun canEstimateBattle(exam: BattleExam, pos: Position): Boolean {
-        if (state == null || !modelAssets(pos.assets)) return false
-        val roles = combatRoles(pos.assets.roles)
-        val minimum = if (exam.questId == BattleExam.UNRECOGNIZED_QUEST) 1 else 5
-        val headcountChanged = pos.assets.roles.size != currentRoles.size && pos.assets.relics.any(HEADCOUNT_RELIC_IDS::contains)
-        return roles.size >= minimum && (state.currentArea == exam.area || roles != currentCombatRoles ||
-            headcountChanged || pos.assets.relics.hasCoinBattleRelic())
-    }
+    private fun canEstimateBattle(exam: BattleExam, pos: Position) = eligibleExams(pos.assets) and examBit(exam) != 0
 
     // Collection certainty controls admission to inference, but is not an input to the estimate.
     private fun estimateKey(exam: BattleExam, pos: Position): Pair<BattleExam, Position> {
@@ -972,42 +1095,30 @@ private class OfficialRouteSolver(
     }
 
     private fun shopLookupState(id: Long, pos: Position, used: Int, mode: Int): ShopLookupState {
-        val fixedAssets = !modelAssets(pos.assets)
         val discount = ShopDiscountModel(21 in enhancements, 40003 in pos.assets.relics)
         val fee = feeAt(id, used)
-        val canPruneByTarget = target > 0 && fixedAssets && anonymousStock && id !in hasPendingEvent
-        var workingPos = pos
-        var effMode = mode
-        var shiftBy = 0L
-        var cachedUpper = -1L
-        fun upperAtShop(): Long {
-            if (cachedUpper < 0L) cachedUpper = upperTicksAtShop(id, pos, used)
-            return cachedUpper
-        }
-        val wallet = openingWallets
-        if (canPruneByTarget) {
-            val range = if (mode == 0) wallet?.visitRange(id, used, pos.gold, pos.assets.walletMask()) else null
-            val hopeless = mode == 1 || (mode == 0 && (range?.let { pos.ticks + it.last * rate } ?: upperAtShop()) / 100 < target)
-            if (hopeless) {
-                shiftBy = pos.ticks / 100
-                workingPos = pos.copy(ticks = pos.ticks % 100)
-                effMode = 1
-            } else {
-                val alreadyHit = mode == 2 || (mode == 0 && (pos.ticks + (range?.let { it.first * rate } ?: minChildClearTicks(id))) / 100 >= target)
-                if (alreadyHit) {
-                    shiftBy = pos.ticks / 100
-                    workingPos = pos.copy(ticks = pos.ticks % 100)
-                    effMode = 2
+        val affine = suffixes.getValue(id).clears && !needsAssets(id, pos.assets)
+        val wallet = walletAt(id, pos)
+        val effMode = when {
+            target <= 0 || !affine || mode != 0 -> mode
+            (pos.ticks + minChildClearTicks(id)) / 100 >= target -> 2
+            upperTicksAtShop(id, pos, used) / 100 < target -> 1
+            else -> {
+                val range = if (useWalletScore) wallet?.visitRange(id, used, pos.gold, pos.assets.walletMask()) else null
+                when {
+                    range == null -> mode
+                    (pos.ticks + range.last * rate) / 100 < target -> 1
+                    (pos.ticks + range.first * rate) / 100 >= target -> 2
+                    else -> mode
                 }
             }
         }
-        // Never skip refresh just because targetScore is already reached or unreachable: always maximize expectedScore.
+        // Every clear-conditioned branch in this suffix carries the same whole-point offset.
+        // A model may emit only wipes on some branches, so reachesClear alone is insufficient.
+        val shiftBy = if (affine && (target <= 0 || effMode in 1..2)) pos.ticks / 100 else 0L
+        val workingPos = if (shiftBy == 0L) pos else pos.copy(ticks = pos.ticks % 100)
         val skipRefresh = fee == null
-        val noFutureCash = graph.children.getValue(id).none { it in cashNeeded } && fixedAssets && anonymousStock
-        if (target <= 0 && wallet != null) {
-            shiftBy = pos.ticks / 100
-            workingPos = pos.copy(ticks = pos.ticks % 100)
-        }
+        val noFutureCash = hasNoFutureCashAfter(id) && affine
         val effPos = if (wallet != null) {
             workingPos.copy(gold = wallet.visitGold(id, used, workingPos.gold))
         } else if (!noFutureCash) {
@@ -1058,7 +1169,7 @@ private class OfficialRouteSolver(
     }
 
     private fun resolveShop(visitKey: VisitKey, st: ShopLookupState): Eval {
-        openingWallets?.let { return openingShop(visitKey, it) }
+        if (useWalletScore) walletAt(visitKey.id, visitKey.pos)?.let { return openingShop(visitKey, it) }
         val (id, effPos, used, effMode) = visitKey
         val (discount, fee, skipRefresh, noFutureCash) = st
         val menu = baskets.getOrPut(discount) { ShopBaskets(settings, discount, config.shopPolicy) }
@@ -1084,11 +1195,12 @@ private class OfficialRouteSolver(
             decision.first.copy(time = decision.first.time + basket.seconds) to decision.second
         }
         val decisions = if (collectDistribution) mutableListOf<ShopDecision>() else null
-        val uniformRepeatShelf = anonymousStock && !modelAssets(effPos.assets) &&
+        val uniformRepeatShelf = !needsAssets(id, effPos.assets) &&
             stock.size == 1 && shelvesAt(id).shelves.size == 1 && open == null &&
             stock[0].second.let { shelf ->
                 shelf.isNotEmpty() && shelf.all {
-                    it.basePrice == shelf[0].basePrice && it.collectionCount == shelf[0].collectionCount &&
+                    it.relicId == null && it.basePrice == shelf[0].basePrice && it.observedPrice == shelf[0].observedPrice &&
+                        it.collectionCount == shelf[0].collectionCount &&
                         it.isRelic == shelf[0].isRelic && it.extraBattlePts == 0.0 &&
                         config.shopPolicy.purchaseTime(it) == config.shopPolicy.purchaseTime(shelf[0])
                 }
@@ -1099,7 +1211,7 @@ private class OfficialRouteSolver(
         val outcomes = stock.filter { it.first > 0 }.map { (p, shelf) ->
             var bestEval: Eval? = null
             var bestDecision: ShopDecision? = null
-            val affordable = menu.on(executableShelf(id, shelf), effPos.assets, modelAssets(effPos.assets)).filter { it.price <= effPos.gold }
+            val affordable = menu.on(executableShelf(id, shelf), effPos.assets, needsAssets(id, effPos.assets)).filter { it.price <= effPos.gold }
             val bestExit = compareBy<Action> { it.base }.thenByDescending { it.seconds }
             val candidates = if (!noFutureCash || (target > 0 && effMode !in 1..2)) {
                 affordable
@@ -1138,8 +1250,7 @@ private class OfficialRouteSolver(
     }
 
     private fun normalizeTerminalShopGold(id: Long, pos: Position): Position {
-        val fixedAssets = !modelAssets(pos.assets)
-        if (!fixedAssets || !anonymousStock) return pos
+        if (needsAssets(id, pos.assets) || !anonymousStock) return pos
         val discount = ShopDiscountModel(21 in enhancements, 40003 in pos.assets.relics)
         if (isTerminalAnonymousShop(id)) {
             val table = shopThresholdTable(id, discount)
@@ -1169,14 +1280,15 @@ private class OfficialRouteSolver(
         }, concrete = false)
     }
 
-    private fun fixedTargetKey(id: Long, pos: Position, mode: Int): NormalizedNodeKey =
+    private fun fixedTargetKey(pos: Position, mode: Int): NormalizedNodeKey =
         NormalizedNodeKey(pos.ticks / 100, pos.copy(ticks = pos.ticks % 100), mode)
 
     private fun normalizeNodeKey(id: Long, incoming: Position, inheritedMode: Int): NormalizedNodeKey {
-        val wallet = openingWallets
-        var pos = if (incoming.gold != 0 && id !in cashNeeded && (!modelAssets(incoming.assets)))
+        val fixedAssets = !needsAssets(id, incoming.assets)
+        val wallet = walletAt(id, incoming)
+        var pos = if (incoming.gold != 0 && id !in cashNeeded && fixedAssets)
             incoming.copy(gold = 0) else incoming
-        if ((!modelAssets(pos.assets)) && anonymousStock && id !in hasPendingEvent) {
+        if (fixedAssets) {
             val mask = wallet?.assetsAt(id, pos.assets.roles, pos.assets.relics) ?: pos.assets.walletMask()
             val index = (if (40003 in pos.assets.relics) 1 else 0) + (if (40009 in pos.assets.relics) 2 else 0) +
                 (if (mask and OpeningWalletPolicy.RELIC != 0) 4 else 0) + (if (mask and OpeningWalletPolicy.JUN != 0) 8 else 0)
@@ -1186,17 +1298,22 @@ private class OfficialRouteSolver(
             pos = pos.copy(assets = pos.assets.copy(concrete = false))
         }
         pos = if (wallet == null) normalizeTerminalShopGold(id, pos) else pos.copy(gold = wallet.nodeGold(id, pos.gold))
-        val fixedAssets = !modelAssets(pos.assets)
-        if (target > 0 && fixedAssets && anonymousStock && id !in hasPendingEvent) {
-            val range = if (inheritedMode == 0) wallet?.nodeRange(id, pos.gold, pos.assets.walletMask()) else null
-            val hopeless = inheritedMode == 1 || (inheritedMode == 0 && (range?.let { pos.ticks + it.last * rate } ?: upperTicksFrom(id, pos)) / 100 < target)
-            if (hopeless) return fixedTargetKey(id, pos, 1)
-            val alreadyHit = inheritedMode == 2 || (inheritedMode == 0 && (pos.ticks + (range?.let { it.first * rate } ?: minClearTicks.getValue(id))) / 100 >= target)
-            if (alreadyHit) return fixedTargetKey(id, pos, 2)
+        val shiftable = fixedAssets && suffixes.getValue(id).clears
+        if (target > 0 && shiftable) {
+            if (inheritedMode in 1..2) return fixedTargetKey(pos, inheritedMode)
+            if (inheritedMode == 0) {
+                if ((pos.ticks + minClearTicks.getValue(id)) / 100 >= target) return fixedTargetKey(pos, 2)
+                if (upperTicksFrom(id, pos) / 100 < target) return fixedTargetKey(pos, 1)
+                val range = if (useWalletScore) wallet?.nodeRange(id, pos.gold, pos.assets.walletMask()) else null
+                if (range != null) {
+                    if ((pos.ticks + range.last * rate) / 100 < target) return fixedTargetKey(pos, 1)
+                    if ((pos.ticks + range.first * rate) / 100 >= target) return fixedTargetKey(pos, 2)
+                }
+            }
         }
         // Clear-conditioned expectedScore shifts additively by whole points even across forks when target <= 0.
-        val noDecisions = id in linear && id !in cashNeeded
-        val affine = target <= 0 && fixedAssets && anonymousStock && id !in hasPendingEvent
+        val noDecisions = shiftable && id in linear && id !in cashNeeded
+        val affine = target <= 0 && shiftable
         val by = if (noDecisions || affine) pos.ticks / 100 else 0L
         val key = if (by == 0L) pos else pos.copy(ticks = pos.ticks % 100)
         val mode = if (inheritedMode == 0 && target > 0 && noDecisions) RELATIVE_TAIL else inheritedMode
@@ -1217,6 +1334,9 @@ private class OfficialRouteSolver(
         val n = graph.nodes.getValue(id)
         val skip = n.blockId in resolved
         if (canShop(n, skip)) return false
+        // Preserve the per-encounter route witness when different receipts reach a fork.
+        if (state != null && !skip && (n.blockType == Node.EVENT ||
+                (n.blockType == Node.BOSS && n.area != finalArea && id in cashNeeded))) return false
         if (!skip && n.blockType == Node.EVENT &&
             ((!ownsJun && n.area in 3..4) || (id in cashNeeded && unknownEvents.walletDependent(n.area, reducedCoins)))) return false
         if (pendingEvent(n)?.let { it in events } == true) return false
@@ -1347,7 +1467,7 @@ private class OfficialRouteSolver(
     }
 
     private fun contractedSegment(id: Long, pos: Position): Segment? =
-        if (!pos.revive && anonymousStock && !modelAssets(pos.assets))
+        if (!pos.revive && !needsAssets(id, pos.assets))
             segmentFor(id, 40009 in pos.assets.relics, "1047" in pos.assets.roles) else null
 
     private fun resolveNode(id: Long, pos: Position, needTailPmf: Boolean, mode: Int): Eval {

@@ -621,15 +621,19 @@ class LabyrinthEventChoicePlanner(
             )
         }
         val stateLimit = minOf(planning.maxPlanningStates, EVENT_CONTINUATION_MAX_STATES)
-        val deadlineNanos = System.nanoTime() + EVENT_CONTINUATION_TIMEOUT_MILLIS * 1_000_000L
+        lateinit var budget: PlanningBudget
+        val started = System.nanoTime()
         val timedCheck: () -> Unit = {
             checkpoint?.invoke()
-            if (System.nanoTime() > deadlineNanos) {
-                throw OfficialRouteSolverBudgetExceededException(stateLimit + 1, stateLimit)
+            val elapsedNanos = System.nanoTime() - started
+            if (elapsedNanos > EVENT_CONTINUATION_TIMEOUT_MILLIS * 1_000_000L) {
+                val elapsedMillis = (elapsedNanos + 999_999L) / 1_000_000L
+                budget.exceeded(elapsedMillis.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                    EVENT_CONTINUATION_TIMEOUT_MILLIS.toInt(), resource = "耗时(ms)")
             }
         }
         val boundedState = state.copy(checkCancelled = timedCheck)
-        val budget = PlanningBudget(stateLimit, timedCheck)
+        budget = PlanningBudget(stateLimit, timedCheck)
         var degraded: String? = null
         val best = try {
             val continuation = officialEventContinuation(planning, boundedState, budget)
@@ -1077,7 +1081,7 @@ class LabyrinthEventChoicePlanner(
             2316 to listOf(23162, 23161), 3316 to listOf(33162, 33161),
         )
         const val GUILD_KEY_ROLES = 4
-        const val EVENT_CONTINUATION_MAX_STATES = 20_000
+        const val EVENT_CONTINUATION_MAX_STATES = 32_000
         const val EVENT_CONTINUATION_TIMEOUT_MILLIS = 1_500L
         const val CHAIN_FAILURE_COIN = 500
         const val EVENT_OWNED_ROSTER_LIMIT = 12
