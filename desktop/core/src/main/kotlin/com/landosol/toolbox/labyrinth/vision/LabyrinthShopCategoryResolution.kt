@@ -170,7 +170,7 @@ internal class LabyrinthShopCategoryResolution {
 
         private val relicsByTitle by lazy {
             // The workbook carries the Japanese name. Include the exact title seen in the CN shop.
-            val cnTitles = mapOf("21001" to "流烈耳饰")
+            val cnTitles = mapOf("21001" to "流烈耳饰", "22002" to "终焉邪眼杖")
             LabyrinthRelicTemplateLoader(AppAssets()).loadRelics().flatMap { relic ->
                 listOfNotNull(relic.name, cnTitles[relic.id])
                     .map(LabyrinthShopItemText::withoutWhitespace)
