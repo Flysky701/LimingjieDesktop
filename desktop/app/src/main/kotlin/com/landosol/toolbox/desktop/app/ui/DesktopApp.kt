@@ -99,6 +99,11 @@ internal fun DesktopApp(
         var fullConfiguration by remember { mutableStateOf(false) }
         var wizard by remember { mutableStateOf(false) }
         var confirmRetreat by remember { mutableStateOf(false) }
+        val pendingRun = state.batch?.takeIf {
+            selected == DesktopTask.BATCH && !state.busy && it.awaitingRunRecovery &&
+                it.accountId == configuration.selectedAccount?.id
+        }
+        var confirmRestart by remember(pendingRun?.recoveryKey) { mutableStateOf(false) }
         var deviceMenu by remember { mutableStateOf(false) }
         var accountMenu by remember { mutableStateOf(false) }
         var hydrated by remember { mutableStateOf(false) }
@@ -198,7 +203,7 @@ internal fun DesktopApp(
         val missing = if (connection != WorkerConnectionStatus.CONNECTED || !hasSnapshot) "控制连接未就绪"
         else runSetupBlock(setup.dirty, fullConfiguration) ?: startMissing(selected, state, ocr is OcrEngineStatus.Ready, goals.isNotEmpty(), credentials[configuration.selectedAccount?.id], resolution)
 
-        fun launchSelected() {
+        fun launchSelected(restartKey: String? = null) {
             if (setup.dirty || fullConfiguration || actions.working || graph.busy) return
             val current = graph.labyrinthController.uiState.value
             val currentGoals = graph.ux.preferences.state.value.goals.map {
@@ -212,7 +217,7 @@ internal fun DesktopApp(
             actions.run {
                 if (selected in listOf(DesktopTask.BATCH, DesktopTask.RECOGNIZE, DesktopTask.ENTRY)) graph.ux.refreshForeground()
                 when (selected) {
-                    DesktopTask.BATCH -> if (!graph.startLabyrinthAutoRun(current.selectedAccount?.id, currentGoals)) {
+                    DesktopTask.BATCH -> if (!graph.startLabyrinthAutoRun(current.selectedAccount?.id, currentGoals, restartKey)) {
                         graph.log.add("启动检查未通过，请核对账号、设备、模型和当前任务。", true)
                     }
                     DesktopTask.REROLL -> graph.labyrinthController.start(retreatConfirmed = true, guildIdOverride = standaloneGuild)
@@ -223,7 +228,7 @@ internal fun DesktopApp(
             }
         }
         fun start() {
-            if (setup.dirty || fullConfiguration || actions.working || graph.busy) return
+            if (setup.dirty || fullConfiguration || actions.working || graph.busy || confirmRestart) return
             if (selected == DesktopTask.REROLL && graph.labyrinthController.uiState.value.retireExisting && missing == null) confirmRetreat = true
             else launchSelected()
         }
@@ -389,6 +394,18 @@ internal fun DesktopApp(
                                 SetupWizard(graph) { wizard = false; navigate(Page.Run) }
                             }
                             if (visible) RemoteCaptchaDialog(graph)
+                            if (confirmRestart && pendingRun != null && visible) AlertDialog(
+                                onDismissRequest = { confirmRestart = false },
+                                title = { Text("放弃本局并重新筛图？") },
+                                text = { Text("重新筛图可能撤退当前对局，批量计数将从头开始。要继续原对局，请取消并按 F5。") },
+                                confirmButton = {
+                                    TextButton(onClick = {
+                                        confirmRestart = false
+                                        launchSelected(pendingRun.recoveryKey)
+                                    }) { Text("确认重新筛图") }
+                                },
+                                dismissButton = { TextButton(onClick = { confirmRestart = false }) { Text("取消") } },
+                            )
                             if (confirmRetreat && visible) AlertDialog(
                                 onDismissRequest = { confirmRetreat = false },
                                 title = { Text("确认彻底撤退") },
@@ -463,6 +480,9 @@ internal fun DesktopApp(
                             }
                             OutlinedButton(shape = MaterialTheme.shapes.small, onClick = ::stop, enabled = state.busy && !state.stopping && !actions.working) {
                                 Text(if (state.stopping) "停止中…" else "停止 F7")
+                            }
+                            if (pendingRun != null && missing == null) {
+                                TextButton(onClick = { confirmRestart = true }, enabled = !actions.working) { Text("重新筛图…") }
                             }
                             StartControl(missing, actions.working, ::start)
                         }

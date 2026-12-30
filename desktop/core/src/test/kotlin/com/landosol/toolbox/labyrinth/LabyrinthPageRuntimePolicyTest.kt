@@ -17,17 +17,25 @@ import com.landosol.toolbox.labyrinth.vision.EntryAnchorMatch
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes
 import com.landosol.toolbox.labyrinth.node.NodeSessionState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.Assert.assertFalse
 
 class LabyrinthPageRuntimePolicyTest {
-    @Test fun areaOneThirdColumnExtremeChallengeRequiresFiveAvailableIdentities() {
-        assertTrue(labyrinthUnderstrengthVeryHardReason(1, 3, true, 4)!!.contains("4名"))
-        assertNull(labyrinthUnderstrengthVeryHardReason(1, 3, true, 5))
-        assertNull(labyrinthUnderstrengthVeryHardReason(1, 3, false, 4))
-        assertNull(labyrinthUnderstrengthVeryHardReason(2, 3, true, 4))
+    @Test fun areaOneThirdColumnAllowsOnlyGenuineFourMemberEventTeamsBelowFive() {
+        fun reason(type: Int?, owned: Int, available: Int = owned, area: Int = 1, column: Int = 3, extreme: Boolean = true) =
+            labyrinthUnderstrengthVeryHardReason(area, column, extreme, type, owned, available)
+        assertNull(reason(LabyrinthNodeTypes.EVENT, 4))
+        assertNotNull(reason(LabyrinthNodeTypes.EVENT, 5, 4))
+        assertNotNull(reason(LabyrinthNodeTypes.EVENT, 3))
+        assertNotNull(reason(null, 4))
+        assertNotNull(reason(LabyrinthNodeTypes.EX_BATTLE, 4))
+        assertNull(reason(LabyrinthNodeTypes.EX_BATTLE, 5))
+        assertNull(reason(LabyrinthNodeTypes.EVENT, 3, extreme = false))
+        assertNull(reason(LabyrinthNodeTypes.EVENT, 3, area = 2))
+        assertNull(reason(LabyrinthNodeTypes.EVENT, 3, column = 4))
     }
 
     @Test fun `shop joined popup owns reward flow without opening invitation or purchase memory`() {

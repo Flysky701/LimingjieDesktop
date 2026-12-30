@@ -15,6 +15,11 @@ import com.landosol.toolbox.desktop.platform.PowerMode
 import com.landosol.toolbox.desktop.shared.DesktopBindings
 import com.landosol.toolbox.labyrinth.batch.LabyrinthBatchInvalidationResult
 import com.landosol.toolbox.labyrinth.batch.LabyrinthBatchPorts
+import com.landosol.toolbox.labyrinth.batch.LabyrinthBatchCheckpoint
+import com.landosol.toolbox.labyrinth.batch.LabyrinthBatchGoal
+import com.landosol.toolbox.labyrinth.batch.LabyrinthBatchGoalMode
+import com.landosol.toolbox.labyrinth.batch.LabyrinthBatchStage
+import com.landosol.toolbox.labyrinth.batch.LabyrinthRunOutcome
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
 import com.landosol.toolbox.labyrinth.*
 import com.landosol.toolbox.protocol.labyrinth.*
@@ -451,7 +456,7 @@ class DesktopGraphIntegrationTest {
     }
 
     @Test fun batchProcessPreflightPrecedesRealBusinessAndDoesNotRepeatOnReusableFallback() = runBlocking {
-        for (mode in listOf("query-failure","stop-failure","user-stop","running","absent","reuse-stale")) {
+        for (mode in listOf("query-failure","stop-failure","user-stop","running","absent","reuse-stale","resume-stale")) {
             val fake=FixtureDevice(1920,1080,IntArray(1920*1080)).apply {
                 packageRunning=mode!="absent"
                 processQueryFails=mode=="query-failure"
@@ -475,13 +480,55 @@ class DesktopGraphIntegrationTest {
                         fake.processEvents+="business:$path"
                         businessCalls++
                         // A stale reusable opening falls back to reroll and invokes the login hook again.
-                        return if(mode=="reuse-stale" && businessCalls==1)
+                        return if(mode.endsWith("-stale") && businessCalls==1)
                             com.landosol.toolbox.protocol.bilibili.GameSessionResult.Success(mapOf("enter_id" to 0L))
                         else com.landosol.toolbox.protocol.bilibili.GameSessionResult.NetworkFailure("offline test stops here")
                     }
                 })
                 val candidateField=graph.labyrinthController.javaClass.getDeclaredField("explicitlyReadInitialOpening").apply { isAccessible=true }
                 val candidate=com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpening(1,1,ui.selectedDifficulty)
+                if (mode == "resume-stale") {
+                    val goals = listOf(1, 2).map { LabyrinthBatchGoal(it, 1, LabyrinthBatchGoalMode.ATTEMPTS) }
+                    val saved = LabyrinthBatchCheckpoint("b22", accountId,
+                        listOf(goals.first().copy(completedCount = 1), goals.last()), activeGoalIndex = 1,
+                        stage = LabyrinthBatchStage.PAUSED, currentRunId = "b22-run002", currentEnterId = 999L,
+                        currentGuildId = 2, currentDifficulty = ui.selectedDifficulty, runsStarted = 2,
+                        currentRunOutcome = LabyrinthRunOutcome.ABORTED_UNKNOWN, updatedAt = 1L)
+                    graph.labyrinthBatchCheckpointStore.save(saved)
+                    candidateField.set(graph.labyrinthController, candidate)
+                    // Neither changed goals nor an obsolete confirmation can close the game or start a new batch.
+                    for (key in listOf(null, "obsolete")) {
+                        assertTrue(graph.startLabyrinthAutoRun(accountId, goals.take(1), key))
+                        withTimeout(10_000) { graph.taskStarting.first { !it } }
+                        assertTrue(fake.processEvents.isEmpty())
+                        assertEquals(saved, graph.labyrinthBatchController.state.value)
+                    }
+                    assertTrue(graph.startLabyrinthAutoRun(accountId, goals))
+                    withTimeout(10_000) { graph.taskStarting.first { !it } }
+                    val held = requireNotNull(graph.labyrinthBatchController.state.value)
+                    assertTrue(held.awaitingRunRecovery)
+                    assertEquals(saved.recoveryKey, held.recoveryKey)
+                    assertEquals(saved.goals, held.goals)
+                    assertEquals(held, graph.labyrinthBatchCheckpointStore.load(accountId))
+                    assertEquals(1, businessCalls)
+                    assertEquals(1, fake.processEvents.count { it.startsWith("stop:") })
+                    assertTrue(held.message.orEmpty().contains("服务端当前没有进行中的迷宫对局"))
+                    assertEquals(candidate, candidateField.get(graph.labyrinthController))
+                    assertEquals(0, fake.acceptedActions.get())
+                    assertNotNull(graph.resolutionGuard.actionRejection())
+                    // The first preflight left the simulated launcher in portrait. Restore landscape
+                    // before the user's separate, explicitly confirmed new batch.
+                    fake.nextSize = null
+                    assertTrue(graph.startLabyrinthAutoRun(accountId, goals, held.recoveryKey))
+                    withTimeout(10_000) { graph.taskStarting.first { !it } }
+                    val fresh = requireNotNull(graph.labyrinthBatchController.state.value)
+                    assertNotEquals(saved.batchId, fresh.batchId)
+                    assertEquals(0, fresh.activeGoalIndex)
+                    assertEquals(goals, fresh.goals)
+                    assertNull(candidateField.get(graph.labyrinthController))
+                    assertTrue(businessCalls > 1)
+                    continue
+                }
                 if(mode.endsWith("failure") || mode=="user-stop" || mode=="reuse-stale") candidateField.set(graph.labyrinthController,candidate)
                 assertTrue(mode,graph.startLabyrinthAutoRun(accountId,listOf(com.landosol.toolbox.labyrinth.batch.LabyrinthBatchGoal(
                     1,1,com.landosol.toolbox.labyrinth.batch.LabyrinthBatchGoalMode.ATTEMPTS))))

@@ -167,7 +167,7 @@ class LabyrinthBattleTeamActionRecoveryTest {
             assertEquals("加入编组：角色6", feedFrame(session, empty, 117_000L))
             awaitActions(session)
             assertNull(feedFrame(session, empty, 121_000L))
-            assertTrue(awaitStopped(session))
+            assertTrue(session.state.value.running && session.state.value.paused)
             assertTrue(session.state.value.message.orEmpty().contains("120秒没有确认成员变化或切队"))
         }
     }
@@ -243,7 +243,7 @@ class LabyrinthBattleTeamActionRecoveryTest {
             feed(245_999L)
             assertTrue(session.state.value.running)
             feed(246_000L)
-            assertTrue(awaitStopped(session))
+            assertTrue(session.state.value.running && session.state.value.paused)
             assertTrue(session.state.value.message.orEmpty().contains("120秒没有确认成员变化或切队"))
         }
     }
@@ -267,7 +267,7 @@ class LabyrinthBattleTeamActionRecoveryTest {
             assertEquals("切换编组筛选：光", feedFrame(session, frameAt(2), 119_000L))
             awaitActions(session)
             assertNull(feedFrame(session, frameAt(3), 121_000L))
-            assertTrue(awaitStopped(session))
+            assertTrue(session.state.value.running && session.state.value.paused)
             assertTrue(session.state.value.message.orEmpty().contains("120秒没有确认成员变化或切队"))
         }
     }

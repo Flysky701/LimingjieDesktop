@@ -354,6 +354,82 @@ class LabyrinthBatchControllerTest {
     }
 
     @Test
+    fun `restore second goal from disk without reroll or recounting the first goal`() = runTest {
+        val original = controller(FakePorts())
+        val goals = listOf(goal(1, 1), goal(3, 2))
+        original.start("b22", 7L, goals, 5)
+        original.onRunTerminal(LabyrinthRunTerminalEvent.Cleared(currentRunId(original)))
+        val interrupted = requireNotNull(original.state.value)
+        original.onRunTerminal(LabyrinthRunTerminalEvent.FatalUnknown(currentRunId(original), "stalled"))
+        val backing = mutableMapOf<String, String?>()
+        val store = JsonLabyrinthBatchCheckpointStore({ backing[it] }, { key, value -> backing[key] = value })
+        for (snapshot in listOf(interrupted, requireNotNull(original.state.value))) {
+            store.save(snapshot)
+            val ports = FakePorts()
+            val batch = controller(ports)
+            assertNull(batch.interruptedRunForStart(8L, store))
+            val paused = requireNotNull(batch.interruptedRunForStart(7L, store))
+            assertTrue(paused.awaitingRunRecovery)
+            assertEquals(1, paused.activeGoalIndex)
+            assertFalse(batch.start("new", 7L, goals, 5))
+            assertFalse(batch.start("new", 7L, goals, 5, restartKey = "old"))
+            assertTrue(ports.log.isEmpty())
+            assertEquals(LabyrinthBatchResumeRunResult.Resumed, batch.resumePausedRun(7L, 3, 5))
+            val resumed = requireNotNull(batch.state.value)
+            assertEquals(listOf("verify-run:101", "invalidate", "start:${resumed.currentRunId}"), ports.log)
+            assertEquals(3, ports.startedRuns.single().second)
+            assertEquals(paused.goals, resumed.goals)
+            assertEquals(2, resumed.runsStarted)
+            assertEquals(101L, resumed.currentEnterId)
+            assertTrue(resumed.currentRunId != paused.currentRunId)
+        }
+    }
+
+    @Test
+    fun `stale or incomplete checkpoint cannot fall through to reroll without a matching restart confirmation`() = runTest {
+        val batch = controller(FakePorts())
+        val goals = listOf(goal(1, 1))
+        batch.start("b22", 7L, goals, 5)
+        batch.onRunTerminal(LabyrinthRunTerminalEvent.FatalUnknown(currentRunId(batch), "stalled"))
+        val paused = requireNotNull(batch.state.value)
+        for (saved in listOf(paused, paused.copy(currentGuildId = null), paused.copy(currentEnterId = null),
+            paused.copy(currentGuildId = 2), paused.copy(stage = LabyrinthBatchStage.RECORDING_RESULT),
+            paused.copy(stage = LabyrinthBatchStage.INVALIDATING_OLD_CLIENT_SESSION))) {
+            val ports = FakePorts().apply { resumableRunCheck = LabyrinthBatchReusableOpeningCheck.Stale("对局已变化") }
+            val restored = controller(ports)
+            assertFalse(restored.resume(saved))
+            val held = requireNotNull(restored.state.value)
+            assertTrue(held.awaitingRunRecovery)
+            assertEquals(saved.currentRunId, held.currentRunId)
+            assertEquals(saved.goals, held.goals)
+            assertEquals(if (saved == paused) listOf("verify-run:100") else emptyList<String>(), ports.log)
+            assertTrue(restored.start("new", 7L, goals, 5, reusableOpening = LabyrinthBatchReusableOpening(1L, 1, 5),
+                restartKey = held.recoveryKey))
+            assertEquals(1, ports.log.count { it == "reroll:1" })
+        }
+    }
+
+    @Test
+    fun `worker shutdown keeps an unfinished batch recoverable while explicit stop ends it`() = runTest {
+        val ports = FakePorts()
+        val batch = controller(ports)
+        val goals = listOf(goal(1, 1))
+        batch.start("b22", 7L, goals, 5)
+        val id = currentRunId(batch)
+        batch.pause("应用退出")
+        val saved = ports.saved.last()
+        assertTrue(saved.awaitingRunRecovery)
+        assertEquals(id, saved.currentRunId)
+        batch.stop("cleanup")
+        assertEquals(saved, ports.saved.last())
+        val restarted = controller(FakePorts())
+        assertTrue(restarted.resume(saved))
+        restarted.stop("用户停止")
+        assertFalse(requireNotNull(restarted.state.value).awaitingRunRecovery)
+        assertTrue(restarted.start("b23", 7L, goals, 5))
+    }
+
+    @Test
     fun `resumePausedRun reports stale on changed server run and preserves paused state on verification failure`() = runTest {
         val ports = FakePorts()
         val batch = controller(ports)
