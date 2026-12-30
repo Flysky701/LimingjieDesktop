@@ -82,7 +82,7 @@ class LabyrinthShopCategoryResolutionTest {
         assertTrue(decide(listOf(resolver.resolve(item(recognized = true), "候选遗物", 1, 0))) is LabyrinthShopDecision.BuyRelic)
     }
 
-    private fun earringsCandidate(topId: String = "21001", confidence: Double = 0.799650): LabyrinthShopItemMatch {
+    private fun ambiguousRelicCandidate(topId: String = "21001", confidence: Double = 0.799650): LabyrinthShopItemMatch {
         val slot = item("shop_item_2")
         return slot.copy(relicMatch = LabyrinthRelicMatch(
             slotId = slot.slotId, relicId = null, displayName = null, attribute = null, attributeBonus = null,
@@ -92,7 +92,7 @@ class LabyrinthShopCategoryResolutionTest {
     }
 
     @Test fun `exact CN title confirms the logged low-margin relic and restores catalog metadata`() {
-        val candidate = earringsCandidate()
+        val candidate = ambiguousRelicCandidate()
         assertFalse(requireNotNull(candidate.relicMatch).recognized)
 
         val result = resolver.resolve(candidate, "流烈耳饰", 353L, 0)
@@ -109,8 +109,17 @@ class LabyrinthShopCategoryResolutionTest {
         assertTrue(decide(listOf(result), area = 5) is LabyrinthShopDecision.BuyRelic)
     }
 
+    @Test fun `CN doom staff title resolves the ambiguous second shop slot before exhaustion`() {
+        val candidate = ambiguousRelicCandidate(topId = "22002", confidence = 0.824389)
+        val result = resolver.resolve(candidate, "终焉邪眼杖", 189L, 0)
+        assertEquals(LabyrinthShopCategoryState.READY, result.categoryState)
+        assertEquals("22002", result.relicMatch?.relicId)
+        assertEquals("邪眼杖ドゥーム", result.relicMatch?.displayName)
+        assertEquals(LabyrinthShopItemKind.UNKNOWN, resolver.resolve(ambiguousRelicCandidate(), "终焉邪眼杖", 190L, 0).kind)
+    }
+
     @Test fun `exact relic title cannot confirm a different top icon candidate`() {
-        val result = resolver.resolve(earringsCandidate(topId = "21002"), "流烈耳饰", 1L,
+        val result = resolver.resolve(ambiguousRelicCandidate(topId = "21002"), "流烈耳饰", 1L,
             LabyrinthShopCategoryResolution.MAX_ATTEMPTS)
         assertEquals(LabyrinthShopItemKind.UNKNOWN, result.kind)
         assertEquals(LabyrinthShopCategoryState.EXHAUSTED, result.categoryState)
@@ -118,14 +127,14 @@ class LabyrinthShopCategoryResolutionTest {
     }
 
     @Test fun `exact relic title cannot confirm an icon below the absolute confidence floor`() {
-        val result = resolver.resolve(earringsCandidate(confidence = 0.499999), "流烈耳饰", 1L, 0)
+        val result = resolver.resolve(ambiguousRelicCandidate(confidence = 0.499999), "流烈耳饰", 1L, 0)
         assertEquals(LabyrinthShopItemKind.UNKNOWN, result.kind)
         assertEquals(LabyrinthShopCategoryState.READING, result.categoryState)
         assertNull(requireNotNull(result.relicMatch).relicId)
     }
 
     @Test fun `title containing the relic name is not an exact catalog match`() {
-        val result = resolver.resolve(earringsCandidate(), "流烈耳饰碎片", 1L, 0)
+        val result = resolver.resolve(ambiguousRelicCandidate(), "流烈耳饰碎片", 1L, 0)
         assertEquals(LabyrinthShopItemKind.UNKNOWN, result.kind)
         assertEquals(LabyrinthShopCategoryState.READING, result.categoryState)
         assertNull(requireNotNull(result.relicMatch).relicId)
