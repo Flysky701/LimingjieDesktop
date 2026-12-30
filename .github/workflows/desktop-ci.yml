@@ -87,8 +87,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $archive = Join-Path $env:RUNNER_TEMP 'battle-model.zip'
           $bundle = Join-Path $env:RUNNER_TEMP 'battle-model'
-          # Update $modelCommit once r4_cn_set_v3_a128_b128_s45 is pushed to LimingjieNN.
-          $modelCommit = '10d1a95a068a0728bbfcee8946a4ca51f930ba02'
+          # LimingjieNN 0.2.0 (R4 CN SET)
+          $modelCommit = '80a0d1ec22e04285d472f3269f79e1be9582d51f'
           $useDefaultBundle = -not $env:MODEL_URL
           $source = if ($useDefaultBundle) {
             "https://codeload.github.com/Flysky701/LimingjieNN/zip/$modelCommit"
