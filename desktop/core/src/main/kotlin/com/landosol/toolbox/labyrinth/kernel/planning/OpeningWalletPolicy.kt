@@ -28,17 +28,29 @@ internal class OpeningWalletPolicy(
         private val pages = arrayOfNulls<DoubleArray>(((thresholds.size + 127) / 128) * 4)
         private val ranges = arrayOfNulls<Array<LongRange?>>(pages.size)
         val choices = HashMap<Int, List<Pair<Double, List<OpeningShopChoice>>>>()
-        private val dense = if (thresholds.size > 128 && thresholds.last() <= thresholds.size * 8) {
-            var index = 0
-            IntArray(thresholds.last() + 1) { gold ->
-                if (index < thresholds.lastIndex && gold == thresholds[index + 1]) index++
-                index
+        // Index the floor at each bucket start, using at most eight entries per threshold.
+        // Dense wallets use one bucket per coin. Sparse ones still resolve the exact balance.
+        private val shift = (thresholds.last() / thresholds.size / 8).let { Int.SIZE_BITS - it.countLeadingZeroBits() }
+        private val floors = if (thresholds.size > 8) {
+            var i = 0
+            IntArray((thresholds.last() ushr shift) + 1) { bucket ->
+                val start = bucket shl shift
+                while (i < thresholds.lastIndex && thresholds[i + 1] <= start) i++
+                i
             }
         } else null
+
         private fun index(gold: Int): Int {
-            dense?.let { return it[gold.coerceIn(0, it.lastIndex)] }
-            val i = thresholds.binarySearch(gold)
-            return if (i >= 0) i else (-i - 2).coerceAtLeast(0)
+            if (gold >= thresholds.last()) return thresholds.lastIndex
+            if (gold <= 0) return 0
+            var i = floors?.get(gold ushr shift) ?: 0
+            if (i + 8 <= thresholds.lastIndex && thresholds[i + 8] <= gold) {
+                // A very uneven bucket can still contain many thresholds.
+                val hit = thresholds.binarySearch(gold, fromIndex = i + 8)
+                return if (hit >= 0) hit else -hit - 2
+            }
+            while (thresholds[i + 1] <= gold) i++
+            return i
         }
         fun floor(gold: Int) = thresholds[index(gold)]
         inline fun range(gold: Int, assets: Int, compute: (Int) -> LongRange): LongRange {

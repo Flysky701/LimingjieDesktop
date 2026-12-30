@@ -107,7 +107,11 @@ data class OfficialScoreRouteEval(
 )
 
 private data class Assets(val roles: Set<String>, val relics: Set<Int>, val concrete: Boolean,
-    val marks: Map<com.landosol.toolbox.labyrinth.LabyrinthRelicMark, Int> = emptyMap())
+    val marks: Map<com.landosol.toolbox.labyrinth.LabyrinthRelicMark, Int> = emptyMap()) {
+    // Many wallet positions share these immutable sets. Hash them once per asset snapshot.
+    private val hash = 31 * (31 * (31 * roles.hashCode() + relics.hashCode()) + concrete.hashCode()) + marks.hashCode()
+    override fun hashCode(): Int = hash
+}
 private fun Set<Int>.hasCoinBattleRelic() = 50003 in this || 50009 in this
 
 private data class Position(val ticks: Long, val gold: Int, val revive: Boolean, val assets: Assets, val reviveUsed: Int = 0)
