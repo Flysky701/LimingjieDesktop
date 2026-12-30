@@ -48,6 +48,16 @@ class LabyrinthFirstAreaBattleTeamTest {
     }
 
     @Test
+    fun `first area EX recommends the four known characters without inventing a fifth`() {
+        val acquired = expanded.take(4)
+        val result = runtime.battleTeamRecommendationPlanner.initialRecommendation(
+            acquired, context(area = 1, kind = LabyrinthCombatKind.EX),
+        ) as LabyrinthBattleTeamRecommendationResult.Ready
+        assertEquals(acquired.toSet(), result.recommendation.members.map { it.characterId }.toSet())
+        assertEquals(4, result.recommendation.members.size)
+    }
+
+    @Test
     fun `later and unknown areas retain the original expanded roster refusal`() {
         for (area in listOf(null, 0, 2, 3, 4, 5)) {
             for (kind in LabyrinthCombatKind.entries) {

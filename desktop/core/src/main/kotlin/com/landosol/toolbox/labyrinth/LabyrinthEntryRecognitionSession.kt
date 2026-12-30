@@ -7642,17 +7642,9 @@ class LabyrinthEntryRecognitionSession(
         if (currentFrameForcedByOcr) postEntryObservedForcedFrame = true
         postEntryStableFrames++
 
-        if (pageState == LabyrinthEntryPageState.BATTLE_CHALLENGE || pageState == LabyrinthEntryPageState.BATTLE_TEAM_SELECTION) {
-            val node = currentLedgerNode() ?: nodeSession?.currentNode()
-            val extreme = combatContext?.kind == LabyrinthCombatKind.EX || result.exEncounter?.extremeChallenge == true ||
-                node?.blockType == LabyrinthNodeTypes.EX_BATTLE
-            val available = labyrinthBattlePlanningRoster(_state.value.joinedCharacters, lastKnownJoinedCharacters)
-                .map { canonicalLabyrinthRoleId(it.characterId) }.toSet() - unavailableBattleCharacterIds
-            labyrinthUnderstrengthVeryHardReason(node?.area, node?.column, extreme, available.size)?.let { reason ->
-                finishFromPlanner(sessionId, reason, stopImmediately = true)
-                return
-            }
-        }
+        // A first-area event can open an EX before the fifth character is acquired.
+        // Let the existing EX identity probe and verified team planner handle short rosters;
+        // the saved acquisition count is not a prerequisite for entering the team editor.
         val strategyBefore = exEncounter.strategy
         val handledByEx = exEncounter.handleFrame(sessionId, result, timestampMillis)
         val strategyAfter = exEncounter.strategy
