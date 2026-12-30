@@ -81,6 +81,7 @@ import com.landosol.toolbox.labyrinth.LabyrinthCnDatabaseUpdateResult
 import com.landosol.toolbox.labyrinth.LabyrinthRoleDecisionDataResult
 import com.landosol.toolbox.labyrinth.RoomLabyrinthRunStateStore
 import com.landosol.toolbox.labyrinth.RoomLabyrinthRouteStore
+import com.landosol.toolbox.labyrinth.batch.LabyrinthBatchResumeRunResult
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTemplateLoader
 import com.landosol.toolbox.labyrinth.vision.DesktopLabyrinthEntryFrameProcessor
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryFrameResult
@@ -1118,9 +1119,10 @@ class DesktopAppGraph(
     }
 
     private suspend fun hardCloseChannelClientBeforeReroll(accountId: Long, automaticRetire: Boolean): String? {
-        val isBatch = labyrinthBatchController.state.value?.stage in ACTIVE_BATCH_STAGES
+        val batch = labyrinthBatchController.state.value
+        val isBatch = batch?.stage in ACTIVE_BATCH_STAGES
         val server = selectedGameServer
-        if (isBatch && batchPreparedClient == (accountId to server?.packageName)) {
+        if ((isBatch || batch?.awaitingRunRecovery == true) && batchPreparedClient == (accountId to server?.packageName)) {
             return resolutionGuard.beforeClientReset()
         }
         // A previous reroll's ticket cannot authorize this reroll.
@@ -1539,6 +1541,7 @@ class DesktopAppGraph(
     fun startLabyrinthAutoRun(
         accountId: Long?,
         goals: List<com.landosol.toolbox.labyrinth.batch.LabyrinthBatchGoal>,
+        restartKey: String? = null,
     ): Boolean = synchronized(startLock) {
         val id = accountId ?: return false
         if (goals.isEmpty() || stoppingState.value || !actionsAvailable() || ocr.status.value !is OcrEngineStatus.Ready || gameClientResolution !is GameClientResolution.Available) return false
@@ -1571,6 +1574,21 @@ class DesktopAppGraph(
             check(ui.selectedDifficulty in ui.availableDifficulties) { "请选择已解锁的有效难度" }
             check((ui.maxAttempts.toIntOrNull() ?: 0) in 1..com.landosol.toolbox.labyrinth.LabyrinthRerollOptions.MAX_ATTEMPTS) { "最大尝试次数无效" }
             verifyBatchClient()
+            // Resolve the interrupted run before closing the game. F5 must never silently abandon it.
+            val interrupted = labyrinthBatchController.interruptedRunForStart(id, labyrinthBatchCheckpointStore)
+            if (restartKey != null) {
+                check(interrupted?.recoveryKey == restartKey) { "待恢复对局已变化，请重新确认是否筛图" }
+            }
+            val resumeGuildId = interrupted?.takeIf { restartKey == null }?.let { saved ->
+                val goal = saved.activeGoal
+                check(goal != null && !goal.isSatisfied && goal.guildId == saved.currentGuildId &&
+                    (saved.currentEnterId ?: 0L) > 0L) { "暂停对局的公会或对局信息不完整，已保留进度" }
+                check(saved.currentDifficulty == ui.selectedDifficulty &&
+                    saved.goals.map { it.copy(completedCount = 0, failedCount = 0) } == goals) {
+                    "批量目标或难度已变化，请恢复原配置后继续，或明确选择重新筛图"
+                }
+                goal.guildId
+            }
             val targetPackage = frozenPackage
             resolutionGuard.beforeClientReset()?.let { error(it) }
             val wasRunning = prepareBatchClient(actionDevice, targetPackage)
@@ -1580,31 +1598,14 @@ class DesktopAppGraph(
             gameClientHardCloseLedger.clear()
             gameClientHardCloseLedger.issue(id, targetPackage)
             batchPreparedClient = id to targetPackage
-            val pausedCheckpoint = labyrinthBatchController.state.value
-            if (pausedCheckpoint?.stage == com.landosol.toolbox.labyrinth.batch.LabyrinthBatchStage.PAUSED &&
-                pausedCheckpoint.currentRunOutcome == com.landosol.toolbox.labyrinth.batch.LabyrinthRunOutcome.ABORTED_UNKNOWN &&
-                pausedCheckpoint.accountId == id &&
-                pausedCheckpoint.currentGuildId == goals.first().guildId &&
-                pausedCheckpoint.currentDifficulty == ui.selectedDifficulty
-            ) {
-                when (val resumed = labyrinthBatchController.resumePausedRun(id, goals.first().guildId, ui.selectedDifficulty)) {
-                    com.landosol.toolbox.labyrinth.batch.LabyrinthBatchResumeRunResult.Resumed -> {
-                        log.add(
-                            "协议已确认同一对局，继续当前对局：${pausedCheckpoint.currentGuildId}（第 ${pausedCheckpoint.runsStarted} 局，不重新筛图）",
-                            kind = UserLogKind.KEY,
-                        )
+            if (resumeGuildId != null) {
+                when (val resumed = labyrinthBatchController.resumePausedRun(id, resumeGuildId, ui.selectedDifficulty)) {
+                    LabyrinthBatchResumeRunResult.Resumed -> {
+                        log.add("已核对原对局，继续执行公会 $resumeGuildId 的当前进度", kind = UserLogKind.KEY)
                         return@launch
                     }
-                    is com.landosol.toolbox.labyrinth.batch.LabyrinthBatchResumeRunResult.Stale -> {
-                        log.add("上次暂停对局状态已变化（${resumed.reason}），改为正常开局", kind = UserLogKind.WARNING)
-                    }
-                    is com.landosol.toolbox.labyrinth.batch.LabyrinthBatchResumeRunResult.Failed -> {
-                        resolutionGuard.disarm()
-                        batchPreparedClient = null
-                        gameClientHardCloseLedger.clear()
-                        captureService.stop("恢复暂停对局失败：${resumed.reason}")
-                        return@launch
-                    }
+                    is LabyrinthBatchResumeRunResult.Stale -> error("对局核对未通过，已保留暂停进度：${resumed.reason}")
+                    is LabyrinthBatchResumeRunResult.Failed -> error("恢复对局失败，已保留暂停进度：${resumed.reason}")
                 }
             }
             val reusableOpening = labyrinthController.consumeReusableOpeningForBatch(
@@ -1612,13 +1613,14 @@ class DesktopAppGraph(
                 expectedDifficulty = ui.selectedDifficulty,
             )
             val batchId = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.ROOT).format(java.util.Date())
-            labyrinthBatchController.start(
+            check(labyrinthBatchController.start(
                 batchId = batchId,
                 accountId = id,
                 goals = goals,
                 difficulty = ui.selectedDifficulty,
                 reusableOpening = reusableOpening,
-            )
+                restartKey = restartKey,
+            )) { "批量进度已变化，请重新确认" }
             val settledBatch = labyrinthBatchController.state.value
             if (settledBatch?.stage !in ACTIVE_BATCH_STAGES) {
                 resolutionGuard.disarm()
@@ -1732,7 +1734,8 @@ class DesktopAppGraph(
         autoRunScope.launch {
             try {
                 starting?.join()
-                labyrinthBatchController.stop(reason)
+                // Shutting down the worker must not turn an interrupted run into an explicit F7 stop.
+                if (closed) labyrinthBatchController.pause(reason) else labyrinthBatchController.stop(reason)
                 gameSessionResetWorkflow.stop(reason)
                 labyrinthEntryRecognitionSession.stop(reason)
                 labyrinthController.uiState.first { !it.isWorking && it.captcha == null }

@@ -864,7 +864,11 @@ class LabyrinthController(
                 val checked = labyrinthResumableRunSnapshotCheck(opening, top, resume, route)
                 if (checked == com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpeningCheck.Valid) {
                     if (resume.currentBlockId != null) {
-                        store.syncAuthoritativeCurrentBlock(accountId, enterId, resume.currentBlockId)
+                        if (!store.syncAuthoritativeCurrentBlock(accountId, enterId, resume.currentBlockId)) {
+                            return com.landosol.toolbox.labyrinth.batch.LabyrinthBatchReusableOpeningCheck.Failure(
+                                "未能同步服务器当前节点，请核对本地路线",
+                            )
+                        }
                     } else {
                         store.updateOpeningRelics(
                             accountId,

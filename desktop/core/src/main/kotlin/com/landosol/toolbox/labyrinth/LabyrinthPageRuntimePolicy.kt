@@ -272,9 +272,14 @@ internal fun labyrinthSingleExDetailProbeRect(
 }
 
 internal fun labyrinthUnderstrengthVeryHardReason(
-    area: Int?, column: Int?, extreme: Boolean, confirmedAvailable: Int,
-): String? = if (area == 1 && column == 3 && extreme && confirmedAvailable < 5)
-    "区域1第3节点极难战斗需要5名角色，当前仅确认${confirmedAvailable}名可用，请调整阵容后再挑战" else null
+    area: Int?, column: Int?, extreme: Boolean, nodeType: Int?, acquired: Int, confirmedAvailable: Int,
+): String? {
+    if (area != 1 || column != 3 || !extreme || confirmedAvailable >= 5) return null
+    // An arena encounter can use the actual opening four. Losing a fifth member during
+    // roster search or after an unacknowledged tap must not be mistaken for that opening.
+    if (nodeType == LabyrinthNodeTypes.EVENT && acquired == 4 && confirmedAvailable == 4) return null
+    return "区域1第3节点极难战斗已获得${acquired}名角色，当前仅确认${confirmedAvailable}名可用"
+}
 
 /**
  * Final safety gate for the challenge button.

@@ -142,6 +142,9 @@ data class LabyrinthBatchCheckpoint(
 
     val activeGoal: LabyrinthBatchGoal? get() = goals.getOrNull(activeGoalIndex)
     val allGoalsSatisfied: Boolean get() = goals.all(LabyrinthBatchGoal::isSatisfied)
+    val awaitingRunRecovery: Boolean get() =
+        stage == LabyrinthBatchStage.PAUSED && currentRunOutcome == LabyrinthRunOutcome.ABORTED_UNKNOWN
+    val recoveryKey: String get() = "$accountId/$batchId/$currentRunId/$currentEnterId"
 }
 
 /**

@@ -15,8 +15,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 
-internal class Batch2SessionFixture(private val boss: Boolean = false, route: LabyrinthRouteJson? = null) {
+internal class Batch2SessionFixture(
+    private val boss: Boolean = false, route: LabyrinthRouteJson? = null, withBattlePlanner: Boolean = boss,
+) {
     val manager = AutomationSessionManager()
+    val overlay = com.landosol.toolbox.automation.overlay.AutomationOverlayCoordinator()
     val clock = AtomicLong(0L)
     val calls = AtomicInteger(0)
     val outcome = AtomicReference<AutomationBackendResult>(AutomationBackendResult.Completed)
@@ -27,22 +30,22 @@ internal class Batch2SessionFixture(private val boss: Boolean = false, route: La
         position=i+1, userScore=80.0, userRatingCount=5, physicalDamagePotential=80.0,
         magicDamagePotential=0.0, functions=LabyrinthRoleFunctions(reliableVanguard=if(i==0) 100.0 else 0.0)) }.toMap()
     val session = LabyrinthEntryRecognitionSession(
-        sessionManager=manager, captureActive={true}, processorFactory={{error("no bitmap input")}},
+        sessionManager=manager, overlayCoordinator=overlay, captureActive={true}, processorFactory={{error("no bitmap input")}},
         actionExecutor=SessionBoundActionExecutor(manager) { calls.incrementAndGet(); outcome.get() },
         actionsAvailable={true}, clock={clock.get()},
         routeLoader = route?.let { { _ -> it } },
         routeExecutionGate = route?.let { admitted -> { LabyrinthExecutionGateResult.Allowed(admitted, "offline") } },
         nodeTemplateLoader = route?.let { { NodeTemplateSet(emptyMap()) } },
-        battleTeamRecommendationPlanner=if(boss) planner() else null,
-        battleTeamSelectionPlanner=if(boss) LabyrinthBattleTeamSelectionPlanner(profiles,minimumCharacterConfidence=0.0) else null,
+        battleTeamRecommendationPlanner=if(withBattlePlanner) planner() else null,
+        battleTeamSelectionPlanner=if(withBattlePlanner) LabyrinthBattleTeamSelectionPlanner(profiles,minimumCharacterConfidence=0.0) else null,
     )
     val id get()=requireNotNull(session.state.value.sessionId)
     private fun planner()=LabyrinthBattleTeamRecommendationPlanner(profiles,
         LabyrinthTeamPlanSearcher(LabyrinthTeamOptimizer(LabyrinthTeamScorer(LabyrinthTeamScoringConfig(
             attributeDamageBonus=mapOf(1 to 0.0,2 to 0.08,3 to 0.16,4 to 0.25,5 to 0.75)))),
             LabyrinthTeamPlanSearchConfig(0.0,0.0,0.0,0.0,0.0,0.0,0.0)))
-    suspend fun start() {
-        assertTrue(session.startAutomation(accountId=1L) is LabyrinthEntryRecognitionStartResult.Started)
+    suspend fun start(runId: String? = null) {
+        assertTrue(session.startAutomation(accountId=1L, runId=runId) is LabyrinthEntryRecognitionStartResult.Started)
         set("entryPhaseComplete",true)
         if(boss) {
             set("combatContext",LabyrinthCombatContext(LabyrinthCombatKind.BOSS))

@@ -175,8 +175,13 @@ class ControlSessionUi(val port:ControlSessionPort,previous:ControlSessionUi?=nu
         return ControlModelCodec.decode(reply["items"] ?: JsonArray(emptyList()))
     }
     fun startRecognition(dryRun:Boolean)=fire(ControlOps.START,buildJsonObject{put("task",if(dryRun)"RECOGNIZE" else "ENTRY")})
-    suspend fun startLabyrinthAutoRun(accountId:Long?,goals:List<LabyrinthBatchGoal>):Boolean {
-        val reply=request(ControlOps.START,buildJsonObject{put("task","BATCH");put("goals",ControlModelCodec.encode(goals));accountId?.let{put("accountId",it)}})
+    suspend fun startLabyrinthAutoRun(accountId:Long?,goals:List<LabyrinthBatchGoal>,restartKey:String?=null):Boolean {
+        val reply=request(ControlOps.START,buildJsonObject{
+            put("task","BATCH")
+            put("goals",ControlModelCodec.encode(goals))
+            accountId?.let{put("accountId",it)}
+            restartKey?.let{put("restartKey",it)}
+        })
         return reply["accepted"]?.jsonPrimitive?.booleanOrNull ?: true
     }
     fun stopAll(reason:String="用户停止任务")=fire(ControlOps.STOP,buildJsonObject{put("reason",reason)})

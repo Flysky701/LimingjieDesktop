@@ -481,7 +481,7 @@ class GraphControlService(
                     ?: graph.ux.preferences.state.value.goals.map {
                         LabyrinthBatchGoal(it.guildId, it.count, if (it.clears) LabyrinthBatchGoalMode.CLEARS else LabyrinthBatchGoalMode.ATTEMPTS)
                     }
-                check(graph.startLabyrinthAutoRun(account?.id, goals)) { "自动执行未启动，请检查账号、设备、触控和 OCR" }
+                check(graph.startLabyrinthAutoRun(account?.id, goals, args.string("restartKey"))) { "自动执行未启动，请检查账号、设备、触控和 OCR" }
             }
             DesktopTask.REROLL -> {
                 val confirmed = args.boolean("retreatConfirmed")

@@ -124,6 +124,32 @@ class LabyrinthBatchController(
     private val _haltReason = MutableStateFlow<LabyrinthBatchHaltReason?>(null)
     val haltReason: StateFlow<LabyrinthBatchHaltReason?> = _haltReason.asStateFlow()
 
+    /** Restore only the selected account's interrupted run. This never logs in, taps, or starts a cycle. */
+    suspend fun interruptedRunForStart(
+        accountId: Long,
+        store: LabyrinthBatchCheckpointStore,
+    ): LabyrinthBatchCheckpoint? = mutex.withLock {
+        val live = _state.value
+        check(live?.stage !in ACTIVE_STAGES) { "批量任务仍在执行" }
+        if (live?.accountId == accountId) return@withLock live.takeIf { it.awaitingRunRecovery }
+        val checkpoint = store.load(accountId) ?: return@withLock null
+        check(checkpoint.accountId == accountId) { "暂停对局的账号不一致，已取消启动" }
+        val paused = checkpoint.interruptedRun() ?: return@withLock null
+        _haltReason.value = LabyrinthBatchHaltReason.FATAL_RUN
+        _state.value = paused
+        paused
+    }
+
+    private fun LabyrinthBatchCheckpoint.interruptedRun(): LabyrinthBatchCheckpoint? = when {
+        awaitingRunRecovery -> this
+        stage == LabyrinthBatchStage.RUNNING_LABYRINTH ||
+            (currentRunOutcome == LabyrinthRunOutcome.ABORTED_UNKNOWN &&
+                (stage == LabyrinthBatchStage.RECORDING_RESULT || stage == LabyrinthBatchStage.INVALIDATING_OLD_CLIENT_SESSION)) ->
+            copy(stage = LabyrinthBatchStage.PAUSED, currentRunOutcome = LabyrinthRunOutcome.ABORTED_UNKNOWN,
+                message = "上次对局中断，等待核对服务器进度")
+        else -> null
+    }
+
     /**
      * Starts a fresh batch. By default the first cycle rerolls immediately. When the caller has
      * just read and confirmed [reusableOpening], the matching first goal may start from that
@@ -136,8 +162,11 @@ class LabyrinthBatchController(
         goals: List<LabyrinthBatchGoal>,
         difficulty: Int,
         reusableOpening: LabyrinthBatchReusableOpening? = null,
+        restartKey: String? = null,
     ): Boolean = mutex.withLock {
         if (_state.value?.stage in ACTIVE_STAGES) return false
+        val pending = _state.value?.takeIf { it.accountId == accountId && it.awaitingRunRecovery }
+        if (pending?.recoveryKey != restartKey) return false
         _haltReason.value = null
         val initial = LabyrinthBatchCheckpoint(
             batchId = batchId,
@@ -149,7 +178,7 @@ class LabyrinthBatchController(
         persist(initial)
         if (initial.stage == LabyrinthBatchStage.COMPLETED) return true
         val opening = reusableOpening?.takeIf { candidate ->
-            initial.activeGoal?.let { candidate.matches(it, difficulty) } == true
+            restartKey == null && initial.activeGoal?.let { candidate.matches(it, difficulty) } == true
         }
         if (opening == null) {
             runCycle(initial)
@@ -179,29 +208,15 @@ class LabyrinthBatchController(
     suspend fun resume(checkpoint: LabyrinthBatchCheckpoint): Boolean = mutex.withLock {
         if (_state.value?.stage in ACTIVE_STAGES) return false
         _haltReason.value = null
-        when (checkpoint.stage) {
-            LabyrinthBatchStage.PAUSED -> {
-                if (checkpoint.currentRunOutcome == LabyrinthRunOutcome.ABORTED_UNKNOWN &&
-                    checkpoint.currentEnterId != null &&
-                    checkpoint.currentGuildId != null
-                ) {
-                    when (resumePausedCheckpointLocked(checkpoint)) {
-                        LabyrinthBatchResumeRunResult.Resumed -> true
-                        is LabyrinthBatchResumeRunResult.Stale -> {
-                            val next = checkpoint.advanceGoal(clock())
-                            persist(next)
-                            if (next.stage != LabyrinthBatchStage.COMPLETED) runCycle(next)
-                            true
-                        }
-                        is LabyrinthBatchResumeRunResult.Failed -> false
-                    }
-                } else {
-                    val next = checkpoint.advanceGoal(clock())
-                    persist(next)
-                    if (next.stage != LabyrinthBatchStage.COMPLETED) runCycle(next)
-                    true
-                }
+        checkpoint.interruptedRun()?.let { paused ->
+            if (checkpoint.stage != LabyrinthBatchStage.PAUSED) {
+                persist(paused.copy(updatedAt = clock()))
+                return@withLock false
             }
+            return@withLock resumePausedCheckpointLocked(paused) == LabyrinthBatchResumeRunResult.Resumed
+        }
+        when (checkpoint.stage) {
+            LabyrinthBatchStage.PAUSED,
             LabyrinthBatchStage.IDLE,
             LabyrinthBatchStage.RECORDING_RESULT,
             -> {
@@ -248,9 +263,7 @@ class LabyrinthBatchController(
     ): LabyrinthBatchResumeRunResult = mutex.withLock {
         val current = _state.value
             ?: return@withLock LabyrinthBatchResumeRunResult.Stale("没有待恢复的暂停对局")
-        if (current.stage != LabyrinthBatchStage.PAUSED ||
-            current.currentRunOutcome != LabyrinthRunOutcome.ABORTED_UNKNOWN
-        ) {
+        if (!current.awaitingRunRecovery) {
             return@withLock LabyrinthBatchResumeRunResult.Stale("当前批次不在可恢复的异常暂停状态")
         }
         if (current.accountId != expectedAccountId) {
@@ -259,19 +272,25 @@ class LabyrinthBatchController(
         if (current.currentGuildId != expectedGuildId || current.currentDifficulty != expectedDifficulty) {
             return@withLock LabyrinthBatchResumeRunResult.Stale("目标公会或难度已变化")
         }
-        if (current.currentEnterId == null) {
-            return@withLock LabyrinthBatchResumeRunResult.Stale("缺少暂停对局 Enter ID")
-        }
         resumePausedCheckpointLocked(current)
     }
 
     private suspend fun resumePausedCheckpointLocked(
         paused: LabyrinthBatchCheckpoint,
     ): LabyrinthBatchResumeRunResult {
-        val enterId = paused.currentEnterId
-            ?: return LabyrinthBatchResumeRunResult.Stale("缺少暂停对局 Enter ID")
+        suspend fun stale(reason: String): LabyrinthBatchResumeRunResult.Stale {
+            _haltReason.value = LabyrinthBatchHaltReason.REUSABLE_OPENING_VALIDATION_FAILED
+            persist(paused.copy(message = "无法确认原对局，已保持暂停：$reason", updatedAt = clock()))
+            return LabyrinthBatchResumeRunResult.Stale(reason)
+        }
+        val enterId = paused.currentEnterId?.takeIf { it > 0 }
+            ?: return stale("缺少暂停对局 Enter ID")
         val guildId = paused.currentGuildId
-            ?: return LabyrinthBatchResumeRunResult.Stale("缺少暂停对局公会信息")
+            ?: return stale("缺少暂停对局公会信息")
+        val goal = paused.activeGoal
+        if (goal == null || goal.guildId != guildId || goal.isSatisfied) {
+            return stale("暂停对局与批量进度不一致")
+        }
         val opening = LabyrinthBatchReusableOpening(
             enterId = enterId,
             guildId = guildId,
@@ -280,7 +299,7 @@ class LabyrinthBatchController(
         when (val checked = ports.verifyResumableRun(paused.accountId, opening)) {
             LabyrinthBatchReusableOpeningCheck.Valid -> Unit
             is LabyrinthBatchReusableOpeningCheck.Stale ->
-                return LabyrinthBatchResumeRunResult.Stale(checked.message)
+                return stale(checked.message)
             is LabyrinthBatchReusableOpeningCheck.Failure -> {
                 val reason = "无法通过协议确认暂停对局状态（已保持暂停）：${checked.message}"
                 AppLogger.w("LabyrinthBatch", "恢复暂停对局核对失败（enterId=$enterId）：${checked.message}")
@@ -396,7 +415,7 @@ class LabyrinthBatchController(
             val current = _state.value ?: return@withLock
             if (current.stage !in ACTIVE_STAGES) return@withLock
             if (current.stage == LabyrinthBatchStage.RUNNING_LABYRINTH) ports.stopRun(reason)
-            persist(current.copy(stage = LabyrinthBatchStage.PAUSED, message = reason, updatedAt = clock()))
+            persist((current.interruptedRun() ?: current).copy(stage = LabyrinthBatchStage.PAUSED, message = reason, updatedAt = clock()))
         }
     }
 
@@ -404,6 +423,7 @@ class LabyrinthBatchController(
         activeRerollJob?.cancel(RerollStoppedByBatch())
         mutex.withLock {
             val current = _state.value ?: return@withLock
+            if (current.stage !in ACTIVE_STAGES) return@withLock
             if (current.stage == LabyrinthBatchStage.RUNNING_LABYRINTH) ports.stopRun(reason)
             halt(current, LabyrinthBatchHaltReason.USER_STOPPED, reason)
         }
@@ -417,7 +437,7 @@ class LabyrinthBatchController(
             if (current.stage !in ACTIVE_STAGES) return@withLock
             if (current.stage == LabyrinthBatchStage.RUNNING_LABYRINTH) ports.stopRun(message)
             _haltReason.value = reason
-            persist(current.copy(stage = LabyrinthBatchStage.PAUSED, message = message, updatedAt = clock()))
+            persist((current.interruptedRun() ?: current).copy(stage = LabyrinthBatchStage.PAUSED, message = message, updatedAt = clock()))
         }
     }
 

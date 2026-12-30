@@ -110,6 +110,7 @@ import com.landosol.toolbox.labyrinth.node.NodeTemplateSet
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -841,6 +842,12 @@ class LabyrinthEntryRecognitionSession(
         if (balancedMode) LabyrinthFourThreadRuntime.controlDispatcher else Dispatchers.Default)
     private val lifecycleEpoch = AtomicLong()
     private val manualPauseRequested = AtomicBoolean(false)
+    private var manualResume: ManualResume? = null
+
+    private class ManualResume(val startedAt: Long) {
+        var candidate: LabyrinthEntryPageState? = null
+        var firstSeenAt = Long.MIN_VALUE
+    }
     private var balancedPipeline: LabyrinthBalancedFramePipeline<CapturedFrame>? = null
     private fun closeFramePipeline() {
         com.landosol.toolbox.labyrinth.vision.DesktopChineseRoleNameOcr.clearWakeup(activeOcrWakeupToken)
@@ -1600,7 +1607,9 @@ class LabyrinthEntryRecognitionSession(
         override val postEntryStableFrames by this@LabyrinthEntryRecognitionSession::postEntryStableFrames
         override fun invalidateRecommendation() { lastBattleTeamRecommendationKey = null }
         override fun clearEffectiveCharacters() = synchronized(effectiveExCharacterIds) { effectiveExCharacterIds.clear() }
-        override fun finish(sessionId: AutomationSessionId, reason: String) = finishFromPlanner(sessionId, reason)
+        override fun finish(sessionId: AutomationSessionId, reason: String) {
+            if (isEventEncounter()) pauseForManualTakeover(sessionId, reason) else finishFromPlanner(sessionId, reason)
+        }
         override fun dispatch(sessionId: AutomationSessionId, kind: LabyrinthPostEntryActionKind,
             label: String, rect: EntryPixelRect, timestampMillis: Long, onProbeFinished: ((Long?) -> Unit)?) =
             executePostEntryPlan(sessionId, kind, label, rect, timestampMillis, onProbeFinished = onProbeFinished)
@@ -1853,6 +1862,7 @@ class LabyrinthEntryRecognitionSession(
         channelPrompts?.reset()
         stopRequested.set(false)
         manualPauseRequested.set(false)
+        manualResume = null
         lifecycleEpoch.incrementAndGet()
         balancedRequiredCapturedAfter = clock()
         latestFastObservation = null
@@ -2063,6 +2073,31 @@ class LabyrinthEntryRecognitionSession(
             if (_state.value.paused) {
                 battleTeamPageStallSince = Long.MIN_VALUE
                 battleTeamForegroundPausedAt = Long.MIN_VALUE
+                val previous = _state.value.lastResult?.observation?.state
+                if (entryPhaseComplete && !_state.value.dryRun &&
+                    (isEventEncounter() || combatContext != null ||
+                        previous == LabyrinthEntryPageState.EVENT_CHOICE ||
+                        previous == LabyrinthEntryPageState.BATTLE_CHALLENGE ||
+                        previous == LabyrinthEntryPageState.BATTLE_TEAM_SELECTION ||
+                        previous == LabyrinthEntryPageState.BATTLE_IN_PROGRESS ||
+                        previous == LabyrinthEntryPageState.BATTLE_RESULT ||
+                        previous == LabyrinthEntryPageState.UNKNOWN)
+                ) {
+                    manualResume = ManualResume(clock())
+                    resetNodeSelectionSteady()
+                    resetStrongRouteTargetBinding()
+                    resetPostEntryStall()
+                    postEntryUnknownSince = Long.MIN_VALUE
+                    postEntryStableFrames = 0
+                    postEntryAttempts = 0
+                    lastBattleTeamRecommendationKey = null
+                    resetBattleTeamExecutionTracking()
+                    pendingBattleCharacterToggle = null
+                    battleCharacterToggleAttempts.clear()
+                    unexpectedBattleCharacterIds.clear()
+                    battleTeamMembership = null
+                    lastBattleRosterSwipeAt = null
+                }
             }
         }
         synchronized(kernelRuntime) {
@@ -2078,7 +2113,11 @@ class LabyrinthEntryRecognitionSession(
             _state.update {
                 it.copy(
                     paused = paused,
-                    message = if (paused) "入口识别已暂停" else "入口仅识别已继续",
+                    message = when {
+                        paused -> "已暂停，手动处理后按 F6 原地继续"
+                        manualResume != null -> "正在重新确认当前画面，暂不点击"
+                        else -> "识别已继续"
+                    },
                 )
             }
         }
@@ -2088,6 +2127,64 @@ class LabyrinthEntryRecognitionSession(
             latestFastObservation?.let { fast -> runCatching { fastFramePublisher?.invoke(fast, _state.value) } }
         }
         true
+    }
+
+    private fun isEventEncounter() = activeNodeType == LabyrinthNodeTypes.EVENT ||
+        (activeNodeType == null && currentLedgerNode()?.blockType == LabyrinthNodeTypes.EVENT)
+
+    /** Keep the run, route, capture and batch ownership intact. Fence input before returning to the frame loop. */
+    private fun pauseForManualTakeover(sessionId: AutomationSessionId, reason: String) {
+        if (activeSessionId != sessionId || stopRequested.get() || _state.value.paused || manualPauseRequested.get()) return
+        actionScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            if (setPaused(true) && activeSessionId == sessionId) {
+                publishSessionRecoveryMessage(sessionId, "等待人工接管：$reason。处理后按 F6 原地继续")
+            }
+        }
+    }
+
+    /** After manual play, never let a stale editor, animation or the first map glimpse drive an action. */
+    private fun waitingForManualResume(
+        sessionId: AutomationSessionId, result: LabyrinthEntryFrameResult, now: Long,
+    ): Boolean {
+        val resume = manualResume ?: return false
+        if (now <= resume.startedAt || actionInFlight.get()) return true
+        val page = result.observation.state
+        val recognized = (shouldHandOffToRouteExecution(page) || labyrinthResumedRunRewardPageOwnsRoute(result)) &&
+            page != LabyrinthEntryPageState.EVENT_ANIMATION &&
+            (page != LabyrinthEntryPageState.BATTLE_TEAM_SELECTION ||
+                result.battleTeamSelection?.recognitionState == LabyrinthBattleTeamRecognitionState.STABLE)
+        val firstFrame = resume.firstSeenAt == Long.MIN_VALUE
+        if (!recognized || resume.candidate != page) {
+            resume.candidate = page.takeIf { recognized }
+            resume.firstSeenAt = now
+        } else if (now - resume.firstSeenAt >= POST_ENTRY_STABLE_MIN_SPAN_MILLIS) {
+            manualResume = null
+            // Keep confirmed route/party/ledger entries and let normal result, reward and map handlers
+            // settle them. Do not infer a win or advance the cursor just because F6 was pressed.
+            resetBattleWait()
+            if (page != LabyrinthEntryPageState.BATTLE_TEAM_SELECTION) {
+                resetSpecialEquipmentRound()
+                if (page != LabyrinthEntryPageState.BATTLE_CHALLENGE) resetEffectiveCharacterScan()
+            }
+            if (page == LabyrinthEntryPageState.BATTLE_CHALLENGE) resetExEncounter()
+            if (page == LabyrinthEntryPageState.BATTLE_TEAM_SELECTION) {
+                // A manually restored member is usable again only if the fresh editor confirms its identity.
+                val selected = requireNotNull(result.battleTeamSelection).trustedSelectedIds()
+                missingBattleRosterIds -= selected
+                unresponsiveTeamCharacterIds -= selected
+                pendingBattleTeamAction?.takeIf { it.kind == LabyrinthBattleTeamExecutionKind.START_BATTLE }?.let {
+                    pendingBattleTeamAction = null
+                    recoverUnconfirmedBattleTeamAction(sessionId, it)
+                }
+            }
+            return false
+        }
+        if ((!firstFrame || !recognized) && now - resume.startedAt >= MANUAL_RESUME_TIMEOUT_MILLIS) {
+            pauseForManualTakeover(sessionId, "未能确认当前页面，请停在战斗、结算、奖励或可操作的地图页")
+        } else {
+            publishSessionRecoveryMessage(sessionId, "正在重新确认当前画面，暂不点击")
+        }
+        return true
     }
 
     /**
@@ -2668,8 +2765,8 @@ class LabyrinthEntryRecognitionSession(
         timestampMillis: Long,
     ) {
         if (activeSessionId != sessionId || timestampMillis <= shopRequiredCapturedAfter ||
-            (balancedMode && (_state.value.paused || manualPauseRequested.get() || stopRequested.get() ||
-                balancedDetailEpoch != balancedSceneEpoch))) return
+            _state.value.paused || manualPauseRequested.get() || stopRequested.get() ||
+            (balancedMode && balancedDetailEpoch != balancedSceneEpoch)) return
         if (result.observation.state != LabyrinthEntryPageState.SHOP) shopScan.onNonShopFrame(timestampMillis)
         val foregroundPausedAt = battleTeamForegroundPausedAt
         if (foregroundPausedAt != Long.MIN_VALUE) {
@@ -2798,6 +2895,7 @@ class LabyrinthEntryRecognitionSession(
             settlementDomain.invalidateTap("session_blocked")
             return
         }
+        if (waitingForManualResume(sessionId, result, timestampMillis)) return
         if (!current.dryRun && entryPhaseComplete &&
             handlePostEntryReturnedToStartFlow(sessionId, pageState, timestampMillis)
         ) {
@@ -3011,6 +3109,21 @@ class LabyrinthEntryRecognitionSession(
                     publishShopPlanningDecision(decision)
                 }
                 else -> Unit
+            }
+        }
+        // Check before the EX filter scan, which can already dispatch editor input.
+        if (!current.dryRun && entryPhaseComplete &&
+            (pageState == LabyrinthEntryPageState.BATTLE_CHALLENGE || pageState == LabyrinthEntryPageState.BATTLE_TEAM_SELECTION)
+        ) {
+            val node = currentLedgerNode() ?: nodeSession?.currentNode()
+            val extreme = combatContext?.kind == LabyrinthCombatKind.EX || result.exEncounter?.extremeChallenge == true ||
+                node?.blockType == LabyrinthNodeTypes.EX_BATTLE
+            val owned = labyrinthBattlePlanningRoster(_state.value.joinedCharacters, lastKnownJoinedCharacters)
+                .map { canonicalLabyrinthRoleId(it.characterId) }.toSet()
+            labyrinthUnderstrengthVeryHardReason(node?.area, node?.column, extreme, node?.blockType,
+                owned.size, (owned - unavailableBattleCharacterIds).size)?.let { reason ->
+                pauseForManualTakeover(sessionId, reason)
+                return
             }
         }
         refreshEffectiveCharacterScan(sessionId, result, frameWidth, frameHeight, timestampMillis)
@@ -3375,6 +3488,7 @@ class LabyrinthEntryRecognitionSession(
 
     /** Restart login/entry navigation while retaining any already-loaded route progress. */
     private fun restartEntryNavigationAfterSessionError() {
+        manualResume = null
         val wasInFinalSettlement = postBossStage != LabyrinthPostBossStage.NONE || reentryInterruptedInFinalSettlement
         val wasPastOpening = reentryRequiresActiveRun ||
             wasInFinalSettlement ||
@@ -7555,6 +7669,10 @@ class LabyrinthEntryRecognitionSession(
         postEntryStallMessage = message
         val elapsed = now - postEntryStallSince
         if (!labyrinthPageStallExpired(elapsed, battlePage = page == LabyrinthEntryPageState.BATTLE_IN_PROGRESS)) return false
+        if (page == LabyrinthEntryPageState.EVENT_CHOICE) {
+            pauseForManualTakeover(sessionId, "事件页无法继续：$message")
+            return true
+        }
         finishFromPlanner(sessionId, "${page.name} 页面连续${elapsed / 1000}秒无进展：$message；已停止并保留诊断状态",
             stopImmediately = labyrinthPageUiOwner(page) == LabyrinthPageUiOwner.SHOP || actionInFlight.get())
         return true
@@ -7642,17 +7760,6 @@ class LabyrinthEntryRecognitionSession(
         if (currentFrameForcedByOcr) postEntryObservedForcedFrame = true
         postEntryStableFrames++
 
-        if (pageState == LabyrinthEntryPageState.BATTLE_CHALLENGE || pageState == LabyrinthEntryPageState.BATTLE_TEAM_SELECTION) {
-            val node = currentLedgerNode() ?: nodeSession?.currentNode()
-            val extreme = combatContext?.kind == LabyrinthCombatKind.EX || result.exEncounter?.extremeChallenge == true ||
-                node?.blockType == LabyrinthNodeTypes.EX_BATTLE
-            val available = labyrinthBattlePlanningRoster(_state.value.joinedCharacters, lastKnownJoinedCharacters)
-                .map { canonicalLabyrinthRoleId(it.characterId) }.toSet() - unavailableBattleCharacterIds
-            labyrinthUnderstrengthVeryHardReason(node?.area, node?.column, extreme, available.size)?.let { reason ->
-                finishFromPlanner(sessionId, reason, stopImmediately = true)
-                return
-            }
-        }
         val strategyBefore = exEncounter.strategy
         val handledByEx = exEncounter.handleFrame(sessionId, result, timestampMillis)
         val strategyAfter = exEncounter.strategy
@@ -7736,7 +7843,11 @@ class LabyrinthEntryRecognitionSession(
             characterAcquisitionActive, postBossStage != LabyrinthPostBossStage.NONE, eventDomain.currentFrame)
         postEntryUnknownSince = recoveryDomain.postEntryUnknownSince
         if (unknownTimeout != null) {
-            finishFromPlanner(sessionId, unknownTimeout.reason)
+            if (isEventEncounter()) {
+                pauseForManualTakeover(sessionId, "事件页面持续无法识别")
+            } else {
+                finishFromPlanner(sessionId, unknownTimeout.reason)
+            }
             return
         }
         val previousStage = postBossStage
@@ -7833,7 +7944,8 @@ class LabyrinthEntryRecognitionSession(
             }
             val context = combatContext
             if (context == null) {
-                finishFromPlanner(sessionId, "已识别战斗失败页，但缺少本次战斗上下文；未自动点击结束或重新挑战")
+                if (isEventEncounter()) pauseForManualTakeover(sessionId, "无法确认事件战斗信息，请手动处理失败页")
+                else finishFromPlanner(sessionId, "已识别战斗失败页，但缺少本次战斗上下文；未自动点击结束或重新挑战")
                 return
             }
             if (advanceOnly || awaitingRetryBattleAfterFailure) {
@@ -8232,11 +8344,8 @@ class LabyrinthEntryRecognitionSession(
                     (result.eventChoiceSelection?.event?.choices?.size ?: 0) + 1,
                 )
             ) {
-                finishFromPlanner(
-                    sessionId,
-                    "事件选项已点击${eventChoiceCommitAttempts}次仍停留在事件页；停止以免反复空点",
-                )
-                null
+                pauseForManualTakeover(sessionId, "点击事件选项后页面没有变化，请手动完成本次选择")
+                return
             } else if (eventChoiceCommitted && result.eventChoiceSelection?.let { it.trusted && it.stableFrames >= 2 } != true) {
                 null
             } else {
@@ -8492,6 +8601,11 @@ class LabyrinthEntryRecognitionSession(
         planBattleTeamSelectionFrame(sessionId, result, frameWidth, frameHeight, timestampMillis)
     }
 
+    private fun LabyrinthBattleTeamObservation.trustedSelectedIds() = selectedCharacters.mapNotNull { match ->
+        match.characterId?.takeIf { match.trusted && match.confidence >= LABYRINTH_BATTLE_CHARACTER_SAFE_CONFIDENCE }
+            ?.let(::canonicalLabyrinthRoleId)
+    }.toSet()
+
     private fun observeBattleTeamMembership(observation: LabyrinthBattleTeamObservation?, timestampMillis: Long) {
         if (observation?.recognitionState != LabyrinthBattleTeamRecognitionState.STABLE) return
         if (combatContext?.kind == LabyrinthCombatKind.BOSS && observation.bossTeamIndex == null) return
@@ -8499,10 +8613,7 @@ class LabyrinthEntryRecognitionSession(
         if (pending != null && timestampMillis <= pending.executedAt) return
 
         val members = observation.selectedCharacters
-        val knownIds = members.mapNotNull { match ->
-            match.characterId?.takeIf { match.trusted && match.confidence >= LABYRINTH_BATTLE_CHARACTER_SAFE_CONFIDENCE }
-                ?.let(::canonicalLabyrinthRoleId)
-        }.toSet()
+        val knownIds = observation.trustedSelectedIds()
         val ids = knownIds.takeIf { it.size == members.size }
         val previous = battleTeamMembership
         battleTeamMembership = BattleTeamMembership(observation.bossTeamIndex, members.size, ids)
@@ -8567,6 +8678,10 @@ class LabyrinthEntryRecognitionSession(
     }
 
     private fun stopStalledBattleTeam(sessionId: AutomationSessionId, reason: String) {
+        if (combatContext?.kind != LabyrinthCombatKind.BOSS) {
+            pauseForManualTakeover(sessionId, reason)
+            return
+        }
         val message = "$reason；已停止并保留编组页"
         battleTeamActionStopReason = message
         finishFromPlanner(sessionId, message)
@@ -8757,6 +8872,10 @@ class LabyrinthEntryRecognitionSession(
                     postEntryStableFrames >= POST_ENTRY_STABLE_FRAMES
                 ) {
                     val kindLabel = combatContext?.kind?.let(::labyrinthBattleKindLabel) ?: "当前战斗"
+                    if (battleRetryCount == 0 && isEventEncounter()) {
+                        pauseForManualTakeover(sessionId, "${kindLabel}无法继续自动编组：$unavailable")
+                        return
+                    }
                     val singleBossFallbackOwnsFailurePolicy =
                         combatContext?.kind == LabyrinthCombatKind.BOSS &&
                             bossTeamMode == LabyrinthBossTeamMode.SINGLE_TEAM &&
@@ -12991,6 +13110,7 @@ class LabyrinthEntryRecognitionSession(
 
         const val POST_ENTRY_STABLE_FRAMES = 2
         const val POST_ENTRY_STABLE_MIN_SPAN_MILLIS = 150L
+        const val MANUAL_RESUME_TIMEOUT_MILLIS = 10_000L
         const val POST_ENTRY_ACTION_INTERVAL_MILLIS = 1_500L
         const val POST_ENTRY_CROSS_PAGE_ACTION_INTERVAL_MILLIS = 450L
         const val MAX_EVENT_CHOICE_COMMIT_ATTEMPTS = 3

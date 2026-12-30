@@ -1,6 +1,11 @@
 package com.landosol.toolbox.labyrinth
 
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeTypes
+import com.landosol.toolbox.labyrinth.node.LabyrinthNodeSession
+import com.landosol.toolbox.labyrinth.vision.EntryAnchorId
+import com.landosol.toolbox.labyrinth.vision.LabyrinthAnchorScores
+import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleElementFilter
+import com.landosol.toolbox.labyrinth.vision.LabyrinthExEncounterObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -8,6 +13,7 @@ import kotlinx.coroutines.yield
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -159,21 +165,161 @@ class LabyrinthFirstAreaBattleTeamTest {
         assertNull(legacyFrontlineContext(defenseMarkStacks = 2).currentArea)
     }
 
-    @Test fun eventExtremeChallengeStopsBeforeDispatchWithFourAvailableCharacters() = runBlocking {
-        val event = node(1, LabyrinthNodeTypes.EVENT).copy(blockId = 10301, column = 3)
-        val fixture = Batch2SessionFixture(route = route(1, LabyrinthNodeTypes.EVENT)
-            .copy(nodes = listOf(event), currentBlockId = event.blockId))
+    private suspend fun eventBattle(owned: Int): Batch2SessionFixture {
+        val event = node(1, LabyrinthNodeTypes.EVENT).copy(blockId = 10301, column = 3, nextBlockIds = listOf(10401L))
+        val next = node(1, LabyrinthNodeTypes.NORMAL_BATTLE).copy(blockId = 10401, column = 4)
+        val nodes = listOf(event, next)
+        val fixture = Batch2SessionFixture(withBattlePlanner = true, route = route(1, LabyrinthNodeTypes.EVENT)
+            .copy(nodes = nodes, allNodes = nodes, currentBlockId = event.blockId))
+        fixture.start(runId = "batch-22")
+        fixture.state { state -> state.copy(joinedCharacters = fixture.ids.take(owned).mapIndexed { index, id ->
+            LabyrinthJoinedCharacter(id, id, index, 0.95, 0L, 0L)
+        }) }
+        fixture.set("activeNodeType", LabyrinthNodeTypes.EVENT)
+        return fixture
+    }
+
+    @Test fun fourMemberEventPassesExtremeChallengeAndDispatchesVerifiedTeam() = runBlocking {
+        val fixture = eventBattle(4)
         try {
-            fixture.start()
-            fixture.state { state -> state.copy(joinedCharacters = expanded.take(5).mapIndexed { index, id ->
-                LabyrinthJoinedCharacter(id, id, index, 0.95, 0L, 0L)
-            }) }
-            fixture.set("missingBattleRosterIds", setOf(expanded[4]))
+            val challenge = fixture.team(null, page = LabyrinthEntryPageState.BATTLE_CHALLENGE).copy(
+                battleTeamSelection = null, exEncounter = LabyrinthExEncounterObservation(
+                    challengeDifficultyResolved = true, extremeChallenge = true,
+                    encounterId = LabyrinthExEncounterCatalog.all.first().id, trusted = true))
+            fixture.feed(challenge, 1_000)
+            fixture.feed(challenge, 1_500)
+            fixture.awaitActions()
+            assertEquals(1, fixture.calls.get())
+            val frame = fixture.team(null)
+            val team = requireNotNull(frame.battleTeamSelection)
+            val four = team.copy(selectedCharacters = team.selectedCharacters.take(4))
+            val scan = frame.copy(battleTeamSelection = four.copy(currentFilter = LabyrinthBattleElementFilter.EFFECTIVE_EFFECT),
+                observation = frame.observation.copy(anchorScores = LabyrinthAnchorScores(
+                    mapOf(EntryAnchorId.BATTLE_TEAM_ROSTER_EMPTY_NOTICE to 0.95))))
+            fixture.feed(scan, 3_500)
+            fixture.feed(scan, 4_000)
+            fixture.feed(frame.copy(battleTeamSelection = four), 4_500)
+            fixture.awaitActions()
+            assertEquals(fixture.ids.take(4).toSet(), fixture.session.state.value.battleTeamSelectionPlan?.recommendedIds?.toSet())
+            assertNotNull("the start tap must await battle confirmation", fixture.pending())
+            assertEquals(2, fixture.calls.get())
+            assertTrue(fixture.session.state.value.running && !fixture.session.state.value.paused)
+        } finally { fixture.close() }
+    }
+
+    @Test fun missingFifthMemberPausesAndManualResultResumesTheSameBatchRun() = runBlocking {
+        val fixture = eventBattle(5)
+        try {
+            val id = fixture.id
+            fixture.set("missingBattleRosterIds", setOf(fixture.ids.last()))
             fixture.set("combatContext", LabyrinthCombatContext(LabyrinthCombatKind.EX))
-            fixture.feed(fixture.team(null, page = LabyrinthEntryPageState.BATTLE_TEAM_SELECTION), 1_000)
-            withTimeout(2_000) { while (fixture.session.state.value.status != LabyrinthEntryRecognitionStatus.STOPPED) yield() }
+            fixture.feed(fixture.team(null), 1_000)
+            assertTrue(fixture.session.state.value.paused)
             assertTrue(fixture.session.state.value.message.orEmpty().contains("4名可用"))
+            assertEquals(true, fixture.overlay.state.value?.paused)
+            val result = fixture.team(null, page = LabyrinthEntryPageState.BATTLE_RESULT).copy(battleTeamSelection = null)
+            fixture.feed(result, 2_000)
+            assertTrue(fixture.overlay.setPaused(id, false))
+            assertEquals(false, fixture.overlay.state.value?.paused)
+            fixture.feed(result, 1_999)
+            fixture.feed(result, 2_500)
             assertEquals(0, fixture.calls.get())
+            fixture.feed(result, 3_000)
+            fixture.feed(result, 3_500)
+            fixture.awaitActions()
+            assertEquals(1, fixture.calls.get())
+            assertEquals(id, fixture.id)
+            assertEquals("batch-22", fixture.session.state.value.runId)
+            assertEquals(5, fixture.session.state.value.joinedCharacters.size)
+            assertFalse(fixture.session.state.value.paused)
+        } finally { fixture.close() }
+    }
+
+    @Test fun manualEditorCorrectionNeedsTrustedFifthMemberBeforeReplanning() = runBlocking {
+        val fixture = eventBattle(5)
+        try {
+            fixture.set("missingBattleRosterIds", setOf(fixture.ids.last()))
+            fixture.set("combatContext", LabyrinthCombatContext(LabyrinthCombatKind.EX))
+            val full = fixture.team(null)
+            val team = requireNotNull(full.battleTeamSelection)
+            val unclear = full.copy(battleTeamSelection = team.copy(selectedCharacters =
+                team.selectedCharacters.dropLast(1) + team.selectedCharacters.last().copy(trusted = false)))
+            fixture.feed(unclear, 1_000)
+            assertTrue(fixture.session.state.value.paused)
+            assertTrue(fixture.overlay.setPaused(fixture.id, false))
+            fixture.feed(unclear, 1_500)
+            fixture.feed(unclear, 2_000)
+            assertTrue(fixture.session.state.value.paused)
+            assertTrue(fixture.overlay.setPaused(fixture.id, false))
+            fixture.feed(full, 2_500)
+            assertEquals(0, fixture.calls.get())
+            fixture.feed(full, 3_000)
+            assertFalse(fixture.session.state.value.paused)
+            assertEquals(emptySet<String>(), fixture.get("missingBattleRosterIds"))
+            assertEquals(5, fixture.session.state.value.joinedCharacters.size)
+        } finally { fixture.close() }
+    }
+
+    @Test fun unresolvedEventChallengePausesInsteadOfGuessingOrEndingTheRun() = runBlocking {
+        val fixture = eventBattle(4)
+        try {
+            val challenge = fixture.team(null, page = LabyrinthEntryPageState.BATTLE_CHALLENGE)
+                .copy(battleTeamSelection = null)
+            fixture.feed(challenge, 1_000)
+            fixture.feed(challenge, 11_100)
+            assertTrue(fixture.session.state.value.running && fixture.session.state.value.paused)
+            assertEquals("batch-22", fixture.session.state.value.runId)
+            assertEquals(0, fixture.calls.get())
+        } finally { fixture.close() }
+    }
+
+    @Test fun manualHandoffWaitsForBattleAndCanSkipStraightToRewards() = runBlocking {
+        val fixture = eventBattle(4)
+        try {
+            fixture.set("combatContext", LabyrinthCombatContext(LabyrinthCombatKind.EX))
+            assertTrue(fixture.session.setPaused(true))
+            assertTrue(fixture.session.setPaused(false))
+            val battle = fixture.team(null, page = LabyrinthEntryPageState.BATTLE_IN_PROGRESS).copy(battleTeamSelection = null)
+            val reward = fixture.team(null, page = LabyrinthEntryPageState.ITEM_REWARD).copy(battleTeamSelection = null)
+            fixture.feed(reward, 1_000)
+            fixture.feed(battle, 1_500)
+            fixture.feed(battle, 2_000)
+            assertEquals(true, fixture.get("battleWaitActive"))
+            assertEquals(0, fixture.calls.get())
+            assertTrue(fixture.session.setPaused(true))
+            fixture.feed(reward, 4_000)
+            assertTrue(fixture.session.setPaused(false))
+            fixture.feed(reward, 4_500)
+            assertEquals(0, fixture.calls.get())
+            fixture.feed(reward, 5_000)
+            fixture.feed(reward, 5_500)
+            fixture.awaitActions()
+            assertEquals(false, fixture.get("battleWaitActive"))
+            assertEquals(1, fixture.calls.get())
+            assertEquals("batch-22", fixture.session.state.value.runId)
+            assertFalse(fixture.session.state.value.paused)
+        } finally { fixture.close() }
+    }
+
+    @Test fun manualHandoffRejectsUnknownFramesThenResumesOnMapAtNextRouteTarget() = runBlocking {
+        val fixture = eventBattle(4)
+        try {
+            fixture.set("combatContext", LabyrinthCombatContext(LabyrinthCombatKind.EX))
+            assertTrue(fixture.session.setPaused(true))
+            assertTrue(fixture.session.setPaused(false))
+            val unknown = fixture.team(null, page = LabyrinthEntryPageState.UNKNOWN).copy(battleTeamSelection = null)
+            fixture.feed(unknown, 12_000)
+            assertTrue(fixture.session.state.value.paused)
+            assertTrue(fixture.session.setPaused(false))
+            val map = fixture.team(null, page = LabyrinthEntryPageState.NODE_SELECTION).copy(battleTeamSelection = null)
+            fixture.feed(map, 13_000)
+            fixture.feed(map, 13_500)
+            withTimeout(2_000) { while (fixture.get("nodeSession") == null) yield() }
+            val session = fixture.get("nodeSession") as LabyrinthNodeSession
+            assertEquals(10301L, session.currentNode()?.blockId)
+            assertEquals(10401L, session.currentRouteTarget()?.blockId)
+            assertEquals(0, fixture.calls.get())
+            assertFalse(fixture.session.state.value.paused)
         } finally { fixture.close() }
     }
 

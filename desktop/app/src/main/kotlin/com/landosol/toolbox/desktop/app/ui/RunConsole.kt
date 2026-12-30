@@ -117,6 +117,9 @@ internal fun RunConsole(
                             showDot = true,
                         )
                     }
+                    if (s.entry.paused && !s.stopping) {
+                        s.entry.message?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                    }
                 }
 
                 if (s.busy || s.batch != null || s.entry.status != LabyrinthEntryRecognitionStatus.IDLE ||
@@ -133,10 +136,7 @@ internal fun RunConsole(
                                 }",
                                 style = MaterialTheme.typography.titleMedium,
                             )
-                            val resumablePause = cp.stage == LabyrinthBatchStage.PAUSED &&
-                                cp.currentRunOutcome == LabyrinthRunOutcome.ABORTED_UNKNOWN &&
-                                cp.currentEnterId != null
-                            BatchStages(cp.stage, s.overlay?.paused == true, resumablePause = resumablePause)
+                            BatchStages(cp.stage, s.overlay?.paused == true, resumablePause = cp.awaitingRunRecovery)
                             if (cp.stage == LabyrinthBatchStage.REROLLING) {
                                 (s.task.progress ?: cp.message)?.let { Text(it, color = Muted, style = MaterialTheme.typography.bodySmall) }
                             }
@@ -153,17 +153,18 @@ internal fun RunConsole(
                             TextButton(onClick = { navigate(Page.Records) }) { Text("查看运行记录") }
                         }
                     } else if (!s.busy && raw != null && (s.halt != null || s.entry.status != LabyrinthEntryRecognitionStatus.IDLE || s.task.message != null)) {
+                        val pendingRun = s.batch?.awaitingRunRecovery == true && s.batch.accountId == configuration.selectedAccount?.id
                         StopReasonCard(
-                            info = explainStop(s.halt, raw),
+                            info = if (pendingRun) StopExplanation("批量对局已暂停", raw,
+                                "保留原账号、批量目标和难度，选择批量执行后按 F5。", "Run", "选择批量执行", raw)
+                            else explainStop(s.halt, raw),
                             onNavigate = { target ->
-                                if (target == "Run") select(DesktopTask.RECOGNIZE) else navigate(Page.valueOf(target))
+                                if (pendingRun) select(DesktopTask.BATCH)
+                                else if (target == "Run") select(DesktopTask.RECOGNIZE) else navigate(Page.valueOf(target))
                             },
                             onExportDiagnostics = ::exportDiagnostics,
-                            resumeHint = if (s.batch?.stage == LabyrinthBatchStage.PAUSED &&
-                                s.batch.currentRunOutcome == LabyrinthRunOutcome.ABORTED_UNKNOWN &&
-                                s.batch.currentEnterId != null
-                            ) {
-                                "本局仍保留：点「开始 F5」将先通过协议核对当前对局状态，一致则直接继续当前对局（不重开）"
+                            resumeHint = if (pendingRun) {
+                                "F5 会关闭游戏并核对服务器进度。核对失败时保持暂停，只有确认「重新筛图」才会放弃本局。"
                             } else {
                                 null
                             },
@@ -756,7 +757,7 @@ internal fun BatchStages(
             when (stage) {
                 LabyrinthBatchStage.COMPLETED -> "全部目标已完成"
                 LabyrinthBatchStage.PAUSED -> if (resumablePause) {
-                    "已暂停：再点一次「开始批量执行」将核对协议状态并继续当前对局"
+                    "已暂停，等待核对当前对局"
                 } else {
                     "批量任务已停止 / 暂停"
                 }
@@ -788,7 +789,7 @@ internal fun StopReasonCard(
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(info.title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, color = if (tone == StatusTone.ERROR) fg else LocalContentColor.current)
-                StatusBadge(if (tone == StatusTone.ERROR) "异常停止" else "已停止", tone = tone)
+                StatusBadge(if (resumeHint != null) "已暂停" else if (tone == StatusTone.ERROR) "异常停止" else "已停止", tone = tone)
             }
             Text(info.reason, style = MaterialTheme.typography.bodyMedium)
             Text(info.advice, color = Muted, style = MaterialTheme.typography.bodySmall)
