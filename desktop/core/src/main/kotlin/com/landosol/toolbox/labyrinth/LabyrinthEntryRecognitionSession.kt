@@ -2133,7 +2133,9 @@ class LabyrinthEntryRecognitionSession(
                         previous == LabyrinthEntryPageState.BATTLE_TEAM_SELECTION ||
                         previous == LabyrinthEntryPageState.BATTLE_IN_PROGRESS ||
                         previous == LabyrinthEntryPageState.BATTLE_RESULT ||
-                        previous == LabyrinthEntryPageState.UNKNOWN)
+                        // A refresh confirmation also reads UNKNOWN. Its pending receipt needs
+                        // both fresh balance frames and already prevents another refresh.
+                        (previous == LabyrinthEntryPageState.UNKNOWN && !isShopRefreshPending()))
                 ) {
                     manualResume = ManualResume(clock())
                     resetNodeSelectionSteady()
