@@ -135,8 +135,12 @@ class BilibiliGameProtocolGateway(
             state.headers["RES-VER"] = it
         }
         val message = envelope.data.string("maintenance_message")
-        if (!message.isNullOrBlank()) throw GameApiFailure(Stage.MAINTENANCE, message)
+        if (!message.isNullOrBlank()) {
+            envelope.diagnostic.logFailure()
+            throw GameApiFailure(Stage.MAINTENANCE, message)
+        }
         if (envelope.data.string("login_stop")?.toIntOrNull() == 1) {
+            envelope.diagnostic.logFailure()
             throw GameApiFailure(Stage.MAINTENANCE, "游戏服务器暂时停止登录")
         }
     }
@@ -149,6 +153,9 @@ class BilibiliGameProtocolGateway(
             val responseBytes = execute(state, path, body, diagnostic)
             val root = json.parseToJsonElement(responseBytes.toString(Charsets.UTF_8)).jsonObject
             val headers = root["data_headers"]?.jsonObject ?: error("响应头缺失")
+            if (stage == Stage.MAINTENANCE) {
+                diagnostic.recordMaintenance(headers, root["data"] as? JsonObject)
+            }
             diagnostic.resultCode = (headers["result_code"] as? JsonPrimitive)?.longOrNull
             val sid = headers.string("sid")
             diagnostic.sidReceived = diagnostic.sidReceived || !sid.isNullOrBlank()
@@ -158,7 +165,7 @@ class BilibiliGameProtocolGateway(
                 diagnostic.serverErrorStatus = (serverError["status"] as? JsonPrimitive)?.longOrNull
                 throw GameApiFailure(stage, serverError.string("message").orEmpty())
             }
-            JsonEnvelope(headers, data)
+            JsonEnvelope(diagnostic, data)
         }
 
     private fun encryptedRequest(
@@ -214,19 +221,12 @@ class BilibiliGameProtocolGateway(
         stage: Stage,
         request: (RequestDiagnostic) -> T,
     ): T {
-        val diagnostic = RequestDiagnostic()
+        val diagnostic = RequestDiagnostic(path, stage)
         try {
             return request(diagnostic)
         } catch (failure: Exception) {
             if (failure is CancellationException) throw failure
-            val endpoint = path.substringBefore('?').takeIf { it in LOGGED_ENDPOINTS } ?: "<unknown>"
-            AppLogger.w("BilibiliGameProtocol", buildString {
-                append("endpoint=$endpoint stage=$stage")
-                diagnostic.httpStatus?.let { append(" http_status=$it") }
-                diagnostic.resultCode?.let { append(" result_code=$it") }
-                diagnostic.serverErrorStatus?.let { append(" server_error_status=$it") }
-                append(" sid_sent=${diagnostic.sidSent} sid_received=${diagnostic.sidReceived}")
-            })
+            diagnostic.logFailure()
             throw failure
         }
     }
@@ -283,16 +283,49 @@ class BilibiliGameProtocolGateway(
     )
 
     private data class JsonEnvelope(
-        val headers: JsonObject,
+        val diagnostic: RequestDiagnostic,
         val data: JsonObject,
     )
 
-    private class RequestDiagnostic {
+    private inner class RequestDiagnostic(private val path: String, private val stage: Stage) {
         var httpStatus: Int? = null
         var resultCode: Long? = null
         var serverErrorStatus: Long? = null
         var sidSent = false
         var sidReceived = false
+        private var maintenance: String? = null
+
+        // Inspect optional hints independently of login decisions. Never retain the URL or notice.
+        fun recordMaintenance(headers: JsonObject, data: JsonObject?) {
+            val store = (headers["store_url"] as? JsonPrimitive)?.contentOrNull
+            val file = store?.substringBefore('?')?.substringBefore('#')?.substringAfterLast('/')
+            val version = file?.let { STORE_VERSION.find(it)?.groupValues?.get(1) }
+            val notice = (data?.get("maintenance_message") as? JsonPrimitive)?.contentOrNull
+            val stop = (data?.get("login_stop") as? JsonPrimitive)?.longOrNull?.takeIf { it == 0L || it == 1L }
+            maintenance = buildString {
+                append(" store_url_present=${!store.isNullOrBlank()}")
+                version?.let { append(" store_version=$it") }
+                append(" maintenance_message_present=${!notice.isNullOrBlank()}")
+                append(" login_stop=${stop ?: "unknown"}")
+            }
+        }
+
+        fun logFailure() {
+            val endpoint = path.substringBefore('?').takeIf { it in LOGGED_ENDPOINTS } ?: "<unknown>"
+            AppLogger.w("BilibiliGameProtocol", buildString {
+                append("endpoint=$endpoint stage=$stage")
+                httpStatus?.let { append(" http_status=$it") }
+                resultCode?.let { append(" result_code=$it") }
+                serverErrorStatus?.let { append(" server_error_status=$it") }
+                append(" sid_sent=$sidSent sid_received=$sidReceived")
+                if (stage == Stage.MAINTENANCE) {
+                    val appVersion = profile.headers["APP-VER"]?.takeIf(APP_VERSION::matches)
+                    val platform = profile.headers["PLATFORM-ID"]?.takeIf { it == "2" || it == "4" }
+                    append(" app_version=${appVersion ?: "unknown"} platform_id=${platform ?: "unknown"}")
+                    maintenance?.let { append(it) }
+                }
+            })
+        }
     }
 
     private class GameApiFailure(
@@ -310,6 +343,8 @@ class BilibiliGameProtocolGateway(
     }
 
     private companion object {
+        val APP_VERSION = Regex("""[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}""")
+        val STORE_VERSION = Regex("""(?:^|[_-])gzlj_(${APP_VERSION.pattern})(?=[_-]|\.apk$|$)""")
         val LOGGED_ENDPOINTS = setOf(
             "source_ini/index",
             "source_ini/get_maintenance_status",
