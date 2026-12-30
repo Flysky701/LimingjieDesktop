@@ -341,6 +341,66 @@ class BilibiliGameProtocolGatewayTest {
     }
 
     @Test
+    fun `maintenance 204 logs only version and status hints without retrying or changing rejection`() = runTest {
+        server.enqueue(serverIndexResponse())
+        server.enqueue(jsonResponse(
+            """{"data_headers":{"result_code":204,"store_url":"https://fixture-host/gzlj_11.10.0_release.apk?key=fixture-query",
+                "request_id":"fixture-request","sid":"fixture-sid"},
+                "data":{"login_stop":"0","maintenance_message":"fixture-notice",
+                "server_error":{"status":3,"message":"fixture-rejection"}}}""",
+        ))
+
+        val result = gateway(GameServer.CN_OPPO).loginAndLoadProfile(SdkSession("uid", "key"), "login-id")
+
+        assertEquals(GameLoginResult.Rejected("fixture-rejection"), result)
+        assertEquals(2, server.requestCount)
+        server.takeRequest()
+        assertEquals("11.4.0", server.takeRequest().getHeader("APP-VER"))
+        assertEquals(
+            "endpoint=source_ini/get_maintenance_status stage=MAINTENANCE http_status=200 " +
+                "result_code=204 server_error_status=3 sid_sent=false sid_received=true " +
+                "app_version=11.4.0 platform_id=4 store_url_present=true store_version=11.10.0 " +
+                "maintenance_message_present=true login_stop=0",
+            lastGatewayDiagnostic(),
+        )
+    }
+
+    @Test
+    fun `maintenance notices and login stops are logged even without a server error`() = runTest {
+        server.enqueue(serverIndexResponse())
+        server.enqueue(jsonResponse(
+            """{"data_headers":{"result_code":1,"store_url":null},"data":{"maintenance_message":"维护公告内容"}}""",
+        ))
+        val session = SdkSession("uid", "key")
+        assertEquals(GameLoginResult.Maintenance("维护公告内容"), gateway().loginAndLoadProfile(session, "login-id"))
+        val notice = lastGatewayDiagnostic()
+        assertTrue(notice.endsWith("platform_id=2 store_url_present=false maintenance_message_present=true login_stop=unknown"))
+        assertFalse(notice.contains("维护公告内容"))
+
+        server.enqueue(serverIndexResponse())
+        server.enqueue(jsonResponse(
+            """{"data_headers":{"result_code":1,"store_url":"https://fixture-host/app?key=gzlj_99.9.9.apk"},
+                "data":{"login_stop":1,"maintenance_message":null}}""",
+        ))
+        assertEquals(GameLoginResult.Rejected("游戏服务器暂时停止登录"), gateway().loginAndLoadProfile(session, "login-id"))
+        assertTrue(lastGatewayDiagnostic().endsWith("store_url_present=true maintenance_message_present=false login_stop=1"))
+        assertEquals(4, server.requestCount)
+    }
+
+    @Test
+    fun `malformed optional maintenance fields cannot mask the server rejection`() = runTest {
+        server.enqueue(serverIndexResponse())
+        server.enqueue(jsonResponse(
+            """{"data_headers":{"result_code":204,"store_url":{"url":"fixture-store"}},
+                "data":{"login_stop":"fixture-stop","maintenance_message":[],"server_error":{"status":3,"message":"blocked"}}}""",
+        ))
+        val result = gateway().loginAndLoadProfile(SdkSession("uid", "key"), "login-id")
+        assertEquals(GameLoginResult.Rejected("blocked"), result)
+        assertTrue(lastGatewayDiagnostic().endsWith("store_url_present=false maintenance_message_present=false login_stop=unknown"))
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
     fun `logs allowlisted transport diagnostics for an HTTP failure`() = runTest {
         server.enqueue(serverIndexResponse())
         server.enqueue(
@@ -354,7 +414,7 @@ class BilibiliGameProtocolGatewayTest {
         assertTrue(result is GameLoginResult.NetworkFailure)
         assertEquals(
             "endpoint=source_ini/get_maintenance_status stage=MAINTENANCE http_status=503 " +
-                "sid_sent=false sid_received=true",
+                "sid_sent=false sid_received=true app_version=11.4.0 platform_id=2",
             lastGatewayDiagnostic(),
         )
         val log = AppLogger.snapshot().decodeToString()
