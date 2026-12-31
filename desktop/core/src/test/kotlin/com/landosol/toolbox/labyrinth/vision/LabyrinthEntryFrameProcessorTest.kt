@@ -1186,6 +1186,38 @@ class LabyrinthEntryFrameProcessorTest {
     }
 
     @Test
+    fun `shop exit title ignores merchandise above the dialog at both capture sizes`() {
+        val templates = loadShippedTemplates()
+        val title = EntryAnchorId.SHOP_EXIT_CONFIRMATION_TITLE
+        val frame = PixelImage(1920, 1080, IntArray(1920 * 1080))
+        for ((id, left, top) in listOf(Triple(EntryAnchorId.SHOP_TITLE, 850, 50), Triple(title, 750, 240))) {
+            val image = templates[id]
+            for (y in 0 until image.height) {
+                val start = y * image.width
+                image.pixels.copyInto(frame.pixels, (top + y) * frame.width + left, start, start + image.width)
+            }
+        }
+        for (height in listOf(720, 1080)) {
+            val width = height * 16 / 9
+            val table = EntryTemplatePrescaler.build(templates, width, height)
+            val processor = LabyrinthEntryFrameProcessor(templates, preScaledTemplates = table)
+            val fast = LabyrinthFastFrameObserver(templates, table)
+            val clean = PixelImageScaler.scale(frame, width, height)
+            val sample = PixelImage(width, height, clean.pixels.copyOf())
+            for (y in 240 * height / 1080 until 258 * height / 1080) {
+                for (x in 750 * width / 1920 until 1170 * width / 1920) {
+                    sample.pixels[y * width + x] = if ((x + y) % 4 < 2) -1 else 0xff000000.toInt()
+                }
+            }
+            val expected = processor.process(clean).observation.anchorScores[title]
+            val result = processor.process(sample).observation
+            assertEquals(LabyrinthEntryPageState.SHOP_EXIT_CONFIRMATION, result.state)
+            assertEquals(expected, result.anchorScores[title], 0.0)
+            assertEquals(result, fast.process(sample).observation)
+        }
+    }
+
+    @Test
     fun `video shop flow recognizes the page, purchase dialog, completion, and exit dialog`() {
         val fixtures = linkedMapOf(
             "shop.png" to LabyrinthEntryPageState.SHOP,

@@ -51,7 +51,7 @@ object EntryTemplatePrescaler {
 
         val scaled = LinkedHashMap<EntryAnchorDefinition, PixelImage>()
         for (definition in definitions) {
-            val template = templates.values[definition.id] ?: continue
+            val template = templates.matchingTemplate(definition.id) ?: continue
             val rect = when (definition.mapping) {
                 EntryReferenceMapping.COVER -> ReferenceCoverMapper.map(
                     frameWidth = frameWidth,

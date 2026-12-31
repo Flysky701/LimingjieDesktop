@@ -368,6 +368,17 @@ data class LabyrinthEntryTemplateSet(val values: Map<String, PixelImage>) {
         }
     }
 
+    // The top 18 of 75 reference rows show merchandise behind the exit dialog.
+    // Mask before scaling so both observers ignore that strip and its gradient edge.
+    private val exitTitle = values[EntryAnchorId.SHOP_EXIT_CONFIRMATION_TITLE]?.let { image ->
+        val pixels = image.pixels.copyOf()
+        pixels.fill(0, 0, image.width * (image.height * 18 / 75))
+        PixelImage(image.width, image.height, pixels)
+    }
+
+    internal fun matchingTemplate(id: String): PixelImage? =
+        if (id == EntryAnchorId.SHOP_EXIT_CONFIRMATION_TITLE) exitTitle else values[id]
+
     operator fun get(id: String): PixelImage = requireNotNull(values[id]) { "Missing entry template: $id" }
 }
 
@@ -1069,7 +1080,7 @@ internal fun measureLabyrinthEntryAnchors(
     val preScaled = preScaledTemplates
         ?.takeIf { it.frameWidth == frame.width && it.frameHeight == frame.height }
     return LabyrinthEntryFrameProcessor.DEFINITIONS_BY_ID.mapValues { (id, definitions) ->
-        val template = templates.values[id]
+        val template = templates.matchingTemplate(id)
             ?: return@mapValues null
         definitions.mapNotNull { definition ->
             val mapped = when (definition.mapping) {
