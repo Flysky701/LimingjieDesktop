@@ -468,7 +468,7 @@ class DesktopAppGraph(
 
     private fun isFastCaptureActive(): Boolean {
         val ready = (device.state.value as? DeviceConnectionState.Ready)?.device ?: return false
-        if (ready.selectedMode == CaptureMode.MuMu) return true
+        if (ready.selectedMode.isRenderer) return true
         val p95 = ready.timing.firstOrNull { it.mode == ready.selectedMode }?.p95Millis ?: return false
         return p95 in 1L..60L
     }

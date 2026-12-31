@@ -68,6 +68,7 @@ internal data class ShopPlanOutcome(
     val completedPurchaseRelic: LabyrinthRelicMatch? = null,
     val scanStep: Step? = null,
     val refreshOutcome: LabyrinthShopRefreshOutcome? = null,
+    val rereadRefreshStock: Boolean = false,
 )
 
 internal data class ShopVisitProgress(
@@ -897,7 +898,8 @@ class ShopDomainModule internal constructor(
 
     private fun authorizesRefresh(dialog: LabyrinthShopRefreshDialog?): Boolean {
         val pending = shopRefreshTransaction.pending ?: return false
-        return pending.phase == LabyrinthShopRefreshPhase.REQUESTED && pending.confirmedAt == null &&
+        return !shopRefreshTransaction.paidSeen && pending.phase == LabyrinthShopRefreshPhase.REQUESTED &&
+            pending.confirmedAt == null &&
             dialog?.authorizesRefresh(pending.expectedFee) == true && dialog.capturedAtMillis > pending.requestedAt
     }
 
@@ -917,7 +919,8 @@ class ShopDomainModule internal constructor(
         val page = result.observation.state
         val frame = FramePlan(page, sessionId, timestampMillis, frameWidth, frameHeight,
             observeFrame(page, capturedAt, cause))
-        val shop = result.shopObservation?.takeIf { page == SHOP }
+        val shop = result.shopObservation?.takeIf { page == SHOP && result.nodeMoveConfirmation == null &&
+            result.shopRefreshDialog == null }
         val outcome = shopRefreshTransaction.observe(shop, nowMillis, capturedAt, shop != null && allowsSinglePage(shop))
         val plan = when (outcome) {
             LabyrinthShopRefreshOutcome.COMMITTED -> {
@@ -936,7 +939,10 @@ class ShopDomainModule internal constructor(
                 val pending = requireNotNull(shopRefreshTransaction.pending)
                 val awaitingSecondPaidFrame = pending.observedCoins == pending.coinsBefore - pending.expectedFee &&
                     pending.stableFrames == 1 && nowMillis - (pending.lastCapturedAt ?: 0L) in 0..3_000L
-                if (awaitingSecondPaidFrame) frame.wait(refreshWaitMessage(pending.reason), "refresh_awaiting_second_frame")
+                if (shopRefreshTransaction.startPaidReread(nowMillis)) {
+                    frame.wait(refreshWaitMessage(requireNotNull(shopRefreshTransaction.pending).reason), "refresh_recheck_stock")
+                        .copy(rereadRefreshStock = true)
+                } else if (awaitingSecondPaidFrame) frame.wait(refreshWaitMessage(pending.reason), "refresh_awaiting_second_frame")
                 else frame.stop("刷新结果无法核实，次数未提交：" + pending.reason, "refresh_unresolved")
             }
             LabyrinthShopRefreshOutcome.WAIT -> {

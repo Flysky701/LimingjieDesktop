@@ -77,6 +77,7 @@ data class LabyrinthShopItemMatch(
 }
 
 /** Stable sale identity excludes viewport-local slot IDs and volatile OCR confidence. */
+@Serializable
 internal data class LabyrinthShopOfferIdentity(
     val kind: LabyrinthShopItemKind,
     val status: LabyrinthShopItemStatus,

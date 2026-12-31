@@ -11,7 +11,7 @@
 -XX:GCTimeRatio=6
 -XX:MinHeapFreeRatio=5
 -XX:MaxHeapFreeRatio=20
--XX:G1PeriodicGCInterval=15000
+-XX:G1PeriodicGCInterval=3000
 -XX:+UseStringDeduplication
 -XX:SoftRefLRUPolicyMSPerMB=25
 -XX:MinMetaspaceFreeRatio=10

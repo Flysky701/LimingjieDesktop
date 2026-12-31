@@ -79,8 +79,8 @@ class ScreenCapturer internal constructor(
     }
 
     suspend fun capture(mode: CaptureMode): DeviceFrame {
-        if (mode == CaptureMode.MuMu) {
-            val backend = fastBackend ?: throw DeviceOperationException("MuMu 渲染截图通道不可用")
+        if (mode.isRenderer) {
+            val backend = fastBackend?.takeIf { it.mode == mode } ?: throw DeviceOperationException("${mode.label} 渲染截图通道不可用")
             return backend.capture()
         }
         // The built-in executor can decode paged socket output. Other executors retain their binary stdout contract.
@@ -109,7 +109,7 @@ class ScreenCapturer internal constructor(
         val backend = fastBackend
         if (backend != null) {
             if (referenceMode == null) {
-                onEvent("无可用 ADB 基准截图，跳过 MuMu 渲染高速截图核验")
+                onEvent("无可用 ADB 基准截图，跳过 ${backend.mode.label} 渲染高速截图核验")
                 closeFastBackend()
             } else {
                 val mode = referenceMode
@@ -165,23 +165,23 @@ class ScreenCapturer internal constructor(
                     benchmarkFastBackend(backend, onEvent)
                 }
                 FrameCompatibility.Incompatible -> {
-                    onEvent("MuMu 渲染画面与 ADB 画面核验不一致（${comparison.diagnostic}），自动回退 ADB 截图")
+                    onEvent("${backend.mode.label} 渲染画面与 ADB 画面核验不一致（${comparison.diagnostic}），自动回退 ADB 截图")
                     closeFastBackend()
                     null
                 }
                 FrameCompatibility.Deferred -> {
                     if (fastValidationAttempts >= MAX_FAST_VALIDATION_ATTEMPTS) {
-                        onEvent("MuMu 渲染画面核验达到重试上限（${comparison.diagnostic}），继续使用 ADB 截图")
+                        onEvent("${backend.mode.label} 渲染画面核验达到重试上限（${comparison.diagnostic}），继续使用 ADB 截图")
                         closeFastBackend()
                     } else {
                         fastValidationPending = true
-                        if (fastValidationAttempts == 1) onEvent("MuMu 渲染画面暂缓核验（${comparison.diagnostic}），先使用 ADB 截图")
+                        if (fastValidationAttempts == 1) onEvent("${backend.mode.label} 渲染画面暂缓核验（${comparison.diagnostic}），先使用 ADB 截图")
                     }
                     null
                 }
             }
         } catch (error: IOException) {
-            onEvent("MuMu 渲染画面核验异常，自动回退 ADB 截图：${error.message}")
+            onEvent("${backend.mode.label} 渲染画面核验异常，自动回退 ADB 截图：${error.message}")
             closeFastBackend()
             null
         }
@@ -196,7 +196,7 @@ class ScreenCapturer internal constructor(
             }.sorted()
             CaptureTiming(backend.mode, times[2], times.last())
         } catch (error: IOException) {
-            onEvent("MuMu 高速截图测速失败，回退 ADB 截图：${error.message}")
+            onEvent("${backend.mode.label} 高速截图测速失败，回退 ADB 截图：${error.message}")
             closeFastBackend()
             null
         }
@@ -217,7 +217,9 @@ class ScreenCapturer internal constructor(
         private const val MAX_FAST_VALIDATION_ATTEMPTS = 5
 
         internal fun selectCaptureTiming(measurements: List<CaptureTiming>): CaptureTiming? =
-            measurements.filter { it.p95Millis <= SLOW_CAPTURE_MILLIS }
+            // The LDPlayer channel is deliberately paced. Its interval is not screenshot latency.
+            measurements.firstOrNull { it.mode == CaptureMode.LdPlayer && it.p95Millis <= SLOW_CAPTURE_MILLIS }
+                ?: measurements.filter { it.p95Millis <= SLOW_CAPTURE_MILLIS }
                 .minWithOrNull(compareBy<CaptureTiming> { it.p50Millis }.thenBy { it.mode != CaptureMode.MuMu })
                 ?: measurements.minWithOrNull(compareBy<CaptureTiming> { it.p95Millis }.thenBy { it.mode != CaptureMode.MuMu })
 

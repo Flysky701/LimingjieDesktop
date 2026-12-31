@@ -21,7 +21,7 @@ import kotlinx.serialization.Serializable
 enum class LedgerKind {
     OPENING, BALANCE, PURCHASE, REFRESH, EVENT_CHOICE, BATTLE_WIN, UNIT, RELIC,
     NODE_ENTERED, BLOCK_CLEARED, AREA_CLEARED, SHELF, END, BATTLE_PAYOUT, BATTLE_ATTEMPT,
-    RESET, RETRACT, REVIVE_CONSUMED, HUD_SYNC,
+    RESET, RETRACT, REVIVE_CONSUMED, HUD_SYNC, REFRESH_PENDING,
 }
 
 @Serializable
@@ -106,6 +106,8 @@ data class LedgerEntry(
     val selection: ReplaySelection? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val afterFailure: FailureAction? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val pendingRefresh: ShopRefreshCheckpoint? = null,
 )
 
 data class WalletEvidence(
@@ -300,7 +302,13 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
             }
             else -> Unit
         }
-        if (entry.txKey in book) return false
+        // A pending refresh has no wallet effect. Replace it atomically under the same
+        // key on first debit evidence or final settlement, never replace a settled debit.
+        book[entry.txKey]?.let { prior ->
+            if (prior.kind != LedgerKind.REFRESH_PENDING || prior.blockId != entry.blockId) return false
+            if (entry.kind != LedgerKind.REFRESH && !(entry.kind == LedgerKind.REFRESH_PENDING &&
+                    entry.pendingRefresh?.paidSeen == true && prior.pendingRefresh?.paidSeen == false)) return false
+        }
         val committed = applyEntry(entry)
         book[entry.txKey] = committed
         onEntry(committed)

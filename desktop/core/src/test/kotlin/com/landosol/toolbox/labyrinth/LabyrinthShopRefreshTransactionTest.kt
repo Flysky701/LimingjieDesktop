@@ -18,6 +18,30 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LabyrinthShopRefreshTransactionTest {
+    @Test fun onlyUniqueFullSameColumnOffersCanReconcileAfterPaidStockGaps() {
+        val before = shop(11105, 1)
+        val tx = LabyrinthShopRefreshTransaction()
+        assertTrue(tx.begin(100, before, requireNotNull(tx.quote())))
+        assertTrue(tx.confirmed(200))
+        val paid = shop(10805, 2)
+        val item = paid.items.single()
+        val shifted = item.copy(buyButtonRect = item.buyButtonRect.copy(left = 1))
+        var now = 300L
+        for (items in listOf(listOf(shifted.copy(visibility =
+                com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemVisibility.PARTIAL)),
+            listOf(shifted.copy(categoryState = LabyrinthShopCategoryState.EXHAUSTED)),
+            listOf(shifted.copy(buyButtonRect = item.buyButtonRect.copy(left = 20))),
+            listOf(shifted, item), before.items)) {
+            repeat(2) {
+                assertEquals(LabyrinthShopRefreshOutcome.WAIT, tx.observe(paid.copy(items = items), ++now, now))
+            }
+        }
+        val recovered = paid.copy(items = listOf(shifted))
+        assertEquals(LabyrinthShopRefreshOutcome.WAIT, tx.observe(recovered, ++now, now))
+        assertEquals(LabyrinthShopRefreshOutcome.COMMITTED, tx.observe(recovered, ++now, now))
+        assertEquals(1, tx.committedRefreshes)
+    }
+
     @Test fun exhaustedCardCannotProveRestockingButAnotherIdentifiedCardCan() {
         val before = shop(9050, 1)
         val skipped = imprint().copy(slotId = "second", buyButtonRect = EntryPixelRect(20, 0, 10, 10),

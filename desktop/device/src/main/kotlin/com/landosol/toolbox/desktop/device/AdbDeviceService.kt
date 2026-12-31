@@ -48,6 +48,7 @@ class AdbDeviceService internal constructor(
         fastCaptureFactory = { serial, executable, size, androidRelease, emit ->
             if (adb is ProcessAdbExecutor && adb.isLocalAdbServer) {
                 MuMuRendererCapture.tryOpen(serial, executable, size, androidRelease, emit)
+                    ?: LdPlayerRendererCapture.tryOpen(serial, adb, size, emit)
             } else null
         },
     )
@@ -434,7 +435,7 @@ class AdbDeviceService internal constructor(
                 value.lastCaptureCompleted = clockNanos()
             }
             requireCurrent(value)
-            val validation = if (mode != CaptureMode.MuMu) value.capturer.retryFastValidation(frame, mode, ::emit) else null
+            val validation = if (!mode.isRenderer) value.capturer.retryFastValidation(frame, mode, ::emit) else null
             requireCurrent(value)
             if (value.capturePaused) acceptRecoveredFrame(value, mode, frame)
             else {
@@ -458,7 +459,7 @@ class AdbDeviceService internal constructor(
                     val message = when (validation) {
                         is ScreenCapturer.FastValidationResult.Validated -> {
                             val timing = validation.timing
-                            "MuMu 渲染画面核验通过：p50 ${timing.p50Millis} ms，p95 ${timing.p95Millis} ms，当前使用 ${value.ready.selectedMode}"
+                            "${timing.mode.label} 渲染画面核验通过：p50 ${timing.p50Millis} ms，p95 ${timing.p95Millis} ms，当前使用 ${value.ready.selectedMode}"
                         }
                         is ScreenCapturer.FastValidationResult.Fallback -> if (ready.selectedMode != validation.mode) {
                             "已切回 ADB 截图 ${validation.mode}"
@@ -528,7 +529,7 @@ class AdbDeviceService internal constructor(
             // Raw and PNG share the device screencap service. After two timeouts, allow one
             // fresh primary capture only. Input stays paused until acceptRecoveredFrame verifies boot again.
             val retryPrimary = kind == AdbFailureKind.Timeout && retryKind == AdbFailureKind.Timeout &&
-                mode != primary && primary != CaptureMode.MuMu && mode != CaptureMode.MuMu && backups.size == 1
+                mode != primary && !primary.isRenderer && !mode.isRenderer && backups.size == 1
             val remainingBackups = when {
                 retryPrimary -> {
                     lifecycle.withLock { requireVerifiedCaptureSession(value, checkState = true) }

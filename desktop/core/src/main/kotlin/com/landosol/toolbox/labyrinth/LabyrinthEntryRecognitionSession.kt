@@ -87,6 +87,7 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryFrameResult
 import com.landosol.toolbox.labyrinth.vision.LabyrinthCharacterMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
+import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryRedundancyKind
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleCharacterMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleTeamObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleTeamRecognitionState
@@ -2123,6 +2124,7 @@ class LabyrinthEntryRecognitionSession(
         } else {
             balancedRequiredCapturedAfter = maxOf(balancedRequiredCapturedAfter, clock())
             if (_state.value.paused) {
+                synchronized(kernelRuntime) { shopDomain.shopRefreshTransaction.resumeObservation(clock()) }
                 battleTeamPageStallSince = Long.MIN_VALUE
                 battleTeamForegroundPausedAt = Long.MIN_VALUE
                 val previous = _state.value.lastResult?.observation?.state
@@ -2964,6 +2966,12 @@ class LabyrinthEntryRecognitionSession(
             skipRoleRewardJoinedRecognition = false
         }
         if (pageState == LabyrinthEntryPageState.NODE_SELECTION) freeRoleJoinedAccountedIds = emptySet()
+        if (!current.dryRun && activeNodeType == null && activeNodeArea == null &&
+            (labyrinthPageUiOwner(pageState) == LabyrinthPageUiOwner.SHOP || result.nodeMoveConfirmation != null)) {
+            // Restore before any balance anchor, purchase observer or generic dialog can see this frame.
+            val node = labyrinthPersistedShopNode(validatedRoute)
+            if (node != null && pendingRefreshFor(node.blockId) != null) resumeShopNode(node)
+        }
         if (!current.dryRun && handleShopRefreshConfirmationFrame(sessionId, result, timestampMillis)) return
         val shopJoinedReward = labyrinthShopJoinedRewardOwnsRoute(result, shopDomain.imprintRewardConfirmedAt, timestampMillis)
         if (!current.dryRun &&
@@ -3143,11 +3151,10 @@ class LabyrinthEntryRecognitionSession(
         // Area 4's shop is the area-last point so its persisted cursor already flipped to Area 5
         // START; restore that preceding SHOP node while a shop page is visible so Area 4 is never
         // misjudged as Area 5 and coin/shelf ledger writes stay bound to the real shop blockId.
-        if (activeNodeType == null && activeNodeArea == null && resumedShopNode != null) {
-            activeNodeType = LabyrinthNodeTypes.SHOP
-            activeNodeArea = resumedShopNode.area ?: labyrinthNodeAreaOf(resumedShopNode.blockId)
-            if (ledgerNode == null) ledgerNode = resumedShopNode.toLabyrinthMapNode()
-            enterShop(resumedShopNode.blockId)
+        if (activeNodeType == null && activeNodeArea == null && resumedShopNode != null &&
+            pendingRefreshFor(resumedShopNode.blockId) == null) {
+            // Pending visits wait for actual shop UI above, even if login starts on a saved SHOP node.
+            resumeShopNode(resumedShopNode)
         }
         if (pageState == LabyrinthEntryPageState.SHOP && !shopDomain.refreshOwnsWallet()) {
             result.shopObservation?.let { shop ->
@@ -3198,7 +3205,9 @@ class LabyrinthEntryRecognitionSession(
             handleBattleWaitFrame(sessionId, result, timestampMillis)
         ) return
         val relicDetail = result.relicDetailObservation
-        val relicDetailHoldsFrame = relicDetail != null && labyrinthRelicDetailHoldsFrame(result)
+        val relicDetailHoldsFrame = relicDetail != null && labyrinthRelicDetailHoldsFrame(result,
+            entering = !current.dryRun && !entryPhaseComplete && !specialEquipmentAwaitsDialog() &&
+                isEntryRedundancyOcrEligible(result))
         if (relicDetailHoldsFrame && !current.dryRun && specialEquipmentAwaitsDialog()) {
             // 「特别装备」正等着弹窗1/弹窗2 出现时，弹窗显现/关闭的过渡帧与「系列效果一览」共用同一套
             // 面板外观，识别器在过渡帧上给不出 stage，这一帧就会被下面的系列详情持帧判定整帧吞掉——
@@ -3317,6 +3326,7 @@ class LabyrinthEntryRecognitionSession(
         // post-entry page handler, which a NODE_SELECTION frame never reaches. A modal owns the
         // frame: nothing behind it can be clicked, and no map gesture can reach the map.
         val genericConfirmOwnsFrame = !current.dryRun &&
+            result.entryRedundancy?.kind != LabyrinthEntryRedundancyKind.BIRTHDAY_STORY_UNLOCKED &&
             labyrinthGenericConfirmDialogRect(result) != null
         // 「特别装备」弹窗是编组页之上的模态：它自己的按钮与上面共享的「确认」模板互相干扰，而压暗
         // 底层页之后页面分类可能落到 UNKNOWN，那条路根本到不了编组页处理器。所以这一支**必须排在
@@ -10362,7 +10372,10 @@ class LabyrinthEntryRecognitionSession(
             if (shopDispatch != null) {
                 if (result is AutomationActionResult.Executed) {
                     shopReceipt = shopDomain.recordActionExecuted(kind, clock(), ::cancelShopRelicAcquisition, shopDispatch)
-                    shopReceipt?.let { kernelRouteCause = it }
+                    shopReceipt?.let {
+                        kernelRouteCause = it
+                        if (kind == LabyrinthPostEntryActionKind.SHOP_REFRESH) saveRefreshReceipt()
+                    }
                 } else {
                     shopDomain.recordActionNotExecuted(shopDispatch, verdict)
                 }
@@ -11870,12 +11883,33 @@ class LabyrinthEntryRecognitionSession(
         combatContext = combatContextFor(blockType)
     }
 
+    private fun resumeShopNode(node: LabyrinthNodeJson) {
+        activeNodeType = LabyrinthNodeTypes.SHOP
+        activeNodeArea = node.area ?: labyrinthNodeAreaOf(node.blockId)
+        if (ledgerNode == null) ledgerNode = node.toLabyrinthMapNode()
+        enterShop(node.blockId)
+    }
+
+    private fun pendingRefreshFor(block: Long) = alphaRupeeLedger.entries.lastOrNull {
+        it.blockId == block && it.kind == LedgerKind.REFRESH_PENDING
+    }?.pendingRefresh
+
+    private fun saveRefreshReceipt() {
+        val block = activeShopBlockId ?: currentLedgerNode()?.blockId ?: return
+        val saved = shopDomain.shopRefreshTransaction.checkpoint() ?: return
+        alphaRupeeLedger.commit(LedgerEntry("refresh:$block:${saved.requestedAt}", LedgerKind.REFRESH_PENDING,
+            saved.requestedAt, blockId = block, pendingRefresh = saved))
+    }
+
     private fun enterShop(targetBlockId: Long? = null) {
         val block = targetBlockId ?: currentLedgerNode()?.takeIf { it.blockType == LabyrinthNodeTypes.SHOP }?.blockId
         activeShopBlockId = block
         val used = if (block == null) 0 else alphaRupeeLedger.entries.count { it.blockId == block && it.kind == LedgerKind.REFRESH }
         kernelRouteCause = shopDomain.onEnterShopNode(area = activeNodeArea, timestampMillis = clock(), committedRefreshes = used,
             cause = kernelRouteCause ?: eventDomain.currentFrame, cancelRelicLedger = ::cancelShopRelicAcquisition)
+        block?.let(::pendingRefreshFor)?.let { saved ->
+            synchronized(kernelRuntime) { shopDomain.shopRefreshTransaction.restore(saved, clock()) }
+        }
     }
 
     private fun handleShopRefreshConfirmationFrame(
@@ -11884,17 +11918,25 @@ class LabyrinthEntryRecognitionSession(
         timestampMillis: Long,
     ): Boolean {
         val refresh = shopDomain.shopRefreshTransaction.pending ?: return false
+        val hadPayment = shopDomain.shopRefreshTransaction.paidSeen
         val planned = shopDomain.handleRefreshConfirmation(
             result, timestampMillis, lastPostEntryActionAt = maxOf(lastPostEntryActionAt, lastPostEntryActionLandedAt),
             cause = eventDomain.currentFrame, nowMillis = clock(), capturedAt = shopCapturedAt(timestampMillis),
         ) ?: return false
+        if (!hadPayment && shopDomain.shopRefreshTransaction.paidSeen) saveRefreshReceipt()
+        if (planned.rereadRefreshStock) invalidateShopEvidence(settleMillis = 0L)
+        val blockId = activeShopBlockId ?: currentLedgerNode()?.blockId
+        val txKey = "refresh:$blockId:${refresh.requestedAt}"
+        if (planned.refreshOutcome == LabyrinthShopRefreshOutcome.CANCELLED) {
+            alphaRupeeLedger.commit(LedgerEntry("cancel:$txKey", LedgerKind.RETRACT, timestampMillis,
+                blockId = blockId, retractedTxKeys = setOf(txKey)))
+        }
         if (planned.refreshOutcome == LabyrinthShopRefreshOutcome.COMMITTED) {
             lastPublishedShopPathBTarget = null
             forkReviewDirty.set(true)
-            val blockId = activeShopBlockId ?: currentLedgerNode()?.blockId
             alphaRupeeLedger.onShopRefreshCommitted(
                 fee = refresh.expectedFee,
-                txKey = "refresh:$blockId:${refresh.requestedAt}",
+                txKey = txKey,
                 blockId = blockId,
                 observedCoinsAfter = shopDomain.shopRefreshTransaction.lastSettled?.observedCoins,
                 timestampMillis = timestampMillis,

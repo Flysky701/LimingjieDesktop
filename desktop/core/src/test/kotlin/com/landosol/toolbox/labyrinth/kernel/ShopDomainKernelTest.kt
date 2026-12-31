@@ -328,6 +328,28 @@ class ShopDomainKernelTest {
         assertEquals(1, f.module.refreshesUsedInVisit)
     }
 
+    @Test fun sameGoodsAfterPaymentGetOneReadOnlyRetryAndRemainProtected() {
+        val f = Fixture(area = 5)
+        f.perform(f.readyToRefresh(1000), 1200)
+        f.perform(f.refresh(refreshDialog(3000), 3000).expectAction(SHOP_CONFIRM_REFRESH), 3000)
+        val paid = shelf(coins = 19700, visual = 89)
+        assertWait(f.refresh(paid, 3400), "未结算")
+        val retry = f.refresh(paid, 11100)
+        assertTrue(retry.rereadRefreshStock)
+        assertNull(retry.tapPlan)
+        assertWait(f.refresh(refreshDialog(12000), 12000), "未结算")
+        assertWait(f.plan(paid, 13000), "未结算")
+        assertWait(f.refresh(paid, 19200), "未结算")
+        val unresolved = f.refresh(paid, 31100)
+        assertStopped(unresolved, "同货")
+        assertFalse(unresolved.rereadRefreshStock)
+        assertTrue(f.module.refreshOwnsWallet())
+        assertEquals(0, f.module.refreshesUsedInVisit)
+        assertNull(f.plan(shelf(), 31500).tapPlan)
+        assertNull(f.plan(shelf(), 31600).tapPlan)
+        assertTrue(f.module.refreshOwnsWallet())
+    }
+
     @Test fun oneExpiredPaidFrameCannotHoldAnUnresolvedVisitOpen() {
         val f = Fixture(area = 5)
         f.perform(f.readyToRefresh(1_000L), 1_200L)
@@ -1041,8 +1063,13 @@ class ShopDomainKernelTest {
         }
     }
 
+    @Test fun resumedShopSessionScansBothEndsAndReconcilesPaymentAcrossPause() = exerciseShopResume(false)
+
+    @Test fun paidRefreshSurvivesStopAndReopensOnTheSameRunWithoutRepeatingInput() = exerciseShopResume(true)
+
     @OptIn(ExperimentalCoroutinesApi::class)
-    @Test fun resumedShopSessionScansBothEndsAndReconcilesPaymentAcrossPause() = runTest {
+    private fun exerciseShopResume(restart: Boolean) = runTest {
+        val directory = if (restart) java.nio.file.Files.createTempDirectory("shop-receipt").toFile() else null
         val node = LabyrinthNodeJson(5, 1, 1, 50101L, LabyrinthNodeTypes.SHOP, null, emptyList(), false)
         val route = LabyrinthRouteJson(1, 1, 1, 1, false, false, "fixture", emptyList(), emptyList(),
             listOf(node), allNodes = listOf(node), currentBlockId = node.blockId)
@@ -1051,6 +1078,7 @@ class ShopDomainKernelTest {
         val inputs = mutableListOf<AutomationAction>()
         val session = LabyrinthEntryRecognitionSession(manager, captureActive = { true },
             processorFactory = { { error("replay supplies shop observations") } }, actionScope = this, clock = { now },
+            journalDirectoryProvider = { directory },
             routeLoader = { route }, routeExecutionGate = { LabyrinthExecutionGateResult.Allowed(route, "offline") },
             nodeTemplateLoader = { NodeTemplateSet(emptyMap()) },
             actionExecutor = SessionBoundActionExecutor(manager) { inputs += it; AutomationBackendResult.Completed })
@@ -1096,19 +1124,37 @@ class ShopDomainKernelTest {
             feed(refreshDialog(now + 2_000L))
             val confirm = runtime.log.filter(KernelDomain.SHOP, K.ACTION_RECEIPT_OBSERVED).last()
             assertEquals(SHOP_CONFIRM_REFRESH.name, (confirm.payload as ActionReceiptPayload).choiceId)
-            assertTrue(session.setPaused(true))
-            now += 9_000L
-            assertTrue(session.setPaused(false))
+            if (restart) {
+                val unchanged = shelf(coins = 19_700, visual = 89)
+                feed(unchanged)
+                val version = session.shopEvidenceVersion
+                feed(unchanged, 7000)
+                assertEquals(version + 1, session.shopEvidenceVersion)
+                assertTrue(session.isShopRefreshPending())
+                assertEquals(4, inputs.size)
+                session.stop()
+                now += 340_000
+                assertTrue(session.startAutomation(1L) is LabyrinthEntryRecognitionStartResult.Started)
+                runCurrent()
+                feed(unchanged)
+                assertTrue(session.isShopRefreshPending())
+                feed(refreshDialog(now + 2000))
+                assertEquals(4, inputs.size)
+            } else {
+                assertTrue(session.setPaused(true))
+                now += 9_000L
+                assertTrue(session.setPaused(false))
+            }
             val paid = shelf(imprintItem().copy(roleImprintLabel = "全体选择印记", choiceRoleImprint = true),
                 coins = 19_700, visual = 90)
             feed(paid, 100L)
             assertTrue(runtime.log.filter(reasonCode = "refresh_committed").isEmpty())
             feed(paid, 100L)
             val commit = runtime.log.filter(KernelDomain.SHOP, K.STATE_REDUCED, reasonCode = "refresh_committed").single()
-            assertTrue(confirm in runtime.log.causalChain(commit.eventSeq))
+            if (!restart) assertTrue(confirm in runtime.log.causalChain(commit.eventSeq))
             assertEquals("1", (commit.payload as StateReducedPayload).detail["refreshesUsedInVisit"])
             assertEquals(4, inputs.size)
-            assertEquals(4, session.state.value.actionCount)
+            assertEquals(if (restart) 0 else 4, session.state.value.actionCount)
             assertEquals(19_700, session.state.value.alphaRupeeBalance)
 
             repeat(6) { if (inputs.size == 4) feed(paid) }
@@ -1142,7 +1188,8 @@ class ShopDomainKernelTest {
                 (it.payload as ActionReceiptPayload).choiceId == SHOP_REFRESH.name
             })
             assertEquals(19_100, session.state.value.alphaRupeeBalance)
-        } finally { session.stop() }
+            assertTrue(ledger.entries.none { it.pendingRefresh != null })
+        } finally { session.stop(); directory?.deleteRecursively() }
     }
 
     @Test fun sessionResetClearsIdentityEvidenceWhenTheNextSessionStartsOnTheSamePage() {

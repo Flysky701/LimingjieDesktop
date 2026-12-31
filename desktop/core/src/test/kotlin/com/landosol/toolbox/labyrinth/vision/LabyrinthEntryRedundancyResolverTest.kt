@@ -1,6 +1,9 @@
 package com.landosol.toolbox.labyrinth.vision
 
 import com.landosol.toolbox.core.logging.AppLogger
+import com.landosol.toolbox.automation.AutomationAction
+import com.landosol.toolbox.labyrinth.LabyrinthEntryActionDecision
+import com.landosol.toolbox.labyrinth.LabyrinthEntryActionPlanner
 import com.landosol.toolbox.desktop.shared.OcrRecognizedBox
 import com.landosol.toolbox.vision.NativeBitmap
 import org.junit.Assert.assertEquals
@@ -13,6 +16,49 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 class LabyrinthEntryRedundancyResolverTest {
+    @Test fun birthdayNoticeYieldsOnlyProvisionalSeriesHoldToAnEntryEdgeTap() {
+        val pixels = IntArray(1920 * 1080) { 0xff202020.toInt() }
+        for ((x, y) in listOf(500 to 160, 1420 to 160, 520 to 880, 1395 to 880)) pixels[y * 1920 + x] = -1
+        for (x in listOf(560, 1360)) pixels[75 * 1920 + x] = 0xff2277ff.toInt()
+        val bitmap = NativeBitmap.fromOwnedPixels(pixels, 1920, 1080)
+        try {
+            val unknown = LabyrinthEntryPageState.UNKNOWN
+            val original = frameResult(unknown, 1920, 1080)
+            val held = LabyrinthRelicDetailResolver { _, done -> done(null) }.resolve(bitmap, original, 1000)
+            assertTrue(labyrinthRelicDetailHoldsFrame(held, entering = true))
+            fun read(text: String, extra: String = ""): LabyrinthEntryFrameResult {
+                val frame = held.copy(eventOcrDiagnostics = LabyrinthEventOcrDiagnostics("NO_CATALOG_MATCH", rawText = text))
+                val resolver = LabyrinthEntryRedundancyResolver(
+                    submitBoxesRead = { _, done -> done(listOf(OcrRecognizedBox(400, 200, 820, 250, extra, 0.99f))) },
+                    shouldInspect = { true })
+                resolver.resolve(bitmap, frame, 2000)
+                return resolver.resolve(bitmap, frame, 2100)
+            }
+            val notice = "新的生日剧情已解锁"
+            val birthday = read(notice)
+            assertFalse(labyrinthRelicDetailHoldsFrame(birthday, entering = true))
+            assertTrue(labyrinthRelicDetailHoldsFrame(birthday))
+            assertTrue(labyrinthRelicDetailHoldsFrame(birthday.copy(relicDetailObservation =
+                LabyrinthRelicDetailObservation(true)), entering = true))
+            assertTrue(labyrinthRelicDetailHoldsFrame(read("未知通知"), entering = true))
+            for (unsafe in listOf("消耗300金币", "购买", "特别装备", "系列效果一览")) {
+                assertTrue(labyrinthRelicDetailHoldsFrame(read(notice, unsafe), entering = true))
+            }
+            val planner = LabyrinthEntryActionPlanner()
+            fun next(now: Long) = planner.decide(unknown, 1920, 1080, now, entryRedundancy = birthday.entryRedundancy)
+            assertTrue(next(100) is LabyrinthEntryActionDecision.Wait)
+            assertTrue(next(200) is LabyrinthEntryActionDecision.Wait)
+            planner.decide(LabyrinthEntryPageState.HOME_ANNOUNCEMENT, 1920, 1080, 500)
+            planner.decide(LabyrinthEntryPageState.HOME, 1920, 1080, 600)
+            planner.decide(LabyrinthEntryPageState.HOME, 1920, 1080, 700)
+            assertTrue(next(2100) is LabyrinthEntryActionDecision.Wait)
+            val tap = (next(2300) as LabyrinthEntryActionDecision.Execute).action as AutomationAction.Tap
+            assertEquals(36f, tap.point.x, 1f)
+            assertEquals(540f, tap.point.y, 1f)
+            assertTrue(next(4000) is LabyrinthEntryActionDecision.Wait)
+        } finally { bitmap.recycle() }
+    }
+
     private fun solidBitmap(width: Int, height: Int, rgb: Int): NativeBitmap =
         NativeBitmap.fromOwnedPixels(IntArray(width * height) { (0xff shl 24) or (rgb and 0xffffff) }, width, height)
 

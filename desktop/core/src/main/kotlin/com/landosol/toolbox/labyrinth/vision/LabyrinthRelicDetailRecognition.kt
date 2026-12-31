@@ -28,8 +28,15 @@ internal fun labyrinthSpecialEquipmentOwnsFrame(result: LabyrinthEntryFrameResul
  * 帧就必须留给特别装备流程，否则本轮会一直等不到下一次判断——面板外观相似导致的抢帧会让
  * 整个特别装备穿戴停在原地。
  */
-internal fun labyrinthRelicDetailHoldsFrame(result: LabyrinthEntryFrameResult): Boolean =
-    result.relicDetailObservation != null && !labyrinthSpecialEquipmentOwnsFrame(result)
+internal fun labyrinthRelicDetailHoldsFrame(result: LabyrinthEntryFrameResult, entering: Boolean = false): Boolean {
+    val detail = result.relicDetailObservation ?: return false
+    if (labyrinthSpecialEquipmentOwnsFrame(result)) return false
+    // Only the provisional panel appearance can yield to a positive entry notification.
+    return detail.titleConfirmed || !entering || result.observation.state != LabyrinthEntryPageState.UNKNOWN ||
+        result.entryRedundancy?.kind != LabyrinthEntryRedundancyKind.BIRTHDAY_STORY_UNLOCKED ||
+        result.shopObservation != null || result.shopRefreshDialog != null || result.nodeMoveConfirmation != null ||
+        result.battleEndConfirmation != null || result.eventChoiceSelection != null
+}
 
 internal object LabyrinthRelicDetailText {
     fun isSeriesTitle(text: String): Boolean = text.filterNot(Char::isWhitespace).contains("系列效果一览")

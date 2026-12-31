@@ -1170,6 +1170,13 @@ class LabyrinthEntryActionPlanner(
         frameWidth: Int,
         frameHeight: Int,
     ): LabyrinthEntryActionDecision {
+        if (observation?.kind == LabyrinthEntryRedundancyKind.BIRTHDAY_STORY_UNLOCKED) {
+            if (!preHomeRedundancyArmed || !preLabyrinthObserved || observation.capturedAtMillis <= lastActionAt) {
+                return LabyrinthEntryActionDecision.Wait("等待入口阶段的新生日提示证据")
+            }
+            return planEntryRedundancyAction(observation, nowMillis, frameWidth, frameHeight, false)
+                ?: LabyrinthEntryActionDecision.Wait("生日提示未关闭，暂停点击")
+        }
         if (!preHomeRedundancyArmed || observation == null) {
             return planPreAnnouncementClick(nowMillis, frameWidth, frameHeight)
         }

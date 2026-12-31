@@ -28,6 +28,9 @@ enum class LabyrinthEntryRedundancyKind {
     /** 主页前通用弹窗/公告/签到/活动/结算提示（白名单安全按钮）。 */
     SAFE_DIALOG_DISMISS,
 
+    /** 跨日登录的生日剧情通知，只点面板外缘。 */
+    BIRTHDAY_STORY_UNLOCKED,
+
     /** 底部导航栏清晰可见「冒险」，用于从活动皮肤/剧情页等偏离页面回到主线。 */
     BOTTOM_NAV_ADVENTURE,
 
@@ -429,6 +432,7 @@ object LabyrinthEntryRedundancyAnalyzer {
         anchorScores: LabyrinthAnchorScores? = null,
         capturedAtMillis: Long = Long.MIN_VALUE,
         evidenceId: Long = 0L,
+        unmatchedEventText: String? = null,
     ): LabyrinthEntryRedundancyObservation {
         if (frameWidth <= 0 || frameHeight <= 0) {
             return LabyrinthEntryRedundancyObservation(
@@ -475,6 +479,26 @@ object LabyrinthEntryRedundancyAnalyzer {
                 label = "交由会话恢复处理返回标题弹窗",
                 signature = "yield-return-title:$baseSignature",
                 ocrSummary = summary,
+                capturedAtMillis = capturedAtMillis,
+                evidenceId = evidenceId,
+            )
+        }
+
+        // The event crop can read the notification even when full-frame OCR misses its heading.
+        // Keep the full-frame vetoes and never use an event option or a generic confirm target.
+        val eventText = normalizeText(unmatchedEventText.orEmpty())
+        val notice = "新的生日剧情已解锁"
+        if (notice in fullText.replace("|", "") || notice in eventText) {
+            val combined = fullText.replace("|", "") + eventText
+            val blocked = (SPENDING_OR_REDIRECT_KEYWORDS + SCREEN_HARD_VETO_KEYWORDS +
+                listOf("系列效果一览", "特别装备", "更新确认", "刷新确认", "返回标题")).any { it in combined }
+            return LabyrinthEntryRedundancyObservation(
+                kind = if (blocked) LabyrinthEntryRedundancyKind.BLOCKED_DANGEROUS
+                    else LabyrinthEntryRedundancyKind.BIRTHDAY_STORY_UNLOCKED,
+                label = if (blocked) "生日提示与其他弹窗冲突" else "点击外缘关闭生日剧情解锁提示",
+                targetRect = if (blocked) null else ReferenceFitMapper.map(frameWidth, frameHeight,
+                    STANDARD_REFERENCE, EntryReferenceRect(32, 536, 8, 8)),
+                requiresPreLabyrinthContext = true,
                 capturedAtMillis = capturedAtMillis,
                 evidenceId = evidenceId,
             )

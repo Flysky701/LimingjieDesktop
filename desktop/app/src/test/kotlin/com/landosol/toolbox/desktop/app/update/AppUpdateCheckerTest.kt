@@ -41,6 +41,8 @@ class AppUpdateCheckerTest {
             "desktop-v2.1.1",
             "v2.1.2-rc.1",
             "2.1.2",
+            "desktop-v2.2.0-beta.1",
+            "desktop-v2.2.0-beta.2",
             "2.2.0",
         ).map { requireNotNull(AppSemanticVersion.parse(it)) { "Failed to parse $it" } }
 

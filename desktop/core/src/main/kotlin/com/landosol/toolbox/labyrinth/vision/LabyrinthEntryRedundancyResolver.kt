@@ -113,6 +113,10 @@ class LabyrinthEntryRedundancyResolver(
                     bitmap = bitmap,
                     thumb = currentThumb,
                     anchorScores = result.observation.anchorScores,
+                    unmatchedEventText = result.eventOcrDiagnostics?.takeIf {
+                        result.observation.state == LabyrinthEntryPageState.UNKNOWN &&
+                            it.status == "NO_CATALOG_MATCH" && it.reuseRejectReason == null
+                    }?.rawText,
                     capturedAtMillis = capturedAtMillis,
                     submittedAtClock = now,
                     submittedActionGeneration = currentActionGeneration,
@@ -128,6 +132,7 @@ class LabyrinthEntryRedundancyResolver(
         if (result.nodeMoveConfirmation != null ||
             result.battleEndConfirmation != null ||
             result.specialEquipment?.stage != null ||
+            result.shopRefreshDialog != null ||
             result.shopObservation != null
         ) {
             return false
@@ -139,6 +144,7 @@ class LabyrinthEntryRedundancyResolver(
         bitmap: NativeBitmap,
         thumb: ByteArray,
         anchorScores: LabyrinthAnchorScores,
+        unmatchedEventText: String?,
         capturedAtMillis: Long,
         submittedAtClock: Long,
         submittedActionGeneration: Long,
@@ -187,6 +193,7 @@ class LabyrinthEntryRedundancyResolver(
                             frameWidth = origWidth,
                             frameHeight = origHeight,
                             anchorScores = anchorScores,
+                            unmatchedEventText = unmatchedEventText,
                             capturedAtMillis = capturedAtMillis,
                             evidenceId = evidenceId,
                         )
