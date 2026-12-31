@@ -75,6 +75,25 @@ class LabyrinthBattleFailureTwoButtonLayoutTest {
         assertNull(block.returnTitleRect)
     }
 
+    @Test
+    fun `bright combat and victory backgrounds cannot stand in for a two button failure title`() {
+        val templates = loadShippedTemplates()
+        val processor = LabyrinthEntryFrameProcessor(templates = templates)
+        val fast = LabyrinthFastFrameObserver(templates)
+        val frame = twoButtonFrame()
+        for (blueWidth in listOf(300, 100)) {
+            val pixels = frame.pixels.copyOf()
+            fill(pixels, EntryPixelRect(740, 40, 450, 130), rgb(255, 221, 80))
+            fill(pixels, EntryPixelRect(740, 40, blueWidth, 130), rgb(150, 185, 230))
+            fill(pixels, EntryPixelRect(740, 40, 450, 15), rgb(40, 40, 60))
+            val sample = PixelImage(1920, 1080, pixels)
+            val result = processor.process(sample)
+            assertNull(fast.process(sample).battleFailure)
+            assertNull(result.battleFailure)
+            assertTrue(result.observation.state != LabyrinthEntryPageState.BATTLE_FAILED)
+        }
+    }
+
     // ---------------------------------------------------------------- (b) three-button control
 
     @Test
