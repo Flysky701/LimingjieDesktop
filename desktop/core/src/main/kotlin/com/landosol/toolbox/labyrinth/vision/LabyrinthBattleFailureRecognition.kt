@@ -110,6 +110,9 @@ class LabyrinthBattleFailureDetector(
         // there is a band where the blue button still passes the hue test while the pale ones
         // already fail; both would otherwise be relabelled as this layout.
         if (legacyReportLight < minReportLightCoverage) return null
+        // Blue spell effects and the background behind WIN can pass all three color gates.
+        // Without an end button, also require the dark contrast behind the blue failure title.
+        if (coverage(frame, titleSample, ::isDark) < MIN_DARK_TITLE_COVERAGE) return null
         return LabyrinthBattleFailureObservation(
             confidence = (retryBlue + reportConfidence + titleBlue) / 3.0,
             endButtonRect = null,
@@ -163,6 +166,10 @@ class LabyrinthBattleFailureDetector(
         val END_BUTTON_RECT = EntryReferenceRect(945, 935, 430, 110)
         val RETRY_BUTTON_RECT = EntryReferenceRect(1405, 935, 430, 110)
         const val SAMPLE_STEP = 4
+        const val MIN_DARK_TITLE_COVERAGE = 0.20
+
+        fun isDark(red: Int, green: Int, blue: Int): Boolean =
+            maxOf(red, green, blue) < 120
 
         fun isBlue(red: Int, green: Int, blue: Int): Boolean =
             blue >= 150 && blue - red >= 35 && blue - green >= 10
