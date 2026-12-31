@@ -1007,7 +1007,19 @@ class LabyrinthEntryFrameProcessorTest {
             }
         }
 
-        fill(740, 40, 450, 130, blue)
+        if (layout == LabyrinthBattleFailureLayout.TWO_BUTTON) {
+            // Keep the real title and its dark background without importing other page cues.
+            val source = File(projectRoot, "desktop/core/src/test/resources/labyrinth/battle-failure-two-button-20261004.jpg")
+            check(source.isFile) { "Missing committed two-button failure fixture" }
+            val capture = readImage(source)
+            check(capture.width == width && capture.height == height)
+            for (y in 40 until 170) {
+                val start = y * width + 740
+                capture.pixels.copyInto(pixels, start, start, start + 450)
+            }
+        } else {
+            fill(740, 40, 450, 130, blue)
+        }
         fill(1600, 55, 220, 45, pale)
         fill(1480, 965, 260, 55, blue)
         if (layout == LabyrinthBattleFailureLayout.THREE_BUTTON) fill(1010, 965, 260, 55, pale)
