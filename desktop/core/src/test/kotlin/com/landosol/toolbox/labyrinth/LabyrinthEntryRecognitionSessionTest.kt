@@ -620,6 +620,45 @@ class LabyrinthEntryRecognitionSessionTest {
         assertTrue(captureStopCalls == 1)
     }
 
+    @Test fun `session starting on a saved node has partial time but next fresh run with F6 does not`() = runTest {
+        val manager = AutomationSessionManager()
+        val boss = LabyrinthMapNode(1, 2, 1, 10201L, Node.BOSS, null, emptyList(), true)
+        var route = LabyrinthRouteJson(
+            enterId = 500, guildId = 1, difficulty = 1, attempt = 1, rerollUntilFound = false,
+            perfectStart = false, thirdBlockChoice = "", area3BossIds = emptyList(), area5BossIds = emptyList(),
+            nodes = listOf(boss.toLabyrinthNodeJson()), allNodes = listOf(boss.toLabyrinthNodeJson()),
+            currentBlockId = boss.blockId,
+        )
+        val session = LabyrinthEntryRecognitionSession(
+            sessionManager = manager, actionScope = this,
+            actionExecutor = SessionBoundActionExecutor(manager) { AutomationBackendResult.Completed },
+            captureActive = { true }, captureStop = {}, processorFactory = { { error("offline fixture") } },
+            routeLoader = { route }, nodeTemplateLoader = { NodeTemplateSet(emptyMap()) },
+            routeExecutionGate = { LabyrinthExecutionGateResult.Allowed(route, "offline fixture") },
+            externalRunScoreProvider = { _, _ -> 52_000L },
+        )
+        val clear = session.javaClass.declaredMethods.single { it.name.startsWith("markRunCleared") }
+            .apply { isAccessible = true }
+        try {
+            for (runId in listOf(null, "batch-run001-resume1", "batch-run002")) {
+                if (runId == "batch-run002") route = route.copy(enterId = 501, currentBlockId = null)
+                assertTrue(session.startAutomation(1L, runId) is LabyrinthEntryRecognitionStartResult.Started)
+                val id = requireNotNull(manager.current()).id
+                assertTrue(session.setPaused(true))
+                assertTrue(session.state.value.running)
+                assertTrue(session.setPaused(false))
+                clear.invoke(session, id.value)
+                runCurrent()
+                val summary = requireNotNull(session.state.value.runSummary)
+                assertEquals(52_000L, summary.score)
+                assertEquals(route.currentBlockId != null, summary.startedMidRun)
+                assertEquals(summary.startedMidRun, summary.description().contains("耗时不完整"))
+            }
+        } finally {
+            session.stop()
+        }
+    }
+
     @Test
     fun `markRunCleared reconciles terminal scoreTargetStatus to settled score`() = runTest {
         val manager = AutomationSessionManager()

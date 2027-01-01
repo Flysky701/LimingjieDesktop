@@ -5,6 +5,21 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class RunChartSamplesTest {
+    @Test fun partialClearsKeepScorePositionsButNeverContributeZeroOrFragmentTime() {
+        val fresh = DesktopRunRecord("run:b-run002", 0, "账号", "单局", "通关", endedAt = 180_000,
+            result = "通关", singleRun = true, cleared = 1, score = 500)
+        val resumed = fresh.copy(id = "worker:run:b-run001-resume2", endedAt = 100_000)
+        val partial = fresh.copy(id = "recognition:1", startedMidRun = true, endedAt = 120_000)
+        val stopped = fresh.copy(id = "run:b-run001", result = "已停止", cleared = 0)
+        val records = listOf(fresh, resumed, partial, stopped)
+        val samples = scoredClears(records, 50)
+        assertEquals(listOf(resumed, partial, fresh), samples)
+        assertEquals(listOf(null, null, 180_000L), samples.map { it.durationMillis })
+        assertEquals("—", averageRunDuration(samples.take(2)))
+        assertEquals(formatDuration(180_000), averageRunDuration(samples))
+        assertEquals(formatDuration(180_000), averageRunDuration(records))
+    }
+
     @Test fun rangeCountsOnlyDistinctCompletedScoredRunsInFinishOrder() {
         val clear = DesktopRunRecord("a", 1, "账号", "单局", "通关", endedAt = 10, result = "通关",
             singleRun = true, cleared = 1, score = 500)
