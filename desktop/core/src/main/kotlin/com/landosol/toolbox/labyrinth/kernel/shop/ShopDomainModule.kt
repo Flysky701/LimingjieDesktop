@@ -183,6 +183,10 @@ class ShopDomainModule internal constructor(
         dispatchedRefresh != null || shopRefreshTransaction.pending != null
     }
 
+    internal fun hasPendingRefreshTransaction() = synchronized(runtime) {
+        shopRefreshTransaction.pending != null
+    }
+
     private var nodeEntry: KernelEvent? = null
     private var lastDispatch: KernelEvent? = null
     private var lastReceipt: KernelEvent? = null

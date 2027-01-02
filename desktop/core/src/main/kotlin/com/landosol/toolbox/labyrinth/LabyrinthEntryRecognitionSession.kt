@@ -2584,9 +2584,9 @@ class LabyrinthEntryRecognitionSession(
         latestFastObservation = fast
         balancedFastCount++
         firstFrameWatchdog?.cancel(); firstFrameWatchdog = null
-        val refreshPending = isShopRefreshPending()
-        val modal = if (refreshPending) shopDomain.refreshConfirmationRect(fast) else null
-        if (refreshPending && (modal == null || modal != previous?.let(shopDomain::refreshConfirmationRect))) {
+        val refreshTransactionPending = shopDomain.hasPendingRefreshTransaction()
+        val modal = if (refreshTransactionPending) shopDomain.refreshConfirmationRect(fast) else null
+        if (refreshTransactionPending && (modal == null || modal != previous?.let(shopDomain::refreshConfirmationRect))) {
             refreshModalChangedAt = fast.timestampMillis
             shopDomain.revoke("refresh_modal_changed")
         }
@@ -2865,7 +2865,7 @@ class LabyrinthEntryRecognitionSession(
             result.observation.state.name, result.eventChoiceSelection,
             result.eventOcrDiagnostics?.takeIf { it.status == "NO_CATALOG_MATCH" }?.rawText,
             if (eventFrameGeometryValid) frameWidth else 0, if (eventFrameGeometryValid) frameHeight else 0, kernelRouteCause)
-        val refreshModal = isShopRefreshPending() && shopDomain.refreshConfirmationRect(result) != null
+        val refreshModal = shopDomain.hasPendingRefreshTransaction() && shopDomain.refreshConfirmationRect(result) != null
         val identity = (if (refreshModal) LabyrinthEntryPageState.UNKNOWN else result.observation.state) to balancedSceneEpoch
         val nodeEvidenceDimensionsChanged =
             nodeEvidenceFrameWidth != frameWidth || nodeEvidenceFrameHeight != frameHeight

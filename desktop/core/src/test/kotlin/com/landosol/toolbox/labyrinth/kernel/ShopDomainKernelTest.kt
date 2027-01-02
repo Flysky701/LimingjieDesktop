@@ -135,6 +135,91 @@ class ShopDomainKernelTest {
         exerciseBalancedRefresh(fallbackModal(), primaryModal, RefreshTiming.STABLE)
     }
 
+    @Test fun balancedInitialShopRefreshSurvivesNormalShelfFastFramesWhileBackendWaits() = runBlocking {
+        withTimeout(15_000) {
+            val manager = AutomationSessionManager()
+            val now = AtomicLong(1_000L)
+            val shopNode = LabyrinthNodeJson(5, 1, 1, 50101L, LabyrinthNodeTypes.SHOP, null, emptyList(), false)
+            val route = LabyrinthRouteJson(1, 1, 2, 1, false, false, "fixture", emptyList(), emptyList(),
+                listOf(shopNode), allNodes = listOf(shopNode), currentBlockId = shopNode.blockId)
+            val taps = mutableListOf<AutomationAction>()
+            val backendEntered = CompletableDeferred<() -> Boolean>()
+            val releaseBackend = CompletableDeferred<Unit>()
+            val backend = object : AutomationActionBackend {
+                override suspend fun execute(action: AutomationAction): AutomationBackendResult {
+                    taps += action
+                    return AutomationBackendResult.Completed
+                }
+                override suspend fun executeGuarded(action: AutomationAction, permit: () -> Boolean): AutomationBackendResult {
+                    backendEntered.complete(permit)
+                    releaseBackend.await()
+                    return super.executeGuarded(action, permit)
+                }
+            }
+            val normalShelf = shelf()
+            val session = LabyrinthEntryRecognitionSession(manager, captureActive = { true }, clock = now::get,
+                actionScope = this, actionExecutor = SessionBoundActionExecutor(manager, backend),
+                routeLoader = { route }, routeExecutionGate = { LabyrinthExecutionGateResult.Allowed(route, "offline") },
+                nodeTemplateLoader = { NodeTemplateSet(emptyMap()) },
+                fastProcessorFactory = { { input ->
+                    LabyrinthFastFrameObservation(normalShelf.observation, input.frameSequence, input.timestampMillis,
+                        WIDTH, HEIGHT, 1, anchorMatches = normalShelf.anchorMatches)
+                } },
+                processorFactory = { { normalShelf } })
+            suspend fun awaitFrame(seq: Long, waitDetail: Boolean) {
+                session.state.first {
+                    val diagnostics = it.balancedDiagnostics
+                    if (waitDetail) diagnostics?.detailFrameSequence == seq && !diagnostics.detailActorBusy
+                    else diagnostics?.fastFrameSequence == seq
+                }
+            }
+            suspend fun feed(seq: Long, at: Long, waitDetail: Boolean = true) {
+                now.set(at)
+                CaptureFrameBus.dispatch(CapturedFrame(NativeBitmap.create(WIDTH, HEIGHT), at, seq))
+                awaitFrame(seq, waitDetail)
+            }
+            try {
+                assertTrue(session.startAutomation(1L) is LabyrinthEntryRecognitionStartResult.Started)
+                withContext(LabyrinthFourThreadRuntime.controlDispatcher) {
+                    session.javaClass.getDeclaredField("entryPhaseComplete").apply { isAccessible = true }.setBoolean(session, true)
+                }
+                var seq = 0L
+                var at = 1_050L
+                while (!backendEntered.isCompleted && seq < 8L) {
+                    seq += 1L
+                    feed(seq, at, waitDetail = true)
+                    at += 400L
+                }
+                assertTrue("Expected SHOP_REFRESH dispatch; message=${session.state.value.message} trace=${session.state.value.frameTrace}",
+                    backendEntered.isCompleted)
+                val permit = backendEntered.await()
+                assertTrue(session.kernelBundle.shop.refreshOwnsWallet())
+                assertNull(session.kernelBundle.shop.shopRefreshTransaction.pending)
+                assertTrue(permit())
+                // Consecutive normal shelf fast frames at 125ms intervals while SHOP_REFRESH awaits backend must not revoke it.
+                var fastAt = at - 400L
+                repeat(3) {
+                    seq += 1L
+                    fastAt += 125L
+                    feed(seq, fastAt, waitDetail = false)
+                }
+                assertTrue(permit())
+                assertTrue(session.kernelRuntime.log.filter(KernelDomain.SHOP, K.PERMIT_REVOKED,
+                    reasonCode = "refresh_modal_changed").isEmpty())
+                releaseBackend.complete(Unit)
+                session.state.first { it.actionCount == 1 }
+                assertEquals(1, taps.size)
+                assertEquals(850f, (taps.single() as AutomationAction.Tap).point.x)
+                assertEquals(1, session.kernelRuntime.log.filter(KernelDomain.SHOP, K.ACTION_DISPATCHED).size)
+                assertNotNull(session.kernelBundle.shop.shopRefreshTransaction.pending)
+                assertTrue(session.kernelBundle.shop.refreshOwnsWallet())
+            } finally {
+                releaseBackend.complete(Unit)
+                withContext(kotlinx.coroutines.NonCancellable) { session.stop() }
+            }
+        }
+    }
+
     private suspend fun exerciseBalancedRefresh(
         overlay: LabyrinthEntryFrameResult,
         next: LabyrinthEntryFrameResult,
