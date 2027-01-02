@@ -34,10 +34,12 @@ data class RunConsoleState(val task:LabyrinthUiState=LabyrinthUiState(),val entr
 data class ReadinessItem(val title:String,val detail:String,val passed:Boolean,val page:String,val warning:Boolean=false)
 data class StopExplanation(val title:String,val reason:String,val advice:String,val destination:String,val action:String,val original:String)
 
-private val windowsDrivePath = Regex("""\b[A-Za-z]:\\""")
+// 路径可能含空格，遇到盘符或 UNC 前缀后保留到真实行尾。
+// 英文单词整体匹配，避免把 Error:\n 中的 r: 当成盘符。
+private val batchSummaryToken = Regex("""((?:[A-Za-z]:[\\/]|\\\\)[^\r\n]*|[A-Za-z]+)|\\r\\n|\\n""")
 
 internal fun batchFailureSummary(raw: String): String {
-    val text = if (windowsDrivePath.containsMatchIn(raw)) raw else raw.replace("\\r\\n", "\n").replace("\\n", "\n")
+    val text = batchSummaryToken.replace(raw) { it.groups[1]?.value ?: "\n" }
     return text.lineSequence().map(String::trim).filter(String::isNotEmpty).joinToString(" ").ifEmpty { raw }
 }
 

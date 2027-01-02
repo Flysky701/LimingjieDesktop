@@ -15,8 +15,27 @@ class RunConsolePresenterTest {
             assertEquals(raw, info.original)
         }
         assertEquals("错误: 6002", batchFailureSummary("错误:\\n6002"))
-        val path = """无法读取 C:\new\notes.txt"""
-        assertEquals(path, batchFailureSummary(path))
+        assertEquals("Error: 6002", batchFailureSummary("Error:\\n6002"))
+    }
+
+    @Test fun batchFailureSummaryPreservesDriveAndUncPathsAfterEscapedBreaks() {
+        val notes = """C:\new\notes.txt"""
+        val report = """D:\reports\new\file.log"""
+        val share = """\\nas\new\notes.txt"""
+        assertEquals("无法读取 $notes", batchFailureSummary("无法读取 $notes"))
+        assertEquals("failed $notes", batchFailureSummary("failed\\n$notes"))
+        assertEquals("failed $report", batchFailureSummary("failed\\r\\n$report"))
+        assertEquals("open $share", batchFailureSummary("open $share"))
+        assertEquals("open $share", batchFailureSummary("open\\n$share"))
+    }
+
+    @Test fun batchFailureSummaryResumesFoldingOnTheNextRealLineAndKeepsOriginalPaths() {
+        val local = """c:\My Files\r\n\notes.txt"""
+        val share = """\\reports\new files\r\n\result.log"""
+        val raw = "文件：$local\r\n$share\nD:\\new\\notes.txt\r错误:\\n6002"
+        val info = explainStop(LabyrinthBatchHaltReason.REROLL_FAILED, raw)
+        assertEquals("文件：$local $share D:\\new\\notes.txt 错误: 6002", info.reason)
+        assertEquals(raw, info.original)
     }
 
     @Test fun rerollFailureShowsTheActualReason() {
