@@ -7,6 +7,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RunConsolePresenterTest {
+    @Test fun batchFailureSummaryFoldsLineBreaksAndKeepsOriginalDetails() {
+        for (separator in listOf("\\n", "\\r\\n", "\n", "\r\n", "\r", " \\n\n  ")) {
+            val raw = "发生了错误。${separator}回到标题界面。"
+            val info = explainStop(LabyrinthBatchHaltReason.REROLL_FAILED, raw)
+            assertEquals("发生了错误。 回到标题界面。", info.reason)
+            assertEquals(raw, info.original)
+        }
+        assertEquals("错误: 6002", batchFailureSummary("错误:\\n6002"))
+        val path = """无法读取 C:\new\notes.txt"""
+        assertEquals(path, batchFailureSummary(path))
+    }
+
     @Test fun rerollFailureShowsTheActualReason() {
         for (reason in listOf("已完成 20 次尝试，未找到目标路线", "路线求解超出预算", "请完成验证码", "登录失败")) {
             assertEquals(reason, explainStop(LabyrinthBatchHaltReason.REROLL_FAILED, reason).reason)

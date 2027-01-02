@@ -21,6 +21,7 @@ import com.landosol.toolbox.desktop.app.control.*
 import com.landosol.toolbox.desktop.app.strategy.BattleModelStatus
 import com.landosol.toolbox.desktop.app.strategy.DesktopBattleModelLifecycle
 import com.landosol.toolbox.desktop.app.strategy.PathBDecisionLogObserver
+import com.landosol.toolbox.desktop.app.ui.batchFailureSummary
 import com.landosol.toolbox.desktop.app.update.AppUpdateChecker
 import com.landosol.toolbox.desktop.app.update.AppUpdateState
 import com.landosol.toolbox.desktop.app.update.AppUpdateStatus
@@ -1696,8 +1697,9 @@ class DesktopAppGraph(
                         com.landosol.toolbox.labyrinth.batch.LabyrinthBatchStage.FAILED -> {
                             lastTerminal = key
                             val halt = controller.haltReason.value
-                            AppLogger.w("LabyrinthBatch", "batch=${checkpoint.batchId} stage=FAILED halt=$halt message=$detail")
-                            log.add("批量任务已停止：$detail", error = true)
+                            val summary = batchFailureSummary(detail)
+                            AppLogger.w("LabyrinthBatch", "batch=${checkpoint.batchId} stage=FAILED halt=$halt message=$summary")
+                            log.add("批量任务已停止：$summary", error = true)
                         }
                         com.landosol.toolbox.labyrinth.batch.LabyrinthBatchStage.PAUSED -> {
                             lastTerminal = key

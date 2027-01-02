@@ -33,6 +33,14 @@ data class RunConsoleState(val task:LabyrinthUiState=LabyrinthUiState(),val entr
     val device:DeviceConnectionState=DeviceConnectionState.Disconnected,val busy:Boolean=false,val starting:Boolean=false,val stopping:Boolean=false)
 data class ReadinessItem(val title:String,val detail:String,val passed:Boolean,val page:String,val warning:Boolean=false)
 data class StopExplanation(val title:String,val reason:String,val advice:String,val destination:String,val action:String,val original:String)
+
+private val windowsDrivePath = Regex("""\b[A-Za-z]:\\""")
+
+internal fun batchFailureSummary(raw: String): String {
+    val text = if (windowsDrivePath.containsMatchIn(raw)) raw else raw.replace("\\r\\n", "\n").replace("\\n", "\n")
+    return text.lineSequence().map(String::trim).filter(String::isNotEmpty).joinToString(" ").ifEmpty { raw }
+}
+
 fun explainStop(halt:LabyrinthBatchHaltReason?,raw:String):StopExplanation {
     if(halt==null) {
         val rules=listOf(
@@ -64,7 +72,7 @@ fun explainStop(halt:LabyrinthBatchHaltReason?,raw:String):StopExplanation {
         LabyrinthBatchHaltReason.CAPTURE_LOST -> listOf("画面连接中断","无法继续获取模拟器画面。","保持模拟器运行，重新连接后再检查。","Devices","检查设备")
         LabyrinthBatchHaltReason.ACCESSIBILITY_LOST -> listOf("触控或前台条件不满足","当前无法安全操作游戏。","请将游戏切回前台，并在设备页确认触控状态。","Devices","检查设备")
         LabyrinthBatchHaltReason.REROLL_FAILED -> listOf("刷开局未完成",
-            if ("路线" in raw && "超过安全上限" in raw) "路线求解超出预算，已保留当前开局。" else raw.ifBlank { "未收到刷取结果。" },
+            if ("路线" in raw && "超过安全上限" in raw) "路线求解超出预算，已保留当前开局。" else batchFailureSummary(raw).ifBlank { "未收到刷取结果。" },
             if (routeFailure) "请核对刷取次数和路线筛选条件。" else "请核对账号登录状态和验证提示。",
             if (routeFailure) "Strategies" else "Accounts",
             if (routeFailure) "检查策略" else "检查账号")
