@@ -9,6 +9,22 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LabyrinthShopRefreshResolverTest {
+    @Test fun expiredCachedCropsAreReadAgainWithoutLoggingRecognizedText() {
+        Reader("更新确认 PRIVATE_FIXTURE", refreshPending = true).use { reader ->
+            repeat(7) { reader.resolve(UNKNOWN) }
+            val previous = requireNotNull(reader.resolve(UNKNOWN))
+            assertTrue(previous.confirmed)
+            val expired = requireNotNull(reader.resolve(UNKNOWN, advance = 1_500))
+            assertTrue(!expired.confirmed)
+            assertEquals(previous.capturedAtMillis, expired.capturedAtMillis)
+            repeat(3) { reader.resolve(UNKNOWN) }
+            val fresh = requireNotNull(reader.resolve(UNKNOWN))
+            assertTrue(fresh.authorizesRefresh(300))
+            assertTrue(fresh.capturedAtMillis > previous.capturedAtMillis)
+            assertTrue(shopLogs().none { "PRIVATE_FIXTURE" in it })
+        }
+    }
+
     @Test fun `unrelated modals submit no OCR and write no shop refresh logs`() {
         Reader("移动目标确认").use { reader ->
             val logsBefore = shopLogs()
@@ -87,8 +103,8 @@ class LabyrinthShopRefreshResolverTest {
             cancelButtonRect = EntryPixelRect(700, 700, 180, 70),
         )
 
-        fun resolve(page: LabyrinthEntryPageState, hasModal: Boolean = true): LabyrinthShopRefreshDialog? {
-            now += 400L
+        fun resolve(page: LabyrinthEntryPageState, hasModal: Boolean = true, advance: Long = 400L): LabyrinthShopRefreshDialog? {
+            now += advance
             val frame = LabyrinthEntryFrameResult(
                 observation = LabyrinthEntryPageObservation(
                     page, 0.95, emptyMap(), LabyrinthAnchorScores(mapOf(EntryAnchorId.SESSION_ERROR_TITLE to 0.55)),

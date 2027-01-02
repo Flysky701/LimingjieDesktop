@@ -195,7 +195,7 @@ class LabyrinthShopPolicy(
         val rawPlanning = planningContext ?: inputs?.first
         val effectiveCoinBalance = coinBalance ?: rawPlanning?.alphaRupee
         val resolvedPlanning = rawPlanning?.let {
-            if (it.alphaRupee == null && effectiveCoinBalance != null) it.copy(alphaRupee = effectiveCoinBalance) else it
+            if (it.alphaRupee != effectiveCoinBalance) it.copy(alphaRupee = effectiveCoinBalance) else it
         }
         val resolvedAcquired = inputs?.second ?: acquiredCharacterIds
         val decision = decideStock(currentArea, items, acquired, calibratedStacks, refreshAvailable, lockedFocus,
@@ -263,7 +263,7 @@ class LabyrinthShopPolicy(
         fun local(context: LabyrinthRunPlanningContext?, budget: PlanningBudget?) = decideLocalStock(
             currentArea, items, acquired, calibratedStacks, lockedFocus, relicPurchasesInCycle, refreshAvailable,
             refreshAvailabilityKnown, refreshesUsedInVisit, refreshAllowed, refreshPermitted, refreshBudget,
-            context, acquiredCharacterIds, budget)
+            context, acquiredCharacterIds, budget, settings.refreshFeeOrNull(refreshesUsedInVisit))
         if (planningContext?.enabled != true) return local(null, null)
         val slot = planningSlot
         val visit = (planningContext.openShop?.blockId ?: planningContext.cursorBlockId) to stockVersion.visit
@@ -321,8 +321,9 @@ class LabyrinthShopPolicy(
         calibratedStacks: Map<LabyrinthRelicMark, Int>, lockedFocus: LabyrinthRelicMark?, relicPurchasesInCycle: Int,
         refreshAvailable: Boolean, refreshAvailabilityKnown: Boolean, refreshesUsedInVisit: Int,
         refreshAllowed: Boolean, refreshPermitted: Boolean, refreshBudget: Int?, planningContext: LabyrinthRunPlanningContext?,
-        acquiredCharacterIds: Set<String>, budget: PlanningBudget?,
+        acquiredCharacterIds: Set<String>, budget: PlanningBudget?, fee: Int?,
     ): LabyrinthShopDecision {
+        val refreshReason = "按策略" + (fee?.let { "花$it" } ?: "") + "刷新下一轮遗物"
         fun planShelf(
             relics: List<LabyrinthShopItemMatch>,
             imprint: LabyrinthShopItemMatch?,
@@ -431,9 +432,9 @@ class LabyrinthShopPolicy(
             if (refreshPermitted && refreshAvailable) {
                 return LabyrinthShopDecision.Refresh(
                     if (visibleStockExhausted && relicPurchasesInCycle < relicsPerStockCycle) {
-                        "当前三个商品位均为职能印记，恢复为本轮三个遗物已售罄；按策略花300刷新下一轮遗物"
+                        "当前三个商品位均为职能印记，恢复为本轮三个遗物已售罄；$refreshReason"
                     } else {
-                        "本轮前三个遗物已买完，按策略花300刷新下一轮遗物"
+                        "本轮前三个遗物已买完，$refreshReason"
                     },
                 )
             }
@@ -544,7 +545,7 @@ class LabyrinthShopPolicy(
             }
             if (!clearance) planShelf(emptyList(), purchasableRoleImprint)?.let { return it }
             if (refreshAvailable) {
-                return LabyrinthShopDecision.Refresh("当前商品行没有可购买遗物，按策略花300刷新下一轮遗物")
+                return LabyrinthShopDecision.Refresh("当前商品行没有可购买遗物，$refreshReason")
             }
         }
 

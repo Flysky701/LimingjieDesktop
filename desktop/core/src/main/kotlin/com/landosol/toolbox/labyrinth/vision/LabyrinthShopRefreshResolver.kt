@@ -2,6 +2,7 @@ package com.landosol.toolbox.labyrinth.vision
 
 import com.landosol.toolbox.core.MonotonicClock
 import com.landosol.toolbox.core.logging.AppLogger
+import com.landosol.toolbox.labyrinth.LabyrinthBalancedEvidence
 import com.landosol.toolbox.vision.NativeBitmap
 
 /** Uses the existing OCR callback owner; no additional OCR engine or request queue. */
@@ -28,8 +29,7 @@ class LabyrinthShopRefreshResolver(
         val shopDialog = when (result.observation.state) {
             LabyrinthEntryPageState.SHOP, LabyrinthEntryPageState.SHOP_EXIT_CONFIRMATION -> true
             // A refresh modal can obscure the shop anchors or be classified as an exit modal.
-            LabyrinthEntryPageState.UNKNOWN, LabyrinthEntryPageState.SHOP_PURCHASE_CONFIRMATION -> isShopRefreshPending()
-            else -> false
+            else -> result.observation.state.canShowShopRefresh() && isShopRefreshPending()
         }
         if (!shopDialog && !readSessionExpiryDialog()) {
             clear()
@@ -63,15 +63,23 @@ class LabyrinthShopRefreshResolver(
         val observedAt = if (parsed.kind == LabyrinthShopRefreshDialogKind.REFRESH)
             minOf(read?.capturedAtMillis ?: Long.MIN_VALUE, feeRead?.capturedAtMillis ?: Long.MIN_VALUE)
         else read?.capturedAtMillis ?: Long.MIN_VALUE
+        // Refresh both cached crops together. Never relabel a cached OCR result with a later frame time.
+        val stale = observedAt >= 0 && capturedAtMillis - observedAt > LabyrinthBalancedEvidence.MAX_ACTION_EVIDENCE_AGE_MILLIS
+        if (stale) clear()
         val dialog = parsed.copy(
-            confirmed = parsed.confirmed && observedAt >= 0 && observedAt <= capturedAtMillis,
+            confirmed = parsed.confirmed && !stale && observedAt >= 0 && observedAt <= capturedAtMillis &&
+                (read?.capturedAtMillis ?: Long.MAX_VALUE) <= capturedAtMillis &&
+                (feeRead?.capturedAtMillis ?: Long.MIN_VALUE) <= capturedAtMillis,
             evidenceId = feeRead?.id,
             capturedAtMillis = observedAt,
+            titleCapturedAtMillis = read?.capturedAtMillis ?: Long.MIN_VALUE,
+            feeCapturedAtMillis = feeRead?.capturedAtMillis ?: Long.MIN_VALUE,
         )
         if (read != null || feeRead != null) AppLogger.d("LabyrinthShopRefresh",
             "kind=" + dialog.kind + " fee=" + dialog.fee + " ready=" + dialog.confirmed +
                 " textReads=" + (read?.confirmations ?: 0) + " feeReads=" + (feeRead?.confirmations ?: 0) +
-                " text=" + read?.text + " feeText=" + feeRead?.text)
+                " page=${result.observation.state} frameAt=$capturedAtMillis titleAt=${read?.capturedAtMillis}" +
+                " feeAt=${feeRead?.capturedAtMillis} stale=$stale button=${result.nodeMoveConfirmation != null}")
         return result.copy(shopRefreshDialog = dialog)
     }
 

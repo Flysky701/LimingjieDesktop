@@ -373,7 +373,7 @@ internal class LabyrinthShopScanController {
         if (capturedAt < lastCapturedAt) return
         // A slower SHOP detail from before this page change cannot authorize another swipe.
         requiredAfter = maxOf(requiredAfter, capturedAt)
-        pending?.let { swipeNotExecuted(it.permit) }
+        pending?.takeIf { it.completedAt == null }?.let { swipeNotExecuted(it.permit) }
     }
 
     /** A successful purchase removes stock; it never forces a return swipe. */
@@ -676,7 +676,8 @@ internal class LabyrinthShopScanController {
         topCovered = false; bottomCovered = false; completedViews.clear()
         revision++; shelf.clear(); currentOffers = emptyMap(); topY = null; locatedView = null; seekTargetKey = null; lastAlignmentUp = null
     }
-    @Synchronized fun atTop(shop: LabyrinthShopObservation) = shop.viewport?.atTop == true || noMotionDown >= 2
+    @Synchronized fun atTop(shop: LabyrinthShopObservation) = shop.viewport?.atTop == true ||
+        (shop.viewport?.scrollOffsetPixels == null && noMotionDown >= 2)
     @Synchronized fun atBottom(shop: LabyrinthShopObservation): Boolean {
         val viewport = shop.viewport
         if (viewport?.atBottom == true) return true

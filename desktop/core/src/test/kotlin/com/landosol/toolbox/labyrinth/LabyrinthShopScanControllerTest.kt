@@ -196,6 +196,25 @@ class LabyrinthShopScanControllerTest {
         }
     }
 
+    @Test fun measuredOffsetPreventsFalseTopAndTransitionKeepsCompletedSwipe() {
+        val driver = Driver()
+        val scan = driver.controller
+        val middle = shop(position = 650, fingerprint = 41)
+            .copy(viewport = LabyrinthShopViewport(false, false, 650, scrollOffsetPixels = 220.0))
+        driver.stable(middle)
+        repeat(2) { driver.swipe(false, middle, middle) }
+        assertFalse(scan.atTop(middle))
+        val id = scan.submitSwipe(true, middle, driver.now)
+        assertTrue(scan.swipeExecuted(id, driver.now))
+        scan.onNonShopFrame(driver.now + 100)
+        driver.now += LabyrinthShopScanController.SETTLE_MILLIS
+        val bottom = shop(bottom = true, position = 1000, fingerprint = 42)
+        assertTrue(driver.stable(bottom) is LabyrinthShopScanController.Step.Evaluate)
+        val queued = scan.submitSwipe(false, bottom, driver.now)
+        scan.onNonShopFrame(driver.now + 1)
+        assertFalse(scan.swipeExecuted(queued, driver.now + 2))
+    }
+
     @Test fun measuredScrollbarAboveBottomKeepsSearchingAfterTwoIdenticalSwipeReceipts() {
         val driver = Driver()
         val top = shop(top = true, position = 0, fingerprint = 41)

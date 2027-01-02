@@ -36,8 +36,13 @@ data class LabyrinthShopRefreshPending(
     val fresh: Boolean? = null,
     val freshGate: String? = null,
     val observedStockAt: Long? = null,
+    val observedFee: Int? = null,
+    val conflictingFee: Int? = null,
+    val unexpectedDebit: Int? = null,
+    val failureCode: String? = null,
 ) {
     val expectedFee: Int get() = quote.expectedFee
+    val feeConflictReason: String? get() = conflictingFee?.let { "刷新费用不符，预期${expectedFee}，弹窗实测$it" }
 }
 
 private const val SINGLE_PAGE_POSITION = -1
@@ -50,6 +55,7 @@ private const val TOP_VIEWPORT_Y_TOLERANCE_DIVISOR = 8
 data class ShopRefreshCheckpoint internal constructor(
     val requestedAt: Long, val coinsBefore: Int, val usedBefore: Int, val fee: Int,
     internal val baseline: RefreshStock, val paidSeen: Boolean,
+    val confirmedAt: Long? = null, val conflictingFee: Int? = null, val unexpectedDebit: Int? = null,
 )
 
 @Serializable
@@ -174,7 +180,7 @@ class LabyrinthShopRefreshTransaction(
 
     internal fun checkpoint(): ShopRefreshCheckpoint? = pending?.let {
         ShopRefreshCheckpoint(it.requestedAt, it.coinsBefore, committedRefreshes, it.expectedFee,
-            requireNotNull(baseline), paidSeen)
+            requireNotNull(baseline), paidSeen, it.confirmedAt, it.conflictingFee, it.unexpectedDebit)
     }
 
     internal fun restore(saved: ShopRefreshCheckpoint, now: Long) {
@@ -184,24 +190,25 @@ class LabyrinthShopRefreshTransaction(
         paidSeen = saved.paidSeen
         pending = LabyrinthShopRefreshPending(saved.requestedAt, saved.coinsBefore, saved.baseline.visual, quote,
             phase = LabyrinthShopRefreshPhase.UNRESOLVED, positionBefore = saved.baseline.position,
-            slotYsBefore = saved.baseline.slotYsSummary())
+            slotYsBefore = saved.baseline.slotYsSummary(), confirmedAt = saved.confirmedAt,
+            conflictingFee = saved.conflictingFee, unexpectedDebit = saved.unexpectedDebit)
         resumeObservation(now)
     }
 
     internal fun resumeObservation(now: Long) {
         val receipt = pending ?: return
-        if (receipt.confirmedAt == null && !paidSeen && receipt.phase == LabyrinthShopRefreshPhase.REQUESTED) return
         latest = null
         observationStart = now
         rereadStarted = null
-        pending = receipt.copy(lastCapturedAt = now, stableFrames = 0, firstPaidEvidenceAt = null,
+        pending = receipt.copy(lastCapturedAt = now, stableFrames = 0, firstPaidEvidenceAt = null, failureCode = null,
+            phase = LabyrinthShopRefreshPhase.UNRESOLVED,
             fresh = null, freshGate = null, reason = "恢复刷新回执，等待重新核实余额和库存")
     }
 
     /** One cache eviction per observation window, never a second refresh or confirmation. */
     internal fun startPaidReread(now: Long): Boolean {
         val receipt = pending ?: return false
-        if (!paidSeen || rereadStarted != null || receipt.fresh == true) return false
+        if (!paidSeen || rereadStarted != null || receipt.fresh == true || receipt.conflictingFee != null) return false
         latest = null
         rereadStarted = now
         pending = receipt.copy(lastCapturedAt = now, stableFrames = 0,
@@ -213,6 +220,15 @@ class LabyrinthShopRefreshTransaction(
         private set
     var lastSettled: LabyrinthShopRefreshPending? = null
         private set
+
+    internal fun canConfirm(now: Long): Boolean {
+        val receipt = pending ?: return false
+        return receipt.phase == LabyrinthShopRefreshPhase.REQUESTED && receipt.confirmedAt == null &&
+            !paidSeen && receipt.conflictingFee == null && receipt.unexpectedDebit == null &&
+            now - receipt.requestedAt in 0 until timeoutMillis
+    }
+
+    internal fun confirmationDeadline() = requireNotNull(pending).requestedAt + timeoutMillis - 1
 
     fun quote(): ShopRefreshQuote? = settings.refreshFeeOrNull(committedRefreshes)?.let {
         ShopRefreshQuote(stockVersion, committedRefreshes, it)
@@ -256,8 +272,8 @@ class LabyrinthShopRefreshTransaction(
     /** Call only for an executed semantic refresh confirmation, not for the refresh-button tap. */
     fun confirmed(now: Long): Boolean {
         val receipt = pending ?: return false
-        if (now < receipt.requestedAt || receipt.phase == LabyrinthShopRefreshPhase.UNRESOLVED) return false
-        if (receipt.confirmedAt != null) return true
+        if (now < receipt.requestedAt || receipt.confirmedAt != null || receipt.phase != LabyrinthShopRefreshPhase.REQUESTED ||
+            paidSeen || receipt.conflictingFee != null || receipt.unexpectedDebit != null) return false
         observationStart = null
         pending = receipt.copy(
             confirmedAt = now,
@@ -268,8 +284,16 @@ class LabyrinthShopRefreshTransaction(
         return true
     }
 
+    /** A native dispatch may finish after pause or a newer observation has closed the input window. */
+    internal fun recordExecutedConfirmation(now: Long) {
+        if (confirmed(now)) return
+        val receipt = pending ?: return
+        if (receipt.confirmedAt == null && now >= receipt.requestedAt) pending = receipt.copy(confirmedAt = now)
+    }
+
     fun observe(
         shop: LabyrinthShopObservation?, now: Long, capturedAt: Long, allowSinglePage: Boolean = false,
+        confirmedFee: Int? = null,
     ): LabyrinthShopRefreshOutcome {
         var receipt = pending ?: return LabyrinthShopRefreshOutcome.WAIT
         val retry = rereadStarted
@@ -292,13 +316,30 @@ class LabyrinthShopRefreshTransaction(
             else LabyrinthShopRefreshOutcome.WAIT
         }
 
-        val stock = shop?.refreshStock(allowSinglePage)
+        if (confirmedFee != null) {
+            receipt = receipt.copy(observedFee = confirmedFee,
+                conflictingFee = receipt.conflictingFee ?: confirmedFee.takeIf { it != receipt.expectedFee })
+        }
+        val balance = shop?.coinBalance?.takeIf { shop.coinBalanceConfirmed && shop.dialogState == LabyrinthShopDialogState.NONE }
+        if (balance != null) {
+            val debit = receipt.coinsBefore - balance
+            if (debit > 0 && debit != receipt.expectedFee && receipt.unexpectedDebit == null)
+                receipt = receipt.copy(unexpectedDebit = debit)
+        }
+        // A receipt with this position was created only after both no-thumb boundaries were proved.
+        // A restarted scanner cannot repeat those swipes while the receipt owns the shelf.
+        val stock = shop?.refreshStock(allowSinglePage || baseline?.position == SINGLE_PAGE_POSITION)
         if (shop == null || stock == null || !shop.coinBalanceConfirmed || shop.coinBalance == null
         ) {
             receipt = receipt.copy(lastCapturedAt = capturedAt, stableFrames = 0, fresh = null,
-                freshGate = if (stock == null) "stock_unavailable" else "wallet_unconfirmed")
+                observedCoins = balance ?: receipt.observedCoins,
+                freshGate = when {
+                    shop == null -> "shelf_obscured"
+                    stock == null -> "stock_unavailable"
+                    else -> "wallet_unconfirmed"
+                })
             pending = receipt
-            return if (timedOut) unresolved(receipt, "刷新超时，缺少完整库存或可信余额（${receipt.freshGate}）")
+            return if (timedOut) unresolved(receipt, "缺少完整库存或可信余额（${receipt.freshGate}）")
             else LabyrinthShopRefreshOutcome.WAIT
         }
 
@@ -322,7 +363,7 @@ class LabyrinthShopRefreshTransaction(
             },
         )
         pending = receipt
-        if (paid && fresh && receipt.stableFrames >= 2) {
+        if (paid && fresh && receipt.stableFrames >= 2 && receipt.conflictingFee == null) {
             lastSettled = receipt.copy(reason = "可信余额扣除预期费用，两个新截图稳定，刷新提交一次")
             pending = null
             committedRefreshes++
@@ -330,7 +371,7 @@ class LabyrinthShopRefreshTransaction(
             return LabyrinthShopRefreshOutcome.COMMITTED
         }
         val unchanged = shop.coinBalance == receipt.coinsBefore && stock == baseline
-        if (timedOut && !paidSeen && unchanged && receipt.stableFrames >= 2) {
+        if (timedOut && !paidSeen && receipt.unexpectedDebit == null && unchanged && receipt.stableFrames >= 2) {
             lastSettled = receipt.copy(reason = "超时后余额和库存原始画面稳定未变，刷新取消、不计次数")
             pending = null
             return LabyrinthShopRefreshOutcome.CANCELLED
@@ -352,7 +393,15 @@ class LabyrinthShopRefreshTransaction(
     }
 
     private fun unresolved(receipt: LabyrinthShopRefreshPending, reason: String): LabyrinthShopRefreshOutcome {
-        pending = receipt.copy(phase = LabyrinthShopRefreshPhase.UNRESOLVED, reason = reason)
+        val (code, detail) = when {
+            receipt.conflictingFee != null -> "refresh_fee_mismatch" to requireNotNull(receipt.feeConflictReason)
+            paidSeen -> "refresh_paid_stock_pending" to "已见预期扣费，换货未核实，$reason"
+            receipt.unexpectedDebit != null -> "refresh_debit_mismatch" to
+                "余额变化与预期刷新费用不符，预期${receipt.expectedFee}，实际减少${receipt.unexpectedDebit}"
+            receipt.confirmedAt != null -> "refresh_confirmed_unverified" to "已执行刷新确认，未核实扣费与换货，$reason"
+            else -> "refresh_unconfirmed_timeout" to "刷新确认超时，未收到确认执行或扣费回执"
+        }
+        pending = receipt.copy(phase = LabyrinthShopRefreshPhase.UNRESOLVED, reason = detail, failureCode = code)
         return LabyrinthShopRefreshOutcome.UNRESOLVED
     }
 

@@ -87,6 +87,7 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryFrameResult
 import com.landosol.toolbox.labyrinth.vision.LabyrinthCharacterMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
+import com.landosol.toolbox.labyrinth.vision.canShowShopRefresh
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryRedundancyKind
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleCharacterMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleTeamObservation
@@ -220,6 +221,7 @@ data class LabyrinthEntryRecognitionSessionState(
     val message: String? = null,
     /** Diagnostic trace for the frame that produced [lastResult]; never read for decisions. */
     val frameTrace: LabyrinthFrameTrace = LabyrinthFrameTrace(),
+    val shopRefreshDiagnostics: Map<String, String> = emptyMap(),
     val runSummary: LabyrinthRunSummary? = null,
     /** Identity for passive record observers; never used for page or action decisions. */
     val runId: String? = null,
@@ -903,6 +905,7 @@ class LabyrinthEntryRecognitionSession(
     private var balancedPendingPositivePage: LabyrinthEntryPageState? = null
     private var balancedPendingPositiveAt = Long.MIN_VALUE
     private var balancedPendingPositiveSequence = Long.MIN_VALUE
+    private var refreshModalChangedAt = Long.MIN_VALUE
     private var balancedDetailEpoch = Long.MIN_VALUE
     private var balancedDetailCapturedAt: Long? = null
     private var balancedRequiredCapturedAfter = Long.MIN_VALUE
@@ -1917,6 +1920,7 @@ class LabyrinthEntryRecognitionSession(
         lifecycleEpoch.incrementAndGet()
         balancedRequiredCapturedAfter = clock()
         latestFastObservation = null
+        refreshModalChangedAt = Long.MIN_VALUE
         balancedPositivePage = null
         balancedSceneEpoch++
         balancedDetailCapturedAt = null
@@ -2500,6 +2504,11 @@ class LabyrinthEntryRecognitionSession(
                 frame.timestampMillis <= maxOf(shopRequiredCapturedAfter, request.ocrEvidence.eventSubmittedAt)
             ) {
                 balancedDetailDiscards++
+                if (completed.result.shopRefreshDialog?.confirmed == true && isShopRefreshPending()) {
+                    AppLogger.d("LabyrinthShopRefresh", "discard=true frameAt=${frame.timestampMillis}" +
+                        " scene=${request.sceneEpoch}/$balancedSceneEpoch evidence=${request.shopEvidenceVersion}/$shopEvidenceVersion" +
+                        " requiredAfter=$shopRequiredCapturedAfter")
+                }
             } else if (_state.value.dryRun || actionTargetReady()) {
                 balancedDetailCapturedAt = frame.timestampMillis
                 balancedDetailSequence = frame.frameSequence
@@ -2569,12 +2578,23 @@ class LabyrinthEntryRecognitionSession(
         check(LabyrinthFourThreadRuntime.isControlThread())
         if (activeSessionId != sessionId || _state.value.paused || manualPauseRequested.get() || stopRequested.get()) return
         val previous = latestFastObservation
+        if (previous != null && fast.timestampMillis < previous.timestampMillis) return
         val resized = previous != null && (previous.width != fast.width || previous.height != fast.height)
         observeEquipmentLayer(fast.specialEquipment?.stage, fast.timestampMillis)
         latestFastObservation = fast
         balancedFastCount++
         firstFrameWatchdog?.cancel(); firstFrameWatchdog = null
-        val page = fast.observation.state
+        val refreshPending = isShopRefreshPending()
+        val modal = fast.nodeMoveConfirmation?.confirmButtonRect
+        if (refreshPending && (modal != previous?.nodeMoveConfirmation?.confirmButtonRect ||
+                !fast.observation.state.canShowShopRefresh())) {
+            refreshModalChangedAt = fast.timestampMillis
+            shopDomain.revoke("refresh_modal_changed")
+        }
+        // The same dual-button overlay can alternate between UNKNOWN, SHOP, purchase and exit.
+        // Its cheap background label cannot invalidate the full semantic read of that overlay.
+        val page = if (refreshPending && modal != null && fast.observation.state.canShowShopRefresh())
+            LabyrinthEntryPageState.UNKNOWN else fast.observation.state
         if (page != LabyrinthEntryPageState.SHOP) shopScan.onNonShopFrame(fast.timestampMillis)
         if (page != LabyrinthEntryPageState.NODE_SELECTION) resetNodeSelectionSteady()
         var positiveChanged = false
@@ -2847,7 +2867,9 @@ class LabyrinthEntryRecognitionSession(
             result.observation.state.name, result.eventChoiceSelection,
             result.eventOcrDiagnostics?.takeIf { it.status == "NO_CATALOG_MATCH" }?.rawText,
             if (eventFrameGeometryValid) frameWidth else 0, if (eventFrameGeometryValid) frameHeight else 0, kernelRouteCause)
-        val identity = result.observation.state to balancedSceneEpoch
+        val refreshModal = isShopRefreshPending() && result.nodeMoveConfirmation != null &&
+            result.observation.state.canShowShopRefresh()
+        val identity = (if (refreshModal) LabyrinthEntryPageState.UNKNOWN else result.observation.state) to balancedSceneEpoch
         val nodeEvidenceDimensionsChanged =
             nodeEvidenceFrameWidth != frameWidth || nodeEvidenceFrameHeight != frameHeight
         if (kernelFrameIdentity != identity || !eventFrameGeometryValid || nodeEvidenceDimensionsChanged) {
@@ -2898,6 +2920,7 @@ class LabyrinthEntryRecognitionSession(
         _state.value = current.copy(
             frameCount = current.frameCount + 1,
             lastResult = result,
+            shopRefreshDiagnostics = if (isShopRefreshPending()) current.shopRefreshDiagnostics else emptyMap(),
             initial1088Recovery = null,
             nodeBindings = null,
             pathBDecisionSummary = current.pathBDecisionSummary?.takeIf {
@@ -3159,7 +3182,8 @@ class LabyrinthEntryRecognitionSession(
             // Pending visits wait for actual shop UI above, even if login starts on a saved SHOP node.
             resumeShopNode(resumedShopNode)
         }
-        if (pageState == LabyrinthEntryPageState.SHOP && !shopDomain.refreshOwnsWallet()) {
+        if (pageState == LabyrinthEntryPageState.SHOP && !shopDomain.refreshOwnsWallet() &&
+            result.nodeMoveConfirmation == null && result.shopRefreshDialog == null) {
             result.shopObservation?.let { shop ->
                 val block = currentLedgerNode()?.blockId
                 alphaRupeeLedger.onShopCoinsObserved(shop.coinBalance, shop.coinBalanceConfirmed, timestampMillis, block)
@@ -7788,6 +7812,7 @@ class LabyrinthEntryRecognitionSession(
     /** Actual executor boundary, also catches a UI request made after the queued body began. */
     private suspend fun executeBalancedAction(
         executor: SessionBoundActionExecutor, sessionId: AutomationSessionId, action: AutomationAction,
+        validThroughMillis: Long = Long.MAX_VALUE,
     ): AutomationActionResult {
         val queued = coroutineContext[BalancedQueuedAction]
         val eventPermit = queued?.eventPermit
@@ -7802,7 +7827,7 @@ class LabyrinthEntryRecognitionSession(
         }
         fun framePermitsCurrent(): Boolean {
             val now = checkedAtMillis + java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - checkedAtNanos)
-            return eventPermit?.isCurrent(now) != false && nodePermit?.isCurrent(now) != false
+            return now <= validThroughMillis && eventPermit?.isCurrent(now) != false && nodePermit?.isCurrent(now) != false
         }
         if (balancedMode) {
             if (activeSessionId != sessionId || manualPauseRequested.get() || stopRequested.get() || _state.value.paused ||
@@ -10334,6 +10359,8 @@ class LabyrinthEntryRecognitionSession(
         }
         if (!beginGuardedAction()) {
             onProbeFinished?.invoke(null)
+            if (kind == LabyrinthPostEntryActionKind.SHOP_CONFIRM_REFRESH)
+                traceReject(_state.value.frameTrace.actionRejectReason ?: "SHOP_ACTION_IN_FLIGHT")
             noteBlocked()
             return
         }
@@ -10361,6 +10388,7 @@ class LabyrinthEntryRecognitionSession(
             settlementDomain.recordTapDispatched(it, timestampMillis, keepPermitUntilReceipt = true)
         }
         if ((shopPlan != null && shopDispatch == null) || (settlementPlan != null && settlementDispatch == null)) {
+            if (shopPlan != null) traceReject("SHOP_DISPATCH_REJECTED")
             endGuardedAction()
             noteBlocked()
             return
@@ -10377,10 +10405,17 @@ class LabyrinthEntryRecognitionSession(
                     shopReceipt = shopDomain.recordActionExecuted(kind, clock(), ::cancelShopRelicAcquisition, shopDispatch)
                     shopReceipt?.let {
                         kernelRouteCause = it
-                        if (kind == LabyrinthPostEntryActionKind.SHOP_REFRESH) saveRefreshReceipt()
+                        if (kind == LabyrinthPostEntryActionKind.SHOP_REFRESH ||
+                            kind == LabyrinthPostEntryActionKind.SHOP_CONFIRM_REFRESH) saveRefreshReceipt()
                     }
                 } else {
-                    shopDomain.recordActionNotExecuted(shopDispatch, verdict)
+                    if (shopDomain.recordActionNotExecuted(shopDispatch, verdict) == null) return
+                }
+                if (kind == LabyrinthPostEntryActionKind.SHOP_CONFIRM_REFRESH) {
+                    val confirmedAt = shopDomain.shopRefreshTransaction.pending?.confirmedAt
+                    AppLogger.d("LabyrinthShopRefresh", "dispatch=${shopDispatch.eventSeq} backend=$verdict confirmedAt=$confirmedAt")
+                    _state.update { it.copy(shopRefreshDiagnostics = it.shopRefreshDiagnostics +
+                        mapOf("backend" to verdict, "confirmedAt" to confirmedAt.toString())) }
                 }
             }
             if (settlementDispatch != null) {
@@ -10472,7 +10507,7 @@ class LabyrinthEntryRecognitionSession(
             var probeExecutedAt: Long? = null
             val actionResult = try {
                 val result = if (executor == null) AutomationActionResult.Rejected(tap, "动作执行器不可用")
-                else executeBalancedAction(executor, sessionId, tap)
+                else executeBalancedAction(executor, sessionId, tap, shopPlan?.validThroughMillis ?: Long.MAX_VALUE)
                 if (onProbeFinished != null && result is AutomationActionResult.Executed) probeExecutedAt = clock()
                 result
             } finally {
@@ -11889,7 +11924,7 @@ class LabyrinthEntryRecognitionSession(
     private fun resumeShopNode(node: LabyrinthNodeJson) {
         activeNodeType = LabyrinthNodeTypes.SHOP
         activeNodeArea = node.area ?: labyrinthNodeAreaOf(node.blockId)
-        if (ledgerNode == null) ledgerNode = node.toLabyrinthMapNode()
+        ledgerNode = node.toLabyrinthMapNode()
         enterShop(node.blockId)
     }
 
@@ -11906,6 +11941,7 @@ class LabyrinthEntryRecognitionSession(
 
     private fun enterShop(targetBlockId: Long? = null) {
         val block = targetBlockId ?: currentLedgerNode()?.takeIf { it.blockType == LabyrinthNodeTypes.SHOP }?.blockId
+            ?: labyrinthPersistedShopNode(validatedRoute)?.blockId
         activeShopBlockId = block
         val used = if (block == null) 0 else alphaRupeeLedger.entries.count { it.blockId == block && it.kind == LedgerKind.REFRESH }
         kernelRouteCause = shopDomain.onEnterShopNode(area = activeNodeArea, timestampMillis = clock(), committedRefreshes = used,
@@ -11920,13 +11956,22 @@ class LabyrinthEntryRecognitionSession(
         result: LabyrinthEntryFrameResult,
         timestampMillis: Long,
     ): Boolean {
-        val refresh = shopDomain.shopRefreshTransaction.pending ?: return false
-        val hadPayment = shopDomain.shopRefreshTransaction.paidSeen
+        val transaction = shopDomain.shopRefreshTransaction
+        val refresh = transaction.pending ?: return false
+        val hadPayment = transaction.paidSeen
+        val now = clock()
+        val capturedAt = shopCapturedAt(timestampMillis)
+        val dialog = result.shopRefreshDialog
+        val superseded = balancedMode && (capturedAt < refreshModalChangedAt ||
+            dialog != null && dialog.capturedAtMillis in 0 until refreshModalChangedAt)
         val planned = shopDomain.handleRefreshConfirmation(
-            result, timestampMillis, lastPostEntryActionAt = maxOf(lastPostEntryActionAt, lastPostEntryActionLandedAt),
-            cause = eventDomain.currentFrame, nowMillis = clock(), capturedAt = shopCapturedAt(timestampMillis),
+            if (superseded) result.copy(shopRefreshDialog = null, shopObservation = null) else result,
+            timestampMillis, lastPostEntryActionAt = maxOf(lastPostEntryActionAt, lastPostEntryActionLandedAt),
+            cause = eventDomain.currentFrame, nowMillis = now, capturedAt = capturedAt,
         ) ?: return false
-        if (!hadPayment && shopDomain.shopRefreshTransaction.paidSeen) saveRefreshReceipt()
+        val receipt = transaction.pending ?: requireNotNull(transaction.lastSettled)
+        if (hadPayment != transaction.paidSeen || receipt.conflictingFee != refresh.conflictingFee ||
+            receipt.unexpectedDebit != refresh.unexpectedDebit) saveRefreshReceipt()
         if (planned.rereadRefreshStock) invalidateShopEvidence(settleMillis = 0L)
         val blockId = activeShopBlockId ?: currentLedgerNode()?.blockId
         val txKey = "refresh:$blockId:${refresh.requestedAt}"
@@ -11952,12 +11997,33 @@ class LabyrinthEntryRecognitionSession(
         }
         val tap = planned.tapPlan
         val decision = planned.decision
+        val summary = mapOf(
+            "page" to result.observation.state.name, "phase" to receipt.phase.name,
+            "usedBefore" to refresh.quote.usedBefore.toString(), "expectedFee" to refresh.expectedFee.toString(),
+            "observedFee" to (receipt.conflictingFee ?: receipt.observedFee ?: dialog?.fee)?.toString().orEmpty(),
+            "kind" to dialog?.kind?.name.orEmpty(), "ready" to (dialog?.confirmed == true).toString(),
+            "requestedAt" to refresh.requestedAt.toString(), "confirmedAt" to receipt.confirmedAt.toString(),
+            "paidSeen" to transaction.paidSeen.toString(), "unexpectedDebit" to receipt.unexpectedDebit.toString(),
+            "frameAt" to capturedAt.toString(), "now" to now.toString(), "fastAt" to latestFastObservation?.timestampMillis.toString(),
+            "titleAt" to dialog?.titleCapturedAtMillis.toString(), "feeAt" to dialog?.feeCapturedAtMillis.toString(),
+            "fresh" to (!superseded && capturedAt > (refresh.lastCapturedAt ?: refresh.requestedAt) &&
+                dialog?.freshFor(refresh.requestedAt, capturedAt, now) == true).toString(),
+            "stockGate" to receipt.freshGate.orEmpty(), "permit" to (planned.permitToken != null).toString(),
+            "gate" to if (superseded && planned.refreshOutcome == LabyrinthShopRefreshOutcome.WAIT)
+                "refresh_modal_changed" else planned.decisionEvent?.reasonCode.orEmpty(),
+        )
+        _state.update { it.copy(shopRefreshDiagnostics = it.shopRefreshDiagnostics + summary) }
+        AppLogger.d("LabyrinthShopRefresh", summary.entries.joinToString(" "))
         when {
             decision is KernelDecision.FinishRun -> {
                 kernelRouteCause = planned.decisionEvent
                 finishFromPlanner(sessionId, decision.reason, stopImmediately = true)
             }
-            tap != null -> executePostEntryPlan(sessionId, tap.kind, tap.label, tap.rect, timestampMillis, shopPlan = planned)
+            tap != null -> {
+                executePostEntryPlan(sessionId, tap.kind, tap.label, tap.rect, timestampMillis, shopPlan = planned)
+                val trace = _state.value.frameTrace
+                AppLogger.d("LabyrinthShopRefresh", "frameAt=$timestampMillis dispatched=${trace.actionLabel != null} reject=${trace.actionRejectReason}")
+            }
             else -> {
                 _state.value = _state.value.copy(message = requireNotNull(planned.waitReason))
                 overlayCoordinator.update(sessionId, buildOverlayPresentation(sessionId))
@@ -12522,6 +12588,8 @@ class LabyrinthEntryRecognitionSession(
                 val alreadyRolledBack = rollbackKey == null ||
                     synchronized(cursorRollbackAttemptedKeys) { rollbackKey in cursorRollbackAttemptedKeys }
                 if (activeNodeSession != null &&
+                    alphaRupeeLedger.entries.none { it.blockId == currentNode?.blockId &&
+                        (it.kind == LedgerKind.REFRESH || it.kind == LedgerKind.REFRESH_PENDING) } &&
                     labyrinthShouldRollbackCursorOnTypeConflict(
                         currentNode = currentNode,
                         nextNode = nextNode,
@@ -12548,6 +12616,8 @@ class LabyrinthEntryRecognitionSession(
                         lastEventChoiceOnBlock = restoredLedgerChoice(restored.blockId)
                         activeNodeType = restored.blockType
                         activeNodeArea = restored.area
+                        if (restored.blockType == LabyrinthNodeTypes.SHOP) enterShop(restored.blockId)
+                        else activeShopBlockId = null
                         combatContext = combatContextFor(restored.blockType)
                         if (!_state.value.dryRun) {
                             val accountId = activeRunAccountId

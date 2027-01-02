@@ -1,5 +1,7 @@
 package com.landosol.toolbox.labyrinth.kernel.shop
 
+import com.landosol.toolbox.core.logging.AppLogger
+import com.landosol.toolbox.labyrinth.LabyrinthBalancedEvidence
 import com.landosol.toolbox.labyrinth.LabyrinthFallbackTap
 import com.landosol.toolbox.labyrinth.LabyrinthObservedRelic
 import com.landosol.toolbox.labyrinth.LabyrinthPageUiOwner
@@ -12,7 +14,6 @@ import com.landosol.toolbox.labyrinth.LabyrinthRelicMark
 import com.landosol.toolbox.labyrinth.LabyrinthShopDecision
 import com.landosol.toolbox.labyrinth.LabyrinthShopPolicy
 import com.landosol.toolbox.labyrinth.LabyrinthShopRefreshOutcome
-import com.landosol.toolbox.labyrinth.LabyrinthShopRefreshPhase
 import com.landosol.toolbox.labyrinth.LabyrinthShopRefreshTransaction
 import com.landosol.toolbox.labyrinth.LabyrinthShopScanController
 import com.landosol.toolbox.labyrinth.LabyrinthShopScanController.Step
@@ -43,6 +44,7 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemVisibility
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopRefreshDialog
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopRefreshDialogKind
+import com.landosol.toolbox.labyrinth.vision.canShowShopRefresh
 import com.landosol.toolbox.labyrinth.vision.stockIdentity
 
 internal data class ShopActionKey(
@@ -69,6 +71,7 @@ internal data class ShopPlanOutcome(
     val scanStep: Step? = null,
     val refreshOutcome: LabyrinthShopRefreshOutcome? = null,
     val rereadRefreshStock: Boolean = false,
+    val validThroughMillis: Long = Long.MAX_VALUE,
 )
 
 internal data class ShopVisitProgress(
@@ -188,6 +191,9 @@ class ShopDomainModule internal constructor(
     private var permitKey: ShopActionKey? = null
     private var permitIssued: KernelEvent? = null
     private val permit = KernelActionPermit<ShopActionKey> { issued, key, revision, reason ->
+        if (key?.actionKind == SHOP_CONFIRM_REFRESH) {
+            AppLogger.d("LabyrinthShopRefresh", "permit=$issued revision=$revision reason=$reason")
+        }
         permitKey = key.takeIf { issued }
         val transition = runtime.emit(
             domain, if (issued) K.PERMIT_ISSUED else K.PERMIT_REVOKED,
@@ -390,6 +396,10 @@ class ShopDomainModule internal constructor(
         val previous = lastObservedPage
         val observed = observeFrame(page, timestampMillis, cause)
         val shop = result.shopObservation
+        if (page == SHOP && (result.nodeMoveConfirmation != null || result.shopRefreshDialog != null)) {
+            return@synchronized FramePlan(page, sessionId, timestampMillis, frameWidth, frameHeight, observed)
+                .wait("商店被弹窗遮挡，等待可核实的货架", "shop_obscured")
+        }
         if (page == SHOP) {
             this.observedAlphaCoin = shop?.coinBalance?.takeIf { shop.coinBalanceConfirmed } ?: observedAlphaCoin
             this.scrollStage = scrollStage ?: shop?.viewport?.position
@@ -443,7 +453,7 @@ class ShopDomainModule internal constructor(
                     dialog?.kind == LabyrinthShopRefreshDialogKind.REFRESH ->
                         frame.wait("未发起刷新，刷新确认弹窗保持人工控制", "manual_shop_refresh")
                     dialog != null && dialog.kind == LabyrinthShopRefreshDialogKind.EXIT &&
-                        dialog.confirmed && !dialog.isErrorPrompt ->
+                        dialog.confirmed && !dialog.isErrorPrompt && !dialog.isDateChangePrompt ->
                         frame.act(SHOP_CONFIRM_EXIT, "确认退出商店",
                             anchorRect(result, EntryAnchorId.SHOP_EXIT_CONFIRM_BUTTON)
                                 ?: frame.fallback(LabyrinthFallbackTap.SHOP_EXIT_CONFIRM))
@@ -465,6 +475,7 @@ class ShopDomainModule internal constructor(
     ): LabyrinthRelicMatch? = synchronized(runtime) {
         val counted = plannedPurchaseCounted
         val page = result.observation.state
+        if (page == SHOP && (result.nodeMoveConfirmation != null || result.shopRefreshDialog != null)) return@synchronized null
         val shop = result.shopObservation
         val completed = observePurchase(page, shop?.dialogState, shop?.purchaseCandidate, gate,
             timestampMillis, cancelRelicLedger)
@@ -858,6 +869,10 @@ class ShopDomainModule internal constructor(
             clearPlannedPurchase(cancelRelicLedger)
             return stop("程序发起的购买确认已超时，停止并保留诊断", "purchase_confirmation_timeout")
         }
+        if (purchaseConfirmationExecuted)
+            return wait("购买确认已执行，等待结果", "purchase_confirmation_executed")
+        if (result.shopRefreshDialog != null || imprint != null && candidate?.recognized == true)
+            return wait("弹窗与计划购买目标不符，拒绝自动确认", "purchase_dialog_mismatch")
         val rect = anchorRect(result, EntryAnchorId.SHOP_EXIT_CONFIRM_BUTTON)
         if (imprint != null) {
             return act(SHOP_CONFIRM_IMPRINT, "确认购买印记：$imprint", rect, imprint,
@@ -885,6 +900,8 @@ class ShopDomainModule internal constructor(
         runtime.emit(domain, K.STATE_REDUCED, StateReducedPayload(SHOP.name, detail = mapOf(
             "phase" to pending.phase.name, "requestedAt" to pending.requestedAt.toString(),
             "confirmedAt" to pending.confirmedAt.toString(), "expectedFee" to pending.expectedFee.toString(),
+            "conflictingFee" to pending.conflictingFee.toString(), "unexpectedDebit" to pending.unexpectedDebit.toString(),
+            "failureCode" to pending.failureCode.toString(), "paidSeen" to shopRefreshTransaction.paidSeen.toString(),
             "coinsBefore" to pending.coinsBefore.toString(), "observedCoins" to pending.observedCoins.toString(),
             "visualBefore" to pending.visualBefore.toString(), "observedVisual" to pending.observedVisual.toString(),
             "positionBefore" to pending.positionBefore.toString(), "observedPosition" to pending.observedPosition.toString(),
@@ -896,11 +913,10 @@ class ShopDomainModule internal constructor(
         )), cause ?: lastReceipt, "refresh_pending_at_stop", pending.reason)
     }
 
-    private fun authorizesRefresh(dialog: LabyrinthShopRefreshDialog?): Boolean {
+    private fun authorizesRefresh(dialog: LabyrinthShopRefreshDialog?, capturedAt: Long, now: Long): Boolean {
         val pending = shopRefreshTransaction.pending ?: return false
-        return !shopRefreshTransaction.paidSeen && pending.phase == LabyrinthShopRefreshPhase.REQUESTED &&
-            pending.confirmedAt == null &&
-            dialog?.authorizesRefresh(pending.expectedFee) == true && dialog.capturedAtMillis > pending.requestedAt
+        return shopRefreshTransaction.canConfirm(now) && dialog?.authorizesRefresh(pending.expectedFee) == true &&
+            dialog.freshFor(pending.requestedAt, capturedAt, now)
     }
 
     /** While payment is outstanding the transaction owns even UNKNOWN and visually similar exit dialogs. */
@@ -919,9 +935,15 @@ class ShopDomainModule internal constructor(
         val page = result.observation.state
         val frame = FramePlan(page, sessionId, timestampMillis, frameWidth, frameHeight,
             observeFrame(page, capturedAt, cause))
+        val dialog = result.shopRefreshDialog
+        val distinct = capturedAt > (before.lastCapturedAt ?: before.requestedAt) && capturedAt <= nowMillis
+        val currentDialog = dialog?.takeIf { distinct && page.canShowShopRefresh() &&
+            it.freshFor(before.requestedAt, capturedAt, nowMillis) &&
+            it.confirmed && !it.isErrorPrompt && !it.isDateChangePrompt }
         val shop = result.shopObservation?.takeIf { page == SHOP && result.nodeMoveConfirmation == null &&
             result.shopRefreshDialog == null }
-        val outcome = shopRefreshTransaction.observe(shop, nowMillis, capturedAt, shop != null && allowsSinglePage(shop))
+        val outcome = shopRefreshTransaction.observe(shop, nowMillis, capturedAt, shop != null && allowsSinglePage(shop),
+            confirmedFee = currentDialog?.takeIf { it.kind == LabyrinthShopRefreshDialogKind.REFRESH }?.fee)
         val plan = when (outcome) {
             LabyrinthShopRefreshOutcome.COMMITTED -> {
                 relicPurchasesThisCycle = 0
@@ -933,31 +955,49 @@ class ShopDomainModule internal constructor(
                 FramePlan(page, sessionId, timestampMillis, frameWidth, frameHeight, reduced)
                     .wait("刷新扣费已核验，提交第${refreshesUsedInVisit}次刷新，重读新库存", "refresh_committed")
             }
-            LabyrinthShopRefreshOutcome.CANCELLED ->
-                frame.stop("刷新已取消或未扣费，次数不增加；已停住，避免重复付费", "refresh_cancelled")
+            LabyrinthShopRefreshOutcome.CANCELLED -> before.feeConflictReason?.let {
+                frame.stop("$it，余额和库存未变，未提交次数", "refresh_fee_mismatch")
+            } ?: frame.stop("刷新已取消或未扣费，次数不增加；已停住，避免重复付费", "refresh_cancelled")
             LabyrinthShopRefreshOutcome.UNRESOLVED -> {
                 val pending = requireNotNull(shopRefreshTransaction.pending)
-                val awaitingSecondPaidFrame = pending.observedCoins == pending.coinsBefore - pending.expectedFee &&
+                val awaitingSecondPaidFrame = pending.conflictingFee == null && pending.observedCoins == pending.coinsBefore - pending.expectedFee &&
                     pending.stableFrames == 1 && nowMillis - (pending.lastCapturedAt ?: 0L) in 0..3_000L
                 if (shopRefreshTransaction.startPaidReread(nowMillis)) {
                     frame.wait(refreshWaitMessage(requireNotNull(shopRefreshTransaction.pending).reason), "refresh_recheck_stock")
                         .copy(rereadRefreshStock = true)
                 } else if (awaitingSecondPaidFrame) frame.wait(refreshWaitMessage(pending.reason), "refresh_awaiting_second_frame")
-                else frame.stop("刷新结果无法核实，次数未提交：" + pending.reason, "refresh_unresolved")
+                else frame.stop("刷新结果无法核实，次数未提交：" + pending.reason, requireNotNull(pending.failureCode))
             }
             LabyrinthShopRefreshOutcome.WAIT -> {
-                val confirmation = result.nodeMoveConfirmation
-                val dialog = result.shopRefreshDialog
+                val pending = requireNotNull(shopRefreshTransaction.pending)
+                val confirmation = result.nodeMoveConfirmation?.confirmButtonRect
+                    ?: anchorRect(result, EntryAnchorId.SHOP_EXIT_CONFIRM_BUTTON)?.takeIf { page == SHOP_EXIT_CONFIRMATION }
                 when {
-                    confirmation != null && authorizesRefresh(dialog) -> {
-                        if (lastPostEntryActionAt != Long.MIN_VALUE && timestampMillis - lastPostEntryActionAt < ACTION_INTERVAL_MILLIS)
+                    !distinct -> frame.wait(refreshWaitMessage(pending.reason), "refresh_stale_frame",
+                        revokePermit = lastReceipt != null)
+                    pending.conflictingFee != null ->
+                        frame.wait(refreshWaitMessage(requireNotNull(pending.feeConflictReason)), "refresh_fee_mismatch")
+                    pending.unexpectedDebit != null ->
+                        frame.wait(refreshWaitMessage("余额已减少${pending.unexpectedDebit}，禁止再次确认"), "refresh_debit_mismatch")
+                    currentDialog?.kind == LabyrinthShopRefreshDialogKind.EXIT ->
+                        frame.stop("检测到退出确认而非更新确认，停止并保留刷新事务，未增加次数", "refresh_exit_dialog")
+                    currentDialog != null && confirmation != null && authorizesRefresh(currentDialog, capturedAt, nowMillis) -> {
+                        // A second view of the same modal must not revoke a tap awaiting the backend guard.
+                        if (lastReceipt == null && permitKey?.actionKind == SHOP_CONFIRM_REFRESH &&
+                            permitKey?.rect == confirmation && lastDispatch != null)
+                            frame.wait("刷新确认已派发，等待执行回执", "refresh_dispatch_pending", revokePermit = false)
+                        else if (lastPostEntryActionAt != Long.MIN_VALUE && timestampMillis - lastPostEntryActionAt < ACTION_INTERVAL_MILLIS)
                             frame.wait("已识别更新确认，等待安全点击间隔", "refresh_action_interval")
                         else frame.act(SHOP_CONFIRM_REFRESH, "确认刷新商店（${before.expectedFee}金币，弹窗语义已核对）",
-                            confirmation.confirmButtonRect).also { if (it.permitToken != null) confirmationDialog = dialog }
+                            confirmation).copy(validThroughMillis = minOf(shopRefreshTransaction.confirmationDeadline(),
+                                currentDialog.capturedAtMillis + LabyrinthBalancedEvidence.MAX_ACTION_EVIDENCE_AGE_MILLIS))
+                            .also { if (it.permitToken != null) confirmationDialog = currentDialog }
                     }
-                    dialog?.kind == LabyrinthShopRefreshDialogKind.EXIT && dialog.confirmed ->
-                        frame.stop("检测到退出确认而非更新确认，停止并保留刷新事务，未增加次数", "refresh_exit_dialog")
-                    else -> frame.wait(refreshWaitMessage(requireNotNull(shopRefreshTransaction.pending).reason), "refresh_pending")
+                    dialog?.confirmed == true && currentDialog == null ->
+                        frame.wait(refreshWaitMessage("等待新的弹窗证据"), "refresh_stale_dialog")
+                    currentDialog != null && confirmation == null ->
+                        frame.wait(refreshWaitMessage("等待定位确认按钮"), "refresh_button_missing")
+                    else -> frame.wait(refreshWaitMessage(pending.reason), "refresh_pending")
                 }
             }
         }
@@ -980,7 +1020,8 @@ class ShopDomainModule internal constructor(
         if (actionKind == SHOP_REFRESH && preparedShopRefresh?.let {
                 it.timestamp == timestampMillis && shopRefreshTransaction.accepts(it.quote, it.before, it.allowSinglePage, it.buttonEnabled)
             } != true ||
-            actionKind == SHOP_CONFIRM_REFRESH && !authorizesRefresh(dialog)) {
+            actionKind == SHOP_CONFIRM_REFRESH && (dialog != confirmationDialog ||
+                !authorizesRefresh(dialog, timestampMillis, timestampMillis))) {
             revoke("refresh_evidence_invalid", cause)
             return@synchronized null
         }
@@ -1058,7 +1099,7 @@ class ShopDomainModule internal constructor(
                     reason = "refresh_baseline_invalid"
                 clearPlannedPurchase(cancelRelicLedger)
             }
-            SHOP_CONFIRM_REFRESH -> shopRefreshTransaction.confirmed(timestampMillis)
+            SHOP_CONFIRM_REFRESH -> shopRefreshTransaction.recordExecutedConfirmation(timestampMillis)
             SHOP_CONFIRM_RELIC, SHOP_CONFIRM_IMPRINT -> {
                 purchaseConfirmationExecuted = true
                 if (actionKind == SHOP_CONFIRM_IMPRINT) imprintRewardConfirmedAt = timestampMillis
@@ -1230,9 +1271,9 @@ class ShopDomainModule internal constructor(
                 authorize(key, timestamp, proposal), proposal, completedPurchaseRelic = completedRelic)
         }
 
-        fun wait(reason: String, code: String, handled: Boolean = true): ShopPlanOutcome {
+        fun wait(reason: String, code: String, handled: Boolean = true, revokePermit: Boolean = true): ShopPlanOutcome {
             val proposal = propose("Wait", null, reason, code)
-            revoke(code, proposal)
+            if (revokePermit) revoke(code, proposal)
             return ShopPlanOutcome(null, KernelDecision.Wait(reason), reason, decisionEvent = proposal,
                 handled = handled, completedPurchaseRelic = completedRelic)
         }

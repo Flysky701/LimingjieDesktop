@@ -18,6 +18,62 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LabyrinthShopRefreshTransactionTest {
+    @Test fun missingShopKeepsDistinctTimeoutReasonsAndRestoresReadOnlyReceipts() {
+        for (code in listOf("refresh_unconfirmed_timeout", "refresh_confirmed_unverified",
+                "refresh_fee_mismatch", "refresh_paid_stock_pending", "refresh_debit_mismatch")) {
+            val tx = LabyrinthShopRefreshTransaction(timeoutMillis = 1_000)
+            assertTrue(begin(tx, 100, 4_460, 1, 300))
+            when (code) {
+                "refresh_confirmed_unverified" -> assertTrue(tx.confirmed(200))
+                "refresh_fee_mismatch" -> tx.observe(null, 200, 200, confirmedFee = 600)
+                "refresh_paid_stock_pending" -> tx.observe(shop(4_160, 2).copy(layoutReady = false), 200, 200)
+                "refresh_debit_mismatch" -> tx.observe(shop(3_860, 2).copy(layoutReady = false), 200, 200)
+            }
+            val saved = requireNotNull(tx.checkpoint())
+            val restored = LabyrinthShopRefreshTransaction(timeoutMillis = 1_000)
+            restored.restore(saved, 5_000)
+            assertFalse(restored.canConfirm(5_100))
+            assertFalse(restored.confirmed(5_100))
+            assertEquals(LabyrinthShopRefreshOutcome.UNRESOLVED, restored.observe(null, 6_000, 6_000))
+            assertEquals(code, restored.pending?.failureCode)
+            assertEquals(0, restored.committedRefreshes)
+            if (code == "refresh_fee_mismatch") {
+                val reason = restored.pending!!.reason
+                assertTrue(reason.contains("300") && reason.contains("600"))
+                repeat(2) { restored.observe(shop(3_860, 2), 6_100L + it, 6_100L + it) }
+                assertEquals(0, restored.committedRefreshes)
+                assertEquals(600, restored.pending?.unexpectedDebit)
+            }
+        }
+    }
+
+    @Test fun receiptUpdatesCannotEraseAConfirmationOrDebitAndSettlementReplacesOneKey() {
+        val tx = LabyrinthShopRefreshTransaction()
+        val ledger = LabyrinthAlphaRupeeLedger()
+        assertTrue(begin(tx, 100, 4_760, 1, 300))
+        fun checkpoint() = LedgerEntry("refresh:40801:100", LedgerKind.REFRESH_PENDING, 100,
+            blockId = 40801L, pendingRefresh = tx.checkpoint())
+        val original = checkpoint()
+        assertTrue(ledger.commit(original))
+        assertTrue(tx.confirmed(200))
+        assertFalse(tx.confirmed(201))
+        assertTrue(ledger.commit(checkpoint()))
+        val paid = shop(4_460, 2)
+        assertEquals(LabyrinthShopRefreshOutcome.WAIT, tx.observe(paid, 500, 500))
+        assertTrue(ledger.commit(checkpoint()))
+        assertFalse(ledger.commit(original))
+        val restored = LabyrinthShopRefreshTransaction()
+        restored.restore(ledger.entries.single().pendingRefresh!!, 1_000)
+        assertEquals(200L, restored.pending?.confirmedAt)
+        assertTrue(restored.paidSeen)
+        assertEquals(LabyrinthShopRefreshOutcome.WAIT, restored.observe(paid, 1_100, 1_100))
+        assertEquals(LabyrinthShopRefreshOutcome.COMMITTED, restored.observe(paid, 1_200, 1_200))
+        ledger.onShopRefreshCommitted(300, 4_460, 1_200, original.txKey, original.blockId)
+        assertFalse(ledger.commit(original))
+        assertEquals(1, ledger.entries.count { it.kind == LedgerKind.REFRESH })
+        assertEquals(600, restored.quote()?.expectedFee)
+    }
+
     @Test fun onlyUniqueFullSameColumnOffersCanReconcileAfterPaidStockGaps() {
         val before = shop(11105, 1)
         val tx = LabyrinthShopRefreshTransaction()

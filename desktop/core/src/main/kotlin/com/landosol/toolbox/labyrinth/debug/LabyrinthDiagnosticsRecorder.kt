@@ -694,6 +694,20 @@ class LabyrinthDiagnosticsRecorder(
                 }
             },
         )
+        if (state.shopRefreshDiagnostics.isNotEmpty() || result.shopRefreshDialog != null) {
+            put("shopRefresh", buildJsonObject {
+                state.shopRefreshDiagnostics.forEach { (key, value) -> put(key, value) }
+                put("page", result.observation.state.name)
+                put("hasButton", result.nodeMoveConfirmation != null)
+                result.shopRefreshDialog?.let { dlg ->
+                    put("kind", dlg.kind.name)
+                    put("fee", dlg.fee)
+                    put("confirmed", dlg.confirmed)
+                    put("evidenceId", dlg.evidenceId)
+                    put("capturedAtMillis", dlg.capturedAtMillis)
+                }
+            })
+        }
         put(
             "shop",
             result.shopObservation?.let { shop ->
@@ -710,7 +724,7 @@ class LabyrinthDiagnosticsRecorder(
                             put("kind", dlg.kind.name)
                             put("fee", dlg.fee)
                             put("confirmed", dlg.confirmed)
-                            put("text", dlg.text)
+                            put("capturedAtMillis", dlg.capturedAtMillis)
                             put("evidenceId", dlg.evidenceId)
                         }
                     } ?: JsonNull)

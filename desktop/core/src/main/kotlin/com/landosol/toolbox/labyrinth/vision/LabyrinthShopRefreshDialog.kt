@@ -1,6 +1,14 @@
 package com.landosol.toolbox.labyrinth.vision
 
+import com.landosol.toolbox.labyrinth.LabyrinthBalancedEvidence
+
 enum class LabyrinthShopRefreshDialogKind { REFRESH, EXIT, UNKNOWN }
+
+internal fun LabyrinthEntryPageState.canShowShopRefresh() = when (this) {
+    LabyrinthEntryPageState.SHOP, LabyrinthEntryPageState.SHOP_EXIT_CONFIRMATION,
+    LabyrinthEntryPageState.UNKNOWN, LabyrinthEntryPageState.SHOP_PURCHASE_CONFIRMATION -> true
+    else -> false
+}
 
 /** Semantic evidence only. A generic confirmation button never sets confirmed by itself. */
 data class LabyrinthShopRefreshDialog(
@@ -12,7 +20,13 @@ data class LabyrinthShopRefreshDialog(
     val capturedAtMillis: Long = Long.MIN_VALUE,
     val isErrorPrompt: Boolean = false,
     val isDateChangePrompt: Boolean = false,
+    val titleCapturedAtMillis: Long = capturedAtMillis,
+    val feeCapturedAtMillis: Long = capturedAtMillis,
 ) {
+    internal fun freshFor(requestedAt: Long, frameAt: Long, now: Long): Boolean =
+        capturedAtMillis > requestedAt && capturedAtMillis <= frameAt && frameAt <= now &&
+            now - capturedAtMillis <= LabyrinthBalancedEvidence.MAX_ACTION_EVIDENCE_AGE_MILLIS
+
     fun authorizesRefresh(expectedFee: Int): Boolean = kind == LabyrinthShopRefreshDialogKind.REFRESH &&
         !isErrorPrompt && !isDateChangePrompt && confirmed && fee == expectedFee && expectedFee in setOf(300, 600)
 }

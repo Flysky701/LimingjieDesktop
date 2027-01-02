@@ -27,6 +27,8 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthShopCategoryState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemStatus
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopObservation
+import com.landosol.toolbox.labyrinth.vision.LabyrinthShopRefreshDialog
+import com.landosol.toolbox.labyrinth.vision.LabyrinthShopRefreshDialogKind
 import com.landosol.toolbox.automation.capture.FrameQueueSnapshot
 import com.landosol.toolbox.vision.NativeBitmap
 import java.util.zip.ZipInputStream
@@ -47,6 +49,27 @@ class DiagnosticsRecorderTest {
         LabyrinthEntryPageState.UNKNOWN, 0.0, emptyMap(), LabyrinthAnchorScores(emptyMap()),
     )
     private val result = LabyrinthEntryFrameResult(observation, emptyList(), 1L)
+
+    @Test fun refreshSummarySurvivesAnUnknownPageWithNoShelfOrRawDialogText() {
+        LabyrinthDiagnosticsRecorder(processLogSource = { ByteArray(0) }).use { recorder ->
+            val bitmap = NativeBitmap.create(8, 8)
+            try {
+                val state = LabyrinthEntryRecognitionSessionState(shopRefreshDiagnostics = mapOf(
+                    "expectedFee" to "300", "gate" to "refresh_fee_mismatch", "confirmedAt" to "null"))
+                val modal = result.copy(shopRefreshDialog = LabyrinthShopRefreshDialog(
+                    LabyrinthShopRefreshDialogKind.REFRESH, 600, true, "PRIVATE_FIXTURE", capturedAtMillis = 123L))
+                recorder.publish(bitmap, state, modal, presentation, nowMillis = 130L)
+                val snapshot = export(recorder).json("latest-snapshot.json")
+                val summary = snapshot.getValue("shopRefresh").jsonObject
+                assertEquals("UNKNOWN", summary.getValue("page").jsonPrimitive.content)
+                assertEquals("300", summary.getValue("expectedFee").jsonPrimitive.content)
+                assertEquals(600L, summary.getValue("fee").jsonPrimitive.long)
+                assertEquals(123L, summary.getValue("capturedAtMillis").jsonPrimitive.long)
+                assertEquals("refresh_fee_mismatch", summary.getValue("gate").jsonPrimitive.content)
+                assertFalse(snapshot.toString().contains("PRIVATE_FIXTURE"))
+            } finally { bitmap.recycle() }
+        }
+    }
 
     @Test fun directExportRedactsLogsSnapshotsAndEventsAndRetainsCaptureTrace() {
         val captureTrace = "incident-trace-123"

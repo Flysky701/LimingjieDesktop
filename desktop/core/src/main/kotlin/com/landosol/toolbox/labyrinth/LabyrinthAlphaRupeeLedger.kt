@@ -306,8 +306,16 @@ class LabyrinthAlphaRupeeLedger(private val onEntry: (LedgerEntry) -> Unit = {})
         // key on first debit evidence or final settlement, never replace a settled debit.
         book[entry.txKey]?.let { prior ->
             if (prior.kind != LedgerKind.REFRESH_PENDING || prior.blockId != entry.blockId) return false
-            if (entry.kind != LedgerKind.REFRESH && !(entry.kind == LedgerKind.REFRESH_PENDING &&
-                    entry.pendingRefresh?.paidSeen == true && prior.pendingRefresh?.paidSeen == false)) return false
+            if (entry.kind == LedgerKind.REFRESH_PENDING) {
+                val old = prior.pendingRefresh ?: return false
+                val next = entry.pendingRefresh ?: return false
+                if (next == old || old.copy(
+                        paidSeen = old.paidSeen || next.paidSeen,
+                        confirmedAt = old.confirmedAt ?: next.confirmedAt,
+                        conflictingFee = old.conflictingFee ?: next.conflictingFee,
+                        unexpectedDebit = old.unexpectedDebit ?: next.unexpectedDebit,
+                    ) != next) return false
+            } else if (entry.kind != LedgerKind.REFRESH) return false
         }
         val committed = applyEntry(entry)
         book[entry.txKey] = committed

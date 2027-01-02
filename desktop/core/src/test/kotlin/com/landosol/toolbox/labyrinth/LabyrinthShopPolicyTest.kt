@@ -13,6 +13,12 @@ import org.junit.Test
 class LabyrinthShopPolicyTest {
     private val rect = EntryPixelRect(0, 0, 10, 10)
 
+    @Test fun earlyShopQuotesTheSecondRefreshAtItsActualCost() {
+        val decision = LabyrinthShopPolicy(finalArea = 2).decide(2, disabledRow(), emptyList(),
+            refreshAvailable = true, refreshesUsedInVisit = 1, coinBalance = 4_460)
+        assertTrue((decision as LabyrinthShopDecision.Refresh).reason.contains("600"))
+    }
+
     @Test fun `purchase switch closes even with available relic and refresh`() {
         val decision = LabyrinthShopPolicy(buyRelics = false).decide(5,
             listOf(item("r1", "会心", 1, true)), emptyList(), refreshAvailable = true, coinBalance = 999999)

@@ -6,6 +6,8 @@ import com.landosol.toolbox.automation.AutomationBackendResult
 import com.landosol.toolbox.automation.AutomationSessionManager
 import com.landosol.toolbox.automation.GAME_NOT_FOREGROUND_REASON
 import com.landosol.toolbox.automation.SessionBoundActionExecutor
+import com.landosol.toolbox.automation.capture.CaptureFrameBus
+import com.landosol.toolbox.automation.capture.CapturedFrame
 import com.landosol.toolbox.labyrinth.LabyrinthEntryRecognitionSession
 import com.landosol.toolbox.labyrinth.LabyrinthEntryRecognitionStartResult
 import com.landosol.toolbox.labyrinth.LabyrinthEntryRecognitionStatus
@@ -17,6 +19,7 @@ import com.landosol.toolbox.labyrinth.LabyrinthPostEntryActionKind
 import com.landosol.toolbox.labyrinth.LabyrinthPostEntryActionKind.*
 import com.landosol.toolbox.labyrinth.Batch2SessionFixture
 import com.landosol.toolbox.labyrinth.LabyrinthAlphaRupeeLedger
+import com.landosol.toolbox.labyrinth.toLabyrinthMapNode
 import com.landosol.toolbox.labyrinth.LabyrinthRelicIdentityGate
 import com.landosol.toolbox.labyrinth.LabyrinthRelicMark.ACCELERATION
 import com.landosol.toolbox.labyrinth.LabyrinthRelicStackLedger
@@ -53,6 +56,12 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryFrameResult
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState.*
+import com.landosol.toolbox.labyrinth.vision.LabyrinthFastFrameObservation
+import com.landosol.toolbox.labyrinth.vision.LabyrinthShopRefreshResolver
+import com.landosol.toolbox.vision.NativeBitmap
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 import com.landosol.toolbox.labyrinth.vision.LabyrinthNodeMoveConfirmationObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthRelicMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopCategoryState
@@ -83,6 +92,105 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
 class ShopDomainKernelTest {
+    @Test fun balancedRefreshKeepsSameOverlayButFencesAChangedModalBeforeLateDetail() = runBlocking {
+        for (disappears in listOf(false, true)) {
+            val manager = AutomationSessionManager()
+            val now = AtomicLong(1_000L)
+            val detailReady = CompletableDeferred<Unit>()
+            val releaseDetail = CountDownLatch(1)
+            val taps = mutableListOf<AutomationAction>()
+            val backendEntered = CompletableDeferred<Unit>()
+            val releaseBackend = CompletableDeferred<Unit>()
+            val backend = object : AutomationActionBackend {
+                override suspend fun execute(action: AutomationAction): AutomationBackendResult {
+                    taps += action
+                    return AutomationBackendResult.Completed
+                }
+                override suspend fun executeGuarded(action: AutomationAction, permit: () -> Boolean): AutomationBackendResult {
+                    backendEntered.complete(Unit)
+                    releaseBackend.await()
+                    return super.executeGuarded(action, permit)
+                }
+            }
+            val resolver = LabyrinthShopRefreshResolver(
+                submitTextRead = { _, done -> done("更新确认") },
+                submitFeeRead = { _, done -> done("300") },
+                isShopRefreshPending = { true }, clock = now::get)
+            val modal = LabyrinthNodeMoveConfirmationObservation(0.95,
+                EntryPixelRect(1000, 700, 180, 70), EntryPixelRect(700, 700, 180, 70))
+            val session = LabyrinthEntryRecognitionSession(manager, captureActive = { true }, clock = now::get,
+                actionScope = this, actionExecutor = SessionBoundActionExecutor(manager, backend),
+                fastProcessorFactory = { { input ->
+                    val page = when (input.frameSequence) {
+                        1L -> SHOP
+                        6L -> if (disappears) UNKNOWN else SHOP_EXIT_CONFIRMATION
+                        else -> UNKNOWN
+                    }
+                    LabyrinthFastFrameObservation(frame(page).observation, input.frameSequence, input.timestampMillis,
+                        WIDTH, HEIGHT, 1, nodeMoveConfirmation = modal.takeUnless {
+                            input.frameSequence == 1L || disappears && input.frameSequence == 6L })
+                } },
+                processorFactory = { { input ->
+                    val result = if (input.frameSequence == 1L) shelf() else resolver.resolve(input.bitmap,
+                        frame(UNKNOWN).copy(nodeMoveConfirmation = modal), input.timestampMillis)
+                    if (input.frameSequence == 5L) {
+                        check(result.shopRefreshDialog?.authorizesRefresh(300) == true)
+                        detailReady.complete(Unit)
+                        check(releaseDetail.await(10, TimeUnit.SECONDS))
+                    }
+                    result
+                } })
+            suspend fun feed(seq: Long, at: Long, waitDetail: Boolean = true) {
+                now.set(at)
+                CaptureFrameBus.dispatch(CapturedFrame(NativeBitmap.create(WIDTH, HEIGHT), at, seq))
+                session.state.first {
+                    val diagnostics = it.balancedDiagnostics
+                    if (waitDetail) diagnostics?.detailFrameSequence == seq && !diagnostics.detailActorBusy
+                    else diagnostics?.fastFrameSequence == seq
+                }
+            }
+            try {
+                withTimeout(15_000) {
+                    assertTrue(session.startAutomation(1L) is LabyrinthEntryRecognitionStartResult.Started)
+                    withContext(LabyrinthFourThreadRuntime.controlDispatcher) {
+                        val tx = session.kernelBundle.shop.shopRefreshTransaction
+                        assertTrue(tx.begin(1_000, shelf().shopObservation!!, tx.quote()!!))
+                    }
+                    feed(1, 1_050)
+                    feed(2, 1_400)
+                    feed(3, 1_800)
+                    feed(4, 2_200)
+                    feed(5, 2_800, waitDetail = false)
+                    detailReady.await()
+                    feed(6, 2_850, waitDetail = false)
+                    releaseDetail.countDown()
+                    if (disappears) {
+                        session.state.first { it.shopRefreshDiagnostics["gate"] == "refresh_modal_changed" }
+                        // The modal reappears before the previous crop expires. Its old OCR is still fenced.
+                        feed(7, 3_200)
+                        assertEquals("refresh_modal_changed", session.state.value.shopRefreshDiagnostics["gate"])
+                        assertFalse(backendEntered.isCompleted)
+                    } else {
+                        backendEntered.await()
+                        feed(7, 3_200)
+                        assertEquals("refresh_dispatch_pending", session.state.value.shopRefreshDiagnostics["gate"])
+                        releaseBackend.complete(Unit)
+                        session.state.first { it.actionCount == 1 }
+                        feed(8, 4_100)
+                        assertEquals("300", session.state.value.shopRefreshDiagnostics["expectedFee"])
+                        assertEquals("Executed", session.state.value.shopRefreshDiagnostics["backend"])
+                        assertEquals(1, taps.size)
+                        assertEquals(1090f, (taps.single() as AutomationAction.Tap).point.x)
+                    }
+                }
+            } finally {
+                releaseDetail.countDown()
+                releaseBackend.complete(Unit)
+                session.stop()
+            }
+        }
+    }
+
     @Test fun relicConfirmationRequiresCurrentMatchingIdentityAndCompletionCountsOnce() {
         val f = Fixture()
         val relic = relic("relic-1")
@@ -229,8 +337,77 @@ class ShopDomainKernelTest {
         val next = f.readyToRefresh(10_000L, shelf(coins = 19_700, visual = 87))
         f.perform(next, 10_200L)
         assertEquals(600, f.module.shopRefreshTransaction.pending?.expectedFee)
-        assertWait(f.refresh(refreshDialog(11_800L, fee = 300), 11_800L), "未结算")
+        // A late OCR result from the first request cannot poison the current quote.
+        assertWait(f.refresh(refreshDialog(10_100L, fee = 300), 11_800L), "未结算")
         f.refresh(refreshDialog(11_900L, fee = 600), 11_900L).expectAction(SHOP_CONFIRM_REFRESH)
+    }
+
+    @Test fun wrongFeeAndUnexpectedDebitFenceLaterConfirmationsEvenWhenStockIsMissing() {
+        for (wrongFee in listOf(true, false)) {
+            val f = Fixture(area = 5)
+            f.perform(f.readyToRefresh(1_000L), 1_200L)
+            val permit = f.refresh(refreshDialog(3_000L), 3_000L).permitToken!!
+            val evidence = if (wrongFee) refreshDialog(3_100L, 600) else
+                shelf(coins = 19_400).let { it.copy(shopObservation = it.shopObservation!!.copy(layoutReady = false)) }
+            val code = if (wrongFee) "refresh_fee_mismatch" else "refresh_debit_mismatch"
+            assertEquals(code, f.refresh(evidence, 3_100L).decisionEvent?.reasonCode)
+            assertFalse(permit.isCurrent(3_100L))
+            assertNull(f.refresh(refreshDialog(3_200L), 3_200L).tapPlan)
+            val stopped = f.refresh(frame(UNKNOWN), 9_200L)
+            assertStopped(stopped, "预期300")
+            assertEquals(code, stopped.decisionEvent?.reasonCode)
+            assertEquals(0, f.module.refreshesUsedInVisit)
+        }
+    }
+
+    @Test fun repeatedMatchingFramesCannotCancelQueuedConfirmationAndMissingModalCannotConfirm() {
+        val f = Fixture(area = 5)
+        f.perform(f.readyToRefresh(1_000L), 1_200L)
+        assertNull(f.refresh(refreshDialog(3_000L).copy(nodeMoveConfirmation = null), 3_000L).tapPlan)
+        assertNull(f.refresh(refreshDialog(3_001L), 3_000L).tapPlan)
+        assertNull(f.refresh(refreshDialog(1_500L), 3_100L).tapPlan)
+        assertNull(f.refresh(refreshDialog(3_250L), 3_200L).tapPlan)
+        val confirmed = f.refresh(refreshDialog(3_300L), 3_300L).expectAction(SHOP_CONFIRM_REFRESH)
+        val dispatch = f.dispatch(confirmed, 3_300L)
+        val repeated = f.refresh(refreshDialog(3_400L), 3_400L)
+        assertNull(repeated.tapPlan)
+        assertTrue(confirmed.permitToken!!.isCurrent(3_400L))
+        f.execute(confirmed, 3_500L, dispatch)
+        repeat(50) { assertNull(f.refresh(refreshDialog(3_600L + it), 3_600L + it).tapPlan) }
+        assertEquals(3_500L, f.module.shopRefreshTransaction.pending?.confirmedAt)
+        assertEquals("refresh_confirmed_unverified", f.refresh(frame(UNKNOWN), 11_500L).decisionEvent?.reasonCode)
+    }
+
+    @Test fun exactTimeoutAndAnchorOnlyExitClassificationRespectFreshFeeAndButton() {
+        for (elapsed in listOf(1_800L, 7_999L, 8_000L, 8_001L)) {
+            val f = Fixture(area = 5)
+            f.perform(f.readyToRefresh(1_000L), 1_200L)
+            val at = 1_200L + elapsed
+            val shared = frame(SHOP_EXIT_CONFIRMATION, anchors = mapOf(EntryAnchorId.SHOP_EXIT_CONFIRM_BUTTON to ANCHOR))
+                .copy(shopRefreshDialog = refreshDialog(at).shopRefreshDialog)
+            val outcome = f.refresh(shared, at)
+            if (elapsed < 8_000L) {
+                outcome.expectAction(SHOP_CONFIRM_REFRESH)
+                assertTrue(outcome.validThroughMillis in at..9_199L)
+            } else {
+                assertStopped(outcome, "刷新确认超时")
+                assertEquals("refresh_unconfirmed_timeout", outcome.decisionEvent?.reasonCode)
+            }
+        }
+    }
+
+    @Test fun obscuredShelfAndConflictingPurchaseDialogsDoNotIssueTaps() {
+        val f = Fixture()
+        val shared = refreshDialog(1_000L)
+        val obscured = shop(imprintItem()).copy(nodeMoveConfirmation = shared.nodeMoveConfirmation)
+        assertNull(f.plan(obscured, 1_000L).tapPlan)
+        f.perform(f.plan(shop(imprintItem()), 1_200L).expectAction(SHOP_BUY_IMPRINT), 1_200L)
+        assertNull(f.plan(confirmation(relic("wrong")), 1_300L).tapPlan)
+        assertNull(f.plan(confirmation(null).copy(shopRefreshDialog = shared.shopRefreshDialog), 1_400L).tapPlan)
+        f.perform(f.plan(confirmation(null), 1_500L).expectAction(SHOP_CONFIRM_IMPRINT), 1_500L)
+        assertNull(f.plan(confirmation(null), 3_500L).tapPlan)
+        val exit = LabyrinthShopRefreshDialog(LabyrinthShopRefreshDialogKind.EXIT, confirmed = true, isDateChangePrompt = true)
+        assertNull(f.plan(frame(SHOP_EXIT_CONFIRMATION).copy(shopRefreshDialog = exit), 4_000L).tapPlan)
     }
 
     @Test fun exitConfirmationChecksSharedDialogBeforeIssuingOrKeepingAPermit() {
@@ -350,6 +527,21 @@ class ShopDomainKernelTest {
         assertTrue(f.module.refreshOwnsWallet())
     }
 
+    @Test fun lateNativeReceiptAfterPauseIsSavedWithoutReopeningAuthorization() {
+        val f = Fixture(area = 5)
+        f.perform(f.readyToRefresh(1000), 1200)
+        val plan = f.refresh(refreshDialog(3000), 3000).expectAction(SHOP_CONFIRM_REFRESH)
+        val dispatched = f.dispatch(plan, 3000)
+        f.module.resetShopScrollState(3100)
+        val tx = f.module.shopRefreshTransaction
+        tx.resumeObservation(3200)
+        f.execute(plan, 3300, dispatched)
+        assertEquals(3300L, tx.checkpoint()?.confirmedAt)
+        assertEquals(LabyrinthShopRefreshPhase.UNRESOLVED, tx.pending?.phase)
+        assertNull(f.refresh(refreshDialog(5000), 5000).tapPlan)
+        assertEquals("refresh_confirmed_unverified", f.refresh(frame(UNKNOWN), 11200).decisionEvent?.reasonCode)
+    }
+
     @Test fun oneExpiredPaidFrameCannotHoldAnUnresolvedVisitOpen() {
         val f = Fixture(area = 5)
         f.perform(f.readyToRefresh(1_000L), 1_200L)
@@ -452,6 +644,10 @@ class ShopDomainKernelTest {
         val view = requireNotNull(stock.shopObservation)
         assertTrue(scan.complete && scan.atTop(view) && scan.atBottom(view))
         f.perform(plan.expectAction(SHOP_REFRESH), at)
+        val saved = requireNotNull(f.module.shopRefreshTransaction.checkpoint())
+        f.module.onEnterShopNode()
+        f.module.shopRefreshTransaction.restore(saved, ++at)
+        assertFalse(scan.complete)
         val paid = refreshedShelf(19_700).let { it.copy(shopObservation = it.shopObservation!!.copy(viewport = null)) }
         assertEquals(LabyrinthShopRefreshOutcome.WAIT, f.refresh(paid, ++at).refreshOutcome)
         assertEquals(LabyrinthShopRefreshOutcome.COMMITTED, f.refresh(paid, ++at).refreshOutcome)
@@ -561,6 +757,7 @@ class ShopDomainKernelTest {
         val item = relicItem(relic("22001"))
         val stock = shelf(item)
         assertEquals("shop_planning", fixture.plan(stock, now).decisionEvent?.reasonCode)
+        assertEquals(20_000, policy.requestedPlanningKey?.filterIsInstance<LabyrinthRunPlanningContext>()?.single()?.alphaRupee)
         withTimeout(2_000) { while (slot.busy) yield() }
         assertEquals(24, calls)
         assertTrue(slot.lastFailureMessage.orEmpty().contains("25 > 24"))
@@ -1024,6 +1221,11 @@ class ShopDomainKernelTest {
             assertTrue(shopSession.startAutomation(1L) is LabyrinthEntryRecognitionStartResult.Started)
             shopSession.javaClass.getDeclaredField("entryPhaseComplete").apply { isAccessible = true }.setBoolean(shopSession, true)
             runCurrent()
+            shopSession.javaClass.getDeclaredField("ledgerNode").apply { isAccessible = true }
+                .set(shopSession, area5Start.toLabyrinthMapNode())
+            val ledger = shopSession.javaClass.getDeclaredField("alphaRupeeLedger").apply { isAccessible = true }
+                .get(shopSession) as LabyrinthAlphaRupeeLedger
+            ledger.onShopRefreshCommitted(300, 13_330, 500L, blockId = area4Shop.blockId)
             val frame = shelf(coins = 13_330).let {
                 it.copy(shopObservation = requireNotNull(it.shopObservation).copy(viewport = LabyrinthShopViewport(true, false, 0)))
             }
@@ -1031,11 +1233,10 @@ class ShopDomainKernelTest {
             val areaField = shopSession.javaClass.getDeclaredField("activeNodeArea").apply { isAccessible = true }
             val typeField = shopSession.javaClass.getDeclaredField("activeNodeType").apply { isAccessible = true }
             val shopBlockField = shopSession.javaClass.getDeclaredField("activeShopBlockId").apply { isAccessible = true }
-            val ledgerField = shopSession.javaClass.getDeclaredField("alphaRupeeLedger").apply { isAccessible = true }
             assertEquals(4, areaField.get(shopSession))
             assertEquals(LabyrinthNodeTypes.SHOP, typeField.get(shopSession))
             assertEquals(40801L, shopBlockField.get(shopSession))
-            val ledger = ledgerField.get(shopSession) as LabyrinthAlphaRupeeLedger
+            assertEquals(600, shopSession.kernelBundle.shop.shopRefreshTransaction.quote()?.expectedFee)
             assertTrue(ledger.entries.any { it.blockId == 40801L && it.balanceAfter == 13_330 })
             assertTrue(ledger.entries.any { it.blockId == 40801L && it.shelf.isNotEmpty() })
             assertTrue(ledger.entries.none { it.blockId == 50101L })
@@ -1159,6 +1360,7 @@ class ShopDomainKernelTest {
 
             repeat(6) { if (inputs.size == 4) feed(paid) }
             assertEquals(session.state.value.message, 5, inputs.size)
+            assertEquals(600, session.kernelBundle.shop.shopRefreshTransaction.pending?.expectedFee)
             assertEquals(SHOP_REFRESH.name,
                 (runtime.log.filter(KernelDomain.SHOP, K.ACTION_RECEIPT_OBSERVED).last().payload as ActionReceiptPayload).choiceId)
             assertTrue(session.setPaused(true))
