@@ -1,6 +1,8 @@
 package com.landosol.toolbox.desktop.app.ux
 
 import com.landosol.toolbox.desktop.app.adapters.storage.*
+import com.landosol.toolbox.desktop.app.ui.finishRun
+import com.landosol.toolbox.labyrinth.LabyrinthRunSummary
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -13,6 +15,43 @@ import java.nio.file.StandardOpenOption.APPEND
 import java.util.concurrent.Executors
 
 class RunHistoryStoreTest {
+    @Test fun verifiedBatchResumeWithoutSavedNodeDoesNotAffectNextFreshRun() {
+        val store = RunHistoryStore(directory.root.toPath(), {})
+        val start = System.currentTimeMillis()
+        val summary = LabyrinthRunSummary(start, start + 180_000, 50_000)
+        for (id in listOf("run:b-run001-resume1", "run:b-run002")) {
+            store.put(DesktopRunRecord(id, start, "账号", "单局", "通关", singleRun = true))
+            store.finishRun(id, "通关", "", true, summary)
+        }
+        val rows = store.records.value.associateBy { it.id }
+        val resumed = rows.getValue("run:b-run001-resume1")
+        assertTrue(resumed.reason.contains("耗时不完整"))
+        assertNull(resumed.durationMillis)
+        assertEquals(50_000L, resumed.score)
+        assertEquals(180_000L, rows.getValue("run:b-run002").durationMillis)
+    }
+
+    @Test fun partialTimeSurvivesScoreBackfillCompactionAndReopen() {
+        val root = directory.root.toPath()
+        val store = RunHistoryStore(root, {})
+        val start = System.currentTimeMillis()
+        val row = DesktopRunRecord("recognition:1", start, "账号", "单局", "通关", singleRun = true)
+        store.put(row)
+        store.finishRun(row.id, "通关", "", true, LabyrinthRunSummary(start, start + 180_000, startedMidRun = true))
+        store.supplementScore(row.id, 50_000)
+        store.put(row.copy(id = "run:b-run001-resume1", endedAt = start + 180_000, result = "通关", cleared = 1))
+        store.put(row.copy(id = "recognition:2"))
+        store.compact()
+        val reopened = RunHistoryStore(root, {})
+        reopened.recoverInterrupted()
+        val rows = reopened.records.value.associateBy { it.id }
+        assertEquals(1, rows.getValue(row.id).cleared)
+        assertEquals(50_000L, rows.getValue(row.id).score)
+        assertTrue(rows.getValue(row.id).startedMidRun)
+        assertEquals(3, rows.size)
+        assertTrue(rows.values.all { it.endedAt != null && it.durationMillis == null })
+    }
+
     @Test fun sidecarScoreBeforeBeginBeforeFinishAndAfterFinishBelongsOnlyToThatRun() {
         val root = directory.root.toPath()
         val scoreEvents = mutableListOf<DesktopRunRecord>()

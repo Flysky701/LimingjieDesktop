@@ -916,6 +916,7 @@ class LabyrinthEntryRecognitionSession(
     private val stopRequested = AtomicBoolean(false)
     private var runScoreCollector = LabyrinthRunScoreCollector()
     private var runStartedAt = 0L
+    private var startedMidRun = false
 
     /**
      * Frames observed before this time belong to a channel SDK login dialog that the accessibility
@@ -1957,6 +1958,8 @@ class LabyrinthEntryRecognitionSession(
         currentFrameTriggeredStop = false
         activeFrameContext = null
         runStartedAt = clock()
+        // Snapshot before the first frame. In-place pause/resume never starts a new session.
+        startedMidRun = executionRoute?.currentBlockId != null || !isOpeningRelicReceiptContext()
         actionPlanner = if (dryRun) null else createActionPlanner()
         activeRunStartedAt = initialRunSnapshot?.startedAt
         val receipt = initialRunSnapshot?.openingRelicReceipt
@@ -10796,7 +10799,7 @@ class LabyrinthEntryRecognitionSession(
         val resolvedScore = runScoreCollector.score
             ?: supplementedActiveRunScore?.takeIf { it.first == recordId }?.second
             ?: externalRunScoreProvider?.invoke(currentRunId, sessionId)
-        val summary = LabyrinthRunSummary(runStartedAt, clock(), resolvedScore)
+        val summary = LabyrinthRunSummary(runStartedAt, clock(), resolvedScore, startedMidRun)
         val finalConfirmedPts = validatedRoute?.difficulty?.let { diff ->
             val settings = com.landosol.toolbox.labyrinth.kernel.planning.ScoreSettings.currentOfficial()
             if (diff in settings.scoreRates) com.landosol.toolbox.labyrinth.kernel.planning.computeFinalScore(

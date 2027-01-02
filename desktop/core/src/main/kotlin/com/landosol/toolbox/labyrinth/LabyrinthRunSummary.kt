@@ -5,9 +5,12 @@ import kotlinx.serialization.Serializable
 
 /** Published after settlement returns to the idle maze home; score collection is optional. */
 @Serializable
-data class LabyrinthRunSummary(val startedAt: Long, val endedAt: Long, val score: Long? = null) {
+data class LabyrinthRunSummary(val startedAt: Long, val endedAt: Long, val score: Long? = null, val startedMidRun: Boolean = false) {
     val durationMillis: Long get() = (endedAt - startedAt).coerceAtLeast(0)
-    fun description(): String = "本局通关 · 用时${durationMillis / 60_000}分${durationMillis / 1000 % 60}秒 · 分数${score?.toString() ?: "未识别"}"
+    fun description(): String {
+        val time = if (startedMidRun) "耗时不完整" else "用时${durationMillis / 60_000}分${durationMillis / 1000 % 60}秒"
+        return "本局通关 · $time · 分数${score?.toString() ?: "未识别"}"
+    }
 }
 
 /** Observes confirmed score reads without owning frames, waiting, or ending the run. */

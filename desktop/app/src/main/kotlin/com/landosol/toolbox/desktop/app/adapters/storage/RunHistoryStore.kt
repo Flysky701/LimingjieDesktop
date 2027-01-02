@@ -23,12 +23,21 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption.*
 
+// Older batch journals also keep nextResumedRunId's suffix, including worker-prefixed IDs.
+private val resumedRun = Regex("-resume[0-9]+$")
+internal fun isResumedRunId(id: String) = resumedRun.containsMatchIn(id)
+private val interruptedResults = setOf("手动停止", "已停止", "异常停止", "结果未确认", "未正常结束", "应用退出")
+
 @Serializable
 data class DesktopRunRecord(val id: String, val startedAt: Long, val alias: String, val type: String, val goal: String,
     val endedAt: Long? = null, val result: String = "运行中", val reason: String = "", val cleared: Int = 0, val singleRun: Boolean = false,
     val deviceId: String? = null, val deviceName: String? = null, val accountId: Long? = null,
-    val score: Long? = null, val strategy: StrategyIdentity? = null) {
-    val durationMillis get() = endedAt?.let { (it-startedAt).coerceAtLeast(0) }
+    val score: Long? = null, val strategy: StrategyIdentity? = null, val startedMidRun: Boolean = false) {
+    val durationMillis: Long? get() {
+        val end = endedAt ?: return null
+        if (singleRun && (startedMidRun || result in interruptedResults || isResumedRunId(id))) return null
+        return (end - startedAt).coerceAtLeast(0)
+    }
 }
 
 internal fun syncScoreInReason(reason: String, score: Long?): String {
@@ -62,6 +71,7 @@ class RunHistoryStore(directory: Path, private val notice: (String) -> Unit, pri
         put("reason", LogRedactor.redact(r.reason))
         put("cleared", r.cleared)
         put("singleRun", r.singleRun)
+        if (r.startedMidRun) put("startedMidRun", true)
         put("deviceId", r.deviceId)
         put("deviceName", r.deviceName)
         put("accountId", r.accountId)
@@ -99,6 +109,7 @@ class RunHistoryStore(directory: Path, private val notice: (String) -> Unit, pri
                 if (it is JsonPrimitive) it.content else it.toString()
             }.orEmpty(),
             cleared = (json["cleared"] as? JsonPrimitive)?.intOrNull ?: 0,
+            startedMidRun = (json["startedMidRun"] as? JsonPrimitive)?.booleanOrNull ?: false,
             singleRun = (json["singleRun"] as? JsonPrimitive)?.booleanOrNull ?: false,
             deviceId = optionalString("deviceId"),
             deviceName = optionalString("deviceName"),
@@ -173,5 +184,12 @@ class RunHistoryStore(directory: Path, private val notice: (String) -> Unit, pri
         interruptedIds = emptySet()
     }
     @Synchronized fun compact() { AtomicFiles.write(file,mutable.value.joinToString("\n",postfix=if(mutable.value.isEmpty()) "" else "\n",transform=::encode).toByteArray(Charsets.UTF_8)) }
-    @Synchronized fun finish(id:String,result:String,reason:String,cleared:Int=0,score:Long?=null,endedAt:Long?=null) { mutable.value.firstOrNull { it.id==id && it.endedAt==null }?.let { put(it.copy(endedAt=endedAt ?: now(),result=result,reason=reason,cleared=cleared,score=score)) } }
+    @Synchronized fun finish(
+        id: String, result: String, reason: String, cleared: Int = 0, score: Long? = null,
+        endedAt: Long? = null, startedMidRun: Boolean = false,
+    ) {
+        val row = mutable.value.firstOrNull { it.id == id && it.endedAt == null } ?: return
+        put(row.copy(endedAt = endedAt ?: now(), result = result, reason = reason, cleared = cleared,
+            score = score, startedMidRun = row.startedMidRun || startedMidRun))
+    }
 }

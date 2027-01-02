@@ -138,7 +138,7 @@ internal fun RecordsPage(
                                         StatusBadge(record.result)
                                     }
                                     Text(
-                                        "${formatTime(record.startedAt)} · ${record.durationMillis?.let(::formatDuration) ?: "运行中"} · ${record.goal}",
+                                        "${formatTime(record.startedAt)} · ${record.durationMillis?.let(::formatDuration) ?: if (record.endedAt == null) "运行中" else "耗时不完整"} · ${record.goal}",
                                         fontFamily = FontFamily.Monospace,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = Muted,
@@ -173,10 +173,9 @@ private fun RecordsKpiStrip(records: List<DesktopRunRecord>) {
     val singles = remember(records) { records.filter { it.singleRun && it.endedAt != null } }
     val cleared = remember(singles) { singles.filter { it.cleared > 0 } }
     val scored = remember(cleared) { cleared.mapNotNull { it.score?.takeIf { s -> s > 0 } } }
-    val durations = remember(singles) { singles.mapNotNull { it.durationMillis } }
+    val avgDuration = remember(singles) { averageRunDuration(singles) }
     val passRate = if (singles.isEmpty()) "—" else "${cleared.size * 100 / singles.size}%"
     val avgScore = if (scored.isEmpty()) "—" else "${scored.average().toLong()}（最高 ${scored.max()}）"
-    val avgDuration = if (durations.isEmpty()) "—" else formatDuration(durations.average().toLong())
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         KpiTile("单局总计", "${singles.size} 局", Modifier.weight(1f))
         KpiTile("通关率", passRate, Modifier.weight(1f))

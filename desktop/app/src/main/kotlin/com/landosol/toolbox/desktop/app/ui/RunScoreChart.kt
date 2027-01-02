@@ -28,6 +28,9 @@ internal fun scoredClears(records: List<DesktopRunRecord>, limit: Int): List<Des
         .sortedWith(compareBy<DesktopRunRecord> { it.endedAt }.thenBy { it.id })
         .takeLast(limit)
 
+internal fun averageRunDuration(records: List<DesktopRunRecord>): String =
+    records.mapNotNull { it.durationMillis }.takeIf { it.isNotEmpty() }?.let { formatDuration(it.average().toLong()) } ?: "—"
+
 internal data class ScoreAxisBounds(val min: Long, val max: Long, val mid: Long)
 
 internal fun computeScoreAxisBounds(scores: List<Long>, zeroBaseline: Boolean): ScoreAxisBounds {
@@ -89,11 +92,11 @@ internal fun RunScoreChart(
 @Composable
 private fun RunTrend(samples: List<DesktopRunRecord>, zeroBaseline: Boolean) {
     val scores = remember(samples) { samples.map { it.score!! } }
-    val durations = remember(samples) { samples.map { it.durationMillis ?: 0L } }
+    val durations = remember(samples) { samples.map { it.durationMillis } }
     val bounds = remember(scores, zeroBaseline) { computeScoreAxisBounds(scores, zeroBaseline) }
-    val maxDuration = remember(durations) { durations.max().coerceAtLeast(1L) }
+    val maxDuration = remember(durations) { durations.filterNotNull().maxOrNull()?.coerceAtLeast(1L) }
     val summary = remember(samples) {
-        "平均分 ${scores.average().toLong()} · 最高 ${scores.max()} · 最低 ${scores.min()} · 平均耗时 ${formatDuration(durations.average().toLong())}"
+        "平均分 ${scores.average().toLong()} · 最高 ${scores.max()} · 最低 ${scores.min()} · 平均耗时 ${averageRunDuration(samples)}"
     }
     val scoreColor = Accent
     val durationColor = LocalDesktopColors.current.ok
@@ -140,9 +143,12 @@ private fun RunTrend(samples: List<DesktopRunRecord>, zeroBaseline: Boolean) {
             }
             val path = Path()
             samples.indices.forEach { index ->
-                val barHeight = height * (durations[index].toDouble() / maxDuration).toFloat()
                 val center = x(index)
-                drawRect(durationColor.copy(alpha = 0.45f), Offset(center - barWidth / 2, bottom - barHeight), Size(barWidth, barHeight))
+                val duration = durations[index]
+                if (duration != null && maxDuration != null) {
+                    val barHeight = height * (duration.toDouble() / maxDuration).toFloat()
+                    drawRect(durationColor.copy(alpha = 0.45f), Offset(center - barWidth / 2, bottom - barHeight), Size(barWidth, barHeight))
+                }
                 val y = scoreY(index)
                 if (index == 0) path.moveTo(center, y) else path.lineTo(center, y)
                 if (samples.size == 1 || step >= 6.dp.toPx()) drawCircle(scoreColor, 2.dp.toPx(), Offset(center, y))
@@ -154,7 +160,7 @@ private fun RunTrend(samples: List<DesktopRunRecord>, zeroBaseline: Boolean) {
                 drawCircle(scoreColor, 4.dp.toPx(), Offset(center, scoreY(index)))
             }
         }
-        ChartAxis(listOf(maxDuration, maxDuration / 2L, 0L), durationColor, Alignment.Start, ::formatDuration)
+        if (maxDuration != null) ChartAxis(listOf(maxDuration, maxDuration / 2L, 0L), durationColor, Alignment.Start, ::formatDuration)
     }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
         Text(formatTime(samples.first().endedAt!!), style = MaterialTheme.typography.labelSmall, color = Muted)
@@ -163,7 +169,7 @@ private fun RunTrend(samples: List<DesktopRunRecord>, zeroBaseline: Boolean) {
     val index = hovered ?: samples.lastIndex
     val selected = samples[index]
     Text(
-        "${formatTime(selected.endedAt!!)} · ${scores[index]} 分 · 耗时 ${formatDuration(durations[index])}\n" +
+        "${formatTime(selected.endedAt!!)} · ${scores[index]} 分 · 耗时 ${durations[index]?.let(::formatDuration) ?: "不完整"}\n" +
             "${selected.alias} · ${selected.deviceName ?: "未记录设备"} · ${selected.strategyLabel()}",
         style = MaterialTheme.typography.bodySmall,
     )
