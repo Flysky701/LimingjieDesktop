@@ -995,7 +995,7 @@ internal fun labyrinthSessionBlockObservation(
     return LabyrinthSessionBlockObservation(kind, returnTitleRect)
 }
 
-private const val SESSION_RETURN_TITLE_MIN_SCORE = 0.45
-private const val SESSION_DATE_CHANGE_TITLE_MIN_SCORE = 0.72
+internal const val SESSION_RETURN_TITLE_MIN_SCORE = 0.45
+internal const val SESSION_DATE_CHANGE_TITLE_MIN_SCORE = 0.72
 private const val SESSION_DATE_CHANGE_CONFIRM_MIN_SCORE = 0.55
 private const val NODE_VIEWPORT_SIGNATURE_BUCKET_PX = 32

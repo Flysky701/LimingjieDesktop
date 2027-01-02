@@ -92,14 +92,62 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
 class ShopDomainKernelTest {
+    private val refreshButton = EntryPixelRect(1000, 700, 180, 70)
+    private val primaryModal = frame(UNKNOWN).copy(nodeMoveConfirmation = LabyrinthNodeMoveConfirmationObservation(
+        0.95, refreshButton, EntryPixelRect(700, 700, 180, 70)))
+
+    private fun fallbackModal(score: Double = 0.95, rect: EntryPixelRect = refreshButton) =
+        frame(SHOP_EXIT_CONFIRMATION, anchors = mapOf(EntryAnchorId.SHOP_EXIT_CONFIRM_BUTTON to EntryAnchorMatch(score, rect)))
+
+    private enum class RefreshTiming { STABLE, BEFORE_DETAIL, AT_BACKEND }
+
     @Test fun balancedRefreshKeepsSameOverlayButFencesAChangedModalBeforeLateDetail() = runBlocking {
-        for (disappears in listOf(false, true)) {
+        exerciseBalancedRefresh(primaryModal, primaryModal.copy(observation = frame(SHOP_EXIT_CONFIRMATION).observation),
+            RefreshTiming.STABLE)
+        exerciseBalancedRefresh(primaryModal, frame(UNKNOWN), RefreshTiming.BEFORE_DETAIL)
+    }
+
+    @Test fun balancedRefreshFencesLateFallbackAfterButtonLossMoveOrDateChange() = runBlocking {
+        val dateChange = LabyrinthAnchorScores(mapOf(EntryAnchorId.SESSION_DATE_CHANGE_TITLE to 0.95))
+        val fallback = fallbackModal()
+        for (replacement in listOf(frame(UNKNOWN), shelf(), fallbackModal(0.44),
+            fallbackModal(rect = refreshButton.copy(top = 830)), fallback.copy(observation = frame(UNKNOWN).observation))) {
+            exerciseBalancedRefresh(fallback, replacement, RefreshTiming.BEFORE_DETAIL)
+        }
+        exerciseBalancedRefresh(fallback, fallbackModal(0.1).copy(observation = frame(UNKNOWN).observation),
+            RefreshTiming.BEFORE_DETAIL, dateChange)
+        // A still-visible button underneath the date popup cannot keep the old permit alive.
+        exerciseBalancedRefresh(fallback, fallback, RefreshTiming.BEFORE_DETAIL, dateChange)
+    }
+
+    @Test fun balancedRefreshRevokesBothButtonsWhileBackendWaits() = runBlocking {
+        for (overlay in listOf(fallbackModal(), primaryModal)) {
+            exerciseBalancedRefresh(overlay, shelf(), RefreshTiming.AT_BACKEND)
+            exerciseBalancedRefresh(overlay, frame(UNKNOWN), RefreshTiming.AT_BACKEND)
+            exerciseBalancedRefresh(overlay, overlay.copy(observation = frame(HOME).observation), RefreshTiming.AT_BACKEND)
+            exerciseBalancedRefresh(overlay, overlay, RefreshTiming.AT_BACKEND,
+                LabyrinthAnchorScores(mapOf(EntryAnchorId.SESSION_DATE_CHANGE_TITLE to 0.95)))
+        }
+    }
+
+    @Test fun balancedRefreshConfirmsStableFallbackExactlyOnce() = runBlocking {
+        exerciseBalancedRefresh(fallbackModal(0.45), fallbackModal(), RefreshTiming.STABLE)
+        exerciseBalancedRefresh(fallbackModal(), primaryModal, RefreshTiming.STABLE)
+    }
+
+    private suspend fun exerciseBalancedRefresh(
+        overlay: LabyrinthEntryFrameResult,
+        next: LabyrinthEntryFrameResult,
+        timing: RefreshTiming,
+        nextScores: LabyrinthAnchorScores? = null,
+    ) {
+        withTimeout(15_000) {
             val manager = AutomationSessionManager()
             val now = AtomicLong(1_000L)
             val detailReady = CompletableDeferred<Unit>()
             val releaseDetail = CountDownLatch(1)
             val taps = mutableListOf<AutomationAction>()
-            val backendEntered = CompletableDeferred<Unit>()
+            val backendEntered = CompletableDeferred<() -> Boolean>()
             val releaseBackend = CompletableDeferred<Unit>()
             val backend = object : AutomationActionBackend {
                 override suspend fun execute(action: AutomationAction): AutomationBackendResult {
@@ -107,7 +155,7 @@ class ShopDomainKernelTest {
                     return AutomationBackendResult.Completed
                 }
                 override suspend fun executeGuarded(action: AutomationAction, permit: () -> Boolean): AutomationBackendResult {
-                    backendEntered.complete(Unit)
+                    backendEntered.complete(permit)
                     releaseBackend.await()
                     return super.executeGuarded(action, permit)
                 }
@@ -116,23 +164,21 @@ class ShopDomainKernelTest {
                 submitTextRead = { _, done -> done("更新确认") },
                 submitFeeRead = { _, done -> done("300") },
                 isShopRefreshPending = { true }, clock = now::get)
-            val modal = LabyrinthNodeMoveConfirmationObservation(0.95,
-                EntryPixelRect(1000, 700, 180, 70), EntryPixelRect(700, 700, 180, 70))
             val session = LabyrinthEntryRecognitionSession(manager, captureActive = { true }, clock = now::get,
                 actionScope = this, actionExecutor = SessionBoundActionExecutor(manager, backend),
                 fastProcessorFactory = { { input ->
-                    val page = when (input.frameSequence) {
-                        1L -> SHOP
-                        6L -> if (disappears) UNKNOWN else SHOP_EXIT_CONFIRMATION
-                        else -> UNKNOWN
+                    val fast = when (input.frameSequence) {
+                        1L -> shelf()
+                        6L -> next
+                        else -> overlay
                     }
-                    LabyrinthFastFrameObservation(frame(page).observation, input.frameSequence, input.timestampMillis,
-                        WIDTH, HEIGHT, 1, nodeMoveConfirmation = modal.takeUnless {
-                            input.frameSequence == 1L || disappears && input.frameSequence == 6L })
+                    LabyrinthFastFrameObservation(fast.observation, input.frameSequence, input.timestampMillis,
+                        WIDTH, HEIGHT, 1, anchorScores = nextScores.takeIf { input.frameSequence == 6L },
+                        anchorMatches = fast.anchorMatches, nodeMoveConfirmation = fast.nodeMoveConfirmation)
                 } },
                 processorFactory = { { input ->
                     val result = if (input.frameSequence == 1L) shelf() else resolver.resolve(input.bitmap,
-                        frame(UNKNOWN).copy(nodeMoveConfirmation = modal), input.timestampMillis)
+                        overlay, input.timestampMillis)
                     if (input.frameSequence == 5L) {
                         check(result.shopRefreshDialog?.authorizesRefresh(300) == true)
                         detailReady.complete(Unit)
@@ -140,48 +186,70 @@ class ShopDomainKernelTest {
                     }
                     result
                 } })
-            suspend fun feed(seq: Long, at: Long, waitDetail: Boolean = true) {
-                now.set(at)
-                CaptureFrameBus.dispatch(CapturedFrame(NativeBitmap.create(WIDTH, HEIGHT), at, seq))
+            suspend fun awaitFrame(seq: Long, waitDetail: Boolean) {
                 session.state.first {
                     val diagnostics = it.balancedDiagnostics
                     if (waitDetail) diagnostics?.detailFrameSequence == seq && !diagnostics.detailActorBusy
                     else diagnostics?.fastFrameSequence == seq
                 }
             }
+            suspend fun feed(seq: Long, at: Long, waitDetail: Boolean = true) {
+                now.set(at)
+                CaptureFrameBus.dispatch(CapturedFrame(NativeBitmap.create(WIDTH, HEIGHT), at, seq))
+                awaitFrame(seq, waitDetail)
+            }
             try {
-                withTimeout(15_000) {
-                    assertTrue(session.startAutomation(1L) is LabyrinthEntryRecognitionStartResult.Started)
-                    withContext(LabyrinthFourThreadRuntime.controlDispatcher) {
-                        val tx = session.kernelBundle.shop.shopRefreshTransaction
-                        assertTrue(tx.begin(1_000, shelf().shopObservation!!, tx.quote()!!))
-                    }
-                    feed(1, 1_050)
-                    feed(2, 1_400)
-                    feed(3, 1_800)
-                    feed(4, 2_200)
-                    feed(5, 2_800, waitDetail = false)
-                    detailReady.await()
-                    feed(6, 2_850, waitDetail = false)
+                assertTrue(session.startAutomation(1L) is LabyrinthEntryRecognitionStartResult.Started)
+                withContext(LabyrinthFourThreadRuntime.controlDispatcher) {
+                    val tx = session.kernelBundle.shop.shopRefreshTransaction
+                    assertTrue(tx.begin(1_000, shelf().shopObservation!!, tx.quote()!!))
+                }
+                feed(1, 1_050)
+                feed(2, 1_400)
+                feed(3, 1_800)
+                feed(4, 2_200)
+                feed(5, 2_800, waitDetail = false)
+                detailReady.await()
+                if (timing == RefreshTiming.AT_BACKEND) {
                     releaseDetail.countDown()
-                    if (disappears) {
-                        session.state.first { it.shopRefreshDiagnostics["gate"] == "refresh_modal_changed" }
-                        // The modal reappears before the previous crop expires. Its old OCR is still fenced.
-                        feed(7, 3_200)
-                        assertEquals("refresh_modal_changed", session.state.value.shopRefreshDiagnostics["gate"])
-                        assertFalse(backendEntered.isCompleted)
-                    } else {
-                        backendEntered.await()
-                        feed(7, 3_200)
-                        assertEquals("refresh_dispatch_pending", session.state.value.shopRefreshDiagnostics["gate"])
-                        releaseBackend.complete(Unit)
-                        session.state.first { it.actionCount == 1 }
-                        feed(8, 4_100)
-                        assertEquals("300", session.state.value.shopRefreshDiagnostics["expectedFee"])
-                        assertEquals("Executed", session.state.value.shopRefreshDiagnostics["backend"])
-                        assertEquals(1, taps.size)
-                        assertEquals(1090f, (taps.single() as AutomationAction.Tap).point.x)
-                    }
+                    assertTrue(backendEntered.await().invoke())
+                }
+                feed(6, 2_850, waitDetail = false)
+                releaseDetail.countDown()
+                if (timing == RefreshTiming.BEFORE_DETAIL) {
+                    awaitFrame(5, waitDetail = true)
+                    assertEquals("refresh_modal_changed", session.state.value.shopRefreshDiagnostics["gate"])
+                    // The modal reappears before the previous crop expires. Its old OCR is still fenced.
+                    feed(7, 3_200)
+                    assertEquals("refresh_modal_changed", session.state.value.shopRefreshDiagnostics["gate"])
+                    assertFalse(backendEntered.isCompleted)
+                    assertTrue(session.kernelRuntime.log.filter(KernelDomain.SHOP, K.ACTION_DISPATCHED).isEmpty())
+                } else if (timing == RefreshTiming.AT_BACKEND) {
+                    assertFalse(backendEntered.await().invoke())
+                    assertEquals(1, session.kernelRuntime.log.filter(KernelDomain.SHOP, K.PERMIT_REVOKED,
+                        reasonCode = "refresh_modal_changed").size)
+                    releaseBackend.complete(Unit)
+                    val receipt = session.state.first { it.shopRefreshDiagnostics["backend"] != null }
+                    assertEquals("SUPPRESSED", receipt.shopRefreshDiagnostics["backend"])
+                } else {
+                    backendEntered.await()
+                    feed(7, 3_200)
+                    assertEquals("refresh_dispatch_pending", session.state.value.shopRefreshDiagnostics["gate"])
+                    releaseBackend.complete(Unit)
+                    session.state.first { it.actionCount == 1 }
+                    feed(8, 4_100)
+                    assertEquals("300", session.state.value.shopRefreshDiagnostics["expectedFee"])
+                    assertEquals("Executed", session.state.value.shopRefreshDiagnostics["backend"])
+                    assertEquals(1, taps.size)
+                    assertEquals(1090f, (taps.single() as AutomationAction.Tap).point.x)
+                }
+                val pending = requireNotNull(session.kernelBundle.shop.shopRefreshTransaction.pending)
+                if (timing == RefreshTiming.STABLE) {
+                    assertEquals(3_200L, pending.confirmedAt)
+                } else {
+                    assertTrue(taps.isEmpty())
+                    assertEquals(0, session.state.value.actionCount)
+                    assertNull(pending.confirmedAt)
                 }
             } finally {
                 releaseDetail.countDown()
@@ -376,6 +444,24 @@ class ShopDomainKernelTest {
         repeat(50) { assertNull(f.refresh(refreshDialog(3_600L + it), 3_600L + it).tapPlan) }
         assertEquals(3_500L, f.module.shopRefreshTransaction.pending?.confirmedAt)
         assertEquals("refresh_confirmed_unverified", f.refresh(frame(UNKNOWN), 11_500L).decisionEvent?.reasonCode)
+    }
+
+    @Test fun refreshConfirmationRejectsSessionPopupsEvenWithMatchingFeeAndButton() {
+        val f = Fixture(area = 5)
+        f.perform(f.readyToRefresh(1_000L), 1_200L)
+        var at = 3_000L
+        for (modal in listOf(primaryModal, fallbackModal())) {
+            val permit = f.refresh(modal.copy(shopRefreshDialog = refreshDialog(at).shopRefreshDialog), at).permitToken!!
+            for (scores in listOf(mapOf(EntryAnchorId.SESSION_DATE_CHANGE_TITLE to 0.72),
+                mapOf(EntryAnchorId.SESSION_ERROR_TITLE to 0.91, EntryAnchorId.SESSION_RETURN_TITLE to 0.88))) {
+                at += 100
+                val conflict = modal.copy(observation = modal.observation.copy(anchorScores = LabyrinthAnchorScores(scores)),
+                    shopRefreshDialog = refreshDialog(at).shopRefreshDialog)
+                assertNull(f.refresh(conflict, at).tapPlan)
+                assertFalse(permit.isCurrent(at))
+            }
+            at += 100
+        }
     }
 
     @Test fun exactTimeoutAndAnchorOnlyExitClassificationRespectFreshFeeAndButton() {

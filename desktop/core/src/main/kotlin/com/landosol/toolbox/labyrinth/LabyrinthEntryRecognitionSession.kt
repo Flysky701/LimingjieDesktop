@@ -87,7 +87,6 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryFrameResult
 import com.landosol.toolbox.labyrinth.vision.LabyrinthCharacterMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
-import com.landosol.toolbox.labyrinth.vision.canShowShopRefresh
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryRedundancyKind
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleCharacterMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthBattleTeamObservation
@@ -99,6 +98,7 @@ import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemKind
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopItemVisibility
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopObservation
+import com.landosol.toolbox.labyrinth.vision.LabyrinthShopRefreshDialogKind
 import com.landosol.toolbox.labyrinth.vision.LabyrinthSpecialEquipmentStage
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeSession
 import com.landosol.toolbox.labyrinth.node.LabyrinthNodeActionPlanner
@@ -2585,16 +2585,14 @@ class LabyrinthEntryRecognitionSession(
         balancedFastCount++
         firstFrameWatchdog?.cancel(); firstFrameWatchdog = null
         val refreshPending = isShopRefreshPending()
-        val modal = fast.nodeMoveConfirmation?.confirmButtonRect
-        if (refreshPending && (modal != previous?.nodeMoveConfirmation?.confirmButtonRect ||
-                !fast.observation.state.canShowShopRefresh())) {
+        val modal = if (refreshPending) shopDomain.refreshConfirmationRect(fast) else null
+        if (refreshPending && (modal == null || modal != previous?.let(shopDomain::refreshConfirmationRect))) {
             refreshModalChangedAt = fast.timestampMillis
             shopDomain.revoke("refresh_modal_changed")
         }
         // The same dual-button overlay can alternate between UNKNOWN, SHOP, purchase and exit.
         // Its cheap background label cannot invalidate the full semantic read of that overlay.
-        val page = if (refreshPending && modal != null && fast.observation.state.canShowShopRefresh())
-            LabyrinthEntryPageState.UNKNOWN else fast.observation.state
+        val page = if (modal != null) LabyrinthEntryPageState.UNKNOWN else fast.observation.state
         if (page != LabyrinthEntryPageState.SHOP) shopScan.onNonShopFrame(fast.timestampMillis)
         if (page != LabyrinthEntryPageState.NODE_SELECTION) resetNodeSelectionSteady()
         var positiveChanged = false
@@ -2867,8 +2865,7 @@ class LabyrinthEntryRecognitionSession(
             result.observation.state.name, result.eventChoiceSelection,
             result.eventOcrDiagnostics?.takeIf { it.status == "NO_CATALOG_MATCH" }?.rawText,
             if (eventFrameGeometryValid) frameWidth else 0, if (eventFrameGeometryValid) frameHeight else 0, kernelRouteCause)
-        val refreshModal = isShopRefreshPending() && result.nodeMoveConfirmation != null &&
-            result.observation.state.canShowShopRefresh()
+        val refreshModal = isShopRefreshPending() && shopDomain.refreshConfirmationRect(result) != null
         val identity = (if (refreshModal) LabyrinthEntryPageState.UNKNOWN else result.observation.state) to balancedSceneEpoch
         val nodeEvidenceDimensionsChanged =
             nodeEvidenceFrameWidth != frameWidth || nodeEvidenceFrameHeight != frameHeight
@@ -11962,8 +11959,13 @@ class LabyrinthEntryRecognitionSession(
         val now = clock()
         val capturedAt = shopCapturedAt(timestampMillis)
         val dialog = result.shopRefreshDialog
-        val superseded = balancedMode && (capturedAt < refreshModalChangedAt ||
-            dialog != null && dialog.capturedAtMillis in 0 until refreshModalChangedAt)
+        val fast = latestFastObservation
+        // A missing modal advances the fence on every fast shelf frame. Keep the shelf's own
+        // settlement evidence, but never reuse an older OCR crop or a different button at the same time.
+        val superseded = balancedMode && dialog != null && (capturedAt < refreshModalChangedAt ||
+            dialog.capturedAtMillis in 0 until refreshModalChangedAt ||
+            dialog.kind == LabyrinthShopRefreshDialogKind.REFRESH && fast != null && fast.timestampMillis >= capturedAt &&
+                shopDomain.refreshConfirmationRect(fast) != shopDomain.refreshConfirmationRect(result))
         val planned = shopDomain.handleRefreshConfirmation(
             if (superseded) result.copy(shopRefreshDialog = null, shopObservation = null) else result,
             timestampMillis, lastPostEntryActionAt = maxOf(lastPostEntryActionAt, lastPostEntryActionLandedAt),

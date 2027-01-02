@@ -18,6 +18,8 @@ import com.landosol.toolbox.labyrinth.LabyrinthShopRefreshTransaction
 import com.landosol.toolbox.labyrinth.LabyrinthShopScanController
 import com.landosol.toolbox.labyrinth.LabyrinthShopScanController.Step
 import com.landosol.toolbox.labyrinth.LabyrinthShopWaitKind
+import com.landosol.toolbox.labyrinth.SESSION_DATE_CHANGE_TITLE_MIN_SCORE
+import com.landosol.toolbox.labyrinth.SESSION_RETURN_TITLE_MIN_SCORE
 import com.landosol.toolbox.labyrinth.hasRefreshStock
 import com.landosol.toolbox.labyrinth.isRandomRoleImprint
 import com.landosol.toolbox.labyrinth.isIdentifiedOffer
@@ -31,10 +33,14 @@ import com.landosol.toolbox.labyrinth.kernel.planning.ShopRefreshQuote
 import com.landosol.toolbox.labyrinth.labyrinthKeepsPlannedShopPurchaseAcrossPage
 import com.landosol.toolbox.labyrinth.labyrinthPageUiOwner
 import com.landosol.toolbox.labyrinth.vision.EntryAnchorId
+import com.landosol.toolbox.labyrinth.vision.EntryAnchorMatch
 import com.landosol.toolbox.labyrinth.vision.EntryPixelRect
+import com.landosol.toolbox.labyrinth.vision.LabyrinthAnchorScores
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryFrameResult
+import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthEntryPageState.*
+import com.landosol.toolbox.labyrinth.vision.LabyrinthFastFrameObservation
 import com.landosol.toolbox.labyrinth.vision.LabyrinthRelicMatch
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopCategoryState
 import com.landosol.toolbox.labyrinth.vision.LabyrinthShopDialogState
@@ -919,6 +925,35 @@ class ShopDomainModule internal constructor(
             dialog.freshFor(pending.requestedAt, capturedAt, now)
     }
 
+    /** Both vision passes track the same button. Only the detailed title and fee can authorize it. */
+    internal fun refreshConfirmationRect(fast: LabyrinthFastFrameObservation): EntryPixelRect? =
+        refreshConfirmationRect(fast.observation, fast.nodeMoveConfirmation?.confirmButtonRect, fast.anchorMatches,
+            fast.battleEndConfirmation != null || fast.specialEquipment?.stage != null, fast.anchorScores)
+
+    internal fun refreshConfirmationRect(result: LabyrinthEntryFrameResult): EntryPixelRect? {
+        val dialog = result.shopRefreshDialog
+        return refreshConfirmationRect(result.observation, result.nodeMoveConfirmation?.confirmButtonRect, result.anchorMatches,
+            result.battleEndConfirmation != null || result.specialEquipment?.stage != null ||
+                dialog?.isDateChangePrompt == true || dialog?.isErrorPrompt == true || dialog?.kind == LabyrinthShopRefreshDialogKind.EXIT)
+    }
+
+    private fun refreshConfirmationRect(
+        observation: LabyrinthEntryPageObservation,
+        primary: EntryPixelRect?,
+        matches: Map<String, EntryAnchorMatch>,
+        conflictingPopup: Boolean,
+        fastScores: LabyrinthAnchorScores? = null,
+    ): EntryPixelRect? {
+        if (conflictingPopup || !observation.state.canShowShopRefresh()) return null
+        fun score(id: String) = maxOf(observation.anchorScores[id], fastScores?.get(id) ?: 0.0, matches[id]?.score ?: 0.0)
+        // The error title bar alone is shared with shop dialogs. The date title is distinctive.
+        if (score(EntryAnchorId.SESSION_DATE_CHANGE_TITLE) >= SESSION_DATE_CHANGE_TITLE_MIN_SCORE ||
+            score(EntryAnchorId.SESSION_ERROR_TITLE) >= 0.55 && score(EntryAnchorId.SESSION_RETURN_TITLE) >= SESSION_RETURN_TITLE_MIN_SCORE
+        ) return null
+        if (primary != null || observation.state != SHOP_EXIT_CONFIRMATION) return primary
+        return matches[EntryAnchorId.SHOP_EXIT_CONFIRM_BUTTON]?.takeIf { it.score >= ANCHOR_MIN_SCORE }?.rect
+    }
+
     /** While payment is outstanding the transaction owns even UNKNOWN and visually similar exit dialogs. */
     internal fun handleRefreshConfirmation(
         result: LabyrinthEntryFrameResult,
@@ -970,8 +1005,7 @@ class ShopDomainModule internal constructor(
             }
             LabyrinthShopRefreshOutcome.WAIT -> {
                 val pending = requireNotNull(shopRefreshTransaction.pending)
-                val confirmation = result.nodeMoveConfirmation?.confirmButtonRect
-                    ?: anchorRect(result, EntryAnchorId.SHOP_EXIT_CONFIRM_BUTTON)?.takeIf { page == SHOP_EXIT_CONFIRMATION }
+                val confirmation = refreshConfirmationRect(result)
                 when {
                     !distinct -> frame.wait(refreshWaitMessage(pending.reason), "refresh_stale_frame",
                         revokePermit = lastReceipt != null)
